@@ -729,7 +729,7 @@ func Test_SignUp_ForInvitedEmail_WithoutInviteToken_ReturnsBadRequest(t *testing
 		users_dto.SignUpRequestDTO{Email: inviteEmail, Password: "attackerpassword123", Name: "Attacker"},
 		http.StatusBadRequest,
 	)
-	assert.Contains(t, string(resp.Body), "invalid or expired invite")
+	assert.Contains(t, string(resp.Body), "the invite link is invalid or expired")
 }
 
 func Test_SignUp_ForInvitedEmail_WithWrongInviteToken_ReturnsBadRequest(t *testing.T) {
@@ -758,7 +758,7 @@ func Test_SignUp_ForInvitedEmail_WithWrongInviteToken_ReturnsBadRequest(t *testi
 		},
 		http.StatusBadRequest,
 	)
-	assert.Contains(t, string(resp.Body), "invalid or expired invite")
+	assert.Contains(t, string(resp.Body), "the invite link is invalid or expired")
 }
 
 func Test_SetUserPassword_WhenUserIsAdmin_PasswordSet(t *testing.T) {

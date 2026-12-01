@@ -6,7 +6,9 @@
 #
 # OBZLY_PROBE_VERSION picks a release (default: the latest); OBZLY_RELEASES
 # is where releases are downloaded from; OBZLY_PROBE_ENV_ALLOW is written to
-# the service's environment file.
+# the service's environment file. When cosign is installed, checksums.txt
+# must be signed by obzly/obzly's release workflow (releases from v1.2.5);
+# OBZLY_PROBE_SKIP_SIGNATURE=1 skips that, e.g. for an older release.
 set -eu
 
 : "${OBZLY_CONTROL_PLANE_URL:?set OBZLY_CONTROL_PLANE_URL to the control plane address}"
@@ -33,11 +35,42 @@ fi
 workdir=$(mktemp -d)
 trap 'rm -rf "$workdir"' EXIT
 echo "Downloading obzly-probe ($version, linux/$arch)..."
-curl -fsSL -o "$workdir/obzly-probe" "$base/obzly-probe_linux_$arch"
 curl -fsSL -o "$workdir/checksums.txt" "$base/checksums.txt"
-expected=$(grep " obzly-probe_linux_$arch\$" "$workdir/checksums.txt" | cut -d' ' -f1)
-actual=$(sha256sum "$workdir/obzly-probe" | cut -d' ' -f1)
-[ -n "$expected" ] && [ "$expected" = "$actual" ] || { echo "checksum mismatch, not installing" >&2; exit 1; }
+curl -fsSL -o "$workdir/obzly-probe" "$base/obzly-probe_linux_$arch"
+curl -fsSL -o "$workdir/obzly-probe.service" "$base/obzly-probe.service"
+
+# The signature ties checksums.txt, and so everything below, to the release
+# workflow rather than to whoever serves the download. cosign is optional.
+issuer=https://token.actions.githubusercontent.com
+workflow=https://github.com/obzly/obzly/.github/workflows/release.yml
+if [ "${OBZLY_PROBE_SKIP_SIGNATURE:-}" = 1 ]; then
+  echo "Not checking the checksums.txt signature (OBZLY_PROBE_SKIP_SIGNATURE=1)"
+elif command -v cosign >/dev/null; then
+  curl -fsSL -o "$workdir/checksums.txt.sigstore.json" "$base/checksums.txt.sigstore.json" || {
+    echo "this release has no checksums.txt signature (releases before v1.2.5 don't); set OBZLY_PROBE_SKIP_SIGNATURE=1 to install it anyway" >&2
+    exit 1
+  }
+  if [ "$version" = latest ]; then
+    identity="--certificate-identity-regexp=^https://github\.com/obzly/obzly/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+\$"
+  else
+    identity="--certificate-identity=$workflow@refs/tags/v$version"
+  fi
+  cosign verify-blob --bundle "$workdir/checksums.txt.sigstore.json" "$identity" \
+    --certificate-oidc-issuer "$issuer" "$workdir/checksums.txt" ||
+    { echo "checksums.txt isn't signed by the obzly/obzly release workflow, not installing" >&2; exit 1; }
+else
+  echo "cosign not found: checking the files against checksums.txt, but not its signature"
+fi
+
+# Both run as root-installed code, so neither is installed unless it matches
+# the release's checksums.txt.
+verify() { # verify <local file> <name in checksums.txt>
+  expected=$(grep " \*\{0,1\}$2\$" "$workdir/checksums.txt" | cut -d' ' -f1 || true)
+  actual=$(sha256sum "$1" | cut -d' ' -f1)
+  [ -n "$expected" ] && [ "$expected" = "$actual" ] || { echo "checksum mismatch for $2, not installing" >&2; exit 1; }
+}
+verify "$workdir/obzly-probe" "obzly-probe_linux_$arch"
+verify "$workdir/obzly-probe.service" obzly-probe.service
 
 install -m 0755 "$workdir/obzly-probe" /usr/local/bin/obzly-probe
 id obzly-probe >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin obzly-probe
@@ -53,7 +86,7 @@ OBZLY_PROBE_ENV_ALLOW=${OBZLY_PROBE_ENV_ALLOW:-}
 CONFIG
 chmod 0600 /etc/obzly-probe.env
 
-curl -fsSL -o /etc/systemd/system/obzly-probe.service "$base/obzly-probe.service"
+install -m 0644 "$workdir/obzly-probe.service" /etc/systemd/system/obzly-probe.service
 systemctl daemon-reload
 systemctl enable --now obzly-probe
 systemctl restart obzly-probe

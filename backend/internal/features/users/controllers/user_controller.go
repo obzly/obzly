@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"obzly/internal/config"
 	"obzly/internal/features/sharedconfig"
@@ -16,7 +17,6 @@ import (
 	sso_dto "obzly/internal/features/users/sso/dto"
 	sso_services "obzly/internal/features/users/sso/services"
 	"obzly/internal/util/logger"
-	"obzly/internal/util/publicurl"
 
 	"github.com/gin-gonic/gin"
 )
@@ -222,7 +222,8 @@ func (c *UserController) ChangePassword(ctx *gin.Context) {
 			ctx.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
 		case errors.Is(err, users_services.ErrMFACodeRequired), errors.Is(err, users_services.ErrMFACodeInvalid):
 			ctx.JSON(http.StatusUnprocessableEntity, gin.H{"error": err.Error()})
-		case errors.Is(err, mfa_services.ErrTooManyAttempts):
+		case errors.Is(err, mfa_services.ErrTooManyAttempts),
+			errors.Is(err, users_services.ErrPasswordCheckRateLimited):
 			ctx.JSON(http.StatusTooManyRequests, gin.H{"error": err.Error()})
 		default:
 			ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -273,14 +274,16 @@ func (c *UserController) InviteUser(ctx *gin.Context) {
 	ctx.JSON(http.StatusOK, response)
 }
 
-// sendInviteEmail mails the invite link when email is set up; the inviter
-// still sees the link either way.
+// sendInviteEmail mails the invite link when email and PUBLIC_URL are set up; the
+// inviter still sees the link either way.
 func sendInviteEmail(ctx *gin.Context, inviter string, invite *user_dto.InviteUserResponseDTO) bool {
+	link, ok := inviteLink(config.GetEnv().PublicURL, invite.InviteToken, invite.Email)
+	if !ok {
+		return false
+	}
 	if relay, err := sharedconfig.CurrentSMTP(); err != nil || relay == nil {
 		return false
 	}
-	link := fmt.Sprintf("%s/?invite=%s&email=%s", publicurl.BaseURL(ctx.Request),
-		url.QueryEscape(invite.InviteToken), url.QueryEscape(invite.Email))
 	body := fmt.Sprintf("%s invited you to Obzly.\n\nSet up your account: %s\n\nThe link works once.", inviter, link)
 	if err := sharedconfig.SendMail(
 		ctx.Request.Context(),
@@ -353,7 +356,8 @@ func (c *UserController) UpdateUserInfo(ctx *gin.Context) {
 			ctx.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
 		case errors.Is(err, users_services.ErrMFACodeRequired), errors.Is(err, users_services.ErrMFACodeInvalid):
 			ctx.JSON(http.StatusUnprocessableEntity, gin.H{"error": err.Error()})
-		case errors.Is(err, mfa_services.ErrTooManyAttempts):
+		case errors.Is(err, mfa_services.ErrTooManyAttempts),
+			errors.Is(err, users_services.ErrPasswordCheckRateLimited):
 			ctx.JSON(http.StatusTooManyRequests, gin.H{"error": err.Error()})
 		default:
 			ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -590,4 +594,14 @@ func (c *UserController) ExchangeCentralAssertion(ctx *gin.Context) {
 	}
 
 	ctx.JSON(http.StatusOK, response)
+}
+
+// inviteLink builds the emailed link on PUBLIC_URL only. The request's Host would let
+// whoever sends the invite pick where the token goes, in a mail from this deployment.
+func inviteLink(publicURL, token, email string) (string, bool) {
+	if publicURL == "" {
+		return "", false
+	}
+	return fmt.Sprintf("%s/?invite=%s&email=%s", strings.TrimRight(publicURL, "/"),
+		url.QueryEscape(token), url.QueryEscape(email)), true
 }

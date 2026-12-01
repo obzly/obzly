@@ -2,6 +2,7 @@ export { apiKeyApi } from './api/apiKeyApi';
 
 export type { ApiKey } from './model/ApiKey';
 export type { ApiKeyStatus } from './model/ApiKeyStatus';
+export { ApiKeyScope } from './model/ApiKeyScope';
 export type { CreateApiKeyRequest } from './model/CreateApiKeyRequest';
 export type { UpdateApiKeyRequest } from './model/UpdateApiKeyRequest';
 export type { GetApiKeysResponse } from './model/GetApiKeysResponse';

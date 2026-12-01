@@ -292,6 +292,8 @@ it needs no extra storage.
 - **Packaging:**
   - binaries `obzly-probe_linux_{amd64,arm64}` + `checksums.txt` + `install.sh` on each GitHub
     Release (named without the version, so `releases/latest/download/...` always works);
+    `checksums.txt` is cosign-signed (`checksums.txt.sigstore.json`), and `install.sh` verifies
+    that signature when cosign is installed ([verifying a release](../SECURITY.md#verifying-a-release));
   - a systemd unit + install script;
   - image `ghcr.io/obzly/obzly-probe:<version>` (distroless);
   - Helm chart `deploy/helm/obzly-probe` (Deployment + Secret).
@@ -303,7 +305,8 @@ In `.github/workflows/release.yml`, on a `vX.Y.Z` tag:
 - **image:** a second `build-push-action` from `Dockerfile.probe` to `ghcr.io/obzly/obzly-probe`
   with the same version tag as the main image;
 - **release:** the release job builds the static binaries and attaches them with `install.sh`, the
-  systemd unit and `checksums.txt`;
+  systemd unit, `checksums.txt` and its signature bundle, and the binaries' SBOMs; both images and
+  the files get build provenance attestations;
 - **chart:** `helm.yml` lints the new chart.
 
 ## Phase 1 scope

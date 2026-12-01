@@ -141,6 +141,12 @@ func (r *UserRepository) SetLastLogin(userID uuid.UUID, at time.Time) error {
 		Updates(map[string]any{"last_login_at": at, "last_active_at": at}).Error
 }
 
+func (r *UserRepository) SetLastSSOLogin(userID uuid.UUID, at time.Time) error {
+	return storage.GetDb().Model(&users_models.User{}).
+		Where("id = ?", userID).
+		Update("last_sso_login_at", at).Error
+}
+
 // TouchLastActive writes only when the stored value is older than
 // minInterval, so replicas that each throttle on their own still write a
 // user's activity about once per interval.
@@ -196,8 +202,27 @@ func (r *UserRepository) UpdateUserStatus(userID uuid.UUID, status users_enums.U
 	return storage.GetDb().Model(&users_models.User{}).
 		Where("id = ?", userID).
 		Updates(map[string]any{
-			"status": status,
+			"status":         status,
+			"deactivated_by": nil,
 		}).Error
+}
+
+// DeactivateUser marks the account INACTIVE (by is who did it) and ends its
+// sessions and tokens, so re-activating it doesn't bring them back.
+func (r *UserRepository) DeactivateUser(userID uuid.UUID, by string) error {
+	return storage.GetDb().Transaction(func(tx *gorm.DB) error {
+		now := time.Now().UTC()
+		if err := tx.Model(&users_models.User{}).
+			Where("id = ?", userID).
+			Updates(map[string]any{
+				"status":                 users_enums.UserStatusInactive,
+				"deactivated_by":         by,
+				"password_creation_time": now,
+			}).Error; err != nil {
+			return err
+		}
+		return revokeUserTokens(tx, userID, now)
+	})
 }
 
 // SetInviteToken records an invite token's hash and expiry.
@@ -404,20 +429,24 @@ func (r *UserRepository) UpdateMFALastUsedStep(userID uuid.UUID, lastUsedStep in
 	return result.RowsAffected > 0, result.Error
 }
 
-// ClearMFA removes MFA (self-disable for Members, or an admin reset) and
-// revokes tokens created while it was on.
+// ClearMFA removes MFA (an admin or CLI reset after a lost device) and ends
+// every session and token: whoever holds the lost device's browser session
+// could otherwise enrol their own authenticator. Sessions are tied to
+// password_creation_time, so moving it signs them out.
 func (r *UserRepository) ClearMFA(userID uuid.UUID) error {
 	return storage.GetDb().Transaction(func(tx *gorm.DB) error {
+		now := time.Now().UTC()
 		if err := tx.Model(&users_models.User{}).
 			Where("id = ?", userID).
 			Updates(map[string]any{
-				"mfa_secret_encrypted": nil,
-				"mfa_enabled":          false,
-				"mfa_last_used_step":   0,
+				"mfa_secret_encrypted":   nil,
+				"mfa_enabled":            false,
+				"mfa_last_used_step":     0,
+				"password_creation_time": now,
 			}).Error; err != nil {
 			return err
 		}
-		return revokeUserTokens(tx, userID, time.Now().UTC())
+		return revokeUserTokens(tx, userID, now)
 	})
 }
 

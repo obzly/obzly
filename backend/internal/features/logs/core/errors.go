@@ -37,6 +37,7 @@ const (
 	ErrorBatchTooLarge        = "BATCH_TOO_LARGE"
 	ErrorMessageEmpty         = "MESSAGE_EMPTY"
 	ErrorFutureTimestamp      = "FUTURE_TIMESTAMP"
+	ErrorInvalidTimestamp     = "INVALID_TIMESTAMP"
 
 	// JetStream ingest buffer (INGEST_BUFFER=jetstream): nothing in the
 	// batch was accepted; the client retries the whole batch.

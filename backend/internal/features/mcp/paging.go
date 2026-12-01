@@ -59,6 +59,14 @@ func decodeCursor(tool string, filter any, cursor string) (pageCursor, error) {
 	return decoded, nil
 }
 
+// isOwnCursor tells a cursor encodeCursor made from a Site's own cursor
+// (search_logs passes those through): only ours carry a filter fingerprint.
+func isOwnCursor(cursor string) bool {
+	raw, err := base64.RawURLEncoding.DecodeString(cursor)
+	var decoded pageCursor
+	return err == nil && json.Unmarshal(raw, &decoded) == nil && decoded.Filter != ""
+}
+
 // pageOf is the page of a whole list that starts at the cursor: at most limit
 // items, and where it starts.
 func pageOf[T any](tool string, filter any, cursor string, items []T, limit int) ([]T, int, error) {
@@ -76,7 +84,7 @@ func pageResult[T any](
 	tool string, filter any, key string, page []T, offset, total int, extra map[string]any,
 ) map[string]any {
 	build := func(n int) map[string]any {
-		result := make(map[string]any, len(extra)+5)
+		result := make(map[string]any)
 		maps.Copy(result, extra)
 		result[key], result["returned"], result["total"], result["offset"] = page[:n], n, total, offset
 		return result

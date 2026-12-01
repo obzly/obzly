@@ -257,8 +257,12 @@ func (q *LogQuerier) executeQuery(
 	total := int64(logs_core.TotalNotCounted)
 	countSkipped := false
 	if request.Cursor == "" && (request.TrackTotal == nil || *request.TrackTotal) {
+		countCtx, cancelCount := ctx, context.CancelFunc(func() {})
+		if request.CountTimeout > 0 {
+			countCtx, cancelCount = context.WithTimeout(ctx, request.CountTimeout)
+		}
 		total, err = q.countMatching(
-			ctx,
+			countCtx,
 			tail,
 			ordered,
 			from,
@@ -269,12 +273,15 @@ func (q *LogQuerier) executeQuery(
 			request.ScanBudget,
 			requiredTokens(request.Query),
 		)
+		cancelCount()
 		if errors.Is(err, query.ErrNoData) {
 			empty.ExecutedInMs = time.Since(startTime).String()
 			return empty, nil
 		}
-		// Too much to count: the page is still worth returning.
-		if errors.Is(err, query.ErrScanBudget) {
+		// Too much to count, or it ran out of its own time: the page is still
+		// worth returning.
+		countTimedOut := err != nil && ctx.Err() == nil && query.IsTimeout(err)
+		if errors.Is(err, query.ErrScanBudget) || countTimedOut {
 			total, countSkipped = logs_core.TotalNotCounted, true
 		} else if err != nil {
 			return nil, err
@@ -299,7 +306,7 @@ func (q *LogQuerier) executeQuery(
 	page, err := q.selectPartitioned(ctx, pageRequest{
 		tail: tail, ordered: ordered, whereClause: pageClause, whereArgs: pageArgs,
 		ascending: ascending, limit: limit, offset: offset, timestampsOnly: request.TimestampsOnly,
-		from: pageFrom, to: pageTo, tokens: requiredTokens(request.Query),
+		from: pageFrom, to: pageTo, tokens: requiredTokens(request.Query), deadline: request.SearchDeadline,
 	}, emit)
 	if err != nil {
 		return nil, err
@@ -501,6 +508,8 @@ type pageRequest struct {
 	timestampsOnly bool
 	from, to       time.Time
 	tokens         []string
+	// deadline replaces searchDeadline when set.
+	deadline time.Duration
 }
 
 // searchDeadline bounds a whole page search, all its windows: past it the
@@ -525,7 +534,11 @@ func (q *LogQuerier) selectPartitioned(
 	page pageRequest,
 	emit logs_core.SearchEmitter,
 ) (pageResult, error) {
-	deadlineCtx, cancel := context.WithTimeout(ctx, searchDeadline)
+	deadline := searchDeadline
+	if page.deadline > 0 {
+		deadline = page.deadline
+	}
+	deadlineCtx, cancel := context.WithTimeout(ctx, deadline)
 	defer cancel()
 	if page.offset > singleFragmentOffset {
 		logItems, err := q.selectMatching(deadlineCtx, page.tail, page.ordered, page.whereClause, page.whereArgs,

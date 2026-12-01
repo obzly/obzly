@@ -57,6 +57,9 @@ const (
 	// cold queriers reads everything from object storage. Under the control
 	// plane's 180s proxy timeout, so a timeout still reaches the user as a 408.
 	fragmentTimeout = 170 * time.Second
+	// maxFragmentTimeout bounds a fragment that runs until its query's
+	// deadline (WithFragmentsUntilDeadline): the longest a query job may run.
+	maxFragmentTimeout = time.Hour
 	// maxRemoteAttempts: a fragment's segments try this many remote
 	// executors (rendezvous rank order) before running in-process.
 	maxRemoteAttempts = 2
@@ -85,6 +88,8 @@ type Fragment struct {
 	Args       []any
 	// Tokens: see Request.Tokens.
 	Tokens []string
+	// Timeout replaces fragmentTimeout when set (WithFragmentsUntilDeadline).
+	Timeout time.Duration
 }
 
 // LocalFileShipper is an executor that runs fragments with LocalFiles:
@@ -268,9 +273,9 @@ func (c *Coordinator) Query(ctx context.Context, request Request, scan func(*sql
 
 	run := &fragmentRun{
 		coordinator: c, dir: queryDir, stream: request.Stream, sql: fragmentSQL, args: fragmentArgs,
-		tokens: request.Tokens,
+		tokens: request.Tokens, timeout: fragmentTimeoutFor(ctx),
 	}
-	fragmentCtx, cancel := context.WithTimeout(ctx, fragmentTimeout)
+	fragmentCtx, cancel := context.WithTimeout(ctx, run.timeout)
 	defer cancel()
 	fragmentsStarted := time.Now()
 	var wg sync.WaitGroup
@@ -397,6 +402,7 @@ type fragmentRun struct {
 	sql         string
 	args        []any
 	tokens      []string
+	timeout     time.Duration
 
 	mu      sync.Mutex
 	results []string
@@ -540,6 +546,9 @@ func (r *fragmentRun) execute(ctx context.Context, p part, failed map[string]boo
 	fragment := Fragment{
 		ID: uuid.NewString(), Stream: r.stream, Segments: p.segments, LocalFiles: p.localFiles,
 		SQL: r.sql, Args: r.args, Tokens: r.tokens,
+	}
+	if r.timeout != fragmentTimeout {
+		fragment.Timeout = r.timeout
 	}
 	if p.slice != nil {
 		fragment.SQL, fragment.Args = p.slice.SQL, p.slice.Args
@@ -717,6 +726,23 @@ func formatBytes(n int64) string {
 		value, suffix = value/unit, next
 	}
 	return fmt.Sprintf("%.1f %s", value, suffix)
+}
+
+// WithFragmentsUntilDeadline lets ctx's query fragments run until ctx's
+// deadline instead of fragmentTimeout: a query job has up to
+// QUERY_JOB_TIMEOUT_SECONDS, and wide searches and SQL tables failed at 170 s.
+func WithFragmentsUntilDeadline(ctx context.Context) context.Context {
+	return context.WithValue(ctx, fragmentsUntilDeadlineKey{}, true)
+}
+
+type fragmentsUntilDeadlineKey struct{}
+
+func fragmentTimeoutFor(ctx context.Context) time.Duration {
+	deadline, ok := ctx.Deadline()
+	if ctx.Value(fragmentsUntilDeadlineKey{}) == nil || !ok {
+		return fragmentTimeout
+	}
+	return min(max(time.Until(deadline), fragmentTimeout), maxFragmentTimeout)
 }
 
 // IsTimeout: err is a query that ran past its deadline, here or on an

@@ -128,7 +128,11 @@ func (s *ConnectorService) HandleCallback(request *sso_dto.SSOCallbackRequestDTO
 		return nil, fmt.Errorf("failed to decrypt client secret: %w", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	// The token request (with the client secret) goes through the same egress policy as discovery.
+	ctx, cancel := context.WithTimeout(
+		context.WithValue(oidc.ClientContext(context.Background(), ssoHTTPClient), oauth2.HTTPClient, ssoHTTPClient),
+		15*time.Second,
+	)
 	defer cancel()
 
 	provider, err := discoverProviderCached(connector.IssuerURL)

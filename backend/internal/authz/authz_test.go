@@ -32,7 +32,7 @@ type gatedController struct{}
 // The legacy project checks still called directly, outside authz. Lower a
 // budget when you migrate a call site to authz.Authorize; never raise one.
 var legacyCheckBudget = map[string]int{
-	`\.CanUserAccessProject\(`: 19,
+	`\.CanUserAccessProject\(`: 18,
 	`\.CanUserManageProject\(`: 10,
 	`GetUserProjectRole\(`:     4,
 	`CanUserWriteToProject`:    0,

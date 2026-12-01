@@ -2,14 +2,17 @@ package traces_jaeger_tests
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"obzly/internal/config"
+	api_keys "obzly/internal/features/api_keys"
 	spans_testsupport "obzly/internal/features/spans/testsupport"
 	traces_jaeger "obzly/internal/features/traces/jaeger"
 	"obzly/internal/query"
@@ -23,13 +26,11 @@ import (
 // context.Background().
 type requestMark struct{}
 
-func jaegerGet(t *testing.T, fixture *TestFixture, path, apiKey string, expectedStatus int) *traces_jaeger.Response {
+// jaegerGet sends headers (the credential) and expects expectedStatus.
+func jaegerGet(
+	t *testing.T, fixture *TestFixture, path string, headers map[string]string, expectedStatus int,
+) *traces_jaeger.Response {
 	url := fmt.Sprintf("/api/v1/jaeger/%s/api/%s", fixture.Project.ID.String(), path)
-
-	headers := map[string]string{}
-	if apiKey != "" {
-		headers["X-API-Key"] = apiKey
-	}
 
 	resp := test_utils.MakeRequest(t, fixture.Router, test_utils.RequestOptions{
 		Method:         "GET",
@@ -50,7 +51,7 @@ func jaegerGet(t *testing.T, fixture *TestFixture, path, apiKey string, expected
 func Test_JaegerListServices_ReturnsSeededServices(t *testing.T) {
 	fixture := SetUpFixtureWithTrace(t, "Jaeger Services")
 
-	response := jaegerGet(t, fixture, "services", fixture.ApiKey.Token, http.StatusOK)
+	response := jaegerGet(t, fixture, "services", fixture.reader(), http.StatusOK)
 	require.NotNil(t, response)
 
 	services, ok := response.Data.([]any)
@@ -58,22 +59,67 @@ func Test_JaegerListServices_ReturnsSeededServices(t *testing.T) {
 	assert.ElementsMatch(t, []any{"gateway", "payments"}, services)
 }
 
-func Test_JaegerListServices_WithoutApiKey_Unauthorized(t *testing.T) {
-	fixture := SetUpFixtureWithTrace(t, "Jaeger Services No Key")
-	jaegerGet(t, fixture, "services", "", http.StatusUnauthorized)
+func Test_JaegerListServices_WithoutCredentials_Unauthorized(t *testing.T) {
+	fixture := SetUpFixtureWithTrace(t, "Jaeger Services No Credentials")
+	jaegerGet(t, fixture, "services", nil, http.StatusUnauthorized)
 }
 
-func Test_JaegerListServices_WithApiKeyFromAnotherProject_Unauthorized(t *testing.T) {
+func Test_JaegerListServices_ByAnotherProjectsOwner_Forbidden(t *testing.T) {
 	fixture := SetUpFixtureWithTrace(t, "Jaeger Services Wrong Project")
 	otherFixture := SetUpFixtureWithTrace(t, "Jaeger Services Other")
 
-	jaegerGet(t, fixture, "services", otherFixture.ApiKey.Token, http.StatusUnauthorized)
+	jaegerGet(t, fixture, "services", otherFixture.reader(), http.StatusForbidden)
+}
+
+// Project API keys only ingest: every Jaeger read refuses them.
+func Test_JaegerReads_WithAnIngestKey_Unauthorized(t *testing.T) {
+	fixture := SetUpFixtureWithTrace(t, "Jaeger Ingest Key Refused")
+	paths := []string{
+		"services", "services/gateway/operations", "operations?service=gateway",
+		"traces?service=payments", "traces/" + fixture.TraceID,
+	}
+	for _, path := range paths {
+		jaegerGet(t, fixture, path, map[string]string{"X-API-Key": fixture.ApiKey.Token}, http.StatusUnauthorized)
+		jaegerGet(t, fixture, path, map[string]string{"Authorization": "Bearer " + fixture.ApiKey.Token},
+			http.StatusUnauthorized)
+	}
+	jaegerGet(t, fixture, "services?api_key="+fixture.ApiKey.Token, nil, http.StatusUnauthorized)
+}
+
+// A key with the read scope reads its own project on every route, wherever
+// the key is put, and gets 403 on another project.
+func Test_JaegerReads_WithAReadScopedKey_ReadItsOwnProjectOnly(t *testing.T) {
+	fixture := SetUpFixtureWithTrace(t, "Jaeger Read Key")
+	other := SetUpFixtureWithTrace(t, "Jaeger Read Key Other")
+	readKey := api_keys.CreateTestApiKeyWithScopes("grafana", fixture.Project.ID, fixture.User.Token,
+		fixture.Router, api_keys.ScopeRead).Token
+	basic := "Basic " + base64.StdEncoding.EncodeToString([]byte("grafana:"+readKey))
+	placements := []map[string]string{
+		{"X-API-Key": readKey}, {"Authorization": "Bearer " + readKey}, {"Authorization": basic},
+	}
+	paths := []string{
+		"services", "services/gateway/operations", "operations?service=gateway",
+		"traces?service=payments", "traces/" + fixture.TraceID,
+	}
+	for _, path := range paths {
+		for _, headers := range placements {
+			jaegerGet(t, fixture, path, headers, http.StatusOK)
+		}
+		separator := "?"
+		if strings.Contains(path, "?") {
+			separator = "&"
+		}
+		jaegerGet(t, fixture, path+separator+"api_key="+readKey, nil, http.StatusOK)
+	}
+	for _, headers := range placements {
+		jaegerGet(t, other, "services", headers, http.StatusForbidden)
+	}
 }
 
 func Test_JaegerListOperations_ReturnsOperationsForService(t *testing.T) {
 	fixture := SetUpFixtureWithTrace(t, "Jaeger Operations")
 
-	response := jaegerGet(t, fixture, "services/gateway/operations", fixture.ApiKey.Token, http.StatusOK)
+	response := jaegerGet(t, fixture, "services/gateway/operations", fixture.reader(), http.StatusOK)
 	require.NotNil(t, response)
 
 	operations, ok := response.Data.([]any)
@@ -84,7 +130,7 @@ func Test_JaegerListOperations_ReturnsOperationsForService(t *testing.T) {
 func Test_JaegerGetTrace_ReturnsFullTraceWithProcesses(t *testing.T) {
 	fixture := SetUpFixtureWithTrace(t, "Jaeger GetTrace")
 
-	response := jaegerGet(t, fixture, "traces/"+fixture.TraceID, fixture.ApiKey.Token, http.StatusOK)
+	response := jaegerGet(t, fixture, "traces/"+fixture.TraceID, fixture.reader(), http.StatusOK)
 	require.NotNil(t, response)
 
 	traces, ok := response.Data.([]any)
@@ -122,13 +168,13 @@ func Test_JaegerGetTrace_ReturnsFullTraceWithProcesses(t *testing.T) {
 
 func Test_JaegerGetTrace_UnknownTraceID_ReturnsNotFound(t *testing.T) {
 	fixture := SetUpFixtureWithTrace(t, "Jaeger GetTrace Missing")
-	jaegerGet(t, fixture, "traces/does-not-exist", fixture.ApiKey.Token, http.StatusNotFound)
+	jaegerGet(t, fixture, "traces/does-not-exist", fixture.reader(), http.StatusNotFound)
 }
 
 func Test_JaegerSearchTraces_FiltersByService(t *testing.T) {
 	fixture := SetUpFixtureWithTrace(t, "Jaeger Search")
 
-	response := jaegerGet(t, fixture, "traces?service=payments", fixture.ApiKey.Token, http.StatusOK)
+	response := jaegerGet(t, fixture, "traces?service=payments", fixture.reader(), http.StatusOK)
 	require.NotNil(t, response)
 
 	traces, ok := response.Data.([]any)
@@ -142,7 +188,7 @@ func Test_JaegerSearchTraces_FiltersByService(t *testing.T) {
 func Test_JaegerSearchTraces_NoMatch_ReturnsEmptyData(t *testing.T) {
 	fixture := SetUpFixtureWithTrace(t, "Jaeger Search No Match")
 
-	response := jaegerGet(t, fixture, "traces?service=does-not-exist", fixture.ApiKey.Token, http.StatusOK)
+	response := jaegerGet(t, fixture, "traces?service=does-not-exist", fixture.reader(), http.StatusOK)
 	require.NotNil(t, response)
 
 	traces, ok := response.Data.([]any)
@@ -162,7 +208,7 @@ func Test_JaegerListServicesAndOperations_AreBoundedLikeTheSearches(t *testing.T
 		request, err := http.NewRequestWithContext(context.WithValue(context.Background(), requestMark{}, true),
 			http.MethodGet, fmt.Sprintf("/api/v1/jaeger/%s/api/%s", fixture.Project.ID.String(), path), nil)
 		require.NoError(t, err)
-		request.Header.Set("X-API-Key", fixture.ApiKey.Token)
+		request.Header.Set("Authorization", "Bearer "+fixture.User.Token)
 		response := httptest.NewRecorder()
 		fixture.Router.ServeHTTP(response, request)
 		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
@@ -185,6 +231,11 @@ func Test_JaegerListServices_PastTheScanBudget_IsRefused(t *testing.T) {
 	recorder := spans_testsupport.RecordLookups(t)
 	recorder.Err = &query.ScanBudgetError{Planned: 2 << 30, Budget: 1 << 30}
 
-	jaegerGet(t, fixture, "services", fixture.ApiKey.Token, http.StatusUnprocessableEntity)
-	jaegerGet(t, fixture, "services/gateway/operations", fixture.ApiKey.Token, http.StatusUnprocessableEntity)
+	jaegerGet(t, fixture, "services", fixture.reader(), http.StatusUnprocessableEntity)
+	jaegerGet(t, fixture, "services/gateway/operations", fixture.reader(), http.StatusUnprocessableEntity)
+}
+
+// reader is the project owner's session credential.
+func (f *TestFixture) reader() map[string]string {
+	return map[string]string{"Authorization": "Bearer " + f.User.Token}
 }

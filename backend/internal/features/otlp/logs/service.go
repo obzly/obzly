@@ -8,6 +8,7 @@ import (
 	logs_core "obzly/internal/features/logs/core"
 	logs_receiving "obzly/internal/features/logs/receiving"
 
+	"github.com/google/uuid"
 	logsv1 "go.opentelemetry.io/proto/otlp/logs/v1"
 )
 
@@ -41,13 +42,22 @@ type OtlpLogsService struct {
 }
 
 // Export resolves the project from apiKey and submits the converted records.
-// The key is always required: OTLP has no other place to name a project.
 func (s *OtlpLogsService) Export(
 	apiKey, clientIP string,
 	resourceLogs []*logsv1.ResourceLogs,
 ) (accepted, rejected int, err error) {
+	projectID, err := s.Resolve(apiKey)
+	if err != nil {
+		return 0, 0, err
+	}
+	return s.ExportForProject(projectID, apiKey, clientIP, resourceLogs)
+}
+
+// Resolve returns the project apiKey sends to. The key is always required:
+// OTLP has no other place to name a project.
+func (s *OtlpLogsService) Resolve(apiKey string) (uuid.UUID, error) {
 	if apiKey == "" {
-		return 0, 0, &ExportError{
+		return uuid.Nil, &ExportError{
 			Code:    ExportErrorUnauthenticated,
 			Message: "API key required for OTLP ingestion",
 		}
@@ -55,12 +65,21 @@ func (s *OtlpLogsService) Export(
 
 	resolved, err := s.apiKeyService.ResolveProjectFromApiKey(apiKey)
 	if err != nil {
-		return 0, 0, &ExportError{Code: ExportErrorUnavailable, Message: api_keys.LookupUnavailableMessage}
+		return uuid.Nil, &ExportError{Code: ExportErrorUnavailable, Message: api_keys.LookupUnavailableMessage}
 	}
 	if !resolved.IsValid {
-		return 0, 0, &ExportError{Code: ExportErrorUnauthenticated, Message: "invalid API key"}
+		return uuid.Nil, &ExportError{Code: ExportErrorUnauthenticated, Message: "invalid API key"}
 	}
+	return resolved.ProjectID, nil
+}
 
+// ExportForProject submits the converted records to a project Resolve
+// returned for apiKey.
+func (s *OtlpLogsService) ExportForProject(
+	projectID uuid.UUID,
+	apiKey, clientIP string,
+	resourceLogs []*logsv1.ResourceLogs,
+) (accepted, rejected int, err error) {
 	items := ConvertResourceLogs(resourceLogs)
 	if len(items) == 0 {
 		// An empty export (a collector flushing an empty batch) is valid.
@@ -69,7 +88,7 @@ func (s *OtlpLogsService) Export(
 
 	request := &logs_receiving.SubmitLogsRequestDTO{Logs: items}
 
-	response, err := s.logReceivingService.SubmitLogs(resolved.ProjectID, request, clientIP, apiKey, "")
+	response, err := s.logReceivingService.SubmitLogs(projectID, request, clientIP, apiKey, "")
 	if err != nil {
 		return 0, 0, mapSubmitError(err)
 	}

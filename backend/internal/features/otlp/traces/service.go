@@ -3,6 +3,7 @@ package otlp_traces
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	"obzly/internal/broker"
 	api_keys "obzly/internal/features/api_keys"
@@ -37,6 +38,8 @@ const (
 type ExportError struct {
 	Code    ExportErrorCode
 	Message string
+	// RetryAfter: when a throttled export may be sent again; 0 is the default.
+	RetryAfter time.Duration
 }
 
 func (e *ExportError) Error() string {
@@ -47,14 +50,23 @@ type OtlpTracesService struct {
 	apiKeyService *api_keys.ApiKeyService
 }
 
-// Export resolves the project from apiKey (always required: OTLP has no other
-// place to name a project) and stores the converted spans.
+// Export resolves the project from apiKey and stores the converted spans.
 func (s *OtlpTracesService) Export(
 	apiKey string,
 	resourceSpans []*tracev1.ResourceSpans,
 ) (accepted, rejected int, err error) {
+	projectID, err := s.Resolve(apiKey)
+	if err != nil {
+		return 0, 0, err
+	}
+	return s.ExportForProject(projectID, resourceSpans)
+}
+
+// Resolve returns the project apiKey sends to. The key is always required:
+// OTLP has no other place to name a project.
+func (s *OtlpTracesService) Resolve(apiKey string) (uuid.UUID, error) {
 	if apiKey == "" {
-		return 0, 0, &ExportError{
+		return uuid.Nil, &ExportError{
 			Code:    ExportErrorUnauthenticated,
 			Message: "API key required for OTLP ingestion",
 		}
@@ -62,11 +74,19 @@ func (s *OtlpTracesService) Export(
 
 	resolved, err := s.apiKeyService.ResolveProjectFromApiKey(apiKey)
 	if err != nil {
-		return 0, 0, &ExportError{Code: ExportErrorUnavailable, Message: api_keys.LookupUnavailableMessage}
+		return uuid.Nil, &ExportError{Code: ExportErrorUnavailable, Message: api_keys.LookupUnavailableMessage}
 	}
 	if !resolved.IsValid {
-		return 0, 0, &ExportError{Code: ExportErrorUnauthenticated, Message: "invalid API key"}
+		return uuid.Nil, &ExportError{Code: ExportErrorUnauthenticated, Message: "invalid API key"}
 	}
+	return resolved.ProjectID, nil
+}
+
+// ExportForProject stores the converted spans for a project Resolve returned.
+func (s *OtlpTracesService) ExportForProject(
+	projectID uuid.UUID,
+	resourceSpans []*tracev1.ResourceSpans,
+) (accepted, rejected int, err error) {
 
 	spanCount := 0
 	for _, rs := range resourceSpans {
@@ -78,7 +98,7 @@ func (s *OtlpTracesService) Export(
 		return 0, 0, nil
 	}
 	if spanCount > maxSpansPerExport {
-		ingestion.GetTracker().Refused(resolved.ProjectID, ingestion.SignalTraces, ingestion.TooLargeReason, spanCount)
+		ingestion.GetTracker().Refused(projectID, ingestion.SignalTraces, ingestion.TooLargeReason, spanCount)
 		return 0, 0, &ExportError{
 			Code: ExportErrorInvalidArgument,
 			Message: fmt.Sprintf(
@@ -89,15 +109,31 @@ func (s *OtlpTracesService) Export(
 		}
 	}
 
-	converted := ConvertResourceSpans(resolved.ProjectID, resourceSpans)
-	ids := otlp.RowIDs(resolved.ProjectID, &collectortracev1.ExportTraceServiceRequest{ResourceSpans: resourceSpans})
+	converted := ConvertResourceSpans(projectID, resourceSpans)
+	ids := otlp.RowIDs(projectID, &collectortracev1.ExportTraceServiceRequest{ResourceSpans: resourceSpans})
 	for _, span := range converted {
 		span.ID = ids.Next()
 	}
-	entries := map[uuid.UUID][]*spans_core.Span{resolved.ProjectID: converted}
+	converted, rejected = spans_core.KeepStorable(converted)
+	if rejected > 0 {
+		ingestion.GetTracker().Refused(projectID, ingestion.SignalTraces, ingestion.InvalidTimestampReason, rejected)
+		telemetry.IngestRejectedRows.WithLabelValues(telemetry.SignalSpans).Add(float64(rejected))
+	}
+	if len(converted) == 0 {
+		return 0, rejected, nil
+	}
+	if allowed, retryAfter := otlp.TakeSpans(projectID, len(converted)); !allowed {
+		ingestion.GetTracker().Refused(projectID, ingestion.SignalTraces, ingestion.RateLimitReason, len(converted))
+		return 0, 0, &ExportError{
+			Code:       ExportErrorResourceExhausted,
+			Message:    "project rate limit for spans exceeded, retry later",
+			RetryAfter: retryAfter,
+		}
+	}
+	entries := map[uuid.UUID][]*spans_core.Span{projectID: converted}
 	if client := broker.Default(); client != nil {
-		if err := ingest.Publish(client, broker.SignalSpans, resolved.ProjectID, converted); err != nil {
-			ingestion.GetTracker().Refused(resolved.ProjectID, ingestion.SignalTraces,
+		if err := ingest.Publish(client, broker.SignalSpans, projectID, converted); err != nil {
+			ingestion.GetTracker().Refused(projectID, ingestion.SignalTraces,
 				ingestion.PublishRefusalReason(err), len(converted))
 			return 0, 0, publishError(err)
 		}
@@ -105,9 +141,9 @@ func (s *OtlpTracesService) Export(
 		return 0, 0, fmt.Errorf("failed to store spans: %w", err)
 	}
 
-	ingestion.GetTracker().ObserveResourceSpans(resolved.ProjectID, resourceSpans)
+	ingestion.GetTracker().ObserveResourceSpans(projectID, resourceSpans)
 	telemetry.IngestAcceptedRows.WithLabelValues(telemetry.SignalSpans).Add(float64(len(converted)))
-	return len(converted), 0, nil
+	return len(converted), rejected, nil
 }
 
 // publishError maps a JetStream publish failure to a retryable ExportError.

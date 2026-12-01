@@ -48,6 +48,7 @@ import (
 	logs_livetail "obzly/internal/features/logs/livetail"
 	logs_parquetstore "obzly/internal/features/logs/parquetstore"
 	logs_querying "obzly/internal/features/logs/querying"
+	logs_queryjobs "obzly/internal/features/logs/queryjobs"
 	logs_receiving "obzly/internal/features/logs/receiving"
 	mcp_server "obzly/internal/features/mcp"
 	metrics_cleanup "obzly/internal/features/metrics/cleanup"
@@ -105,6 +106,7 @@ import (
 	"obzly/internal/util/logger"
 	"obzly/internal/util/requestlog"
 	"obzly/internal/util/security_headers"
+	"obzly/internal/util/swaggerui"
 	"obzly/internal/util/tlsutil"
 	_ "obzly/swagger" // swagger docs
 
@@ -118,8 +120,6 @@ import (
 	"github.com/gin-contrib/gzip"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	swaggerFiles "github.com/swaggo/files"
-	ginSwagger "github.com/swaggo/gin-swagger"
 	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/grpc"
 )
@@ -135,6 +135,9 @@ import (
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "reconcile" {
 		os.Exit(runReconcile(os.Args[2:]))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "rotate-master-secret" {
+		os.Exit(runRotateMasterSecret(os.Args[2:]))
 	}
 
 	log := logger.GetLogger()
@@ -198,6 +201,7 @@ func main() {
 	// Migrations and admin bootstrap run in every mode; both are safe to run on
 	// several replicas at once (leader lock, single-root-admin index).
 	runMigrations(log)
+	logMasterKeys(log)
 	segments.SetPartialDownloads(config.GetEnv().QueryPartialDownloads == nil || *config.GetEnv().QueryPartialDownloads)
 	if err := system_upgradestatus.RecordRelease(); err != nil {
 		log.Warn("Failed to record this release's schema", "error", err)
@@ -244,6 +248,10 @@ func main() {
 	}
 
 	orgplan.Start(context.Background(), log)
+	// Dynamically registered OAuth clients never used within a day (leader-locked).
+	oauth.GetOAuthService().StartClientCleanup(context.Background())
+	// MCP activity past MCP_ACTIVITY_RETENTION_DAYS (leader-locked, daily).
+	audit_logs.GetAuditLogService().StartMCPActivityRetention(context.Background())
 	// Monitor alerts ride the shared-config document: built here on a control
 	// plane, kept as managed rules on a Site.
 	sharedconfig.SetMonitorAlerts(synthetics.GetService().MonitorAlertsFor, alerting.ApplyManagedRules)
@@ -386,12 +394,17 @@ func runBroker(log *slog.Logger) {
 		MonitorPort: env.NatsMonitorPort,
 		ClusterName: env.NatsClusterName,
 		Routes:      env.NatsRouteList(),
+		TLS: broker.ServerTLS{
+			CertFile: env.NatsTLSCertFile, KeyFile: env.NatsTLSKeyFile, CAFile: env.NatsTLSCAFile,
+			VerifyClients: env.NatsTLSVerifyClients,
+		},
 	}, log)
 	if err != nil {
 		log.Error("Failed to start the NATS broker", "error", err)
 		os.Exit(1)
 	}
-	log.Info("NATS broker running", "name", env.NatsServerName, "routes", len(env.NatsRouteList()))
+	log.Info("NATS broker running", "name", env.NatsServerName, "routes", len(env.NatsRouteList()),
+		"tls", env.NatsTLSCertFile != "")
 
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
@@ -420,7 +433,7 @@ func runQuerier(log *slog.Logger) {
 		log.Error("Failed to open object storage bucket", "url", env.ObjectStorageURL, "error", err)
 		os.Exit(1)
 	}
-	client, err := broker.Connect(env.NatsURL, env.NatsToken, "obzly-querier-"+env.NatsServerName)
+	client, err := broker.Connect(env.NatsURL, env.NatsToken, "obzly-querier-"+env.NatsServerName, natsClientTLS(log))
 	if err != nil {
 		log.Error("Failed to connect to the NATS broker", "error", err)
 		os.Exit(1)
@@ -616,7 +629,7 @@ func setUpBroker(log *slog.Logger) {
 	if env.EmbedsBroker() {
 		client, err = broker.StartInProcess(env.NatsServerName, env.JetStreamDir, log)
 	} else {
-		client, err = broker.Connect(env.NatsURL, env.NatsToken, name)
+		client, err = broker.Connect(env.NatsURL, env.NatsToken, name, natsClientTLS(log))
 	}
 	if err != nil {
 		log.Error("Failed to connect to the NATS broker", "error", err)
@@ -872,6 +885,21 @@ func queryResultsClientTLS(log *slog.Logger) *tls.Config {
 	return tlsConfig
 }
 
+// natsClientTLS is how replicas dial the brokers: nil (plaintext) unless
+// NATS_TLS_CA_FILE or a client certificate asks for TLS.
+func natsClientTLS(log *slog.Logger) *tls.Config {
+	env := config.GetEnv()
+	if !env.NatsClientTLS() {
+		return nil
+	}
+	tlsConfig, err := broker.ClientTLS(env.NatsTLSCAFile, env.NatsTLSClientCertFile, env.NatsTLSClientKeyFile)
+	if err != nil {
+		log.Error("Invalid NATS TLS settings", "error", err)
+		os.Exit(1)
+	}
+	return tlsConfig
+}
+
 func startServerWithGracefulShutdown(log *slog.Logger, app *gin.Engine, grpcServer *grpc.Server) {
 	host := ""
 	if config.GetEnv().EnvMode == env_utils.EnvModeDevelopment {
@@ -883,7 +911,9 @@ func startServerWithGracefulShutdown(log *slog.Logger, app *gin.Engine, grpcServ
 		Addr:    host + ":" + config.GetEnv().HTTPPort,
 		Handler: app,
 		// ReadHeaderTimeout is the slowloris guard; ReadTimeout is generous for large
-		// ingest batches. No WriteTimeout: Live Tail holds SSE responses open.
+		// ingest batches and bounds only reading the request: net/http clears the
+		// deadline once the body is read, so a 170 s query is not cut at 60 s.
+		// No WriteTimeout: Live Tail holds SSE responses open.
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       60 * time.Second,
 		IdleTimeout:       120 * time.Second,
@@ -916,6 +946,7 @@ func startServerWithGracefulShutdown(log *slog.Logger, app *gin.Engine, grpcServ
 	// after the flush would write rows that are never flushed. Ingest requests
 	// are short; shutdownIngestWait covers them. Live Tail streams end here.
 	srv.RegisterOnShutdown(config.StopServing)
+	srv.RegisterOnShutdown(logs_queryjobs.GetQueryJobService().StopAccepting)
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownIngestWait)
 	defer cancel()
@@ -953,6 +984,14 @@ func startServerWithGracefulShutdown(log *slog.Logger, app *gin.Engine, grpcServ
 	// first, only they are cut off.
 	if !idle {
 		waitForRequests(log, srv, started)
+	}
+	// Query jobs run outside requests: they get the same grace, then the rest
+	// are stopped and report that a restart interrupted them.
+	if config.GetEnv().ServiceMode.RunsSignalStorage() && config.GetEnv().ServiceMode.ServesHTTP() {
+		grace := time.Duration(config.GetEnv().ShutdownRequestGraceSeconds) * time.Second
+		jobsCtx, cancelJobs := context.WithTimeout(context.Background(), max(grace-time.Since(started), 0))
+		logs_queryjobs.GetQueryJobService().Shutdown(jobsCtx)
+		cancelJobs()
 	}
 
 	log.Info("Server gracefully stopped")
@@ -1011,7 +1050,7 @@ func setUpRoutes(r *gin.Engine) {
 
 	// Swagger UI only in development: it maps every endpoint, unauthenticated.
 	if config.GetEnv().EnvMode == env_utils.EnvModeDevelopment {
-		v1.GET("/docs/swagger/*any", ginSwagger.WrapHandler(swaggerFiles.Handler))
+		v1.GET("/docs/swagger/*any", swaggerui.Handler())
 	}
 
 	// Bodies are capped on every /api/v1 route but logs receiving, which
@@ -1111,15 +1150,15 @@ func setUpSiteRoutes(r *gin.Engine, v1 *gin.RouterGroup, protected *gin.RouterGr
 	// Prometheus remote write: root-mounted with API-key auth, like OTLP/HTTP.
 	prometheus_remotewrite.GetHTTPController().RegisterRoutes(r)
 
-	// Cloud cost from probes (POST /v1/cloud/cost): root-mounted with API-key auth, like OTLP/HTTP.
+	// Cloud cost and posture from probes (POST /v1/cloud/*): root-mounted with
+	// API-key auth like OTLP/HTTP, but the key needs the cloud scope.
 	cloudcost.GetController().RegisterReceiver(r)
 	posture.GetController().RegisterReceiver(r)
 
-	// Jaeger-compatible query API: its own API-key auth, so on the root router.
+	// Jaeger- and Prometheus-compatible query APIs: root-mounted with their own
+	// auth (readauth) for datasources that send a personal access token, not
+	// a session; API keys are refused there.
 	traces_jaeger.GetJaegerController().RegisterRoutes(r)
-
-	// Prometheus-compatible query API: Grafana datasources send an API key, not a
-	// Bearer token, so it's root-mounted with its own auth.
 	metrics_promapi.GetController().RegisterRoutes(r)
 
 	disk.GetDiskController().RegisterRoutes(protected)
@@ -1128,6 +1167,7 @@ func setUpSiteRoutes(r *gin.Engine, v1 *gin.RouterGroup, protected *gin.RouterGr
 	projects_controllers.GetMembershipController().RegisterRoutes(protected)
 	api_keys.GetApiKeyController().RegisterRoutes(protected)
 	logs_querying.GetLogQueryController().RegisterRoutes(protected)
+	logs_queryjobs.GetQueryJobController().RegisterRoutes(protected)
 	logs_livetail.GetController().RegisterRoutes(protected)
 	traces_querying.GetTraceQueryController().RegisterRoutes(protected)
 	metrics_querying.GetMetricQueryController().RegisterRoutes(protected)
@@ -1453,6 +1493,14 @@ func setUpLogsStorage(log *slog.Logger) {
 
 		cacheDir := filepath.Join(dataDir, "cache")
 		opts = append(opts, logs_parquetstore.WithObjectStore(store, cacheDir))
+		if config.GetEnv().ServiceMode.ServesHTTP() {
+			logs_queryjobs.SetUp(dataDir, store)
+		}
+	} else if config.GetEnv().ServiceMode.ServesHTTP() {
+		logs_queryjobs.SetUp(dataDir, nil)
+	}
+	if config.GetEnv().ServiceMode.ServesHTTP() {
+		go logs_queryjobs.RunExpiry(context.Background())
 	}
 
 	// Searches include rows still pending in JetStream, so they don't lag

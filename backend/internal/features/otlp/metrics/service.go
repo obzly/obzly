@@ -43,6 +43,8 @@ const (
 type ExportError struct {
 	Code    ExportErrorCode
 	Message string
+	// RetryAfter: when a throttled export may be sent again; 0 is the default.
+	RetryAfter time.Duration
 }
 
 func (e *ExportError) Error() string {
@@ -54,14 +56,23 @@ type OtlpMetricsService struct {
 	deltaTotals   DeltaTotals
 }
 
-// Export resolves the project from apiKey (always required) and stores the
-// converted samples.
+// Export resolves the project from apiKey and stores the converted samples.
 func (s *OtlpMetricsService) Export(
 	apiKey string,
 	resourceMetrics []*metricsv1.ResourceMetrics,
 ) (accepted, rejected int, err error) {
+	projectID, err := s.Resolve(apiKey)
+	if err != nil {
+		return 0, 0, err
+	}
+	return s.ExportForProject(projectID, resourceMetrics)
+}
+
+// Resolve returns the project apiKey sends to. The key is always required:
+// OTLP has no other place to name a project.
+func (s *OtlpMetricsService) Resolve(apiKey string) (uuid.UUID, error) {
 	if apiKey == "" {
-		return 0, 0, &ExportError{
+		return uuid.Nil, &ExportError{
 			Code:    ExportErrorUnauthenticated,
 			Message: "API key required for OTLP ingestion",
 		}
@@ -69,20 +80,34 @@ func (s *OtlpMetricsService) Export(
 
 	resolved, err := s.apiKeyService.ResolveProjectFromApiKey(apiKey)
 	if err != nil {
-		return 0, 0, &ExportError{Code: ExportErrorUnavailable, Message: api_keys.LookupUnavailableMessage}
+		return uuid.Nil, &ExportError{Code: ExportErrorUnavailable, Message: api_keys.LookupUnavailableMessage}
 	}
 	if !resolved.IsValid {
-		return 0, 0, &ExportError{Code: ExportErrorUnauthenticated, Message: "invalid API key"}
+		return uuid.Nil, &ExportError{Code: ExportErrorUnauthenticated, Message: "invalid API key"}
 	}
+	return resolved.ProjectID, nil
+}
 
-	conversion := ConvertResourceMetrics(resolved.ProjectID, resourceMetrics)
+// ExportForProject stores the converted samples for a project Resolve
+// returned.
+func (s *OtlpMetricsService) ExportForProject(
+	projectID uuid.UUID,
+	resourceMetrics []*metricsv1.ResourceMetrics,
+) (accepted, rejected int, err error) {
+	conversion := ConvertResourceMetrics(projectID, resourceMetrics)
 	converted, rejected := conversion.Samples, conversion.Rejected
 	ids := otlp.RowIDs(
-		resolved.ProjectID,
+		projectID,
 		&collectormetricsv1.ExportMetricsServiceRequest{ResourceMetrics: resourceMetrics},
 	)
 	for _, sample := range converted {
 		sample.ID = ids.Next()
+	}
+	converted, outOfRange := metrics_core.KeepStorable(converted)
+	if outOfRange > 0 {
+		conversion.Delta, _ = metrics_core.KeepStorable(conversion.Delta)
+		ingestion.GetTracker().Refused(projectID, ingestion.SignalMetrics, ingestion.InvalidTimestampReason, outOfRange)
+		rejected += outOfRange
 	}
 	if len(converted) == 0 {
 		telemetry.IngestRejectedRows.WithLabelValues(telemetry.SignalMetrics).Add(float64(rejected))
@@ -90,7 +115,7 @@ func (s *OtlpMetricsService) Export(
 	}
 	if len(converted) > maxSamplesPerExport {
 		ingestion.GetTracker().
-			Refused(resolved.ProjectID, ingestion.SignalMetrics, ingestion.TooLargeReason, len(converted))
+			Refused(projectID, ingestion.SignalMetrics, ingestion.TooLargeReason, len(converted))
 		return 0, 0, &ExportError{
 			Code: ExportErrorInvalidArgument,
 			Message: fmt.Sprintf(
@@ -100,16 +125,24 @@ func (s *OtlpMetricsService) Export(
 			),
 		}
 	}
-	undo, err := s.makeCumulative(resolved.ProjectID, conversion.Delta)
+	if allowed, retryAfter := otlp.TakeSamples(projectID, len(converted)); !allowed {
+		ingestion.GetTracker().Refused(projectID, ingestion.SignalMetrics, ingestion.RateLimitReason, len(converted))
+		return 0, 0, &ExportError{
+			Code:       ExportErrorResourceExhausted,
+			Message:    "project rate limit for metric samples exceeded, retry later",
+			RetryAfter: retryAfter,
+		}
+	}
+	undo, err := s.makeCumulative(projectID, conversion.Delta)
 	if err != nil {
 		return 0, 0, err
 	}
 
-	entries := map[uuid.UUID][]*metrics_core.MetricSample{resolved.ProjectID: converted}
+	entries := map[uuid.UUID][]*metrics_core.MetricSample{projectID: converted}
 	if client := broker.Default(); client != nil {
-		if err := ingest.Publish(client, broker.SignalMetrics, resolved.ProjectID, converted); err != nil {
+		if err := ingest.Publish(client, broker.SignalMetrics, projectID, converted); err != nil {
 			s.undoCumulative(undo)
-			ingestion.GetTracker().Refused(resolved.ProjectID, ingestion.SignalMetrics,
+			ingestion.GetTracker().Refused(projectID, ingestion.SignalMetrics,
 				ingestion.PublishRefusalReason(err), len(converted))
 			return 0, 0, publishError(err)
 		}
@@ -118,7 +151,7 @@ func (s *OtlpMetricsService) Export(
 		return 0, 0, fmt.Errorf("failed to store metric samples: %w", err)
 	}
 
-	ingestion.GetTracker().ObserveResourceMetrics(resolved.ProjectID, resourceMetrics)
+	ingestion.GetTracker().ObserveResourceMetrics(projectID, resourceMetrics)
 	telemetry.IngestAcceptedRows.WithLabelValues(telemetry.SignalMetrics).Add(float64(len(converted)))
 	telemetry.IngestRejectedRows.WithLabelValues(telemetry.SignalMetrics).Add(float64(rejected))
 	return len(converted), rejected, nil

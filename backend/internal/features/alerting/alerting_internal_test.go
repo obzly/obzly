@@ -80,7 +80,9 @@ func newFixture(t *testing.T, receiverURL string, s *sender) *fixture {
 // newFixtureForProject is newFixture for an existing project.
 func newFixtureForProject(t *testing.T, projectID uuid.UUID, receiverURL string, s *sender) *fixture {
 	t.Helper()
-	f := &fixture{projectID: projectID, repo: &repository{}, clock: time.Now().UTC()}
+	// Scoped to the project, so concurrent test runs on the same database can't
+	// claim this fixture's notifications or crowd them out of a batch.
+	f := &fixture{projectID: projectID, repo: &repository{outboxProject: projectID}, clock: time.Now().UTC()}
 	now := func() time.Time { return f.clock }
 	f.evaluator = &Evaluator{repo: f.repo, log: logger.GetLogger(), now: now}
 	secrets := &users_repositories.SecretKeyRepository{}

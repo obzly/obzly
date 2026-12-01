@@ -2,6 +2,7 @@ package control_plane_services
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -29,6 +30,21 @@ var proxyTransport = func() *http.Transport {
 // at least this long.
 const siteResponseHeaderTimeout = 180 * time.Second
 
+// siteResponseHeaders are the only Site response headers that reach the browser. A
+// Site's answer is served on the control plane's origin, so anything else (CSP, HSTS,
+// CORS, Clear-Site-Data, NEL, Refresh, Link...) would let a Site set policy for it.
+var siteResponseHeaders = map[string]bool{
+	"Content-Type":        true,
+	"Content-Length":      true,
+	"Content-Encoding":    true,
+	"Content-Disposition": true,
+	"Retry-After":         true,
+	"X-Accel-Buffering":   true,
+	"X-Request-Id":        true,
+	"Etag":                true,
+	"Last-Modified":       true,
+}
+
 // BuildReverseProxy returns a one-shot reverse proxy for one request to site, sending
 // token as the Bearer credential. The caller must already have set req.URL.Path to the
 // Site-relative path. clientIP (gin's ClientIP, honoring TRUSTED_PROXIES) is forwarded
@@ -47,6 +63,8 @@ func BuildReverseProxy(site *control_plane_models.Site, token, clientIP string) 
 				"Authorization", "Proxy-Authorization", "Cookie", "X-Api-Key",
 				"X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "Forwarded",
 				"X-Real-Ip", "X-Original-Url", "X-Rewrite-Url",
+				// Nothing on a Site upgrades; a tunnel would bypass the path policy.
+				"Upgrade", "Connection",
 			} {
 				r.Out.Header.Del(header)
 			}
@@ -61,8 +79,15 @@ func BuildReverseProxy(site *control_plane_models.Site, token, clientIP string) 
 			r.Out.Header.Set("Authorization", "Bearer "+token)
 		},
 		ModifyResponse: func(resp *http.Response) error {
-			// A Site's Set-Cookie would be for the wrong origin's session model.
-			resp.Header.Del("Set-Cookie")
+			if resp.StatusCode == http.StatusSwitchingProtocols {
+				return errors.New("site tried to switch protocols")
+			}
+			for name := range resp.Header {
+				if !siteResponseHeaders[name] {
+					resp.Header.Del(name)
+				}
+			}
+			replaceRedirect(resp, site.ID)
 			replaceNonJSONServerError(resp, site.ID)
 			return nil
 		},
@@ -78,6 +103,20 @@ func BuildReverseProxy(site *control_plane_models.Site, token, clientIP string) 
 	}, nil
 }
 
+// replaceRedirect turns a Site's 3xx into a 502. Site API routes never redirect, and
+// the browser would follow one on the control plane's origin with the user's
+// Authorization header, replaying the request against any route the Location names.
+// 304 is no redirect (it has no Location) and passes.
+func replaceRedirect(resp *http.Response, siteID string) {
+	if resp.StatusCode < 300 || resp.StatusCode >= 400 || resp.StatusCode == http.StatusNotModified {
+		return
+	}
+	status := resp.StatusCode
+	replaceBody(resp, http.StatusBadGateway, fmt.Sprintf(
+		"site %s answered with a redirect (HTTP %d), which the control plane does not follow", siteID, status,
+	))
+}
+
 // replaceNonJSONServerError replaces a Site's non-JSON 5xx body (e.g. an ingress HTML
 // page) with a short JSON error, keeping the status code.
 func replaceNonJSONServerError(resp *http.Response, siteID string) {
@@ -89,15 +128,22 @@ func replaceNonJSONServerError(resp *http.Response, siteID string) {
 		return
 	}
 
+	replaceBody(resp, resp.StatusCode, fmt.Sprintf(
+		"site %s is unavailable (HTTP %d from the site) - it may be restarting or deploying", siteID, resp.StatusCode,
+	))
+}
+
+func replaceBody(resp *http.Response, status int, message string) {
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 	_ = resp.Body.Close()
 
-	body := fmt.Sprintf(`{"error":%s}`, strconv.Quote(fmt.Sprintf(
-		"site %s is unavailable (HTTP %d from the site) - it may be restarting or deploying", siteID, resp.StatusCode,
-	)))
+	body := fmt.Sprintf(`{"error":%s}`, strconv.Quote(message))
+	resp.StatusCode = status
+	resp.Status = fmt.Sprintf("%d %s", status, http.StatusText(status))
 	resp.Body = io.NopCloser(bytes.NewReader([]byte(body)))
 	resp.ContentLength = int64(len(body))
 	resp.Header.Set("Content-Type", "application/json")
 	resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
 	resp.Header.Del("Content-Encoding")
+	resp.Header.Del("Content-Disposition")
 }

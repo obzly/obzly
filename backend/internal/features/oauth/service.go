@@ -20,6 +20,8 @@ import (
 	users_models "obzly/internal/features/users/models"
 	users_repositories "obzly/internal/features/users/repositories"
 	cache_utils "obzly/internal/util/cache"
+	"obzly/internal/util/leaderlock"
+	"obzly/internal/util/logger"
 
 	"github.com/google/uuid"
 	"github.com/valkey-io/valkey-go"
@@ -35,7 +37,15 @@ const (
 	readScope         = access_tokens.ScopeMCPRead
 	writeScope        = access_tokens.ScopeMCPWrite
 	registeredIDBytes = 16
+
+	registeredClientPrefix = "obz_dcr_"
+	// unusedClientLifetime: a registered client that never gets a token is
+	// deleted after this; maxUnusedClients caps how many may wait meanwhile.
+	unusedClientLifetime = 24 * time.Hour
+	clientCleanupEvery   = time.Hour
 )
+
+var maxUnusedClients int64 = 5000
 
 var codeVerifierPattern = regexp.MustCompile(`^[A-Za-z0-9._~-]{43,128}$`)
 
@@ -85,6 +95,16 @@ type ConsentInfo struct {
 	// WriteNeedsMFA: write was requested but the signed-in session hasn't
 	// passed MFA, so it can't be granted (set by the controller).
 	WriteNeedsMFA bool `json:"writeNeedsMfa"`
+	// Toolsets the user can choose from; core is always granted.
+	Toolsets []access_tokens.ToolsetInfo `json:"toolsets"`
+}
+
+// ScopeChoice is what the user chose on the consent page: sites and projects
+// (empty = all) and toolsets added to core.
+type ScopeChoice struct {
+	Sites    []string `json:"sites"`
+	Projects []string `json:"projects"`
+	Toolsets []string `json:"toolsets"`
 }
 
 // ErrWriteNeedsMFA: write access was approved by a session that hasn't passed MFA.
@@ -132,16 +152,17 @@ func (s *OAuthService) ValidateAuthorize(
 	return &ConsentInfo{
 		ClientID: c.ID, ClientName: c.Name, ClientURI: c.URI, RedirectHost: redirect.Host,
 		Scope: scope, VerifiedIdentity: c.MetadataDocument, WriteRequested: scope != readScope,
+		Toolsets: access_tokens.Toolsets,
 	}, c, nil
 }
 
 // Decide records the decision; sessionSatisfiesMFA is whether the approving
 // session passed MFA elsewhere (see access_tokens.AccessToken.MFASatisfied).
 // mcp:write is granted only when the client requested it and the user ticked
-// allowWrite; otherwise the grant is read-only.
+// allowWrite; otherwise the grant is read-only. choice limits the grant.
 func (s *OAuthService) Decide(
 	ctx context.Context, user *users_models.User, request *AuthorizeRequest, approve, allowWrite bool,
-	issuer, resource string, sessionSatisfiesMFA bool,
+	issuer, resource string, sessionSatisfiesMFA bool, choice ScopeChoice,
 ) (string, *AuthorizeError) {
 	info, c, authErr := s.ValidateAuthorize(ctx, request, issuer, resource)
 	if authErr != nil {
@@ -161,6 +182,10 @@ func (s *OAuthService) Decide(
 		}
 		scope = readScope + " " + writeScope
 	}
+	grant, err := access_tokens.NewScope(choice.Sites, choice.Projects, choice.Toolsets, scope != readScope)
+	if err != nil {
+		return "", &AuthorizeError{"invalid_request", err.Error(), true}
+	}
 
 	code, err := randomToken(32)
 	if err != nil {
@@ -169,7 +194,7 @@ func (s *OAuthService) Decide(
 	payload, _ := json.Marshal(authorizationCode{
 		UserID: user.ID, ClientID: c.ID, ClientName: c.Name, RedirectURI: request.RedirectURI,
 		CodeChallenge: request.CodeChallenge, Scope: scope, Resource: resource,
-		MFASatisfied: mfaSatisfied,
+		MFASatisfied: mfaSatisfied, Grant: &grant,
 	})
 	if err := s.valkey.Do(ctx, s.valkey.B().Set().Key(codeKeyPrefix+hashValue(code)).
 		Value(string(payload)).Ex(codeTTL).Build()).Error(); err != nil {
@@ -180,7 +205,9 @@ func (s *OAuthService) Decide(
 	if scope != readScope {
 		access = "read and write"
 	}
-	s.auditLogService.WriteAuditLog(fmt.Sprintf("OAuth app authorized for MCP: %s, %s", c.Name, access), &user.ID, nil)
+	s.auditLogService.WriteAuditLog(
+		fmt.Sprintf("OAuth app authorized for MCP: %s, %s, %s", c.Name, access, grant.Describe()), &user.ID, nil,
+	)
 
 	query := url.Values{"code": {code}, "iss": {issuer}}
 	if request.State != "" {
@@ -239,8 +266,18 @@ func (s *OAuthService) ExchangeCode(
 	}
 
 	now := time.Now().UTC()
-	return s.issue(user.ID, grant.ClientID, grant.ClientName, grant.Resource, grant.Scope,
-		uuid.New(), now.Add(familyLifetime), grant.MFASatisfied)
+	scope := access_tokens.TokenScope{Toolsets: []string{access_tokens.ToolsetAll}}
+	if grant.Grant != nil {
+		scope = *grant.Grant
+	}
+	response, tokenErr := s.issue(user.ID, grant.ClientID, grant.ClientName, grant.Resource, grant.Scope,
+		uuid.New(), now.Add(familyLifetime), grant.MFASatisfied, scope)
+	if tokenErr == nil && strings.HasPrefix(grant.ClientID, registeredClientPrefix) {
+		if err := s.repository.MarkClientUsed(grant.ClientID, now); err != nil {
+			logger.GetLogger().Warn("failed to mark OAuth client used", "clientId", grant.ClientID, "error", err)
+		}
+	}
+	return response, tokenErr
 }
 
 // Refresh implements grant_type=refresh_token with rotation. Presenting an
@@ -281,9 +318,14 @@ func (s *OAuthService) Refresh(clientID, refreshToken, resource string) (*TokenR
 		s.revokeFamily(token.FamilyID)
 		return nil, invalid
 	}
+	if user.SSOSignInTooOld(now, access_tokens.SSOSignInMaxAge()) {
+		s.revokeFamily(token.FamilyID)
+		return nil, &TokenError{"invalid_grant", "sign in to Obzly through your identity provider again"}
+	}
 
 	return s.issue(user.ID, token.ClientID, token.ClientName, token.Audience, token.Scopes,
-		token.FamilyID, token.FamilyExpiresAt, token.MFASatisfied)
+		token.FamilyID, token.FamilyExpiresAt, token.MFASatisfied,
+		access_tokens.ParseScope(token.ScopeSites, token.ScopeProjects, token.Toolsets))
 }
 
 type RegisterRequest struct {
@@ -315,6 +357,18 @@ func (s *OAuthService) Register(request *RegisterRequest) (*RegisterResponse, *T
 		}
 	}
 
+	if err := validateClientURI(request.ClientURI); err != nil {
+		return nil, &TokenError{"invalid_client_metadata", err.Error()}
+	}
+	// Registration is open, so the clients nobody has used yet are capped.
+	pending, err := s.repository.CountUnusedClientsSince(time.Now().UTC().Add(-unusedClientLifetime))
+	if err != nil {
+		return nil, &TokenError{"server_error", "failed to register client"}
+	}
+	if pending >= maxUnusedClients {
+		return nil, &TokenError{"temporarily_unavailable", "too many clients registered recently, retry later"}
+	}
+
 	suffix, err := randomToken(registeredIDBytes)
 	if err != nil {
 		return nil, &TokenError{"server_error", "failed to register client"}
@@ -325,7 +379,7 @@ func (s *OAuthService) Register(request *RegisterRequest) (*RegisterResponse, *T
 	}
 	redirects, _ := json.Marshal(request.RedirectURIs)
 	registered := &RegisteredClient{
-		ClientID: "obz_dcr_" + suffix, ClientName: name, RedirectURIs: string(redirects),
+		ClientID: registeredClientPrefix + suffix, ClientName: name, RedirectURIs: string(redirects),
 		CreatedAt: time.Now().UTC(),
 	}
 	if request.ClientURI != "" {
@@ -342,17 +396,48 @@ func (s *OAuthService) Register(request *RegisterRequest) (*RegisterResponse, *T
 	}, nil
 }
 
+// StartClientCleanup deletes registered clients never used within a day,
+// hourly across replicas (leader-locked).
+func (s *OAuthService) StartClientCleanup(ctx context.Context) {
+	go func() {
+		ticker := time.NewTicker(clientCleanupEvery)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				_, err := leaderlock.RunAtMostEvery(ctx, s.valkey, "oauth-client-cleanup",
+					clientCleanupEvery, 2*clientCleanupEvery, s.deleteUnusedClients)
+				if err != nil {
+					logger.GetLogger().Warn("OAuth client cleanup failed", "error", err)
+				}
+			}
+		}
+	}()
+}
+
 type ConnectedAppDTO struct {
-	ID         uuid.UUID `json:"id"`
-	ClientName string    `json:"clientName"`
-	ClientID   string    `json:"clientId"`
-	LastUsedAt time.Time `json:"lastUsedAt"`
-	ExpiresAt  time.Time `json:"expiresAt"`
-	Scopes     []string  `json:"scopes"`
+	ID         uuid.UUID                       `json:"id"`
+	ClientName string                          `json:"clientName"`
+	ClientID   string                          `json:"clientId"`
+	LastUsedAt time.Time                       `json:"lastUsedAt"`
+	ExpiresAt  time.Time                       `json:"expiresAt"`
+	Scopes     []string                        `json:"scopes"`
+	Scope      access_tokens.TokenScope        `json:"scope"`
+	Activity   *access_tokens.TokenActivityDTO `json:"activity,omitempty"`
 }
 
 func (s *OAuthService) ListConnectedApps(user *users_models.User) ([]ConnectedAppDTO, error) {
 	tokens, err := s.repository.ListActiveByUser(user.ID, time.Now().UTC())
+	if err != nil {
+		return nil, err
+	}
+	families := make([]uuid.UUID, 0, len(tokens))
+	for _, t := range tokens {
+		families = append(families, t.FamilyID)
+	}
+	activity, err := s.accessTokenService.Activity(user.ID, families)
 	if err != nil {
 		return nil, err
 	}
@@ -361,6 +446,8 @@ func (s *OAuthService) ListConnectedApps(user *users_models.User) ([]ConnectedAp
 		apps = append(apps, ConnectedAppDTO{
 			ID: t.FamilyID, ClientName: t.ClientName, ClientID: t.ClientID,
 			LastUsedAt: t.CreatedAt, ExpiresAt: t.FamilyExpiresAt, Scopes: strings.Fields(t.Scopes),
+			Scope:    access_tokens.ParseScope(t.ScopeSites, t.ScopeProjects, t.Toolsets),
+			Activity: activity[t.FamilyID],
 		})
 	}
 	return apps, nil
@@ -383,13 +470,13 @@ func (s *OAuthService) RevokeConnectedApp(user *users_models.User, familyID uuid
 
 func (s *OAuthService) issue(
 	userID uuid.UUID, clientID, clientName, audience, scopes string, familyID uuid.UUID, familyExpires time.Time,
-	mfaSatisfied bool,
+	mfaSatisfied bool, grant access_tokens.TokenScope,
 ) (*TokenResponse, *TokenError) {
 	now := time.Now().UTC()
 	_ = s.repository.DeleteExpired(userID, now)
 
 	accessToken, _, err := s.accessTokenService.IssueOAuth(
-		userID, clientID, clientName, audience, scopes, familyID, accessTokenTTL, mfaSatisfied,
+		userID, clientID, clientName, audience, scopes, familyID, accessTokenTTL, mfaSatisfied, grant,
 	)
 	if err != nil {
 		return nil, &TokenError{"server_error", "failed to issue access token"}
@@ -404,11 +491,13 @@ func (s *OAuthService) issue(
 	if familyExpires.Before(expires) {
 		expires = familyExpires
 	}
-	if err := s.repository.CreateRefreshToken(&RefreshToken{
+	refresh := &RefreshToken{
 		ID: uuid.New(), FamilyID: familyID, UserID: userID, ClientID: clientID, ClientName: clientName,
 		TokenHash: hashValue(refreshToken), Scopes: scopes, Audience: audience,
 		FamilyExpiresAt: familyExpires, ExpiresAt: expires, CreatedAt: now, MFASatisfied: mfaSatisfied,
-	}); err != nil {
+	}
+	refresh.ScopeSites, refresh.ScopeProjects, refresh.Toolsets = grant.Columns()
+	if err := s.repository.CreateRefreshToken(refresh); err != nil {
 		return nil, &TokenError{"server_error", "failed to issue refresh token"}
 	}
 
@@ -509,4 +598,12 @@ func randomToken(bytes int) (string, error) {
 
 func hashValue(value string) string {
 	return access_tokens.HashToken(value)
+}
+
+func (s *OAuthService) deleteUnusedClients(ctx context.Context) error {
+	deleted, err := s.repository.DeleteUnusedClients(ctx, time.Now().UTC().Add(-unusedClientLifetime))
+	if err == nil && deleted > 0 {
+		logger.GetLogger().Info("Deleted unused OAuth clients", "count", deleted)
+	}
+	return err
 }

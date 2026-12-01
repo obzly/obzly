@@ -347,11 +347,12 @@ func (s *ProjectService) GetProjectAuditLogs(
 	user *users_models.User,
 	request *audit_logs.GetAuditLogsRequest,
 ) (*audit_logs.GetAuditLogsResponse, error) {
-	isCanAccess, _, err := s.CanUserAccessProject(projectID, user)
+	// Entries name invited emails, API keys and access denials: project admins only.
+	decision, err := authz.Authorize(context.Background(), user, authz.ProjectManage, authz.Project(projectID))
 	if err != nil {
 		return nil, err
 	}
-	if !isCanAccess {
+	if !decision.Allowed {
 		return nil, errors.New("insufficient permissions to view project audit logs")
 	}
 

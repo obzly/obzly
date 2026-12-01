@@ -10,20 +10,30 @@ import {
   Select,
   Spin,
   Table,
+  Tag,
   Typography,
 } from 'antd';
 import { type JSX, useEffect, useState } from 'react';
 
-import { getApplicationServer } from '../../../constants';
+import { IS_CONTROL_PLANE, getApplicationServer } from '../../../constants';
 import {
   type AccessToken,
   MCP_WRITE_SCOPE,
   type OAuthConnectedApp,
+  TOOLSET_ALL,
+  TOOLSET_WRITE,
+  type TokenActivity,
+  type TokenCall,
+  type TokenScope,
+  type ToolsetInfo,
   accessTokenApi,
   mfaApi,
   oauthApi,
 } from '../../../entity/users';
 import { StringUtils } from '../../../shared/lib';
+import { defaultTokenScope, projectSummary, siteSummary, toolsetSummary } from '../lib/tokenScope';
+import { useTokenScopeOptions } from '../lib/useTokenScopeOptions';
+import { TokenScopeFields } from './TokenScopeFields';
 
 const EXPIRY_OPTIONS = [
   { value: 30, label: '30 days' },
@@ -33,6 +43,21 @@ const EXPIRY_OPTIONS = [
 
 const formatDate = (value?: string | null): string =>
   value ? new Date(value).toLocaleDateString() : 'Never';
+
+const formatTime = (value?: string | null): string =>
+  value ? new Date(value).toLocaleString() : '';
+
+const OUTCOME_COLOR: Record<TokenCall['outcome'], string> = {
+  ok: 'green',
+  failed: 'red',
+  refused: 'orange',
+};
+
+const activityLabel = (activity?: TokenActivity | null): string => {
+  if (!activity || activity.calls === 0) return 'No calls';
+  const failed = activity.failed > 0 ? `, ${activity.failed} failed or refused` : '';
+  return `${activity.calls.toLocaleString()} calls${failed}`;
+};
 
 // Write turned off on the server: tokens that hold the scope are served read-only.
 const accessLabel = (writeAvailable: boolean, scopes?: string[]): string =>
@@ -67,12 +92,34 @@ export const AccessTokensComponent = (): JSX.Element => {
   const [createError, setCreateError] = useState('');
   const [createdToken, setCreatedToken] = useState<string | null>(null);
   const [apps, setApps] = useState<OAuthConnectedApp[]>([]);
+  const [toolsets, setToolsets] = useState<ToolsetInfo[]>([]);
+  const [activityDays, setActivityDays] = useState(30);
+  const [scope, setScope] = useState<TokenScope>(defaultTokenScope());
+  const [editing, setEditing] = useState<AccessToken | null>(null);
+  const [editScope, setEditScope] = useState<TokenScope>(defaultTokenScope());
+  const [editMfaCode, setEditMfaCode] = useState('');
+  const [isSaving, setSaving] = useState(false);
+  const [editError, setEditError] = useState('');
+  const [activityOf, setActivityOf] = useState<{ id: string; name: string } | null>(null);
+  const [calls, setCalls] = useState<TokenCall[]>([]);
+  const [isActivityLoading, setActivityLoading] = useState(false);
+  // Site and project names are only fetched when a dialog or a limited token needs them.
+  const needsScopeOptions =
+    isCreateOpen ||
+    editing !== null ||
+    activityOf !== null ||
+    [...tokens, ...apps].some(
+      (item) => (item.scope?.projects.length ?? 0) > 0 || (item.scope?.sites.length ?? 0) > 0,
+    );
+  const scopeOptions = useTokenScopeOptions(needsScopeOptions);
 
   const loadTokens = async () => {
     try {
       const response = await accessTokenApi.list();
       setTokens(response.accessTokens);
       setWriteAvailable(response.writeAvailable);
+      setToolsets(response.toolsets);
+      setActivityDays(response.activityDays);
     } catch (e) {
       message.error(StringUtils.capitalizeFirstLetter((e as Error).message));
     } finally {
@@ -103,9 +150,81 @@ export const AccessTokensComponent = (): JSX.Element => {
     setExpiresInDays(90);
     setMfaCode('');
     setAllowWrite(false);
+    setScope(defaultTokenScope());
     setCreateError('');
     setCreateOpen(true);
   };
+
+  const openEdit = (token: AccessToken) => {
+    const canWrite = token.scopes.includes(MCP_WRITE_SCOPE);
+    // A token from before toolsets has every one: show them all ticked.
+    const toolsetNames = token.scope.toolsets.includes(TOOLSET_ALL)
+      ? toolsets.map((toolset) => toolset.name).filter((name) => canWrite || name !== TOOLSET_WRITE)
+      : token.scope.toolsets;
+    setEditScope({ ...token.scope, toolsets: toolsetNames });
+    setEditMfaCode('');
+    setEditError('');
+    setEditing(token);
+  };
+
+  const saveEdit = async () => {
+    if (!editing) return;
+    if (mfaEnabled && editMfaCode.length !== 6) {
+      setEditError('Enter the 6-digit code from your authenticator app');
+      return;
+    }
+    setSaving(true);
+    setEditError('');
+    try {
+      await accessTokenApi.update(editing.id, editScope, editMfaCode);
+      message.success(`Updated "${editing.name}"`);
+      setEditing(null);
+      await loadTokens();
+    } catch (e) {
+      setEditError(StringUtils.capitalizeFirstLetter((e as Error).message));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const openActivity = async (id: string, name: string) => {
+    setActivityOf({ id, name });
+    setCalls([]);
+    setActivityLoading(true);
+    try {
+      setCalls(await accessTokenApi.activity(id));
+    } catch (e) {
+      message.error(StringUtils.capitalizeFirstLetter((e as Error).message));
+    } finally {
+      setActivityLoading(false);
+    }
+  };
+
+  const scopeCell = (tokenScope?: TokenScope) => {
+    if (!tokenScope) return 'All tools';
+    return (
+      <div className="flex flex-col text-xs text-gray-600 dark:text-gray-300">
+        <span>{toolsetSummary(tokenScope, toolsets)}</span>
+        {IS_CONTROL_PLANE && <span>{siteSummary(tokenScope, scopeOptions.sites)}</span>}
+        <span>{projectSummary(tokenScope, scopeOptions.projects)}</span>
+      </div>
+    );
+  };
+
+  const activityCell = (id: string, name: string, activity?: TokenActivity | null) => (
+    <div className="flex flex-col items-start text-xs text-gray-600 dark:text-gray-300">
+      <span>{activityLabel(activity)}</span>
+      {activity?.lastCallAt && <span>Last {formatTime(activity.lastCallAt)}</span>}
+      <Button
+        type="link"
+        size="small"
+        className="!h-auto !p-0 !text-xs"
+        onClick={() => openActivity(id, name)}
+      >
+        Recent calls
+      </Button>
+    </div>
+  );
 
   const create = async () => {
     if (!name.trim()) {
@@ -120,7 +239,13 @@ export const AccessTokensComponent = (): JSX.Element => {
     setCreating(true);
     setCreateError('');
     try {
-      const response = await accessTokenApi.create(name.trim(), expiresInDays, mfaCode, allowWrite);
+      const response = await accessTokenApi.create(
+        name.trim(),
+        expiresInDays,
+        mfaCode,
+        allowWrite,
+        scope,
+      );
       setCreateOpen(false);
       setCreatedToken(response.token);
       await loadTokens();
@@ -154,8 +279,13 @@ export const AccessTokensComponent = (): JSX.Element => {
     <div className="flex max-w-4xl flex-col gap-4">
       <div className="text-sm text-gray-500 dark:text-gray-400">
         Let AI assistants such as Claude Code or Cursor query your logs, traces and metrics through
-        MCP. A token has read-only access to everything your account can see, unless you also allow
-        changes when you create it, and works only on <code>{mcpUrl()}</code>.
+        MCP. A token has read-only access to what your account can see, limited to the sites,
+        projects and tools you choose, unless you also allow changes when you create it, and works
+        on <code>{mcpUrl()}</code>. Every call it makes is recorded: see each token&apos;s recent
+        calls below. It also reads this server&apos;s Prometheus- and Jaeger-compatible query APIs,
+        for example from a Grafana datasource (send it as <code>Authorization: Bearer</code>). On a
+        Site behind a control plane, use a project API key with the &quot;Read metrics and
+        traces&quot; scope instead.
       </div>
 
       <div className="rounded-xl bg-gray-50 px-3.5 py-3 text-[13.5px] text-gray-600 dark:bg-gray-900/40 dark:text-gray-300">
@@ -189,6 +319,12 @@ export const AccessTokensComponent = (): JSX.Element => {
                 title: 'Access',
                 dataIndex: 'scopes',
                 render: (scopes?: string[]) => accessLabel(writeAvailable, scopes),
+              },
+              { title: 'Scope', key: 'scope', render: (_, app) => scopeCell(app.scope) },
+              {
+                title: `Calls (${activityDays} days)`,
+                key: 'activity',
+                render: (_, app) => activityCell(app.id, app.clientName, app.activity),
               },
               { title: 'Last refreshed', dataIndex: 'lastUsedAt', render: formatDate },
               { title: 'Access ends', dataIndex: 'expiresAt', render: formatDate },
@@ -245,6 +381,12 @@ export const AccessTokensComponent = (): JSX.Element => {
                 dataIndex: 'scopes',
                 render: (scopes?: string[]) => accessLabel(writeAvailable, scopes),
               },
+              { title: 'Scope', key: 'scope', render: (_, token) => scopeCell(token.scope) },
+              {
+                title: `Calls (${activityDays} days)`,
+                key: 'activity',
+                render: (_, token) => activityCell(token.id, token.name, token.activity),
+              },
               { title: 'Last used', dataIndex: 'lastUsedAt', render: formatDate },
               { title: 'Expires', dataIndex: 'expiresAt', render: formatDate },
               {
@@ -252,17 +394,22 @@ export const AccessTokensComponent = (): JSX.Element => {
                 key: 'actions',
                 align: 'right',
                 render: (_, token) => (
-                  <Popconfirm
-                    title={`Revoke "${token.name}"?`}
-                    description="Assistants using it stop working immediately."
-                    okText="Revoke"
-                    okButtonProps={{ danger: true }}
-                    onConfirm={() => revoke(token)}
-                  >
-                    <Button size="small" danger>
-                      Revoke
+                  <div className="flex justify-end gap-2">
+                    <Button size="small" onClick={() => openEdit(token)}>
+                      Edit
                     </Button>
-                  </Popconfirm>
+                    <Popconfirm
+                      title={`Revoke "${token.name}"?`}
+                      description="Assistants using it stop working immediately."
+                      okText="Revoke"
+                      okButtonProps={{ danger: true }}
+                      onConfirm={() => revoke(token)}
+                    >
+                      <Button size="small" danger>
+                        Revoke
+                      </Button>
+                    </Popconfirm>
+                  </div>
                 ),
               },
             ]}
@@ -296,6 +443,17 @@ export const AccessTokensComponent = (): JSX.Element => {
           options={EXPIRY_OPTIONS}
           onChange={setExpiresInDays}
         />
+
+        <div className="mt-3">
+          <TokenScopeFields
+            value={scope}
+            onChange={setScope}
+            toolsets={toolsets}
+            sites={scopeOptions.sites}
+            projects={scopeOptions.projects}
+            isLoading={scopeOptions.isLoading}
+          />
+        </div>
 
         {writeAvailable && (
           <div className="mt-3 rounded-lg border border-gray-200 p-3 dark:border-gray-700">
@@ -332,6 +490,94 @@ export const AccessTokensComponent = (): JSX.Element => {
         )}
 
         {createError && <Alert className="mt-3" type="error" message={createError} showIcon />}
+      </Modal>
+
+      <Modal
+        title={editing ? `Edit "${editing.name}"` : 'Edit token'}
+        open={editing !== null}
+        onCancel={() => setEditing(null)}
+        onOk={saveEdit}
+        okText="Save"
+        confirmLoading={isSaving}
+      >
+        <TokenScopeFields
+          value={editScope}
+          onChange={setEditScope}
+          toolsets={toolsets}
+          sites={scopeOptions.sites}
+          projects={scopeOptions.projects}
+          isLoading={scopeOptions.isLoading}
+          offerWrite={!!editing?.scopes.includes(MCP_WRITE_SCOPE) && writeAvailable}
+        />
+        {mfaEnabled && (
+          <>
+            <div className="mt-3 mb-1 text-xs font-medium text-gray-500 dark:text-gray-400">
+              Authenticator code
+            </div>
+            <Input
+              placeholder="000000"
+              inputMode="numeric"
+              maxLength={6}
+              value={editMfaCode}
+              onChange={(e) => setEditMfaCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+              onPressEnter={saveEdit}
+              className="!font-mono"
+            />
+          </>
+        )}
+        {editError && <Alert className="mt-3" type="error" message={editError} showIcon />}
+      </Modal>
+
+      <Modal
+        title={activityOf ? `Recent calls: ${activityOf.name}` : 'Recent calls'}
+        open={activityOf !== null}
+        onCancel={() => setActivityOf(null)}
+        footer={<Button onClick={() => setActivityOf(null)}>Close</Button>}
+        width={760}
+      >
+        <div className="mb-2 text-xs text-gray-500 dark:text-gray-400">
+          The newest 50 calls. Arguments are never stored, only which tool, site and project.
+        </div>
+        <Table<TokenCall>
+          size="small"
+          rowKey={(call) => `${call.createdAt}-${call.name}`}
+          dataSource={calls}
+          loading={isActivityLoading}
+          pagination={false}
+          scroll={{ x: true }}
+          locale={{ emptyText: 'No calls yet' }}
+          columns={[
+            { title: 'Time', dataIndex: 'createdAt', render: formatTime },
+            {
+              title: 'Tool',
+              dataIndex: 'name',
+              render: (value: string, call) => (
+                <code className="text-xs text-gray-700 dark:text-gray-200">
+                  {call.kind === 'tool' ? value : `${call.kind}: ${value}`}
+                </code>
+              ),
+            },
+            ...(IS_CONTROL_PLANE ? [{ title: 'Site', dataIndex: 'site' }] : []),
+            {
+              title: 'Project',
+              dataIndex: 'project',
+              render: (value?: string) =>
+                value
+                  ? (scopeOptions.projects.find((project) => project.id === value)?.name ?? value)
+                  : '',
+            },
+            {
+              title: 'Outcome',
+              dataIndex: 'outcome',
+              render: (value: TokenCall['outcome'], call) => (
+                <Tag color={OUTCOME_COLOR[value]}>
+                  {value}
+                  {call.status ? ` (${call.status})` : ''}
+                </Tag>
+              ),
+            },
+          ]}
+        />
       </Modal>
 
       <Modal

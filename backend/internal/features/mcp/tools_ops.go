@@ -2,6 +2,7 @@ package mcp_server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	logs_core "obzly/internal/features/logs/core"
+	logs_queryjobs "obzly/internal/features/logs/queryjobs"
 	metrics_querying "obzly/internal/features/metrics/querying"
 	users_models "obzly/internal/features/users/models"
 
@@ -46,26 +48,31 @@ type inventorySummaryArgs struct {
 	cloudProjectArgs
 }
 
+// Kind, Health and State take a list or (the older form) a comma-separated
+// string, so they are any.
 type listAssetsArgs struct {
 	cloudProjectArgs
-	Kind      string `json:"kind,omitempty"      jsonschema:"Comma-separated: cluster, node, host, namespace, workload, pod, container, docker_container, service"`
-	Health    string `json:"health,omitempty"    jsonschema:"Comma-separated: healthy, warning, critical, inactive, unknown"`
-	State     string `json:"state,omitempty"     jsonschema:"Comma-separated: new, active, not_reporting, terminated"`
-	Cluster   string `json:"cluster,omitempty"`
-	Namespace string `json:"namespace,omitempty"`
+	Kind      any    `json:"kind,omitempty"      jsonschema:"List of: cluster, node, host, namespace, workload, pod, container, docker_container, service"`
+	Health    any    `json:"health,omitempty"    jsonschema:"List of: healthy, warning, critical, inactive, unknown"`
+	State     any    `json:"state,omitempty"     jsonschema:"List of: new, active, not_reporting, terminated"`
+	Cluster   string `json:"cluster,omitempty"   jsonschema:"Only assets in this cluster"`
+	Namespace string `json:"namespace,omitempty" jsonschema:"Only assets in this Kubernetes namespace"`
 	Search    string `json:"search,omitempty"    jsonschema:"Matches name, node and attributes"`
-	Limit     int    `json:"limit,omitempty"     jsonschema:"Max assets, worst health first (default 50, max 200)"`
+	Limit     int    `json:"limit,omitempty"     jsonschema:"Max assets per page, worst health first (default 50, max 200)"`
+	Cursor    string `json:"cursor,omitempty"    jsonschema:"nextCursor from the previous page (same other arguments)"`
 }
 
 type getAssetArgs struct {
 	siteArg
-	ID string `json:"id" jsonschema:"Asset id from list_assets"`
+	AssetID string `json:"assetId,omitempty" jsonschema:"Asset id from list_assets. Required."`
+	ID      string `json:"id,omitempty"      jsonschema:"Alias of assetId"`
 }
 
 type assetChangesArgs struct {
 	cloudProjectArgs
-	Hours int `json:"hours,omitempty" jsonschema:"How far back (default 24, max 168)"`
-	Limit int `json:"limit,omitempty" jsonschema:"Max changes, newest first (default 50, max 200)"`
+	Since string `json:"since,omitempty" jsonschema:"How far back, e.g. 6h or 3d (default 24h, max 7d)"`
+	Hours int    `json:"hours,omitempty" jsonschema:"How far back in hours (older form of since)"`
+	Limit int    `json:"limit,omitempty" jsonschema:"Max changes, newest first (default 50, max 200)"`
 }
 
 type aiUsageArgs struct {
@@ -87,11 +94,13 @@ type listMonitorsArgs struct {
 
 type monitorStatusArgs struct {
 	windowArgs
-	Site    string `json:"site,omitempty"    jsonschema:"Only monitors whose results are stored on this site (list_sites); omit for all"`
-	Monitor string `json:"monitor,omitempty" jsonschema:"Monitor id, or part of its name; omit for every monitor"`
-	Folder  string `json:"folder,omitempty"  jsonschema:"Only monitors in this folder"`
-	Limit   int    `json:"limit,omitempty"   jsonschema:"Max monitors, by name (default 25, max 100)"`
-	Cursor  string `json:"cursor,omitempty"  jsonschema:"nextCursor from the previous page (same other arguments)"`
+	Site      string `json:"site,omitempty"      jsonschema:"Only monitors whose results are stored on this site (list_sites); omit for all"`
+	MonitorID string `json:"monitorId,omitempty" jsonschema:"Only this monitor (id from list_monitors)"`
+	Name      string `json:"name,omitempty"      jsonschema:"Only monitors whose name contains this (case-insensitive)"`
+	Monitor   string `json:"monitor,omitempty"   jsonschema:"Older form: a monitor id, or part of its name"`
+	Folder    string `json:"folder,omitempty"    jsonschema:"Only monitors in this folder"`
+	Limit     int    `json:"limit,omitempty"     jsonschema:"Max monitors, by name (default 25, max 100)"`
+	Cursor    string `json:"cursor,omitempty"    jsonschema:"nextCursor from the previous page (same other arguments)"`
 }
 
 type webAnalyticsArgs struct {
@@ -159,11 +168,11 @@ func (t *toolSet) registerOps(server *mcp.Server, add func(name, description str
 		wrap("ingestion_status", untrusted(t.ingestionStatus)))
 	mcp.AddTool(server, add("inventory_summary",
 		"Infrastructure inventory counts (clusters, nodes, hosts, workloads, pods, containers, services) by "+
-			"kind, health and state, per project. Omit project for every project you can read."),
-		wrap("inventory_summary", t.inventorySummary))
+			"kind, health and state, per project. Omit project for every project you can read."+namesNote),
+		wrap("inventory_summary", untrusted(t.inventorySummary)))
 	mcp.AddTool(server, add("list_assets",
 		"Infrastructure assets, worst health first, with health reasons and latest CPU/memory/disk. Filter by "+
-			"kind, health, state, cluster, namespace or text."+notPaged+untrustedNote),
+			"kind, health, state, cluster, namespace or text."+paged+untrustedNote),
 		wrap("list_assets", untrusted(t.listAssets)))
 	mcp.AddTool(server, add("get_asset",
 		"One infrastructure asset with its attributes, parents, node, children (at most 50) and recent "+
@@ -198,7 +207,7 @@ func (t *toolSet) registerOps(server *mcp.Server, add func(name, description str
 		"Web analytics from a project's access logs: requests, visitors, failures, bytes, p95 and top pages, "+
 			"404s, referrers, IPs, browsers, systems, countries, hosts and status codes, against the window "+
 			"before. Window default 24h, at most 31 days. The first call for a project starts its hourly rollups "+
-			"(7 days backfilled), so early reports can miss hours."+untrustedNote),
+			"(7 days backfilled), so early reports can miss hours."+jobNote+untrustedNote),
 		wrap("web_analytics_report", untrusted(t.webAnalyticsReport)))
 }
 
@@ -262,13 +271,32 @@ func (t *toolSet) listAssets(ctx context.Context, user *users_models.User, args 
 		return nil, err
 	}
 	limit := clampRows(args.Limit, defaultRows)
-	for name, value := range map[string]string{"kind": args.Kind, "health": args.Health, "state": args.State,
-		"cluster": args.Cluster, "namespace": args.Namespace, "q": args.Search} {
+	lists := map[string]any{"kind": args.Kind, "health": args.Health, "state": args.State}
+	filter := args
+	filter.Limit, filter.Cursor = 0, ""
+	for name, value := range lists {
+		values, err := stringList(name, value)
+		if err != nil {
+			return nil, err
+		}
+		if len(values) > 0 {
+			query.Set(name, strings.Join(values, ","))
+		}
+	}
+	// The fingerprint reads the lists as sent, so a list and its string form page alike.
+	filter.Kind, filter.Health, filter.State = query.Get("kind"), query.Get("health"), query.Get("state")
+	for name, value := range map[string]string{"cluster": args.Cluster, "namespace": args.Namespace,
+		"q": args.Search} {
 		if strings.TrimSpace(value) != "" {
 			query.Set(name, strings.TrimSpace(value))
 		}
 	}
+	position, err := decodeCursor("list_assets", filter, strings.TrimSpace(args.Cursor))
+	if err != nil {
+		return nil, err
+	}
 	query.Set("limit", strconv.Itoa(limit))
+	query.Set("offset", strconv.Itoa(position.Offset))
 	var response struct {
 		Assets []map[string]any `json:"assets"`
 		Total  int              `json:"total"`
@@ -281,12 +309,13 @@ func (t *toolSet) listAssets(ctx context.Context, user *users_models.User, args 
 	for _, asset := range response.Assets {
 		assets = append(assets, compactAsset(asset))
 	}
-	return listResult("assets", assets, response.Total, limit, nil), nil
+	return pageResult("list_assets", filter, "assets", assets, position.Offset, response.Total, nil), nil
 }
 
 func (t *toolSet) getAsset(ctx context.Context, user *users_models.User, args getAssetArgs) (any, error) {
-	if _, err := uuid.Parse(strings.TrimSpace(args.ID)); err != nil {
-		return nil, errors.New("id must be an asset id from list_assets")
+	assetID := strings.TrimSpace(orDefault(args.AssetID, args.ID))
+	if _, err := uuid.Parse(assetID); err != nil {
+		return nil, errors.New("assetId must be an asset id from list_assets")
 	}
 	var response struct {
 		Asset    map[string]any   `json:"asset"`
@@ -296,7 +325,7 @@ func (t *toolSet) getAsset(ctx context.Context, user *users_models.User, args ge
 		Changes  []map[string]any `json:"changes"`
 	}
 	if err := t.exec.siteCall(ctx, user, args.Site, http.MethodGet,
-		"/inventory/assets/"+strings.TrimSpace(args.ID), nil, nil, &response); err != nil {
+		"/inventory/assets/"+assetID, nil, nil, &response); err != nil {
 		return nil, err
 	}
 	asset := compactAsset(response.Asset)
@@ -323,7 +352,18 @@ func (t *toolSet) assetChanges(ctx context.Context, user *users_models.User, arg
 		return nil, err
 	}
 	limit := clampRows(args.Limit, defaultRows)
-	query.Set("hours", strconv.Itoa(clampLimit(args.Hours, 24, 168)))
+	hours := clampLimit(args.Hours, 24, 168)
+	if strings.TrimSpace(args.Since) != "" {
+		span, err := parseSince(args.Since)
+		if err != nil {
+			return nil, err
+		}
+		if span > 7*24*time.Hour {
+			return nil, errors.New("since is at most 7d here")
+		}
+		hours = max(1, int(span.Round(time.Hour).Hours()))
+	}
+	query.Set("hours", strconv.Itoa(hours))
 	// One more than asked tells whether there were more.
 	query.Set("limit", strconv.Itoa(limit+1))
 	var changes []map[string]any
@@ -332,7 +372,7 @@ func (t *toolSet) assetChanges(ctx context.Context, user *users_models.User, arg
 		return nil, err
 	}
 	result := listResult("changes", changes[:min(len(changes), limit)], min(len(changes), limit), limit,
-		map[string]any{"hours": clampLimit(args.Hours, 24, 168)})
+		map[string]any{"hours": hours})
 	if len(changes) > limit {
 		result["truncated"] = true
 		result["note"] = fmt.Sprintf("more than %d changes - raise limit or shorten hours", limit)
@@ -460,9 +500,14 @@ func (t *toolSet) monitorStatus(ctx context.Context, user *users_models.User, ar
 	}
 
 	filter := strings.ToLower(strings.TrimSpace(args.Monitor))
+	name := strings.ToLower(strings.TrimSpace(args.Name))
+	monitorID := strings.TrimSpace(args.MonitorID)
 	matching := make([]monitor, 0, len(all))
 	for _, m := range all {
 		if filter != "" && m.ID != filter && !strings.Contains(strings.ToLower(m.Name), filter) {
+			continue
+		}
+		if (monitorID != "" && m.ID != monitorID) || (name != "" && !strings.Contains(strings.ToLower(m.Name), name)) {
 			continue
 		}
 		if (args.Folder != "" && m.Folder != args.Folder) || (args.Site != "" && m.Destination.SiteID != args.Site) {
@@ -531,7 +576,19 @@ func (t *toolSet) webAnalyticsReport(ctx context.Context, user *users_models.Use
 		"from": window.From.Format(time.RFC3339), "to": window.To.Format(time.RFC3339), "host": args.Host,
 		"sources": strings.Join(args.Sources, ","),
 	})
-	var report struct {
+	// The route reads whole seconds: the job gets the same range.
+	request := logs_queryjobs.WebAnalyticsJobRequestDTO{From: window.From.Truncate(time.Second),
+		To: window.To.Truncate(time.Second), Sources: args.Sources, Host: args.Host}
+	return t.runInsight(ctx, user, insightCall{
+		tool: "web_analytics_report", kind: logs_queryjobs.KindWebAnalytics, site: args.Site, project: projectID,
+		request: request, args: args, window: args.windowArgs, read: window,
+		method: http.MethodGet, path: "/projects/" + projectID + "/web-analytics/report", query: query,
+	})
+}
+
+func renderWebAnalytics(handle queryHandle, raw json.RawMessage) (any, error) {
+	args := argsOf[webAnalyticsArgs](handle)
+	report, err := decodeResult[struct {
 		Rollups     map[string]any              `json:"rollups"`
 		Live        map[string]any              `json:"live"`
 		Sources     []map[string]any            `json:"sources"`
@@ -542,9 +599,8 @@ func (t *toolSet) webAnalyticsReport(ctx context.Context, user *users_models.Use
 		Geo         map[string]any              `json:"geo"`
 		IPMode      string                      `json:"ipMode"`
 		ExcludeBots bool                        `json:"excludeBots"`
-	}
-	if err := t.exec.siteCall(ctx, user, args.Site, http.MethodGet,
-		"/projects/"+projectID+"/web-analytics/report", query, nil, &report); err != nil {
+	}](raw)
+	if err != nil {
 		return nil, err
 	}
 	top := clampLimit(args.Top, defaultTopRows, maxTopRows)
@@ -563,7 +619,7 @@ func (t *toolSet) webAnalyticsReport(ctx context.Context, user *users_models.Use
 		panels[name] = rows[:min(len(rows), top)]
 	}
 	result := map[string]any{
-		"window": windowSummary(window), "totals": report.Totals, "previous": report.Previous,
+		"window": windowOf(handle.Window), "totals": report.Totals, "previous": report.Previous,
 		"rollups": report.Rollups, "live": report.Live, "sources": sources, "hosts": topOf(report.Hosts, top),
 		"top": panels, "ipMode": report.IPMode, "excludeBots": report.ExcludeBots,
 		"geoAvailable": report.Geo["available"],
@@ -746,6 +802,34 @@ func (m monitor) target() string {
 	default:
 		return ""
 	}
+}
+
+// stringList reads a list argument given as a list of strings or as one
+// comma-separated string.
+func stringList(name string, value any) ([]string, error) {
+	var items []string
+	switch typed := value.(type) {
+	case nil:
+	case string:
+		items = strings.Split(typed, ",")
+	case []any:
+		for _, item := range typed {
+			text, ok := item.(string)
+			if !ok {
+				return nil, fmt.Errorf("%s must be a list of strings", name)
+			}
+			items = append(items, text)
+		}
+	default:
+		return nil, fmt.Errorf("%s must be a list of strings", name)
+	}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if item = strings.TrimSpace(item); item != "" {
+			out = append(out, item)
+		}
+	}
+	return out, nil
 }
 
 func sendsSignal(source map[string]any, signal string) bool {

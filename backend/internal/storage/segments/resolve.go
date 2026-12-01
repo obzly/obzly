@@ -61,6 +61,7 @@ func ResolveFilesReading(
 		err          error
 	}
 	results := make([]resolved, len(records))
+	hold := holdUntilDone(ctx)
 	var wg sync.WaitGroup
 	slots := make(chan struct{}, resolveConcurrency)
 	for i, record := range records {
@@ -72,6 +73,9 @@ func ResolveFilesReading(
 			path, source, err := resolveDetached(ctx, func(fetchCtx context.Context) (string, string, error) {
 				return resolveFileReading(fetchCtx, store, cacheDir, record, columns)
 			})
+			if err == nil {
+				hold(path)
+			}
 			results[i] = resolved{path, source, err}
 		}()
 	}

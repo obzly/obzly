@@ -34,6 +34,8 @@ spec:
       labels:
         {{- include "obzly.selectorLabels" (dict "root" . "component" "valkey") | nindent 8 }}
     spec:
+      # Valkey never calls the Kubernetes API.
+      automountServiceAccountToken: false
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -42,12 +44,27 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- with .Values.valkey.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: valkey
           image: {{ .Values.valkey.image }}
+          {{- with .Values.valkey.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           {{- if $auth }}
-          # The image's entrypoint prepends valkey-server to "--" args.
-          args: ["--requirepass", "$(VALKEY_PASSWORD)"]
+          # requirepass goes in a config file written from the environment:
+          # as an argument it would show in the node's process list. "$$("
+          # keeps Kubernetes from reading "$(" as a variable reference.
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              umask 077
+              printf 'requirepass "%s"\n' "$$(printf '%s' "$VALKEY_PASSWORD" | sed 's/[\\"]/\\&/g')" > /run/valkey/valkey.conf
+              exec docker-entrypoint.sh /run/valkey/valkey.conf
           env:
             - name: VALKEY_PASSWORD
               valueFrom:
@@ -75,6 +92,20 @@ spec:
             periodSeconds: 15
           resources:
             {{- toYaml .Values.valkey.resources | nindent 12 }}
+          # The root filesystem is read-only: snapshots and the config file
+          # need these.
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: config
+              mountPath: /run/valkey
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: config
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
 ---
 apiVersion: v1
 kind: Service

@@ -86,7 +86,8 @@ func (s *Service) apply(ctx context.Context, projectID uuid.UUID, batchID string
 		if err := replaceDays(tx, projectID, batch); err != nil {
 			return err
 		}
-		if err := tx.Exec(`DELETE FROM cloud_cost_batches WHERE batch_id = ?`, batchID).Error; err != nil {
+		if err := tx.Exec(`DELETE FROM cloud_cost_batches WHERE batch_id = ? AND project_id = ?`, batchID,
+			projectID).Error; err != nil {
 			return err
 		}
 		applied = batch

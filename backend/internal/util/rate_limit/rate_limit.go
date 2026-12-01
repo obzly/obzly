@@ -21,6 +21,8 @@ type RateLimiter struct {
 	// refuses traffic that is within its limit.
 	local   localBuckets
 	breaker *cache.Breaker
+	// prefix keeps separate limiters' buckets for one project apart.
+	prefix string
 }
 
 type RateLimitResult struct {
@@ -124,7 +126,16 @@ func NewRateLimiter() *RateLimiter {
 	return &RateLimiter{
 		client:  cache.GetCache(),
 		breaker: cache.GetBreaker(),
+		prefix:  keyPrefix,
 	}
+}
+
+// NewNamedRateLimiter is a limiter whose buckets are apart from every other
+// limiter's: name is part of each project's key.
+func NewNamedRateLimiter(name string) *RateLimiter {
+	limiter := NewRateLimiter()
+	limiter.prefix = "rate_limit:" + name + ":"
+	return limiter
 }
 
 // CheckRateLimit takes one token for id, refusing when the bucket is empty.
@@ -194,7 +205,7 @@ func (r *RateLimiter) ResetRateLimit(projectID uuid.UUID) error {
 	defer cancel()
 
 	r.local.reset(projectID)
-	key := keyPrefix + projectID.String()
+	key := r.prefix + projectID.String()
 
 	result := r.client.Do(ctx, r.client.B().Del().Key(key).Build())
 	return result.Error()
@@ -205,7 +216,7 @@ func (r *RateLimiter) take(
 	projectID uuid.UUID,
 	rps, burst, cost, need int,
 ) (allowed bool, remaining int, waitMs int64, err error) {
-	key := keyPrefix + projectID.String()
+	key := r.prefix + projectID.String()
 	result := r.client.Do(ctx, r.client.B().Eval().
 		Script(tokenBucketLuaScript).
 		Numkeys(1).

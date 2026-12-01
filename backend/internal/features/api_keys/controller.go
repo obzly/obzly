@@ -114,7 +114,7 @@ func (c *ApiKeyController) GetApiKeys(ctx *gin.Context) {
 
 // UpdateApiKey
 // @Summary Update API key
-// @Description Update API key name or status
+// @Description Update API key name, status or scopes (scope changes are audited)
 // @Tags api-keys
 // @Accept json
 // @Produce json

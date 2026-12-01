@@ -303,3 +303,11 @@ func Test_ParseTimestamp_ThresholdBehavior_DistinguishesSecondsFromMilliseconds(
 		})
 	}
 }
+
+func Test_IsStorable_OutsideSegmentRange_ReturnsFalse(t *testing.T) {
+	assert.False(t, IsStorable(time.Date(1000, 1, 1, 0, 0, 0, 0, time.UTC)))
+	assert.False(t, IsStorable(time.Date(3000, 1, 1, 0, 0, 0, 0, time.UTC)))
+	assert.False(t, IsStorable(time.Unix(0, -1<<63).UTC()))
+	assert.True(t, IsStorable(time.Unix(0, 0).UTC()))
+	assert.True(t, IsStorable(time.Now().UTC()))
+}

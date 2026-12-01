@@ -16,7 +16,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"obzly/internal/config"
+	"obzly/internal/util/publicurl"
 
 	"github.com/google/uuid"
 )
@@ -25,6 +25,12 @@ const (
 	maxTemplateBytes = 16 << 10
 	maxRenderedBytes = 64 << 10
 	renderTimeout    = 2 * time.Second
+	// maxRangeIterations bounds every range body run in one render; real
+	// templates loop over tens of labels or services.
+	maxRangeIterations = 100_000
+	// rangeTickFunc is called at the top of every range body (added by
+	// addRangeTicks), so a render that writes nothing still stops.
+	rangeTickFunc = "obzlyRangeTick"
 	// pagerDutySummaryLimit is the Events API's limit on payload.summary.
 	pagerDutySummaryLimit = 1024
 	emailSubjectLimit     = 300
@@ -302,7 +308,7 @@ func webhookBody(n Notification, rc renderContext) map[string]any {
 // Incidents page of its project, on its Site. Empty when no app address is
 // known (see linkBase).
 func notificationLink(n Notification) string {
-	base, siteID := linkBase()
+	base, siteID := publicurl.AppLinkBase()
 	return buildLink(base, siteID, n)
 }
 
@@ -328,17 +334,6 @@ func buildLink(base, siteID string, n Notification) string {
 		}
 	}
 	return base + "/?" + query.Encode()
-}
-
-// linkBase is the browser-facing address of the app: on a Site enrolled in
-// a control plane, the control plane's (users reach the Site through it,
-// CONTROL_PLANE_ISSUER) with the Site to select; otherwise PUBLIC_URL.
-func linkBase() (base, siteID string) {
-	env := config.GetEnv()
-	if env.SiteExchangeEnabled() && !env.ServiceMode.IsControlPlane() {
-		return strings.TrimRight(env.ControlPlaneIssuer, "/"), env.SiteID
-	}
-	return strings.TrimRight(env.PublicURL, "/"), ""
 }
 
 func kindOf(n Notification) string {
@@ -565,6 +560,17 @@ func executeWithin(timeout time.Duration, field, source string, data templateDat
 	}
 	stop := &atomic.Bool{}
 	writer := &limitedWriter{limit: maxRenderedBytes, stop: stop}
+	// text/template can't be cancelled: nested ranges with no output would
+	// run on after the timeout, so each iteration checks stop and a budget.
+	iterations := 0
+	parsed.Funcs(template.FuncMap{rangeTickFunc: func() (string, error) {
+		iterations++
+		if stop.Load() || iterations > maxRangeIterations {
+			return "", errRenderTimeout
+		}
+		return "", nil
+	}})
+	addRangeTicks(parsed.Root)
 	done := make(chan error, 1)
 	go func() {
 		defer func() {
@@ -586,6 +592,35 @@ func executeWithin(timeout time.Duration, field, source string, data templateDat
 		// The goroutine stops at its next write.
 		stop.Store(true)
 		return "", TemplateError{Field: field, Message: errRenderTimeout.Error()}
+	}
+}
+
+// addRangeTicks puts a rangeTickFunc call first in every range body.
+func addRangeTicks(node parse.Node) {
+	switch typed := node.(type) {
+	case *parse.ListNode:
+		if typed == nil {
+			return
+		}
+		for _, child := range typed.Nodes {
+			addRangeTicks(child)
+		}
+	case *parse.IfNode:
+		addRangeTicks(typed.List)
+		addRangeTicks(typed.ElseList)
+	case *parse.WithNode:
+		addRangeTicks(typed.List)
+		addRangeTicks(typed.ElseList)
+	case *parse.RangeNode:
+		addRangeTicks(typed.List)
+		addRangeTicks(typed.ElseList)
+		if typed.List != nil {
+			tick := &parse.ActionNode{NodeType: parse.NodeAction, Pos: typed.Pos, Line: typed.Line,
+				Pipe: &parse.PipeNode{NodeType: parse.NodePipe, Pos: typed.Pos, Line: typed.Line,
+					Cmds: []*parse.CommandNode{{NodeType: parse.NodeCommand, Pos: typed.Pos,
+						Args: []parse.Node{parse.NewIdentifier(rangeTickFunc).SetPos(typed.Pos)}}}}}
+			typed.List.Nodes = append([]parse.Node{tick}, typed.List.Nodes...)
+		}
 	}
 }
 

@@ -23,6 +23,8 @@ type wireFragment struct {
 	// Only executors advertising shipCapability are sent any - an older one
 	// would ignore the field and silently miss those rows.
 	Shipped []wireShipped `json:"shipped,omitempty"`
+	// TimeoutMs: Fragment.Timeout (an older executor keeps fragmentTimeout).
+	TimeoutMs int64 `json:"timeoutMs,omitempty"`
 }
 
 // wireShipped is one shipped file: the id Results/Ship returned for it.
@@ -53,6 +55,7 @@ func encodeFragment(fragment Fragment, shipped []wireShipped) ([]byte, error) {
 	}
 	wire := wireFragment{
 		ID: fragment.ID, Stream: fragment.Stream, SQL: fragment.SQL, Tokens: fragment.Tokens, Shipped: shipped,
+		TimeoutMs: fragment.Timeout.Milliseconds(),
 	}
 	for _, record := range fragment.Segments {
 		stripped := *record
@@ -79,7 +82,8 @@ func decodeFragment(data []byte) (Fragment, []wireShipped, error) {
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return Fragment{}, nil, fmt.Errorf("invalid fragment: %w", err)
 	}
-	fragment := Fragment{ID: wire.ID, Stream: wire.Stream, Segments: wire.Segments, SQL: wire.SQL, Tokens: wire.Tokens}
+	fragment := Fragment{ID: wire.ID, Stream: wire.Stream, Segments: wire.Segments, SQL: wire.SQL, Tokens: wire.Tokens,
+		Timeout: time.Duration(wire.TimeoutMs) * time.Millisecond}
 	for _, arg := range wire.Args {
 		decoded, err := decodeArg(arg)
 		if err != nil {

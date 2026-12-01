@@ -2,6 +2,7 @@ package mcp_server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	logs_core "obzly/internal/features/logs/core"
+	logs_queryjobs "obzly/internal/features/logs/queryjobs"
 	spans_core "obzly/internal/features/spans/core"
 	users_models "obzly/internal/features/users/models"
 
@@ -106,12 +108,13 @@ func (t *toolSet) registerInsights(server *mcp.Server, add func(name, descriptio
 	mcp.AddTool(server, add("trace_summary",
 		"Request count, error rate, p50 and p95 for a window against the same-length window before it, with "+
 			"bucketed trends and a capped count of matching traces. Root spans unless a service is picked. "+
-			"Window default 1h, at most 31 days. Use it before list_traces to see whether latency or errors moved."),
+			"Window default 1h, at most 31 days. Use it before list_traces to see whether latency or errors moved."+
+			jobNote),
 		wrap("trace_summary", t.traceSummary))
 	mcp.AddTool(server, add("service_errors",
 		"Services with the most failed entry spans (SERVER/CONSUMER and trace roots) in a window, with the "+
-			"previous window's counts. Window default 1h; over 31 days is clamped to the last 31 (clamped: true). Use it to find "+
-			"which service is failing."+untrustedNote),
+			"previous window's counts. Window default 1h, at most 31 days. Use it to find which service is "+
+			"failing."+jobNote+untrustedNote),
 		wrap("service_errors", untrusted(t.serviceErrors)))
 	mcp.AddTool(server, add("incident_impact",
 		"For one correlated session (incident), error logs and error spans per service inside its window, most "+
@@ -120,22 +123,22 @@ func (t *toolSet) registerInsights(server *mcp.Server, add func(name, descriptio
 	mcp.AddTool(server, add("log_pattern_trends",
 		"Message patterns over a window from per-minute counts: the biggest plus every new, spiking or dropping "+
 			"one, with lines 24 h earlier and in the 7 days before. Window default 1h, at most 31 days. Cheaper "+
-			"than log_patterns for long windows; use it to spot what changed."+untrustedNote),
+			"than log_patterns for long windows; use it to spot what changed."+jobNote+untrustedNote),
 		wrap("log_pattern_trends", untrusted(t.logPatternTrends)))
 	mcp.AddTool(server, add("explain_logs",
 		"Which field values (service, namespace, container, pod, ReplicaSet, level) grew most in share among "+
 			"matching logs from a baseline to the window, from per-minute counts. Window default 1h, each range "+
-			"at most 31 days. Use it to explain a spike, e.g. query level=error."+untrustedNote),
+			"at most 31 days. Use it to explain a spike, e.g. query level=error."+jobNote+untrustedNote),
 		wrap("explain_logs", untrusted(t.explainLogs)))
 	mcp.AddTool(server, add("log_volume",
 		"Log volume: lines per UTC day by service (default 14 days, max 31), lines per level over 7 days, "+
 			"today against yesterday so far, bytes per line, and the noisiest patterns per service and level. "+
-			"Use it for cost and noise questions."+untrustedNote),
+			"Use it for cost and noise questions."+jobNote+untrustedNote),
 		wrap("log_volume", untrusted(t.logVolume)))
 	mcp.AddTool(server, add("log_health_map",
 		"Lines, error and warning lines per service (or Kubernetes workload, or host) over a window with each "+
 			"tile's lines 24 h earlier; at most 150 tiles, biggest first. Window default 1h, at most 31 days. "+
-			"Use it to see which workloads are erroring."+untrustedNote),
+			"Use it to see which workloads are erroring."+jobNote+untrustedNote),
 		wrap("log_health_map", untrusted(t.logHealthMap)))
 	mcp.AddTool(server, add("query_dashboard_panel",
 		"Run one saved dashboard panel (logs, spans or metrics) over a window and return its data points "+
@@ -159,12 +162,22 @@ func (t *toolSet) traceSummary(ctx context.Context, user *users_models.User, arg
 		"serviceName": args.Service, "operationName": args.Operation, "minDurationMs": args.MinDurationMs,
 		"maxDurationMs": args.MaxDurationMs, "errorsOnly": args.ErrorsOnly,
 	}
-	var response map[string]any
-	if err := t.exec.siteCall(ctx, user, args.Site, http.MethodPost,
-		"/traces/query/summary/"+projectID, nil, body, &response); err != nil {
+	return t.runInsight(ctx, user, insightCall{
+		tool: "trace_summary", kind: logs_queryjobs.KindTraceSummary, site: args.Site, project: projectID,
+		request: body, args: args, window: args.windowArgs, read: window,
+		method: http.MethodPost, path: "/traces/query/summary/" + projectID,
+	})
+}
+
+func renderTraceSummary(handle queryHandle, raw json.RawMessage) (any, error) {
+	response, err := decodeResult[map[string]any](raw)
+	if err != nil {
 		return nil, err
 	}
-	response["window"] = windowSummary(window)
+	if response == nil {
+		response = map[string]any{}
+	}
+	response["window"] = windowOf(handle.Window)
 	return response, nil
 }
 
@@ -173,22 +186,29 @@ func (t *toolSet) serviceErrors(ctx context.Context, user *users_models.User, ar
 	if err != nil {
 		return nil, err
 	}
-	// The endpoint clamps longer ranges itself and says so.
-	window, err := args.windowWithin(0)
+	window, err := args.windowWithin(maxTraceWindow)
 	if err != nil {
 		return nil, err
 	}
 	limit := clampLimit(args.Limit, 10, 50)
 	body := map[string]any{"timeRange": spans_core.TimeRangeDTO{From: window.From, To: window.To}, "limit": limit}
-	var response struct {
+	return t.runInsight(ctx, user, insightCall{
+		tool: "service_errors", kind: logs_queryjobs.KindServiceErrors, site: args.Site, project: projectID,
+		request: body, args: args, window: args.windowArgs,
+		method: http.MethodPost, path: "/traces/query/service-errors/" + projectID,
+	})
+}
+
+func renderServiceErrors(handle queryHandle, raw json.RawMessage) (any, error) {
+	limit := clampLimit(argsOf[serviceErrorsArgs](handle).Limit, 10, 50)
+	response, err := decodeResult[struct {
 		From         time.Time        `json:"from"`
 		To           time.Time        `json:"to"`
 		PreviousFrom time.Time        `json:"previousFrom"`
 		Clamped      bool             `json:"clamped"`
 		Services     []map[string]any `json:"services"`
-	}
-	if err := t.exec.siteCall(ctx, user, args.Site, http.MethodPost,
-		"/traces/query/service-errors/"+projectID, nil, body, &response); err != nil {
+	}](raw)
+	if err != nil {
 		return nil, err
 	}
 	return listResult("services", response.Services, len(response.Services), limit, map[string]any{
@@ -218,9 +238,11 @@ func (t *toolSet) incidentImpact(ctx context.Context, user *users_models.User, a
 	}
 	total := len(response.Services)
 	services := response.Services[:min(total, maxRows)]
-	return listResult("services", services, total, maxRows, map[string]any{
+	result := listResult("services", services, total, maxRows, map[string]any{
 		"sessionId": response.SessionID, "windowStart": response.WindowStart, "windowEnd": response.WindowEnd,
-	}), nil
+	})
+	addLink(result, "uiUrl", t.links(args.Site, projectID).incident(strings.TrimSpace(args.SessionID)))
+	return result, nil
 }
 
 func (t *toolSet) logPatternTrends(ctx context.Context, user *users_models.User, args patternTrendsArgs) (any, error) {
@@ -238,9 +260,17 @@ func (t *toolSet) logPatternTrends(ctx context.Context, user *users_models.User,
 	}
 	limit := clampLimit(args.Limit, 30, 50)
 	request := logs_core.PatternTrendsRequestDTO{Query: query, TimeRange: window, Limit: limit}
-	var response logs_core.PatternTrendsResponseDTO
-	if err := t.exec.siteCall(ctx, user, args.Site, http.MethodPost,
-		"/logs/query/pattern-trends/"+projectID, nil, request, &response); err != nil {
+	return t.runInsight(ctx, user, insightCall{
+		tool: "log_pattern_trends", kind: logs_queryjobs.KindPatternTrends, site: args.Site, project: projectID,
+		request: request, args: args, window: args.windowArgs, read: window,
+		method: http.MethodPost, path: "/logs/query/pattern-trends/" + projectID,
+	})
+}
+
+func renderPatternTrends(handle queryHandle, raw json.RawMessage) (any, error) {
+	args := argsOf[patternTrendsArgs](handle)
+	response, err := decodeResult[logs_core.PatternTrendsResponseDTO](raw)
+	if err != nil {
 		return nil, err
 	}
 
@@ -257,7 +287,7 @@ func (t *toolSet) logPatternTrends(ctx context.Context, user *users_models.User,
 		patterns = append(patterns, entry)
 	}
 	extra := map[string]any{
-		"window": windowSummary(window), "totalLines": response.Total, "distinctPatterns": response.Distinct,
+		"window": windowOf(handle.Window), "totalLines": response.Total, "distinctPatterns": response.Distinct,
 		"newCount": response.NewCount, "spikeCount": response.SpikeCount, "dropCount": response.DropCount,
 		"partial": response.Partial, "filterHint": "filter on a pattern with pattern_hash=<hash> in search_logs",
 	}
@@ -285,15 +315,22 @@ func (t *toolSet) explainLogs(ctx context.Context, user *users_models.User, args
 		return nil, fmt.Errorf("invalid query: %w", err)
 	}
 	request := logs_core.ExplainRequestDTO{Query: query, Current: current, Baseline: baseline, MinCount: args.MinCount}
-	var response logs_core.ExplainResponseDTO
-	if err := t.exec.siteCall(ctx, user, args.Site, http.MethodPost,
-		"/logs/query/explain/"+projectID, nil, request, &response); err != nil {
+	return t.runInsight(ctx, user, insightCall{
+		tool: "explain_logs", kind: logs_queryjobs.KindExplain, site: args.Site, project: projectID,
+		request: request, args: args, window: args.windowArgs, read: current, baseline: baseline,
+		method: http.MethodPost, path: "/logs/query/explain/" + projectID,
+	})
+}
+
+func renderExplainLogs(handle queryHandle, raw json.RawMessage) (any, error) {
+	response, err := decodeResult[logs_core.ExplainResponseDTO](raw)
+	if err != nil {
 		return nil, err
 	}
-	limit := clampLimit(args.Limit, 20, 100)
+	limit := clampLimit(argsOf[explainLogsArgs](handle).Limit, 20, 100)
 	fields := response.Fields[:min(len(response.Fields), limit)]
 	return listResult("fields", fields, len(response.Fields), limit, map[string]any{
-		"window": windowSummary(current), "baseline": windowSummary(baseline),
+		"window": windowOf(handle.Window), "baseline": windowOf(handle.Baseline),
 		"currentTotal": response.CurrentTotal, "baselineTotal": response.BaselineTotal, "partial": response.Partial,
 	}), nil
 }
@@ -304,9 +341,15 @@ func (t *toolSet) logVolume(ctx context.Context, user *users_models.User, args l
 		return nil, err
 	}
 	request := logs_core.VolumeRequestDTO{Days: clampLimit(args.Days, 14, 31)}
-	var response logs_core.VolumeResponseDTO
-	if err := t.exec.siteCall(ctx, user, args.Site, http.MethodPost,
-		"/logs/query/volume/"+projectID, nil, request, &response); err != nil {
+	return t.runInsight(ctx, user, insightCall{
+		tool: "log_volume", kind: logs_queryjobs.KindVolume, site: args.Site, project: projectID,
+		request: request, args: args, method: http.MethodPost, path: "/logs/query/volume/" + projectID,
+	})
+}
+
+func renderLogVolume(_ queryHandle, raw json.RawMessage) (any, error) {
+	response, err := decodeResult[logs_core.VolumeResponseDTO](raw)
+	if err != nil {
 		return nil, err
 	}
 	days := make([]string, 0, len(response.Days))
@@ -344,13 +387,20 @@ func (t *toolSet) logHealthMap(ctx context.Context, user *users_models.User, arg
 	}
 	groupBy := strings.ToLower(orDefault(args.GroupBy, logs_core.HealthMapByService))
 	request := logs_core.HealthMapRequestDTO{Query: query, TimeRange: window, GroupBy: groupBy}
-	var response logs_core.HealthMapResponseDTO
-	if err := t.exec.siteCall(ctx, user, args.Site, http.MethodPost,
-		"/logs/query/health-map/"+projectID, nil, request, &response); err != nil {
+	return t.runInsight(ctx, user, insightCall{
+		tool: "log_health_map", kind: logs_queryjobs.KindHealthMap, site: args.Site, project: projectID,
+		request: request, args: args, window: args.windowArgs, read: window,
+		method: http.MethodPost, path: "/logs/query/health-map/" + projectID,
+	})
+}
+
+func renderHealthMap(handle queryHandle, raw json.RawMessage) (any, error) {
+	response, err := decodeResult[logs_core.HealthMapResponseDTO](raw)
+	if err != nil {
 		return nil, err
 	}
 	return listResult("groups", response.Groups, len(response.Groups), len(response.Groups), map[string]any{
-		"window": windowSummary(window), "groupBy": response.GroupBy, "hiddenTiles": response.HiddenTiles,
+		"window": windowOf(handle.Window), "groupBy": response.GroupBy, "hiddenTiles": response.HiddenTiles,
 		"partial": response.Partial,
 	}), nil
 }
@@ -439,6 +489,7 @@ func (t *toolSet) queryDashboardPanel(
 		"panel": map[string]any{"id": panel["id"], "title": panel["title"], "type": panel["type"],
 			"source": orDefault(asString(panel["source"]), "logs"), "unit": panel["unit"]},
 	}
+	addLink(extra, "uiUrl", t.links(args.Site, projectID).dashboard(args.DashboardID))
 	if response.Table != nil {
 		extra["columns"] = response.Table.Columns
 		rows := response.Table.Rows[:min(len(response.Table.Rows), maxRows)]
@@ -531,7 +582,7 @@ func withDefault(args windowArgs, defaultWindow time.Duration) windowArgs {
 // out of total, and a truncated note when the limit cut it.
 func listResult(key string, list any, total, limit int, extra map[string]any) map[string]any {
 	returned := reflect.ValueOf(list).Len()
-	result := make(map[string]any, len(extra)+4)
+	result := make(map[string]any)
 	for k, v := range extra {
 		result[k] = v
 	}

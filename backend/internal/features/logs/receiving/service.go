@@ -39,6 +39,12 @@ const (
 
 	// Individual log limits
 	MaxLogSizeFactor = 1024 // Convert KB to bytes
+
+	// Re-indenting a JSON message grows with nesting depth squared (20 KB of
+	// nested brackets became 200 MB), so past these it is stored as sent.
+	maxPrettyJSONDepth  = 32
+	maxPrettyJSONGrowth = 3
+	prettyJSONSlack     = 1024
 )
 
 type LogReceivingService struct {
@@ -578,13 +584,19 @@ func (s *LogReceivingService) prettyFormatIfMessageJSON(message string) string {
 		return message
 	}
 
+	limit := len(message)*maxPrettyJSONGrowth + prettyJSONSlack
+	if !indentedSizeWithin(message, maxPrettyJSONDepth, limit) {
+		return message
+	}
+
 	var jsonData any
 	if err := json.Unmarshal([]byte(message), &jsonData); err != nil {
 		return message
 	}
 
 	prettyJSON, err := json.MarshalIndent(jsonData, "", "  ")
-	if err != nil {
+	// The estimate can't see numbers or escapes that re-encode longer.
+	if err != nil || len(prettyJSON) > limit {
 		return message
 	}
 
@@ -598,6 +610,14 @@ func (s *LogReceivingService) validateTimestamp(timestamp any) error {
 
 	parsedTimestamp := time_parser.ParseTimestamp(timestamp)
 	currentTime := time.Now().UTC()
+
+	if !time_parser.IsStorable(parsedTimestamp) {
+		return &logs_core.ValidationError{
+			Code:    logs_core.ErrorInvalidTimestamp,
+			Message: "timestamp is outside the storable range (years 1700 to 2199)",
+			Field:   "timestamp",
+		}
+	}
 
 	// Logs slightly in the future are normal (clock skew, libraries nudging equal
 	// timestamps to keep order); more than 5 minutes ahead is a mistake.
@@ -690,4 +710,47 @@ func sampleLogs(logs []*logs_core.LogItem, rules projects_models.LogSampleRules)
 	}
 	telemetry.LogsSampledOut.Add(float64(len(logs) - len(kept)))
 	return kept
+}
+
+// indentedSizeWithin estimates, without decoding, how long message would be
+// once indented two spaces per level, and reports whether it nests no deeper
+// than maxDepth and stays within limit bytes.
+func indentedSizeWithin(message string, maxDepth, limit int) bool {
+	size, depth := len(message), 0
+	inString, escaped := false, false
+	for i := 0; i < len(message); i++ {
+		c := message[i]
+		if inString {
+			switch {
+			case escaped:
+				escaped = false
+			case c == '\\':
+				escaped = true
+			case c == '"':
+				inString = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+		case '{', '[':
+			depth++
+			if depth > maxDepth {
+				return false
+			}
+			size += 1 + 2*depth
+		case '}', ']':
+			depth = max(depth-1, 0)
+			size += 1 + 2*depth
+		case ',':
+			size += 1 + 2*depth
+		case ':':
+			size++
+		}
+		if size > limit {
+			return false
+		}
+	}
+	return true
 }

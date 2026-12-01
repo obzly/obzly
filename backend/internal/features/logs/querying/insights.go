@@ -827,11 +827,10 @@ func (s *LogQueryService) beginInsight(
 			return nil, invalid("the time range can be at most 31 days")
 		}
 	}
-	queryID := uuid.New().String()
-	if err := s.concurrentQueryLimiter.AcquireQuerySlot(user.ID, queryID); err != nil {
+	release, err := s.querySlot(ctx, user.ID)
+	if err != nil {
 		return nil, err
 	}
-	release := func() { s.concurrentQueryLimiter.ReleaseQuerySlot(user.ID, queryID) }
 	decision, err := authz.Authorize(ctx, user, authz.ProjectRead, authz.Project(projectID))
 	if err != nil {
 		release()

@@ -1,9 +1,13 @@
 import { LoadingOutlined } from '@ant-design/icons';
-import { Alert, Button, Checkbox, Spin } from 'antd';
+import { Alert, Button, Checkbox, Spin, Tag } from 'antd';
 import { type JSX, useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router';
 
-import { type OAuthConsentInfo, oauthApi, userApi } from '../entity/users';
+import { type OAuthConsentInfo, type TokenScope, oauthApi, userApi } from '../entity/users';
+import { consentClientName, consentRedirectTarget } from '../features/users/lib/consentDisplay';
+import { defaultTokenScope, toolsetSummary } from '../features/users/lib/tokenScope';
+import { useTokenScopeOptions } from '../features/users/lib/useTokenScopeOptions';
+import { TokenScopeFields } from '../features/users/ui/TokenScopeFields';
 import { consumeReturnTo, rememberReturnTo } from '../shared/lib/returnTo';
 import { AuthPageComponent } from './AuthPageComponent';
 
@@ -31,6 +35,10 @@ export const OAuthConsentPage = ({ isAuthorized }: Props): JSX.Element => {
   const [isSubmitting, setSubmitting] = useState(false);
   // Write access is opt-in: off until the user ticks it, even when the app asks.
   const [allowWrite, setAllowWrite] = useState(false);
+  // New grants get core tools on every site and project unless the user picks otherwise.
+  const [scope, setScope] = useState<TokenScope>(defaultTokenScope());
+  const [isScopeOpen, setScopeOpen] = useState(false);
+  const scopeOptions = useTokenScopeOptions(isAuthorized && isScopeOpen);
 
   const params = useMemo(() => {
     const collected: Record<string, string> = {};
@@ -44,7 +52,9 @@ export const OAuthConsentPage = ({ isAuthorized }: Props): JSX.Element => {
   const decide = async (approve: boolean) => {
     setSubmitting(true);
     try {
-      window.location.assign(await oauthApi.decide(params, approve, approve && allowWrite));
+      window.location.assign(
+        await oauthApi.decide(params, approve, approve && allowWrite, approve ? scope : undefined),
+      );
     } catch (e) {
       setError((e as Error).message);
       setSubmitting(false);
@@ -79,6 +89,12 @@ export const OAuthConsentPage = ({ isAuthorized }: Props): JSX.Element => {
     return <AuthPageComponent />;
   }
 
+  // A self-registered name is whatever the registrant typed, so it is quoted and marked
+  // as unverified; the redirect (checked against the registration) is the real anchor.
+  const name = info ? consentClientName(info.clientName) : '';
+  const appName = info?.verifiedIdentity ? name : `“${name}”`;
+  const returnTo = consentRedirectTarget(params.redirect_uri || info?.redirectHost || '');
+
   return (
     <div className="flex min-h-screen items-center justify-center bg-gray-50 p-4 dark:bg-gray-900">
       <div className="w-full max-w-md rounded-lg bg-white p-6 shadow dark:bg-gray-800">
@@ -94,7 +110,13 @@ export const OAuthConsentPage = ({ isAuthorized }: Props): JSX.Element => {
         ) : (
           <>
             <div className="mb-1 text-xl font-semibold">
-              Allow {info.clientName} to access Obzly?
+              Allow {appName}
+              {!info.verifiedIdentity && (
+                <Tag color="warning" className="mx-1.5 align-middle">
+                  Unverified
+                </Tag>
+              )}{' '}
+              to access Obzly?
             </div>
             {email && (
               <div className="mb-4 text-sm text-gray-500 dark:text-gray-300">
@@ -103,18 +125,47 @@ export const OAuthConsentPage = ({ isAuthorized }: Props): JSX.Element => {
             )}
 
             <div className="mb-4 text-sm text-gray-700 dark:text-gray-200">
-              {info.clientName} will get <b>{allowWrite ? 'read' : 'read-only'}</b> access, through
-              MCP, to what your account can see: logs, traces, metrics, dashboards, alerts,
-              incidents, synthetics, infrastructure, cost &amp; posture, AI usage and web analytics.{' '}
+              {appName} will get <b>{allowWrite ? 'read' : 'read-only'}</b> access, through MCP, to
+              what your account can see, limited to the sites, projects and tools below.{' '}
               {allowWrite
                 ? 'It can also make the changes you allow below.'
                 : "It can't change anything."}
             </div>
 
+            <div className="mb-4 rounded-lg border border-gray-200 p-3 text-sm dark:border-gray-700">
+              <div className="flex items-start justify-between gap-2">
+                <div className="text-gray-700 dark:text-gray-200">
+                  <div>
+                    <b>Tools:</b> {toolsetSummary(scope, info.toolsets ?? [])}
+                  </div>
+                  <div>
+                    <b>Projects:</b>{' '}
+                    {scope.projects.length === 0 ? 'all' : `${scope.projects.length} chosen`}
+                    {scope.sites.length > 0 && `, on ${scope.sites.length} sites`}
+                  </div>
+                </div>
+                <Button size="small" onClick={() => setScopeOpen(!isScopeOpen)}>
+                  {isScopeOpen ? 'Done' : 'Change'}
+                </Button>
+              </div>
+              {isScopeOpen && (
+                <div className="mt-3">
+                  <TokenScopeFields
+                    value={scope}
+                    onChange={setScope}
+                    toolsets={info.toolsets ?? []}
+                    sites={scopeOptions.sites}
+                    projects={scopeOptions.projects}
+                    isLoading={scopeOptions.isLoading}
+                  />
+                </div>
+              )}
+            </div>
+
             {info.writeRequested && (
               <div className="mb-4 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm dark:border-amber-500/40 dark:bg-amber-500/10">
                 <div className="mb-2 text-gray-800 dark:text-gray-100">
-                  {info.clientName} also asks for permission to <b>make changes</b>.
+                  {appName} also asks for permission to <b>make changes</b>.
                 </div>
                 <Checkbox
                   checked={allowWrite}
@@ -146,13 +197,13 @@ export const OAuthConsentPage = ({ isAuthorized }: Props): JSX.Element => {
                 className="mb-4"
                 type="warning"
                 showIcon
-                message={`This app registered itself. Only allow it if you started this from ${info.redirectHost}.`}
+                message={`This app registered itself, so its name is not verified. Only allow it if you started this from ${returnTo}.`}
               />
             )}
 
             <div className="mb-5 text-xs text-gray-500 dark:text-gray-400">
-              You&apos;ll return to <b>{info.redirectHost}</b>. You can revoke access anytime under
-              Profile, AI assistant access.
+              You&apos;ll return to <b className="break-all">{returnTo}</b>. You can revoke access
+              anytime under Profile, AI assistant access.
             </div>
 
             <div className="flex justify-end gap-2">

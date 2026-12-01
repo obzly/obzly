@@ -35,7 +35,12 @@ docker compose up -d --build
 
 Obzly comes up on `http://localhost:4005`. Data lives in `./obzly-data`
 (hot-tier Parquet segments) and `./pgdata`/`./valkey-data` (Postgres/Valkey),
-all relative to wherever you ran `docker compose` from (the repo root).
+all relative to wherever you ran `docker compose` from (the repo root). Keep the Postgres and
+Valkey directories out of `./obzly-data`: that mount belongs to the obzly container.
+
+Ports are published on every interface, and Docker's port rules bypass ufw, so ufw can't restrict
+them. Bind them to `127.0.0.1` (`"127.0.0.1:4005:4005"`) when only a reverse proxy on the same
+host should reach Obzly, or filter them with a cloud firewall or `DOCKER-USER` iptables rules.
 
 ### Using the published image instead of building
 
@@ -100,6 +105,13 @@ docker compose up -d --build
 
 Postgres/Valkey data isn't touched by a rebuild - only the `obzly` image
 gets replaced. Migrations run automatically on startup.
+
+A `docker-compose.yml` copied before v1.2.5 (or written by `install-obzly.sh` before then) keeps
+Postgres and Valkey data in `./obzly-data/pgdata` and `./obzly-data/valkey-data`. Older images
+re-owned everything under `./obzly-data` on each start, which on Linux broke Postgres until it was
+restarted. From v1.2.5 the image only touches `LOGS_DATA_DIR`, so that layout keeps working; to
+move the directories out, follow
+[the upgrade runbook](../../docs/runbooks/upgrade.md#releases-that-need-action).
 
 ## Backups
 

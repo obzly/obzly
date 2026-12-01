@@ -3,6 +3,7 @@ package mfa_services
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	users_interfaces "obzly/internal/features/users/interfaces"
 	mfa_dto "obzly/internal/features/users/mfa/dto"
@@ -20,7 +21,13 @@ var (
 		"MFA is required for every account and can't be turned off; if you lost your device, ask an admin to reset it",
 	)
 	ErrUserNotFound = errors.New("user not found")
+	// ErrReauthRequired: enrolling an authenticator from a session needs a recent sign-in.
+	ErrReauthRequired = errors.New("sign out and sign in again to set up two-factor authentication")
 )
+
+// freshSignInWindow: a stolen or long-lived session must not enrol its own
+// authenticator (after an MFA reset, or for an account whose IdP vouches for MFA).
+const freshSignInWindow = 10 * time.Minute
 
 type Service struct {
 	userRepository      *users_repositories.UserRepository
@@ -37,6 +44,19 @@ func (s *Service) GetStatus(user *users_models.User) *mfa_dto.StatusResponseDTO 
 		Enabled:  user.MFAEnabled,
 		Required: true,
 	}
+}
+
+// SetupForSession is Setup from a signed-in session, which must be recent.
+func (s *Service) SetupForSession(
+	user *users_models.User, sessionIssuedAt time.Time,
+) (*mfa_dto.SetupResponseDTO, error) {
+	if user.MFAEnabled {
+		return nil, ErrAlreadyEnabled
+	}
+	if sessionIssuedAt.IsZero() || time.Now().UTC().Sub(sessionIssuedAt) > freshSignInWindow {
+		return nil, ErrReauthRequired
+	}
+	return s.Setup(user)
 }
 
 // Setup stores a new encrypted, not-yet-enabled TOTP secret, replacing any

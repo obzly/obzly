@@ -15,6 +15,7 @@ import type { SignUpRequest } from '../model/SignUpRequest';
 import type { UIPreferences } from '../model/UIPreferences';
 import type { UpdateUserInfoRequest } from '../model/UpdateUserInfoRequest';
 import type { UserProfile } from '../model/UserProfile';
+import { logoutRequest } from './logoutRequest';
 
 const listeners: (() => void)[] = [];
 
@@ -170,17 +171,14 @@ export const userApi = {
 
   isAuthorized: (): boolean => !!accessTokenHelper.getAccessToken(),
 
-  // Clears the token synchronously (callers may reload right after), then
-  // revokes it server-side, best-effort, so a leaked copy stops working.
+  // Clears the token and the user's local data synchronously (callers reload right
+  // after), then revokes the token server-side so a leaked copy stops working.
   logout: () => {
     const token = accessTokenHelper.getAccessToken();
     accessTokenHelper.cleanAccessToken();
     if (token) {
       // Plain fetch: apiHelper would read the already-cleared token.
-      fetch(`${getApplicationServer()}/api/v1/users/logout`, {
-        method: 'POST',
-        headers: { Authorization: token },
-      }).catch(() => {
+      fetch(`${getApplicationServer()}/api/v1/users/logout`, logoutRequest(token)).catch(() => {
         // best-effort - see doc comment above
       });
     }

@@ -1,0 +1,105 @@
+# MCP access: token scope, toolsets, activity and whoami
+
+Obzly's MCP endpoint (`/mcp`) is reached with a personal access token or through a connected app
+(OAuth, for claude.ai and Claude Desktop). Since v1.2.5 each token and each connected app can be
+limited to what the assistant needs, every call it makes can be looked up, and the assistant can
+ask what it may do.
+
+## Scope: sites, projects and toolsets
+
+A token (or a connected app, chosen on the consent page) has:
+
+| Part | Values | Default for a new token |
+| --- | --- | --- |
+| Sites | Site ids (multi-site control planes only) | every Site you can access |
+| Projects | project ids | every project you can access, including new ones |
+| Toolsets | `core` plus any of the opt-in toolsets below | `core` only |
+
+The scope only narrows: a token never reaches more than its owner's account can.
+
+Toolsets group the tools:
+
+| Toolset | Tools |
+| --- | --- |
+| `core` (always on) | `list_sites`, `list_projects`, `whoami`; logs: `search_logs`, `log_context`, `query_logs_sql`, `log_patterns`, `log_fields`, `log_pattern_trends`, `explain_logs`, `log_volume`, `log_health_map`; traces: `list_traces`, `get_trace`, `list_services`, `list_operations`, `service_map`, `trace_summary`, `service_errors`; metrics: `list_metrics`, `metric_label_values`, `query_metrics`; alerts: `list_alerts`, `alert_summary`, `list_alert_rules`, `alert_rule_activity`, `list_silences`; `ingestion_status`; query jobs: `get_query_result`, `query_result_sql`, `cancel_query` |
+| `dashboards` | `list_dashboards`, `get_dashboard`, `query_dashboard_panel` (and the dashboard resources) |
+| `correlation` (Incidents) | `list_correlation_sessions`, `get_correlation_session`, `incident_impact` |
+| `synthetics` | `list_monitors`, `monitor_status` |
+| `inventory` (Infrastructure) | `inventory_summary`, `list_assets`, `get_asset`, `asset_changes` |
+| `cost` | `cost_summary`, `cost_explore`, `cost_anomalies`, `cost_budgets`, `cost_recommendations` (and saved cost views) |
+| `posture` | `posture_scores`, `posture_findings`, `posture_coverage` (and saved posture views) |
+| `ai_usage` | `ai_usage_overview`, `ai_budget_status` |
+| `web_analytics` | `web_analytics_report` |
+| `write` | `create_silence`, `expire_silence`, `create_dashboard`, `add_dashboard_panel` |
+
+The `write` toolset still needs `MCP_WRITE_ENABLED=true` on the server and a token created with
+write access (`mcp:write`, which needs MFA); choosing write access when creating a token turns the
+toolset on.
+
+How it is enforced:
+
+- `tools/list` (and the resource lists) only show the tools of the toolsets in force. Calling
+  another tool returns an error naming its toolset.
+- Every call a tool or resource makes to a Site is checked against the sites and projects first:
+  a project in the path, a `projectId` parameter or body field, and the site of the call
+  (including the site and project carried by a `queryId`). A call outside the scope is refused
+  before it reaches the Site. With a project-limited token, cross-project tools (cost, posture,
+  inventory) need the `project` argument.
+- Lists are narrowed: `list_sites`, `list_projects` (and finding a project by name), the
+  synthetic monitors, and an asset looked up by id.
+- A project-limited personal token is limited the same way on the Prometheus- and
+  Jaeger-compatible read APIs.
+
+### Changing the toolsets of a connection
+
+Without parameters a connection gets every toolset its token allows. A client can narrow one
+connection to `core` plus named toolsets with the `toolsets` parameter on the URL, for example
+`https://obzly.example.com/mcp?toolsets=cost,posture` (`all` means everything the token allows).
+Toolsets the token does not allow stay off; an unknown name is refused with HTTP 400.
+
+### Managing tokens
+
+**Profile → AI assistant access (MCP)**: the create dialog picks sites, projects and toolsets;
+**Edit** changes them later (with your authenticator code when MFA is on; write access itself is
+only chosen at creation). The consent page for connected apps offers the same choice under
+**Change**. Both lists show each token's or app's scope.
+
+`PATCH /api/v1/access-tokens/{id}` with `sites`, `projects`, `toolsets` (and `mfaCode`) does the
+same over the API.
+
+## Activity
+
+Every tool call, resource read and write made over MCP is recorded in the audit log of the server
+serving `/mcp` (the control plane on a multi-site install): the tool, site, project, the token or
+connected app, the outcome (`ok`, `failed` with the HTTP status, or `refused` by the scope) and the
+size of the result. Arguments are never stored, only a SHA-256 digest of them, since a search or
+SQL statement can quote sensitive text.
+
+- **You** see your own tokens' and connected apps' activity under Profile → AI assistant access:
+  calls and failures over the last 30 days, the last call, and **Recent calls** (the newest 50
+  with time, tool, site, project and outcome). Nobody else's calls are shown there.
+  API: `GET /api/v1/access-tokens/{id}/activity` (a token or connected app id).
+- **Admins** see every user's MCP activity in Settings → Audit logs with **Only MCP activity**
+  (search by user, or by token name in Action). API: `GET /api/v1/audit-logs/global?category=mcp`
+  and `&tokenId=<token or connected app id>`.
+
+Audit entries are kept like the rest of the audit log (there is no separate retention).
+
+## whoami
+
+The `whoami` tool (core) answers what this connection may do, in one call: the user and role
+(and the role on a site when given `site`), the token or app (kind, name, id, expiry, scopes), its
+sites, projects and toolsets (in force and allowed), whether write tools are on and why not, the
+limits that apply (calls per second and bursts, tool timeout, result size, row caps, window caps,
+concurrent log queries, query job limits, write limit) and the server version. It returns no
+secrets.
+
+## Upgrading
+
+- Tokens and connected apps created before v1.2.5 keep every tool: the migration stores
+  `toolsets = all` on them, with no site or project limit. Edit a token to narrow it.
+- New tokens and new connected-app grants get `core` unless more toolsets are chosen. An agent
+  that used a cost, posture, inventory, synthetics, dashboard, incident, AI usage or web analytics
+  tool needs a token with that toolset.
+- Write tokens need the `write` toolset on (it is on for write tokens created in the dialog, and
+  for every older token).

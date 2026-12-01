@@ -3,6 +3,8 @@ package metrics_core
 import (
 	"time"
 
+	time_parser "obzly/internal/util/time"
+
 	"github.com/google/uuid"
 )
 
@@ -20,3 +22,15 @@ type MetricSample struct {
 
 // RowID is the row's id (ingest.Identified).
 func (r *MetricSample) RowID() uuid.UUID { return r.ID }
+
+// KeepStorable drops samples whose timestamp a segment can't hold (one would
+// fail the project's flushes) and returns how many it dropped.
+func KeepStorable(samples []*MetricSample) ([]*MetricSample, int) {
+	kept := samples[:0]
+	for _, sample := range samples {
+		if time_parser.IsStorable(sample.Timestamp) {
+			kept = append(kept, sample)
+		}
+	}
+	return kept, len(samples) - len(kept)
+}

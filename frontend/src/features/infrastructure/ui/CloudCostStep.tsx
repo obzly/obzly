@@ -9,6 +9,7 @@ import {
   COST_REFRESH_HOURS,
   type CostDraft,
   adviceMonthlyUsd,
+  awsExportPrefixMissing,
   costViaOptions,
   estimateCost,
   formatUsd,
@@ -35,6 +36,7 @@ export const CloudCostStep = ({ provider, draft, onChange, connections, selfId }
   const aws = provider === 'aws';
   const estimate = estimateCost(provider, draft.accounts, draft.refreshHours);
   const via = costViaOptions(connections, provider, selfId);
+  const prefixMissing = aws && awsExportPrefixMissing(draft);
   const storage = aws
     ? 'S3 storage only, usually cents a month; the export is free'
     : 'Storage account only, usually cents a month; the export is free';
@@ -269,6 +271,7 @@ export const CloudCostStep = ({ provider, draft, onChange, connections, selfId }
                   <Input
                     className="font-mono"
                     placeholder="Prefix, e.g. focus"
+                    status={prefixMissing ? 'error' : undefined}
                     value={draft.prefix}
                     onChange={(event) => set({ prefix: event.target.value })}
                   />
@@ -300,6 +303,12 @@ export const CloudCostStep = ({ provider, draft, onChange, connections, selfId }
                     onChange={(event) => set({ prefix: event.target.value })}
                   />
                 </div>
+              )}
+              {prefixMissing && (
+                <span className="text-xs text-red-600 dark:text-red-400">
+                  Enter the export&apos;s prefix: read access is limited to it, so it can&apos;t be
+                  empty.
+                </span>
               )}
               <span className="text-[11px] text-gray-500 dark:text-gray-400">
                 The template grants read access to {aws ? 'this prefix' : 'this storage account'}{' '}

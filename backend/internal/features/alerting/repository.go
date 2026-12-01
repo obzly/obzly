@@ -12,7 +12,12 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-type repository struct{}
+type repository struct {
+	// outboxProject, when set, limits claimOutbox to one project's rows. Tests set it:
+	// the claim is otherwise global, so dispatch tests sharing a database took or
+	// crowded out each other's notifications.
+	outboxProject uuid.UUID
+}
 
 // Rules
 
@@ -229,9 +234,12 @@ func (r *repository) deleteSilence(projectID, silenceID uuid.UUID) (bool, error)
 func (r *repository) claimOutbox(limit int, now, leaseUntil time.Time) ([]*OutboxItem, error) {
 	var items []*OutboxItem
 	err := storage.GetDb().Transaction(func(tx *gorm.DB) error {
-		err := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
-			Where("sent_at IS NULL AND failed_at IS NULL AND next_attempt_at <= ?", now).
-			Order("next_attempt_at").Limit(limit).Find(&items).Error
+		query := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
+			Where("sent_at IS NULL AND failed_at IS NULL AND next_attempt_at <= ?", now)
+		if r.outboxProject != uuid.Nil {
+			query = query.Where("project_id = ?", r.outboxProject)
+		}
+		err := query.Order("next_attempt_at").Limit(limit).Find(&items).Error
 		if err != nil || len(items) == 0 {
 			return err
 		}

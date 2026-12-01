@@ -3,6 +3,7 @@ package prometheus_remotewrite
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	"obzly/internal/broker"
 	api_keys "obzly/internal/features/api_keys"
@@ -33,6 +34,8 @@ const (
 type WriteError struct {
 	Code    WriteErrorCode
 	Message string
+	// RetryAfter: when a throttled write may be sent again; 0 is the default.
+	RetryAfter time.Duration
 }
 
 func (e *WriteError) Error() string {
@@ -43,10 +46,20 @@ type RemoteWriteService struct {
 	apiKeyService *api_keys.ApiKeyService
 }
 
-// Write requires an API key: it is the only way to resolve the project.
+// Write resolves the project from apiKey and stores the request's samples.
 func (s *RemoteWriteService) Write(apiKey string, request *prompb.WriteRequest) (accepted, rejected int, err error) {
+	projectID, err := s.Resolve(apiKey)
+	if err != nil {
+		return 0, 0, err
+	}
+	return s.WriteForProject(projectID, request)
+}
+
+// Resolve returns the project apiKey writes to; the key is the only way to
+// name one.
+func (s *RemoteWriteService) Resolve(apiKey string) (uuid.UUID, error) {
 	if apiKey == "" {
-		return 0, 0, &WriteError{
+		return uuid.Nil, &WriteError{
 			Code:    WriteErrorUnauthenticated,
 			Message: "API key required for remote-write ingestion",
 		}
@@ -54,13 +67,22 @@ func (s *RemoteWriteService) Write(apiKey string, request *prompb.WriteRequest) 
 
 	resolved, err := s.apiKeyService.ResolveProjectFromApiKey(apiKey)
 	if err != nil {
-		return 0, 0, &WriteError{Code: WriteErrorUnavailable, Message: api_keys.LookupUnavailableMessage}
+		return uuid.Nil, &WriteError{Code: WriteErrorUnavailable, Message: api_keys.LookupUnavailableMessage}
 	}
 	if !resolved.IsValid {
-		return 0, 0, &WriteError{Code: WriteErrorUnauthenticated, Message: "invalid API key"}
+		return uuid.Nil, &WriteError{Code: WriteErrorUnauthenticated, Message: "invalid API key"}
 	}
+	return resolved.ProjectID, nil
+}
 
-	converted := ConvertTimeSeries(resolved.ProjectID, request.Timeseries, MetadataTypes(request.Metadata))
+// WriteForProject stores the request's samples for a project Resolve
+// returned. Samples dated outside what a segment can store are dropped and
+// counted: remote write has no partial success.
+func (s *RemoteWriteService) WriteForProject(
+	projectID uuid.UUID,
+	request *prompb.WriteRequest,
+) (accepted, rejected int, err error) {
+	converted := ConvertTimeSeries(projectID, request.Timeseries, MetadataTypes(request.Metadata))
 	if len(converted) == 0 {
 		return 0, 0, nil
 	}
@@ -70,13 +92,21 @@ func (s *RemoteWriteService) Write(apiKey string, request *prompb.WriteRequest) 
 		random := uuid.New()
 		encoded = random[:]
 	}
-	ids := ingest.NewRowIDs(resolved.ProjectID, encoded)
+	ids := ingest.NewRowIDs(projectID, encoded)
 	for _, sample := range converted {
 		sample.ID = ids.Next()
 	}
+	converted, rejected = metrics_core.KeepStorable(converted)
+	if rejected > 0 {
+		ingestion.GetTracker().Refused(projectID, ingestion.SignalMetrics, ingestion.InvalidTimestampReason, rejected)
+		telemetry.IngestRejectedRows.WithLabelValues(telemetry.SignalMetrics).Add(float64(rejected))
+	}
+	if len(converted) == 0 {
+		return 0, rejected, nil
+	}
 	if len(converted) > maxSamplesPerWrite {
 		ingestion.GetTracker().
-			Refused(resolved.ProjectID, ingestion.SignalMetrics, ingestion.TooLargeReason, len(converted))
+			Refused(projectID, ingestion.SignalMetrics, ingestion.TooLargeReason, len(converted))
 		return 0, 0, &WriteError{
 			Code: WriteErrorInvalidArgument,
 			Message: fmt.Sprintf(
@@ -87,10 +117,19 @@ func (s *RemoteWriteService) Write(apiKey string, request *prompb.WriteRequest) 
 		}
 	}
 
-	entries := map[uuid.UUID][]*metrics_core.MetricSample{resolved.ProjectID: converted}
+	if allowed, retryAfter := otlp.TakeSamples(projectID, len(converted)); !allowed {
+		ingestion.GetTracker().Refused(projectID, ingestion.SignalMetrics, ingestion.RateLimitReason, len(converted))
+		return 0, 0, &WriteError{
+			Code:       WriteErrorResourceExhausted,
+			Message:    "project rate limit for metric samples exceeded, retry later",
+			RetryAfter: retryAfter,
+		}
+	}
+
+	entries := map[uuid.UUID][]*metrics_core.MetricSample{projectID: converted}
 	if client := broker.Default(); client != nil {
-		if err := ingest.Publish(client, broker.SignalMetrics, resolved.ProjectID, converted); err != nil {
-			ingestion.GetTracker().Refused(resolved.ProjectID, ingestion.SignalMetrics,
+		if err := ingest.Publish(client, broker.SignalMetrics, projectID, converted); err != nil {
+			ingestion.GetTracker().Refused(projectID, ingestion.SignalMetrics,
 				ingestion.PublishRefusalReason(err), len(converted))
 			return 0, 0, publishError(err)
 		}
@@ -98,9 +137,9 @@ func (s *RemoteWriteService) Write(apiKey string, request *prompb.WriteRequest) 
 		return 0, 0, fmt.Errorf("failed to store metric samples: %w", err)
 	}
 
-	ingestion.GetTracker().ObserveSamples(resolved.ProjectID, converted)
+	ingestion.GetTracker().ObserveSamples(projectID, converted)
 	telemetry.IngestAcceptedRows.WithLabelValues(telemetry.SignalMetrics).Add(float64(len(converted)))
-	return len(converted), 0, nil
+	return len(converted), rejected, nil
 }
 
 // publishError maps a JetStream publish failure to a retryable WriteError.

@@ -13,9 +13,6 @@ import (
 	collectormetricsv1 "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 )
 
-// apiKeyMetadataKey carries the API key in gRPC metadata.
-const apiKeyMetadataKey = "x-api-key"
-
 // GRPCServer implements collectormetricsv1.MetricsServiceServer on the shared
 // OTLP gRPC server.
 type GRPCServer struct {
@@ -27,9 +24,13 @@ func (s *GRPCServer) Export(
 	ctx context.Context,
 	request *collectormetricsv1.ExportMetricsServiceRequest,
 ) (*collectormetricsv1.ExportMetricsServiceResponse, error) {
-	apiKey := apiKeyFromMetadata(ctx)
-
-	accepted, rejected, err := s.service.Export(apiKey, request.GetResourceMetrics())
+	var accepted, rejected int
+	var err error
+	if projectID, ok := otlp.ProjectFromContext(ctx); ok {
+		accepted, rejected, err = s.service.ExportForProject(projectID, request.GetResourceMetrics())
+	} else {
+		accepted, rejected, err = s.service.Export(apiKeyFromMetadata(ctx), request.GetResourceMetrics())
+	}
 	if err != nil {
 		return nil, grpcStatusFor(err)
 	}
@@ -51,7 +52,7 @@ func apiKeyFromMetadata(ctx context.Context) string {
 		return ""
 	}
 
-	values := md.Get(apiKeyMetadataKey)
+	values := md.Get(otlp.APIKeyMetadataKey)
 	if len(values) == 0 {
 		return ""
 	}
@@ -69,7 +70,8 @@ func grpcStatusFor(err error) error {
 	case ExportErrorUnauthenticated:
 		return status.Error(codes.Unauthenticated, exportErr.Message)
 	case ExportErrorResourceExhausted, ExportErrorUnavailable:
-		return otlp.RetryableGRPCError(exportErr.Code == ExportErrorResourceExhausted, exportErr.Message, 0)
+		return otlp.RetryableGRPCError(
+			exportErr.Code == ExportErrorResourceExhausted, exportErr.Message, exportErr.RetryAfter)
 	default:
 		return status.Error(codes.InvalidArgument, exportErr.Message)
 	}

@@ -100,9 +100,9 @@ export const logQuotaGauge = (project: Project, stats: LogsStats): GaugeModel =>
 export const hotStorageGauge = (
   logs: LogsStats | undefined,
   spans: SpansStats | undefined,
-  disk: DiskUsage,
+  disk: DiskUsage | undefined,
 ): GaugeModel => {
-  if (!logs || !disk.totalSpaceBytes) {
+  if (!logs || !disk?.totalSpaceBytes) {
     return {
       ratio: null,
       value: 'n/a',

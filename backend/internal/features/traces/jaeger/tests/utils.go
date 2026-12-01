@@ -21,8 +21,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// CreateJaegerTestRouter mounts the Jaeger controller without Bearer auth
-// (it checks API keys itself), next to the controllers fixtures need.
+// CreateJaegerTestRouter mounts the Jaeger controller (it authenticates
+// readers itself), next to the controllers fixtures need.
 func CreateJaegerTestRouter() *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()

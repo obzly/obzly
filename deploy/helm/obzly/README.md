@@ -30,14 +30,64 @@ Then find the bootstrap admin's token (`NOTES.txt` prints the command) and open 
 On AWS, the service account's role (`serviceAccount.annotations`, IRSA) needs `s3:PutObject`,
 `s3:PutObjectTagging`, `s3:GetObject`, `s3:ListBucket` and `s3:DeleteObject` on the bucket.
 
-Prefer a Secret you manage (External Secrets, Sealed Secrets, ...)? Create it with the keys
-`DATABASE_DSN`, `NATS_TOKEN` and `QUERIER_TOKEN` (ha mode), optionally `VALKEY_PASSWORD` (for an
-external Valkey) and the `GITHUB_*` / `GOOGLE_*` OAuth settings, and set `secrets.existingSecret`.
-Otherwise the chart creates `<release>-secrets`; NATS and querier tokens left empty are generated on
-install and kept on upgrade.
+### Service accounts
+
+The api, worker and querier tiers (and the single or control-plane pods) share `<fullname>` (or
+`serviceAccount.name`), the account an IRSA or Pod Identity trust policy names. Brokers run as
+`<fullname>-broker`, without annotations: they never touch object storage. With
+`serviceAccount.perTier: true` (ha mode) the api, worker and querier get `<fullname>-api`,
+`-worker` and `-querier`, each with `serviceAccount.annotations` merged with
+`serviceAccount.tierAnnotations.<tier>` (e.g. a querier role that can only read the bucket); add
+those names to the role's trust policy before switching it on. The shared account stays, so pods of
+the previous revision keep their credentials while the rollout replaces them.
+
+Obzly never calls the Kubernetes API, so no pod mounts an API token
+(`automountServiceAccountToken: false`, Valkey included). IRSA, EKS Pod Identity and Azure workload
+identity mount their own token and keep working. Set `serviceAccount.automountToken: true` only for
+a sidecar that needs one. With `serviceAccount.create: false` every tier runs as
+`serviceAccount.name`, as before.
+
+### Secrets per tier
+
+By default the chart creates the Secrets from `secrets.*`; NATS and querier tokens left empty are
+generated on install and kept on upgrade. In ha mode each tier gets a Secret with only the keys it
+reads, so a node running a broker never receives the database password:
+
+| Key | api | worker | querier | broker |
+| --- | --- | --- | --- | --- |
+| `DATABASE_DSN` | yes | yes | yes (cache warm-up lists recent segments) | no |
+| `NATS_TOKEN` | yes | yes | yes | yes |
+| `QUERIER_TOKEN` | yes, with `querier.enabled` | no | yes | no |
+| `VALKEY_PASSWORD` (`secrets.valkeyPassword`, or the bundled Valkey's `<release>-valkey`) | yes | yes | yes | yes (every process connects to Valkey at start) |
+| `secrets.extra` keys | by `secrets.extraTiers` (default yes) | by `extraTiers` (default yes) | by `extraTiers` (default yes) | never |
+
+`secrets.extraTiers` narrows an extra key to the tiers that read it, e.g. `GITHUB_CLIENT_SECRET:
+[api]` (sign-in runs on api pods), `ALERT_SMTP_PASSWORD: [api, worker]`, while object storage keys
+such as `AWS_SECRET_ACCESS_KEY` are read by all three. The tier Secrets are
+`<release>-api-secrets`, `-worker-secrets`, `-querier-secrets` and `-broker-secrets`.
+`<release>-secrets` still holds every value: it is where generated tokens are kept, and the single
+and control-plane pods read it. In ha mode no pod mounts it.
+
+Prefer Secrets you manage (External Secrets, Sealed Secrets, ...)? Either:
+
+- **One Secret:** create it with the keys `DATABASE_DSN`, `NATS_TOKEN` and `QUERIER_TOKEN` (ha
+  mode), optionally `VALKEY_PASSWORD` (for an external Valkey), the `GITHUB_*` / `GOOGLE_*` OAuth
+  settings and anything else from [`docs/configuration.md`](../../../docs/configuration.md), and set
+  `secrets.existingSecret`. api, worker and querier pods read all of it, as before; brokers read
+  only `NATS_TOKEN` (and `VALKEY_PASSWORD` for an external Valkey) from it. Their node may still
+  fetch the whole Secret, since a pod references it: use one per tier to keep the rest off broker
+  nodes.
+- **One per tier** (ha mode): `secrets.existingSecretPerTier.api`, `.worker`, `.querier` and
+  `.broker`, each holding the keys in the table above. A tier left empty reads
+  `secrets.existingSecret`; with neither set for a tier the chart refuses to render. Brokers read
+  only `NATS_TOKEN` and `VALKEY_PASSWORD` from theirs.
+
+The chart creates no Secret (only the bundled Valkey's) once any of these is set.
 
 The bundled Valkey requires a password (`valkey.auth.enabled`), generated the same way into
-`<release>-valkey` and passed to every Obzly pod, also with `existingSecret`. NetworkPolicies let
+`<release>-valkey` and passed to every Obzly pod, also with `existingSecret`. Valkey reads it from a
+config file written at start (never its command line) and runs as its image's non-root user with a
+read-only root filesystem (`valkey.podSecurityContext`, `valkey.securityContext`). NetworkPolicies let
 only this release's pods reach Valkey (`valkey.networkPolicy`) and the brokers' client and cluster
 ports (`broker.networkPolicy`); they need a CNI that enforces NetworkPolicy.
 
@@ -75,6 +125,7 @@ runs with none.
   `tls.queryResults.secretName` (`tls.crt`, `tls.key`, `ca.crt`) encrypts the querier result port;
   its certificate must cover `tls.queryResults.serverName` (default
   `<fullname>-querier.<namespace>.svc`) as a DNS name. Renewed certificates apply without a restart.
+- `tls.broker.secretName`: TLS between the brokers and their clients - see [Broker TLS](#broker-tls).
 - `api.autoscaling` and `querier.autoscaling` (HPA on CPU), `querier.networkPolicy` (needs a CNI
   that enforces NetworkPolicy), `metrics.serviceMonitor` (a Prometheus Operator PodMonitor for
   every tier).
@@ -84,6 +135,54 @@ runs with none.
   memory gate (`QUERY_MEMORY_FRACTION`) and the metrics to watch.
 - `config.extra` for any other setting, e.g. `QUERY_MAX_SCAN_GB`, or `SITE_ID`,
   `CONTROL_PLANE_ISSUER` to enroll the Site in a control plane.
+
+## Broker TLS
+
+Off by default: NATS traffic (ingest batches, query fragments, live tail) stays inside the
+release's pods, behind `broker.networkPolicy` and `NATS_TOKEN`. `tls.broker.secretName` turns on
+TLS 1.2+ on the brokers' client port (4222) and on the routes between them (6222), from a Secret
+with `tls.crt`, `tls.key` and `ca.crt`. Brokers present their certificate to each other on routes
+and verify the peer against `ca.crt`; api, worker and querier pods mount only `ca.crt` and refuse a
+broker it didn't sign. The certificate needs both server auth and client auth usages and covers
+the Service clients dial and every route host. A cert-manager example for release `obzly` in
+namespace `obzly`:
+
+```yaml
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: obzly-broker-tls
+  namespace: obzly
+spec:
+  secretName: obzly-broker-tls
+  issuerRef: {name: obzly-ca, kind: Issuer}   # a CA issuer, so ca.crt is filled in
+  usages: [server auth, client auth]
+  dnsNames:
+    - obzly-broker.obzly.svc
+    - obzly-broker.obzly.svc.cluster.local
+    - "*.obzly-broker-headless.obzly.svc"
+    - "*.obzly-broker-headless.obzly.svc.cluster.local"
+```
+
+`tls.broker.clientSecretName` adds client certificates: a Secret (`tls.crt`, `tls.key`) from the
+same CA that api, worker and querier pods present, and brokers then require (`NATS_TLS_VERIFY_CLIENTS`;
+the token is still checked). Renewed certificates (the broker's and the client's) apply to new
+connections without a restart; a new CA is read when pods restart.
+
+**Turning it on (or off) on a running release** isn't a seamless rolling change: TLS and plaintext
+brokers can't route to each other, and TLS brokers refuse plaintext clients. A plain `helm
+upgrade` converges (brokers roll one at a time, clients reconnect as their pods are replaced), but
+while the brokers are mixed the cluster is split and loses its quorum for about one broker
+restart, and old pods can't publish. The shortest pause is to restart every broker at once right
+after the upgrade:
+
+```bash
+helm upgrade obzly deploy/helm/obzly -n obzly -f values.yaml --set tls.broker.secretName=obzly-broker-tls
+kubectl -n obzly delete pod -l app.kubernetes.io/instance=obzly,app.kubernetes.io/component=broker
+```
+
+Ingest answers errors (collectors retry) for the minute or two the brokers take to come back;
+acknowledged batches stay on their volumes. Pick a quiet hour.
 
 ## Settings and operations
 

@@ -86,7 +86,7 @@ func Test_Chaos_AckedBatchesSurviveBrokerFaults(t *testing.T) {
 	}
 
 	brokers, urls := startChaosBrokers(t, logDir)
-	client, err := Connect(strings.Join(urls, ","), testToken, "chaos")
+	client, err := Connect(strings.Join(urls, ","), testToken, "chaos", nil)
 	require.NoError(t, err)
 	t.Cleanup(client.Close)
 	ctx := context.Background()

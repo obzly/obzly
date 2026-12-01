@@ -61,6 +61,7 @@ export function startPushLiveTail(
         },
         body: JSON.stringify({ query }),
         signal: controller.signal,
+        redirect: 'error',
       });
 
       if (!response.ok || !response.body) {

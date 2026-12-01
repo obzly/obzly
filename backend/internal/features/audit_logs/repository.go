@@ -34,6 +34,8 @@ type AuditLogFilter struct {
 	Action     string // matches the message
 	SortBy     string // "createdAt" (default) or "user"
 	SortOrder  string // "desc" (default) or "asc"
+	Category   string // exact; "" = every entry
+	TokenID    *uuid.UUID
 }
 
 // likePattern turns a search term into a case-insensitive substring pattern,
@@ -57,6 +59,14 @@ func (f AuditLogFilter) where() (string, []any) {
 	if strings.TrimSpace(f.User) != "" {
 		clauses = append(clauses, `(u.name ILIKE ? ESCAPE '\' OR u.email ILIKE ? ESCAPE '\')`)
 		args = append(args, likePattern(f.User), likePattern(f.User))
+	}
+	if f.Category != "" {
+		clauses = append(clauses, "al.category = ?")
+		args = append(args, f.Category)
+	}
+	if f.TokenID != nil {
+		clauses = append(clauses, "al.token_id = ?")
+		args = append(args, *f.TokenID)
 	}
 	if strings.TrimSpace(f.Action) != "" {
 		clauses = append(clauses, `al.message ILIKE ? ESCAPE '\'`)
@@ -99,12 +109,41 @@ func (r *AuditLogRepository) List(limit, offset int, filter AuditLogFilter) ([]*
 			al.created_at,
 			u.email as user_email,
 			u.name as user_name,
-			p.name as project_name` + globalAuditLogFrom + where + filter.orderBy() + " LIMIT ? OFFSET ?"
+			p.name as project_name,
+			al.token_id,
+			al.category` + globalAuditLogFrom + where + filter.orderBy() + " LIMIT ? OFFSET ?"
 	args = append(args, limit, offset)
 
 	err := storage.GetDb().Raw(sql, args...).Scan(&auditLogs).Error
 
 	return auditLogs, err
+}
+
+// TokenActivity sums the user's MCP entries per token since a time, reading
+// idx_audit_logs_token_id. The user_id condition keeps other users' entries out.
+func (r *AuditLogRepository) TokenActivity(
+	userID uuid.UUID, tokenIDs []uuid.UUID, since time.Time,
+) ([]TokenActivity, error) {
+	activity := []TokenActivity{}
+	if len(tokenIDs) == 0 {
+		return activity, nil
+	}
+	err := storage.GetDb().Raw(`
+		SELECT token_id, COUNT(*) AS calls,
+			COUNT(*) FILTER (WHERE details->>'outcome' <> 'ok') AS failed,
+			MAX(created_at) AS last_call_at
+		FROM audit_logs
+		WHERE token_id IN ? AND user_id = ? AND created_at >= ?
+		GROUP BY token_id`, tokenIDs, userID, since).Scan(&activity).Error
+	return activity, err
+}
+
+// RecentTokenCalls is the user's newest MCP entries made with one token.
+func (r *AuditLogRepository) RecentTokenCalls(userID, tokenID uuid.UUID, limit int) ([]*AuditLog, error) {
+	logs := []*AuditLog{}
+	err := storage.GetDb().Where("token_id = ? AND user_id = ?", tokenID, userID).
+		Order("created_at DESC").Limit(limit).Find(&logs).Error
+	return logs, err
 }
 
 func (r *AuditLogRepository) GetByUser(
@@ -161,4 +200,12 @@ func (r *AuditLogRepository) CountByUser(userID uuid.UUID, beforeDate *time.Time
 
 	err := query.Count(&count).Error
 	return count, err
+}
+
+// DeleteCategoryBefore deletes up to limit entries of category created
+// before cutoff, so a large backlog goes in short transactions.
+func (r *AuditLogRepository) DeleteCategoryBefore(category string, cutoff time.Time, limit int) (int64, error) {
+	result := storage.GetDb().Exec(`DELETE FROM audit_logs WHERE id IN (
+		SELECT id FROM audit_logs WHERE category = ? AND created_at < ? LIMIT ?)`, category, cutoff, limit)
+	return result.RowsAffected, result.Error
 }

@@ -488,8 +488,12 @@ tackling that — see Phase 6's implementation notes below.
   `/api/traces`, `/api/traces/{traceID}`) against `spans_core.SpanRepository` — built from Jaeger's own
   publicly documented JSON schema (Apache-2.0), never from Loki/Tempo-adjacent source. Mounted
   per-project (`/api/v1/jaeger/:projectId/api/...`, since Jaeger's API itself has no multi-tenancy
-  concept) with its own API-key auth (`X-API-Key` header or `?api_key=` query param, for datasource
-  configs that can only attach query params) — this is what a Grafana Jaeger datasource points at.
+  concept) with its own reader auth (`internal/features/readauth`): a personal access token, MCP OAuth
+  token or session token as `Authorization: Bearer` or the basic auth password, with read access to
+  the project; or a project API key with the opt-in `read` scope, for its own project only (header,
+  `?api_key=`, Bearer or basic auth password). A personal access token is checked where it was
+  issued, so a Site behind a control plane needs the read-scoped key. Since v1.2.5 other API keys are
+  ingest-only and refused (401) — this is what a Grafana Jaeger datasource points at.
   Tag-based filtering (Jaeger's `tags` query param) is intentionally not implemented — our own trace
   search only filters by service/operation/duration/errors, a deliberately smaller v1 surface — so a
   `tags` param is ignored rather than rejected, and a datasource configured with one still gets
@@ -580,8 +584,8 @@ tackling that — see Phase 6's implementation notes below.
 - **Prometheus-compatible HTTP query API** (`internal/features/metrics/promapi`) — `/api/v1/query`,
   `/api/v1/query_range`, `/api/v1/series`, `/api/v1/labels`, `/api/v1/label/:name/values`, mounted
   per-project at `/api/v1/metrics/:projectId/api/v1/...` (the prefix a Grafana Prometheus datasource's
-  URL field is set to) with the same `X-API-Key`-or-`?api_key=` auth `traces_jaeger` established — this
-  is the one root-mounted, non-Bearer-auth query surface metrics has, mirroring that package's own
+  URL field is set to) with the same `readauth` reader auth as `traces_jaeger` (API keys refused) — this
+  is the one root-mounted, non-session query surface metrics has, mirroring that package's own
   jaeger-vs-querying split. The JSON response shapes are hand-built from Prometheus's own publicly
   documented HTTP API spec rather than reusing `promql.Value`'s `MarshalJSON` methods — those are
   explicitly commented in the `promql` package itself as unused within Prometheus (the real server
@@ -1026,12 +1030,13 @@ Kept current as of this writing:
 
 | Component | Version | Where pinned |
 |---|---|---|
-| Go | 1.27.3 | `Dockerfile` and `Dockerfile.probe` (`golang:1.27.3-bookworm`), `backend/go.mod` (`go` directive), `.github/workflows/ci-release.yml` (`go-version`, 3 jobs), `.github/workflows/vulncheck.yml` |
-| Node.js | 26.8.2 (exact pin, not a floating major tag) | `Dockerfile` (`node:26.8.2-alpine`), `.github/workflows/ci-release.yml` (`node-version`, 2 jobs) |
+| Go | 1.27.4 | `Dockerfile` and `Dockerfile.probe` (`golang:1.27.4-bookworm`), `backend/go.mod` (`go` directive), `.github/workflows/ci-release.yml` (`go-version`, 3 jobs), `.github/workflows/vulncheck.yml` |
+| Node.js | 26.14.0 (exact pin, not a floating major tag) | `Dockerfile` (`node:26.14.0-alpine`), `.github/workflows/ci-release.yml` (`node-version`) |
+| TypeScript | 7.0 for `tsc` (the `@typescript/native` alias); the `typescript` name holds the 6.0 API (`@typescript/typescript6`) because typescript-eslint doesn't support 7.0. Drop the alias once it does | `frontend/package.json` |
 | PostgreSQL | 18 | `deploy/docker/docker-compose.yml.example`, `backend/docker-compose.yml.example` (dev/test, what CI's `test-backend` job runs against), `install-obzly.sh` (all `postgres:18-alpine`) |
 | Valkey | 9.2 | `deploy/docker/*.example`, `backend/docker-compose.yml.example`, `deploy/kubernetes/eks/{common,control-plane}/valkey-deployment.yaml`, `deploy/helm/obzly/values.yaml`, `install-obzly.sh` (all `valkey/valkey:9.2-alpine`) |
 
-These four have drifted out of sync with each other more than once already (a rebuild/redeploy that
+These have drifted out of sync with each other more than once already (a rebuild/redeploy that
 only bumps one of the files above and not the others is the easy way to reintroduce it) - when
 bumping any of them, grep for the old version string across the whole repo rather than trusting
 memory of which files matter.

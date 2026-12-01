@@ -45,6 +45,22 @@ func Test_PublicOnly_RefusesNonPublicAddresses_UnlessAllowed(t *testing.T) {
 	require.Error(t, err)
 }
 
+func Test_PublicOnly_RefusesMetadataEndpoints_EvenWhenAllowed(t *testing.T) {
+	allow, err := ParseCIDRs("168.63.0.0/16,100.64.0.0/10,fd00::/8")
+	require.NoError(t, err)
+	for _, policy := range []Policy{PublicOnly(nil, nil), PublicOnly(allow, nil)} {
+		for _, address := range []string{
+			"168.63.129.16", "::ffff:168.63.129.16", "64:ff9b::a83f:8110", "2002:a83f:8110::1",
+			"100.100.100.200", "fd00:ec2::254",
+		} {
+			require.Error(t, policy(net.ParseIP(address)), address)
+		}
+	}
+	require.False(t, IsPublic(net.ParseIP("168.63.129.16")))
+	require.True(t, IsPublic(net.ParseIP("168.63.129.17")))
+	require.NoError(t, PublicOnly(allow, nil)(net.ParseIP("168.63.129.17")))
+}
+
 // The client refuses a private target, a redirect, and a hostname whose
 // answers include a forbidden address (DNS rebinding) - nothing reaches the
 // receiver.

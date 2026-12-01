@@ -36,9 +36,13 @@ import (
 	"obzly/internal/util/logger"
 )
 
-// ErrInvalidInviteToken is deliberately generic (wrong, expired or missing token)
-// so it can't be used to enumerate which emails have pending invites.
-var ErrInvalidInviteToken = errors.New("invalid or expired invite")
+// errSignUpRefused is the one answer for an invited email with a wrong,
+// expired or missing token, an existing account, and (while registration is
+// closed) any email, so sign-up can't tell which emails exist or are invited.
+var errSignUpRefused = errors.New(
+	"can't sign up with this email: it may already be registered, registration may be closed, " +
+		"or the invite link is invalid or expired",
+)
 
 // inviteTokenTTL: long enough for an admin to relay the link, short enough
 // that a forgotten or leaked link expires.
@@ -127,10 +131,6 @@ func (s *UserService) SetAuditLogWriter(writer users_interfaces.AuditLogWriter) 
 // ErrSignUpRateLimited means too many sign-up attempts from one IP.
 var ErrSignUpRateLimited = errors.New("too many sign-up attempts - please wait a while and try again")
 
-// errRegistrationDisabled is also what an existing email gets while
-// registration is closed, so the answer doesn't reveal which emails exist.
-var errRegistrationDisabled = errors.New("external registration is disabled")
-
 // SignUp runs every cheap check (rate limit, invite token, registration
 // policy, existing account) before the deliberately slow bcrypt hash.
 func (s *UserService) SignUp(request *users_dto.SignUpRequestDTO, clientIP string) error {
@@ -153,7 +153,7 @@ func (s *UserService) SignUp(request *users_dto.SignUpRequestDTO, clientIP strin
 	// email alone can't claim it.
 	if existingUser != nil && existingUser.Status == users_enums.UserStatusInvited {
 		if !validInviteToken(existingUser, request.InviteToken) {
-			return ErrInvalidInviteToken
+			return errSignUpRefused
 		}
 
 		hashedPasswordStr, err := hashPassword(request.Password)
@@ -192,12 +192,8 @@ func (s *UserService) SignUp(request *users_dto.SignUpRequestDTO, clientIP strin
 		return fmt.Errorf("failed to get settings: %w", err)
 	}
 
-	if !settings.IsAllowExternalRegistrations {
-		return errRegistrationDisabled
-	}
-
-	if existingUser != nil {
-		return errors.New("user with this email already exists")
+	if !settings.IsAllowExternalRegistrations || existingUser != nil {
+		return errSignUpRefused
 	}
 
 	basicPlan, err := s.userPlanRepository.GetPlanByType(users_enums.UserPlanTypeDefault)
@@ -468,19 +464,13 @@ const jwtClockLeeway = 30 * time.Second
 // GetUserAndClaimsFromToken is GetUserFromToken plus the verified claims, which
 // the middleware needs to tell exchanged and IdP-MFA sessions from local ones.
 func (s *UserService) GetUserAndClaimsFromToken(token string) (*users_models.User, jwt.MapClaims, error) {
-	secretKey, err := s.secretKeyRepository.GetSecretKey()
+	parsedToken, err := jwt.Parse(token,
+		s.secretKeyRepository.JWTKeyFunc(users_repositories.JWTPurposeSession), jwtParseOptions...)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: failed to get secret key: %w", ErrAuthUnavailable, err)
-	}
-
-	parsedToken, err := jwt.Parse(token, func(token *jwt.Token) (any, error) {
-		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
+		// A key-ring read that failed is not a bad token.
+		if errors.Is(err, jwt.ErrTokenUnverifiable) && !errors.Is(err, users_repositories.ErrUnknownMasterKey) {
+			return nil, nil, fmt.Errorf("%w: failed to get the signing key: %w", ErrAuthUnavailable, err)
 		}
-		return []byte(secretKey), nil
-	}, jwtParseOptions...)
-
-	if err != nil {
 		return nil, nil, fmt.Errorf("invalid token: %w", err)
 	}
 
@@ -540,17 +530,8 @@ func (s *UserService) GetUserAndClaimsFromToken(token string) (*users_models.Use
 // SignOut revokes the presented token. An already-invalid token, or one with no
 // jti, is a no-op success: it already can't be used.
 func (s *UserService) SignOut(token string) error {
-	secretKey, err := s.secretKeyRepository.GetSecretKey()
-	if err != nil {
-		return fmt.Errorf("failed to get secret key: %w", err)
-	}
-
-	parsedToken, err := jwt.Parse(token, func(token *jwt.Token) (any, error) {
-		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
-		}
-		return []byte(secretKey), nil
-	}, jwtParseOptions...)
+	parsedToken, err := jwt.Parse(token,
+		s.secretKeyRepository.JWTKeyFunc(users_repositories.JWTPurposeSession), jwtParseOptions...)
 	if err != nil {
 		return nil //nolint:nilerr // see doc comment: an already-invalid token needs no revoking
 	}
@@ -699,11 +680,6 @@ func (s *UserService) GenerateAccessTokenWithOptions(
 	user *users_models.User,
 	opts AccessTokenOptions,
 ) (*users_dto.SignInResponseDTO, error) {
-	secretKey, err := s.secretKeyRepository.GetSecretKey()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get secret key: %w", err)
-	}
-
 	ttl := accessTokenTTL
 	if opts.TTL > 0 {
 		ttl = opts.TTL
@@ -724,9 +700,7 @@ func (s *UserService) GenerateAccessTokenWithOptions(
 	claims["role"] = string(user.Role)
 	claims["passwordCreationTime"] = user.PasswordCreationTime.Unix()
 
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-
-	tokenString, err := token.SignedString([]byte(secretKey))
+	tokenString, err := s.secretKeyRepository.SignJWT(users_repositories.JWTPurposeSession, claims)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate token: %w", err)
 	}
@@ -861,6 +835,9 @@ func (s *UserService) SetRootAdminPassword(password, bootstrapToken string) erro
 // ErrCurrentPasswordIncorrect is returned by ChangeUserPassword.
 var ErrCurrentPasswordIncorrect = errors.New("current password is incorrect")
 
+// ErrPasswordCheckRateLimited: too many wrong current passwords from one session holder.
+var ErrPasswordCheckRateLimited = errors.New("too many incorrect passwords - please wait a while and try again")
+
 // ChangeUserPasswordByEmail skips the current-password check; its only caller
 // is the CLI reset flow (operator with shell access).
 func (s *UserService) ChangeUserPasswordByEmail(email string, newPassword string) error {
@@ -971,8 +948,8 @@ func (s *UserService) ChangeUserPassword(userID uuid.UUID, currentPassword, newP
 		return errors.New("user has no password set")
 	}
 
-	if err := bcrypt.CompareHashAndPassword([]byte(*user.HashedPassword), []byte(currentPassword)); err != nil {
-		return ErrCurrentPasswordIncorrect
+	if err := s.verifyCurrentPassword(user, currentPassword); err != nil {
+		return err
 	}
 
 	if err := s.requireMFAIfEnabled(user, mfaCode); err != nil {
@@ -1176,10 +1153,8 @@ func (s *UserService) UpdateUserInfo(
 				"email cannot be self-service changed on an account with no password set - contact an administrator",
 			)
 		}
-		if err := bcrypt.CompareHashAndPassword(
-			[]byte(*user.HashedPassword), []byte(request.CurrentPassword),
-		); err != nil {
-			return ErrCurrentPasswordIncorrect
+		if err := s.verifyCurrentPassword(user, request.CurrentPassword); err != nil {
+			return err
 		}
 		if err := s.requireMFAIfEnabled(user, request.MFACode); err != nil {
 			return err
@@ -1405,9 +1380,16 @@ func (s *UserService) HandleSSOCallback(
 		return nil, err
 	}
 
-	var onIdentified func(userID uuid.UUID)
-	if claims.GroupsSyncEnabled && !claims.GroupsUnknown {
-		onIdentified = func(userID uuid.UUID) { s.syncSSOGroups(userID, claims) }
+	syncGroups := claims.GroupsSyncEnabled && !claims.GroupsUnknown
+	onIdentified := func(userID uuid.UUID) {
+		// The identity provider vouched for the account just now, which keeps
+		// its access tokens working (User.SSOSignInTooOld).
+		if err := s.userRepository.SetLastSSOLogin(userID, time.Now().UTC()); err != nil {
+			logger.GetLogger().Warn("Failed to record the user's SSO sign-in time", "user", userID, "error", err)
+		}
+		if syncGroups {
+			s.syncSSOGroups(userID, claims)
+		}
 	}
 
 	emailTrusted := claims.EmailVerified || !claims.RequireVerifiedEmail
@@ -1581,7 +1563,11 @@ func (s *UserService) getOrCreateUserFromOAuth(
 		if userByEmail.Role == users_enums.UserRoleAdmin || userByEmail.IsRootAdmin {
 			return nil, ErrOAuthAccountNotLinkable
 		}
-		if userByEmail.HasPassword() || userByEmail.GitHubOAuthID != nil || userByEmail.GoogleOAuthID != nil {
+		linkable, err := s.isLinkableByEmail(userByEmail)
+		if err != nil {
+			return nil, err
+		}
+		if !linkable {
 			return nil, ErrOAuthAccountNotLinkable
 		}
 		if !userByEmail.IsActiveUser() && userByEmail.Status != users_enums.UserStatusInvited {
@@ -1790,4 +1776,32 @@ func uiPreferencesOrNil(prefs *users_models.UIPreferences) *users_models.UIPrefe
 		return nil
 	}
 	return prefs
+}
+
+// verifyCurrentPassword counts failures like sign-in does: otherwise a stolen
+// session could guess the account's password online, without the sign-in limit.
+func (s *UserService) verifyCurrentPassword(user *users_models.User, password string) error {
+	key := "password-check:" + user.ID.String()
+	limited, err := loginRateLimited(key)
+	if err != nil {
+		return fmt.Errorf("failed to check password attempt limit: %w", err)
+	}
+	if limited {
+		return ErrPasswordCheckRateLimited
+	}
+	if bcrypt.CompareHashAndPassword([]byte(*user.HashedPassword), []byte(password)) != nil {
+		if locked, err := recordLoginFailure(key); err != nil {
+			logger.GetLogger().Error("failed to record password check failure", "error", err)
+		} else if locked {
+			if s.auditLogWriter != nil {
+				s.auditLogWriter.WriteAuditLog(
+					"Password checks locked after too many incorrect passwords", &user.ID, nil,
+				)
+			}
+			return ErrPasswordCheckRateLimited
+		}
+		return ErrCurrentPasswordIncorrect
+	}
+	_ = resetLoginFailures(key)
+	return nil
 }

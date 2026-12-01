@@ -19,7 +19,9 @@ import (
 
 	"obzly/internal/features/alerting"
 	"obzly/internal/features/api_keys"
+	"obzly/internal/features/cloudstaging"
 	projects_controllers "obzly/internal/features/projects/controllers"
+	projects_models "obzly/internal/features/projects/models"
 	projects_testing "obzly/internal/features/projects/testing"
 	users_dto "obzly/internal/features/users/dto"
 	users_enums "obzly/internal/features/users/enums"
@@ -57,7 +59,7 @@ func newFixture(t *testing.T, name string) *fixture {
 	controller.RegisterRoutes(group)
 	user := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	project := projects_testing.CreateTestProject(name, user, router)
-	key := api_keys.CreateTestApiKey("Cloud cost", project.ID, user.Token, router)
+	key := api_keys.CreateTestApiKeyWithScopes("Cloud cost", project.ID, user.Token, router, api_keys.ScopeCloud)
 	return &fixture{router: router, user: user, auth: "Bearer " + user.Token, project: project.ID, apiKey: key.Token,
 		service: service}
 }
@@ -323,6 +325,23 @@ func Test_CostBudget_KeepsAManagedRule_AndAlertsOnTheProjection(t *testing.T) {
 		"Bearer "+viewer.Token, BudgetRequest{Name: "Not mine", Currency: "USD", Amount: 10}, http.StatusForbidden)
 }
 
+// Budgets and anomaly alerts create alert rules with channels, which need
+// ProjectManage like any other alert rule: a project member can't change them.
+func Test_CostBudgetsAndAlerts_WhenProjectMember_ReturnForbidden(t *testing.T) {
+	f := newFixture(t, "Cost alerts tier")
+	member := users_testing.CreateTestUser(users_enums.UserRoleMember)
+	projects_testing.AddMemberToProject(&projects_models.Project{ID: f.project}, member,
+		users_enums.ProjectRoleMember, f.user.Token, f.router)
+	auth := "Bearer " + member.Token
+
+	test_utils.MakeGetRequest(t, f.router, fmt.Sprintf("/api/v1/projects/%s/cost-budgets", f.project), auth,
+		http.StatusOK)
+	test_utils.MakePostRequest(t, f.router, fmt.Sprintf("/api/v1/projects/%s/cost-budgets", f.project), auth,
+		BudgetRequest{Name: "Fabrikam monthly", Currency: "USD", Amount: 10}, http.StatusForbidden)
+	test_utils.MakePutRequest(t, f.router, fmt.Sprintf("/api/v1/projects/%s/cost-alerts", f.project), auth,
+		AlertSettingsDTO{}, http.StatusForbidden)
+}
+
 func Test_CostAnomalies_FlagASpikeAgainstTheSameWeekday_AndCanBeAcknowledged(t *testing.T) {
 	f := newFixture(t, "Cost anomalies")
 	connection := uuid.New()
@@ -417,4 +436,23 @@ func values(list []FacetValue) []string {
 		out = append(out, value.Value)
 	}
 	return out
+}
+
+func Test_ReceiveCost_WhenProjectStagedChunksAtCap_Returns429(t *testing.T) {
+	f := newFixture(t, "Cost staging cap")
+	require.NoError(t, storage.GetDb().Exec(`INSERT INTO cloud_cost_batches (batch_id, seq, project_id, total, payload)
+		SELECT 'stuck-' || g, 1, ?, 2, '{}'::jsonb FROM generate_series(1, ?) AS g`,
+		f.project, cloudstaging.MaxStagedChunksPerProject).Error)
+	t.Cleanup(func() {
+		storage.GetDb().Exec(`DELETE FROM cloud_cost_batches WHERE project_id = ?`, f.project)
+	})
+
+	answer := f.send(t, f.apiKey, batch(uuid.New(), spec.CostSourceAPI, "2026-11-01", "2026-11-01"),
+		http.StatusTooManyRequests)
+
+	assert.Contains(t, answer["error"], "staged")
+	var staged int64
+	require.NoError(t, storage.GetDb().Raw(`SELECT count(*) FROM cloud_cost_batches WHERE project_id = ?`,
+		f.project).Scan(&staged).Error)
+	assert.Equal(t, int64(cloudstaging.MaxStagedChunksPerProject), staged)
 }

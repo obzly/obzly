@@ -33,6 +33,8 @@ spec:
         prometheus.io/path: /metrics
     spec:
       serviceAccountName: obzly
+      # Obzly never calls the Kubernetes API (IRSA mounts its own token).
+      automountServiceAccountToken: false
       # Above the 30s a stopping executor lets running fragments finish.
       terminationGracePeriodSeconds: 45
       nodeSelector:

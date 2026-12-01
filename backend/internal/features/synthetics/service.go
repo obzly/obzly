@@ -16,6 +16,8 @@ import (
 	"gorm.io/gorm"
 
 	"obzly/internal/features/access_tokens"
+	control_plane_services "obzly/internal/features/control_plane/services"
+	projects_repositories "obzly/internal/features/projects/repositories"
 	users_interfaces "obzly/internal/features/users/interfaces"
 	users_models "obzly/internal/features/users/models"
 	users_repositories "obzly/internal/features/users/repositories"
@@ -65,10 +67,16 @@ func (s *Service) ListChecks(user *users_models.User) ([]CheckView, error) {
 	if err != nil {
 		return nil, err
 	}
+	var canRead func(*Destination) bool
+	if !user.CanUpdateSettings() {
+		if canRead, err = projectReader(user); err != nil {
+			return nil, err
+		}
+	}
 	views := make([]CheckView, 0, len(checks))
 	for _, check := range checks {
 		if !user.CanUpdateSettings() {
-			views = append(views, s.summary(check, destinations))
+			views = append(views, s.summary(check, destinations, canRead))
 			continue
 		}
 		view, err := s.view(check, destinations)
@@ -92,7 +100,11 @@ func (s *Service) GetCheck(user *users_models.User, id uuid.UUID) (*CheckView, e
 	if err != nil {
 		return nil, err
 	}
-	view := s.summary(check, destinations)
+	canRead, err := projectReader(user)
+	if err != nil {
+		return nil, err
+	}
+	view := s.summary(check, destinations, canRead)
 	return &view, nil
 }
 
@@ -521,22 +533,31 @@ func (s *Service) view(check *Check, destinations map[uuid.UUID]*Destination) (C
 }
 
 // summary is a monitor as non-admins see it: enough to list it and read its results, without
-// headers, bodies, assertions or secret names.
-func (s *Service) summary(check *Check, destinations map[uuid.UUID]*Destination) CheckView {
+// headers, bodies, assertions or secret names. Its address (credentials and query string
+// dropped) only for users who can read the project it reports to.
+func (s *Service) summary(
+	check *Check, destinations map[uuid.UUID]*Destination, canRead func(*Destination) bool,
+) CheckView {
 	view := CheckView{
 		ID: check.ID, Name: check.Name, Type: check.Type, Enabled: check.Enabled,
 		IntervalSeconds: check.IntervalSeconds, DownLocations: check.DownLocations, Locations: check.Locations,
 		Version: check.Version, CreatedAt: check.CreatedAt, UpdatedAt: check.UpdatedAt,
 		Folder: check.Folder, ParentIDs: check.ParentIDs, Alerts: check.Alerts, Secrets: []SecretState{},
 	}
+	address := func(string) string { return "" }
+	if canRead != nil && canRead(destinations[check.DestinationID]) {
+		address = redactAddress
+	}
 	full := spec.Definition(check.Definition)
-	view.Definition = spec.Definition{Type: full.Type, Target: full.Target, TimeoutSeconds: full.TimeoutSeconds}
+	view.Definition = spec.Definition{
+		Type: full.Type, Target: address(full.Target), TimeoutSeconds: full.TimeoutSeconds,
+	}
 	if full.Request != nil {
-		view.Definition.Request = &spec.HTTPRequest{Method: full.Request.Method, URL: full.Request.URL}
+		view.Definition.Request = &spec.HTTPRequest{Method: full.Request.Method, URL: address(full.Request.URL)}
 	}
 	for _, step := range full.Steps {
 		view.Definition.Steps = append(view.Definition.Steps, spec.Step{
-			Name: step.Name, Request: spec.HTTPRequest{Method: step.Request.Method, URL: step.Request.URL},
+			Name: step.Name, Request: spec.HTTPRequest{Method: step.Request.Method, URL: address(step.Request.URL)},
 		})
 	}
 	if full.TLS != nil {
@@ -694,4 +715,55 @@ func sortedKeys(values map[string]bool) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// projectReader reports whether user may read a destination's project: on a
+// control plane through their Site grants, on a standalone install (no Site)
+// through their project role. Not authz.Authorize, which would audit every
+// monitor the user merely lists as a denial.
+func projectReader(user *users_models.User) (func(*Destination) bool, error) {
+	grants, err := control_plane_services.GetGrantService().ResolveEffectiveGrants(user.ID)
+	if err != nil {
+		return nil, err
+	}
+	projects, err := (&projects_repositories.MembershipRepository{}).GetProjectsWithRolesByUserID(user.Role, user.ID)
+	if err != nil {
+		return nil, err
+	}
+	local := make(map[uuid.UUID]bool, len(projects))
+	for _, project := range projects {
+		local[project.ID] = true
+	}
+	return func(destination *Destination) bool {
+		if destination == nil {
+			return false
+		}
+		projectID, err := uuid.Parse(destination.ProjectID)
+		if err != nil {
+			return false
+		}
+		if destination.SiteID == "" {
+			return local[projectID]
+		}
+		grant, ok := grants[destination.SiteID]
+		if !ok {
+			return false
+		}
+		_, onProject := grant.Projects[projectID]
+		return grant.SiteRole != "" || onProject
+	}, nil
+}
+
+// redactAddress drops userinfo, query and fragment, which can carry tokens.
+func redactAddress(raw string) string {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" {
+		// A bare host[:port] target (TCP, DNS, ICMP) has nothing to drop.
+		if strings.ContainsAny(raw, "@?#") {
+			return ""
+		}
+		return raw
+	}
+	parsed.User, parsed.RawQuery, parsed.ForceQuery, parsed.Fragment, parsed.RawFragment = nil, "", false, "", ""
+	return parsed.String()
 }

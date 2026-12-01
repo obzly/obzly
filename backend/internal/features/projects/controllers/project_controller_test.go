@@ -535,12 +535,10 @@ func Test_GetProjectAuditLogs_WithDifferentUserRoles_EnforcesPermissionsCorrectl
 		"Bearer "+owner.Token, http.StatusOK, &ownerResponse)
 
 	assert.GreaterOrEqual(t, len(ownerResponse.AuditLogs), 2)
-	var memberResponse audit_logs.GetAuditLogsResponse
-	test_utils.MakeGetRequestAndUnmarshal(t, router,
+	// Entries name invited emails and API keys: project admins and up only.
+	test_utils.MakeGetRequest(t, router,
 		"/api/v1/projects/"+project.ID.String()+"/audit-logs",
-		"Bearer "+member.Token, http.StatusOK, &memberResponse)
-
-	assert.GreaterOrEqual(t, len(memberResponse.AuditLogs), 2)
+		"Bearer "+member.Token, http.StatusForbidden)
 
 	var globalAdminResponse audit_logs.GetAuditLogsResponse
 	test_utils.MakeGetRequestAndUnmarshal(t, router,

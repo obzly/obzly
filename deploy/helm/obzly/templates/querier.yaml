@@ -50,7 +50,7 @@ spec:
     metadata:
       {{- include "obzly.podMetadata" (merge (dict "metrics" true) $ctx) | nindent 6 }}
     spec:
-      {{- include "obzly.podSpec" (dict "root" . "tier" .Values.querier) | nindent 6 }}
+      {{- include "obzly.podSpec" (dict "root" . "tier" .Values.querier "component" "querier") | nindent 6 }}
       # Above the 30 s a stopping executor lets running fragments finish.
       terminationGracePeriodSeconds: 45
       # Constraints set here replace the scheduler's default node spreading, so
@@ -72,7 +72,7 @@ spec:
         {{- end }}
       containers:
         - name: obzly
-          {{- include "obzly.containerBase" . | nindent 10 }}
+          {{- include "obzly.containerBase" (dict "root" . "tier" "querier") | nindent 10 }}
           env:
             - name: SERVICE_MODE
               value: "querier"
@@ -89,6 +89,7 @@ spec:
               value: {{ .Values.querier.warmHours | quote }}
             - name: QUERIER_WARM_WAIT_SECONDS
               value: {{ .Values.querier.warmWaitSeconds | quote }}
+            {{- with include "obzly.brokerClientTlsEnv" . }}{{ . | nindent 12 }}{{ end }}
             {{- if $resultsTLS }}
             - name: QUERY_RESULTS_TLS_CERT_FILE
               value: /etc/obzly/query-results-tls/tls.crt
@@ -119,6 +120,7 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /obzly-data
+            {{- with include "obzly.brokerClientTlsMount" . }}{{ . | nindent 12 }}{{ end }}
             {{- if $resultsTLS }}
             # A directory mount, so a renewed certificate is picked up live.
             - name: query-results-tls
@@ -127,7 +129,7 @@ spec:
             {{- end }}
           resources:
             {{- toYaml .Values.querier.resources | nindent 12 }}
-      {{- if or (not $persistent) $resultsTLS }}
+      {{- if or (not $persistent) $resultsTLS .Values.tls.broker.secretName }}
       volumes:
         {{- if not $persistent }}
         - name: data
@@ -139,6 +141,7 @@ spec:
           secret:
             secretName: {{ $resultsTLS }}
         {{- end }}
+        {{- with include "obzly.brokerClientTlsVolume" . }}{{ . | nindent 8 }}{{ end }}
       {{- end }}
   {{- if $persistent }}
   volumeClaimTemplates:

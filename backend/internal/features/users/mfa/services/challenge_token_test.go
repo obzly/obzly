@@ -38,14 +38,12 @@ func Test_IssueParseChallengeToken_RoundTrips(t *testing.T) {
 // another whose clock is slightly behind.
 func Test_ParseChallengeToken_WhenIssuedSecondsAheadOnAnotherReplica_Accepts(t *testing.T) {
 	repo := &user_repositories.SecretKeyRepository{}
-	secret, err := repo.GetSecretKey()
-	require.NoError(t, err)
 	userID := uuid.New()
 	now := time.Now().UTC()
-	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+	token, err := repo.SignJWT(user_repositories.JWTPurposeMFAChallenge, jwt.MapClaims{
 		"sub": userID.String(), "purpose": string(purposeLogin),
 		"iat": now.Add(2 * time.Second).Unix(), "exp": now.Add(5 * time.Minute).Unix(),
-	}).SignedString([]byte(secret))
+	})
 	require.NoError(t, err)
 
 	parsedID, err := parseChallengeToken(repo, token, purposeLogin)

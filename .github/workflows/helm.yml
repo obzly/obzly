@@ -57,3 +57,5 @@ jobs:
           refuse -f obzly/ci/ha-values.yaml --set broker.replicas=2
           refuse --set mode=control-plane --set secrets.databaseDsn=x
           refuse -f obzly/ci/ha-values.yaml --set secrets.databaseDsn=
+          refuse -f obzly/ci/ha-values.yaml --set secrets.existingSecretPerTier.api=obzly-api
+          refuse -f obzly/ci/ha-values.yaml --set tls.broker.clientSecretName=obzly-broker-client-tls

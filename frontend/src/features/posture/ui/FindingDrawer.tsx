@@ -19,6 +19,7 @@ import { copyToClipboard } from '../../../shared/lib';
 import { ProviderMark, ServiceIcon, StandardMark } from '../../cost';
 import { regionLabel } from '../lib/format';
 import { fillRemediation } from '../lib/merge';
+import { remediationLink } from '../lib/remediationLink';
 import { SeverityTag, SourceTag } from './parts';
 
 interface Props {
@@ -82,6 +83,8 @@ export const FindingDrawer = ({ siteId, findingId, onClose, onChanged }: Props) 
       message.error("Couldn't copy; select the text instead");
     }
   };
+
+  const remediation = remediationLink(detail?.remediationUrl);
 
   return (
     <Drawer
@@ -228,9 +231,9 @@ export const FindingDrawer = ({ siteId, findingId, onClose, onChanged }: Props) 
                   ),
                 }))}
               />
-            ) : detail.remediationUrl ? (
-              <a href={detail.remediationUrl} target="_blank" rel="noreferrer" className="text-sm">
-                The provider&apos;s remediation steps <ExportOutlined />
+            ) : remediation ? (
+              <a href={remediation.href} target="_blank" rel="noreferrer" className="text-sm">
+                The provider&apos;s remediation steps ({remediation.host}) <ExportOutlined />
               </a>
             ) : (
               <span className="text-sm text-gray-500 dark:text-gray-400">

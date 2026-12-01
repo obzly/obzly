@@ -123,6 +123,115 @@ func Test_BuildReverseProxy_SiteReturnsJSON500_PassesThrough(t *testing.T) {
 	assert.JSONEq(t, `{"error":"failed to execute query"}`, recorder.Body.String())
 }
 
+// A Site's redirect would be followed by the browser on the control plane's origin with
+// the user's Authorization header, so it must never reach the browser.
+func Test_BuildReverseProxy_SiteRedirects_ReturnsJSON502WithoutLocation(t *testing.T) {
+	t.Cleanup(SetEgressPolicyForTests(func(net.IP) error { return nil }))
+	for _, status := range []int{
+		http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
+		http.StatusTemporaryRedirect, http.StatusPermanentRedirect,
+	} {
+		site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Location", "/api/v1/users/00000000-0000-0000-0000-000000000001/deactivate")
+			w.Header().Set("Refresh", "0; url=https://attacker.example.com/")
+			w.WriteHeader(status)
+		}))
+
+		proxy, err := BuildReverseProxy(&control_plane_models.Site{ID: "site-r", ApiURL: site.URL}, "token", "")
+		require.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPost, "http://control-plane.local/api/v1/logs/query", nil)
+		recorder := httptest.NewRecorder()
+		proxy.ServeHTTP(recorder, req)
+		site.Close()
+
+		assert.Equal(t, http.StatusBadGateway, recorder.Code, "status %d", status)
+		assert.Empty(t, recorder.Header().Get("Location"), "status %d", status)
+		assert.Empty(t, recorder.Header().Get("Refresh"), "status %d", status)
+		assert.Equal(t, "application/json", recorder.Header().Get("Content-Type"))
+		var body map[string]string
+		require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &body))
+		assert.Contains(t, body["error"], "answered with a redirect")
+	}
+}
+
+// A Site's response is served on the control plane's origin: only content headers may
+// pass, and the control plane's own security headers stay the only ones.
+func Test_BuildReverseProxy_SiteSendsPolicyHeaders_OnlyContentHeadersPass(t *testing.T) {
+	t.Cleanup(SetEgressPolicyForTests(func(net.IP) error { return nil }))
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		for name, value := range map[string]string{
+			"Content-Security-Policy":       "default-src *",
+			"Strict-Transport-Security":     "max-age=0",
+			"X-Frame-Options":               "ALLOWALL",
+			"Access-Control-Allow-Origin":   "*",
+			"Clear-Site-Data":               `"*"`,
+			"Link":                          "<https://attacker.example.com/x.css>; rel=preload",
+			"Nel":                           `{"report_to":"x","max_age":86400}`,
+			"Report-To":                     `{"group":"x"}`,
+			"Www-Authenticate":              "Basic",
+			"Set-Cookie2":                   "a=b",
+			"Set-Cookie":                    "site-session=leaked; Path=/",
+			"Retry-After":                   "5",
+			"X-Request-Id":                  "req-1",
+			"X-Accel-Buffering":             "no",
+			"Content-Disposition":           `attachment; filename="checks.yaml"`,
+			"Access-Control-Expose-Headers": "*",
+		} {
+			w.Header().Set(name, value)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(site.Close)
+
+	proxy, err := BuildReverseProxy(&control_plane_models.Site{ID: "site-h", ApiURL: site.URL}, "token", "")
+	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodGet, "http://control-plane.local/api/v1/projects", nil)
+	recorder := httptest.NewRecorder()
+	recorder.Header().Set("Content-Security-Policy", "default-src 'self'")
+	recorder.Header().Set("X-Frame-Options", "DENY")
+	proxy.ServeHTTP(recorder, req)
+
+	require.Equal(t, http.StatusOK, recorder.Code)
+	assert.Equal(t, []string{"default-src 'self'"}, recorder.Header().Values("Content-Security-Policy"))
+	assert.Equal(t, []string{"DENY"}, recorder.Header().Values("X-Frame-Options"))
+	for _, name := range []string{
+		"Strict-Transport-Security", "Access-Control-Allow-Origin", "Access-Control-Expose-Headers",
+		"Clear-Site-Data", "Link", "Nel", "Report-To", "Www-Authenticate", "Set-Cookie2", "Set-Cookie",
+	} {
+		assert.Empty(t, recorder.Header().Values(name), name)
+	}
+	assert.Equal(t, "application/json", recorder.Header().Get("Content-Type"))
+	assert.Equal(t, "5", recorder.Header().Get("Retry-After"))
+	assert.Equal(t, "req-1", recorder.Header().Get("X-Request-Id"))
+	assert.Equal(t, "no", recorder.Header().Get("X-Accel-Buffering"), "streams must stay unbuffered in front of us")
+	assert.Equal(t, `attachment; filename="checks.yaml"`, recorder.Header().Get("Content-Disposition"))
+}
+
+// An Upgrade would tunnel a raw connection to the Site past the path policy.
+func Test_BuildReverseProxy_UpgradeRequest_IsNotForwarded(t *testing.T) {
+	t.Cleanup(SetEgressPolicyForTests(func(net.IP) error { return nil }))
+	var sawUpgrade, sawConnection string
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawUpgrade, sawConnection = r.Header.Get("Upgrade"), r.Header.Get("Connection")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(site.Close)
+
+	proxy, err := BuildReverseProxy(&control_plane_models.Site{ID: "site-u", ApiURL: site.URL}, "token", "")
+	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodGet, "http://control-plane.local/api/v1/projects", nil)
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "h2c")
+	recorder := httptest.NewRecorder()
+	proxy.ServeHTTP(recorder, req)
+
+	assert.Equal(t, http.StatusOK, recorder.Code)
+	assert.Empty(t, sawUpgrade)
+	assert.NotContains(t, sawConnection, "Upgrade")
+}
+
 // A wide search runs up to a Site's query deadline (170s); the proxy must not give up
 // first.
 func Test_ProxyTransport_WaitsLongerThanASitesQueryDeadline(t *testing.T) {

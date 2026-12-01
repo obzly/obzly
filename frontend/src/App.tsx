@@ -59,7 +59,7 @@ function AppContent() {
     <ConfigProvider
       theme={{
         token: {
-          fontFamily: "'Jost', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif",
+          fontFamily: "'Jost Variable', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif",
           borderRadius: 8,
           borderRadiusLG: 14,
           // Per-theme surfaces; keep in step with the theme's colours in index.css.

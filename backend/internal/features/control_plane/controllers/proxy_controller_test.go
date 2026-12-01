@@ -38,6 +38,8 @@ type fakeSite struct {
 	// failExchange, when set, answers the exchange instead: an outage or
 	// rate limit rather than a refusal.
 	failExchange http.HandlerFunc
+	// projects answers GET /api/v1/projects when set.
+	projects http.HandlerFunc
 }
 
 func newFakeSite(t *testing.T, rejectAll bool) *fakeSite {
@@ -62,6 +64,14 @@ func newFakeSite(t *testing.T, rejectAll bool) *fakeSite {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]string{"token": fakeToken(n)})
 	})
+	mux.HandleFunc("/api/v1/projects", func(w http.ResponseWriter, r *http.Request) {
+		if f.projects != nil {
+			f.projects(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[]`))
+	})
 	mux.HandleFunc("/api/v1/logs/query", func(w http.ResponseWriter, r *http.Request) {
 		if f.rejectAll || r.Header.Get("Authorization") == "Bearer "+fakeToken(1) {
 			w.Header().Set("X-Site-Auth", "failed")
@@ -71,7 +81,7 @@ func newFakeSite(t *testing.T, rejectAll bool) *fakeSite {
 			return
 		}
 		body, _ := io.ReadAll(r.Body)
-		w.Header().Set("X-Site-Ok", "1")
+		w.Header().Set("X-Request-Id", "site-ok")
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(body)
@@ -149,7 +159,7 @@ func Test_Proxy_RetriesOnceOn401_WithReplayedBodyAndCleanHeaders(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
 	assert.Equal(t, body, rec.Body.String(), "the retry must replay the exact original body")
-	assert.Equal(t, "1", rec.Header().Get("X-Site-Ok"))
+	assert.Equal(t, "site-ok", rec.Header().Get("X-Request-Id"))
 	assert.Empty(t, rec.Header().Get("X-Site-Auth"), "nothing from the swallowed 401 may leak")
 	assert.Empty(t, rec.Header().Get("WWW-Authenticate"))
 	if cl := rec.Header().Get("Content-Length"); cl != "" {
@@ -300,4 +310,108 @@ func Test_Proxy_WhenTheSiteIsDown_Returns502SayingTheConnectionWasRefused(t *tes
 
 	assert.Equal(t, http.StatusBadGateway, rec.Code)
 	assert.Contains(t, rec.Body.String(), "connection was refused")
+}
+
+// Regression: a Site's 307 was passed to the browser, which replayed the call (with the
+// user's Authorization header) against whatever control-plane route Location named.
+func Test_Proxy_WhenTheSiteRedirects_Returns502AndNoLocation(t *testing.T) {
+	site := newFakeSite(t, false)
+	site.projects = func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", "/api/v1/control-plane/admin/signing-keys/rotate")
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}
+	r, siteID := setupProxyFixture(t, site, true)
+
+	rec := newRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/sites/"+siteID+"/api/v1/projects", nil))
+
+	assert.Equal(t, http.StatusBadGateway, rec.Code)
+	assert.Empty(t, rec.Header().Get("Location"))
+	assert.Contains(t, rec.Body.String(), "answered with a redirect")
+}
+
+func Test_Proxy_WhenTheSiteSendsSecurityHeaders_TheControlPlanesOwnWin(t *testing.T) {
+	site := newFakeSite(t, false)
+	site.projects = func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-Frame-Options", "ALLOWALL")
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Content-Security-Policy", "default-src *")
+		w.Header().Set("Clear-Site-Data", `"*"`)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[]`))
+	}
+	r, siteID := setupProxyFixture(t, site, true)
+
+	rec := newRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/sites/"+siteID+"/api/v1/projects", nil))
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, []string{"DENY"}, rec.Header().Values("X-Frame-Options"))
+	assert.Equal(t, []string{"https://cp.example.com"}, rec.Header().Values("Access-Control-Allow-Origin"))
+	assert.Empty(t, rec.Header().Values("Content-Security-Policy"))
+	assert.Empty(t, rec.Header().Values("Clear-Site-Data"))
+}
+
+func Test_Proxy_UpgradeRequest_ReturnsBadRequestWithoutReachingTheSite(t *testing.T) {
+	site := newFakeSite(t, false)
+	r, siteID := setupProxyFixture(t, site, true)
+
+	req := httptest.NewRequest(http.MethodGet, "/sites/"+siteID+"/api/v1/projects", nil)
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "websocket")
+	rec := newRecorder()
+	r.ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Zero(t, atomic.LoadInt64(&site.exchanges))
+}
+
+// Bodies are held in memory for the whole request, so one user can't pin more than
+// their share of memory with parallel uploads.
+func Test_Proxy_WhenTheUsersBodyBudgetIsUsed_Returns503UntilItIsReleased(t *testing.T) {
+	site := newFakeSite(t, false)
+	r, siteID := setupProxyFixture(t, site, true)
+	user := fixtureUser(t, siteID)
+	post := func() *closeNotifyingRecorder {
+		rec := newRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(
+			http.MethodPost, "/sites/"+siteID+"/api/v1/logs/query", strings.NewReader(`{"limit":1}`),
+		))
+		return rec
+	}
+
+	require.True(t, proxyBodyBudget.acquire(user, proxyBodyBudgetPerUser))
+	rec := post()
+	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	assert.Equal(t, "1", rec.Header().Get("Retry-After"))
+	assert.Zero(t, atomic.LoadInt64(&site.exchanges), "refused before the Site is involved")
+
+	rec = newRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/sites/"+siteID+"/api/v1/projects", nil))
+	assert.Equal(t, http.StatusOK, rec.Code, "a body-less request holds nothing")
+
+	proxyBodyBudget.release(user, proxyBodyBudgetPerUser)
+	assert.Equal(t, http.StatusOK, post().Code)
+	assert.Zero(t, proxyBodyBudget.perUser[user], "every finished request gives its bytes back")
+}
+
+func Test_Proxy_DeclaredBodyOverTheLimit_Returns413(t *testing.T) {
+	site := newFakeSite(t, false)
+	r, siteID := setupProxyFixture(t, site, true)
+
+	req := httptest.NewRequest(http.MethodPost, "/sites/"+siteID+"/api/v1/logs/query", strings.NewReader(`{}`))
+	req.ContentLength = proxyMaxRequestBytes + 1
+	rec := newRecorder()
+	r.ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+}
+
+// fixtureUser is the user setupProxyFixture granted siteID to.
+func fixtureUser(t *testing.T, siteID string) uuid.UUID {
+	t.Helper()
+	grants, err := (&control_plane_repositories.GrantRepository{}).ListForSite(siteID)
+	require.NoError(t, err)
+	require.Len(t, grants, 1)
+	return grants[0].UserID
 }

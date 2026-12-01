@@ -1,6 +1,7 @@
 package organizations
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"regexp"
@@ -8,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"obzly/internal/authz"
 	"obzly/internal/config"
 	"obzly/internal/features/audit_logs"
 	control_plane_services "obzly/internal/features/control_plane/services"
@@ -30,6 +32,10 @@ var (
 	ErrPlanLimit = errors.New("plan limit reached")
 
 	errNotOrgMember = errors.New("no member of this organization with that email; add them to the organization first")
+	// errNotOrgMemberToAdd: org owners and admins change existing members only.
+	errNotOrgMemberToAdd = errors.New(
+		"no member of this organization with that email; an administrator adds new people (or SCIM provisions them)",
+	)
 )
 
 var (
@@ -200,8 +206,9 @@ func (s *Service) ListMembers(orgID uuid.UUID, user *users_models.User) ([]Membe
 	return members, nil
 }
 
-// SetMember adds a user to the organization or changes their role. Only
-// owners (and global admins) make or unmake owners; the last owner stays.
+// SetMember adds a user to the organization (global admins) or changes a
+// member's role. Only owners (and global admins) make or unmake owners; the
+// last owner stays.
 func (s *Service) SetMember(orgID uuid.UUID, request MemberRequest, user *users_models.User) error {
 	callerRole, err := s.access(orgID, user, true)
 	if err != nil {
@@ -210,13 +217,22 @@ func (s *Service) SetMember(orgID uuid.UUID, request MemberRequest, user *users_
 	if !slices.Contains(organizationRoles, request.Role) {
 		return errors.New("role must be ORG_OWNER, ORG_ADMIN or ORG_MEMBER")
 	}
+	// Only global admins pull other users of the instance in; for anyone else
+	// an unknown email and an outside account get the same answer, so other
+	// tenants' emails can't be probed (as in AddTeamMember).
 	target, err := s.resolveUser(request)
 	if err != nil {
-		return err
+		if isAdmin(user) {
+			return err
+		}
+		return errNotOrgMemberToAdd
 	}
 	current, err := s.repo.role(orgID, target.ID)
 	if err != nil {
 		return err
+	}
+	if current == "" && !isAdmin(user) {
+		return errNotOrgMemberToAdd
 	}
 	ownerChange := request.Role == RoleOwner || current == RoleOwner
 	if ownerChange && callerRole != RoleOwner && !isAdmin(user) {
@@ -442,17 +458,20 @@ func (s *Service) RemoveTeamMember(orgID, teamID, userID uuid.UUID, user *users_
 // AddGrant gives a team a role on one of the organization's Sites (or a
 // project of it), or - on a standalone install - on its own projects.
 func (s *Service) AddGrant(orgID, teamID uuid.UUID, request GrantRequest, user *users_models.User) (*Grant, error) {
-	role, err := s.access(orgID, user, true)
-	if err != nil {
+	if _, err := s.access(orgID, user, true); err != nil {
 		return nil, err
 	}
-	// Site-wide ADMIN can reset local passwords and MFA on the Site: only
-	// an organization owner (or the root admin) hands it to a team.
-	if request.ProjectID == nil && request.Role == "ADMIN" && role != RoleOwner && !user.IsRootAdmin {
+	// Site-wide ADMIN can reset local passwords and MFA on the Site, so it
+	// is root-only like a direct grant: any global admin can become an
+	// organization owner (creating one, or a Site move), so ownership can't gate it.
+	if request.ProjectID == nil && request.Role == "ADMIN" && !user.IsRootAdmin {
 		return nil, ErrForbidden
 	}
 	if _, err := s.repo.team(orgID, teamID); err != nil {
 		return nil, notFound(err)
+	}
+	if err := s.checkLocalGrantReach(request, user); err != nil {
+		return nil, err
 	}
 	if err := s.validateGrant(orgID, request); err != nil {
 		return nil, err
@@ -522,6 +541,26 @@ func (s *Service) validateGrant(orgID uuid.UUID, request GrantRequest) error {
 	}
 	if !assigned || owner != orgID {
 		return errors.New("that Site doesn't belong to this organization")
+	}
+	return nil
+}
+
+// checkLocalGrantReach: a standalone install's projects belong to no
+// organization, so an organization owner or admin hands out roles only on
+// projects they manage themselves; a site-wide grant reaches every project.
+func (s *Service) checkLocalGrantReach(request GrantRequest, user *users_models.User) error {
+	if request.SiteID != LocalSite || isAdmin(user) || config.GetEnv().ServiceMode.IsControlPlane() {
+		return nil
+	}
+	if request.ProjectID == nil {
+		return ErrForbidden
+	}
+	decision, err := authz.Authorize(context.Background(), user, authz.ProjectManage, authz.Project(*request.ProjectID))
+	if err != nil {
+		return err
+	}
+	if !decision.Allowed {
+		return ErrForbidden
 	}
 	return nil
 }

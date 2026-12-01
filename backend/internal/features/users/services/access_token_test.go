@@ -6,6 +6,7 @@ import (
 
 	users_enums "obzly/internal/features/users/enums"
 	users_models "obzly/internal/features/users/models"
+	users_repositories "obzly/internal/features/users/repositories"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
@@ -95,16 +96,20 @@ func Test_GenerateAccessTokenWithOptions_ExtraClaimsCannotShadowReserved(t *test
 // Session tokens: HS256 only; expired and future-issued tokens are refused.
 func Test_GetUserAndClaimsFromToken_RefusesOtherAlgorithmsAndBadTimes(t *testing.T) {
 	service := GetUserService()
-	secret, err := service.secretKeyRepository.GetSecretKey()
+	kid, secret, err := service.secretKeyRepository.JWTSigningKey(users_repositories.JWTPurposeSession)
 	require.NoError(t, err)
 	now := time.Now().UTC()
 	claims := func(iat, exp time.Time) jwt.MapClaims {
 		return jwt.MapClaims{"sub": uuid.NewString(), "iat": iat.Unix(), "exp": exp.Unix(), "jti": uuid.NewString()}
 	}
 	sign := func(method jwt.SigningMethod, c jwt.MapClaims) string {
-		token, err := jwt.NewWithClaims(method, c).SignedString([]byte(secret))
+		token := jwt.NewWithClaims(method, c)
+		if kid != "" {
+			token.Header["kid"] = kid
+		}
+		signed, err := token.SignedString(secret)
 		require.NoError(t, err)
-		return token
+		return signed
 	}
 	unsigned, err := jwt.NewWithClaims(jwt.SigningMethodNone, claims(now, now.Add(time.Hour))).
 		SignedString(jwt.UnsafeAllowNoneSignatureType)
@@ -130,19 +135,40 @@ func Test_GetUserAndClaimsFromToken_RefusesOtherAlgorithmsAndBadTimes(t *testing
 // still accepted here.
 func Test_GetUserAndClaimsFromToken_WhenIssuedSecondsAheadOnAnotherReplica_Accepts(t *testing.T) {
 	service := GetUserService()
-	secret, err := service.secretKeyRepository.GetSecretKey()
-	require.NoError(t, err)
 	now := time.Now().UTC()
-	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+	token, err := service.secretKeyRepository.SignJWT(users_repositories.JWTPurposeSession, jwt.MapClaims{
 		"sub": uuid.NewString(),
 		"iat": now.Add(2 * time.Second).Unix(),
 		"exp": now.Add(time.Hour).Unix(),
 		"jti": uuid.NewString(),
-	}).SignedString([]byte(secret))
+	})
 	require.NoError(t, err)
 
 	_, _, err = service.GetUserAndClaimsFromToken(token)
 
 	require.Error(t, err, "an unknown user")
 	assert.NotContains(t, err.Error(), "invalid token")
+}
+
+// A token naming a key the ring doesn't have (retired, or forged) is a bad
+// token (401), not the key store being down (503).
+func Test_GetUserAndClaimsFromToken_WithUnknownKeyID_IsAnInvalidToken(t *testing.T) {
+	now := time.Now().UTC()
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"sub": uuid.NewString(), "iat": now.Unix(), "exp": now.Add(time.Hour).Unix(), "jti": uuid.NewString(),
+	})
+	token.Header["kid"] = "0123456789abcdef"
+	signed, err := token.SignedString([]byte("not-this-deployments-key"))
+	require.NoError(t, err)
+
+	_, _, err = GetUserService().GetUserAndClaimsFromToken(signed)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid token")
+	assert.NotErrorIs(t, err, ErrAuthUnavailable)
+}
+
+// Retiring a master key waits out the sessions it signed.
+func Test_MasterKeySessionLifetime_MatchesTheSessionLifetime(t *testing.T) {
+	assert.Equal(t, accessTokenTTL, users_repositories.MasterKeySessionLifetime)
 }

@@ -24,4 +24,7 @@ func GetBuilder() *Builder { return builder }
 
 func GetController() *Controller { return controller }
 
+// GetService serves query jobs (logs/queryjobs), which run reports outside a request.
+func GetService() *Service { return service }
+
 func utcNow() time.Time { return time.Now().UTC() }

@@ -18,6 +18,8 @@ import (
 
 	"obzly/internal/cache"
 	"obzly/internal/features/access_tokens"
+	control_plane_models "obzly/internal/features/control_plane/models"
+	control_plane_repositories "obzly/internal/features/control_plane/repositories"
 	projects_testing "obzly/internal/features/projects/testing"
 	"obzly/internal/features/synthetics"
 	users_enums "obzly/internal/features/users/enums"
@@ -56,12 +58,12 @@ func Test_ChecksAPI_AdminsManage_MembersRead_SecretsNeverReturned(t *testing.T) 
 	require.Equal(t, "Bearer ${env:ORDERS_TOKEN}", listed[0].Definition.Request.Headers["Authorization"])
 
 	// Members read a summary: no headers (inline secrets), body, assertions
-	// or secret names.
+	// or secret names - and no address, without access to the project.
 	for _, path := range []string{"/api/v1/synthetics/checks", "/api/v1/synthetics/checks/" + created.ID.String()} {
 		response := test_utils.MakeGetRequest(t, router, path, bearer(member), http.StatusOK)
 		require.NotContains(t, string(response.Body), "ORDERS_TOKEN", path)
 		require.NotContains(t, string(response.Body), "assertions", path)
-		require.Contains(t, string(response.Body), "https://api.example.com/health", path)
+		require.NotContains(t, string(response.Body), "api.example.com", path)
 		require.Contains(t, string(response.Body), created.Destination.ProjectID, path)
 	}
 
@@ -87,6 +89,40 @@ func Test_ChecksAPI_AdminsManage_MembersRead_SecretsNeverReturned(t *testing.T) 
 		http.StatusBadRequest,
 	)
 	require.Contains(t, string(response.Body), "at least 30s")
+}
+
+// A monitor's address is shown to users who can read the project it reports
+// to, without the credentials and query string it may carry; others see none.
+func Test_ChecksAPI_MonitorAddress_OnlyForUsersWithProjectAccess(t *testing.T) {
+	router, admin, _ := setup(t)
+	reader := users_testing.CreateTestUser(users_enums.UserRoleMember)
+	outsider := users_testing.CreateTestUser(users_enums.UserRoleMember)
+	siteID := "site-" + uuid.NewString()[:8]
+	require.NoError(t, (&control_plane_repositories.SiteRepository{}).Create(&control_plane_models.Site{
+		ID: siteID, Name: "Contoso", ApiURL: "https://" + siteID + ".example.com", Enabled: true,
+		CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	}))
+	t.Cleanup(func() { _ = (&control_plane_repositories.SiteRepository{}).Delete(siteID) })
+	projectID := uuid.New()
+	require.NoError(t, (&control_plane_repositories.GrantRepository{}).Create(&control_plane_models.SiteGrant{
+		UserID: reader.UserID, SiteID: siteID, ProjectID: &projectID, Role: "PROJECT_VIEWER", CreatedBy: reader.UserID,
+	}))
+	var destination synthetics.Destination
+	test_utils.MakePostRequestAndUnmarshal(t, router, "/api/v1/synthetics/destinations", bearer(admin),
+		synthetics.DestinationRequest{Name: "contoso", SiteID: siteID, ProjectID: projectID.String(),
+			OTLPURL: "https://" + siteID + ".example.com/", APIKey: "lb_destination_key_5678"}, // gitleaks:allow (test fixture)
+		http.StatusOK, &destination)
+	request := httpCheckRequest("Contoso health", destination.ID)
+	request.Definition.Request.URL = "https://user:pass@internal.contoso.example/health?token=abc#frag"
+	created := createCheck(t, router, admin, request)
+	path := "/api/v1/synthetics/checks/" + created.ID.String()
+
+	var seen synthetics.CheckView
+	test_utils.MakeGetRequestAndUnmarshal(t, router, path, bearer(reader.Token), http.StatusOK, &seen)
+	require.Equal(t, "https://internal.contoso.example/health", seen.Definition.Request.URL)
+	response := test_utils.MakeGetRequest(t, router, "/api/v1/synthetics/checks", bearer(outsider.Token), http.StatusOK)
+	require.NotContains(t, string(response.Body), "contoso.example/health")
+	require.Contains(t, string(response.Body), "Contoso health")
 }
 
 // Saves carry the version the editor loaded, so one admin can't silently

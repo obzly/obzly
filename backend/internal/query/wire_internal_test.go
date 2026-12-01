@@ -1,6 +1,7 @@
 package query
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -35,4 +36,40 @@ func Test_EncodeFragment_WithLocalFiles_IsRejected(t *testing.T) {
 	_, err := encodeFragment(Fragment{ID: "f1", LocalFiles: []segments.ResolvedFile{{Path: "/tail"}}}, nil)
 
 	require.ErrorContains(t, err, "cannot run remotely")
+}
+
+func Test_Fragment_Timeout_RoundTripsThroughTheWire(t *testing.T) {
+	data, err := encodeFragment(Fragment{ID: "f1", Stream: "logs", SQL: "SELECT 1", Timeout: 9 * time.Minute}, nil)
+	require.NoError(t, err)
+	decoded, _, err := decodeFragment(data)
+	require.NoError(t, err)
+	require.Equal(t, 9*time.Minute, decoded.Timeout)
+
+	data, err = encodeFragment(Fragment{ID: "f2", Stream: "logs", SQL: "SELECT 1"}, nil)
+	require.NoError(t, err)
+	require.NotContains(t, string(data), "timeoutMs", "a fragment without its own timeout looks as before")
+}
+
+func Test_ExecutorTimeout_UsesTheFragmentsWithinTheMaximum(t *testing.T) {
+	require.Equal(t, fragmentTimeout, executorTimeout(Fragment{}))
+	require.Equal(t, 9*time.Minute, executorTimeout(Fragment{Timeout: 9 * time.Minute}))
+	require.Equal(t, maxFragmentTimeout, executorTimeout(Fragment{Timeout: 5 * time.Hour}))
+}
+
+// A query job's search or SQL table runs until the job's deadline; failing
+// every fragment at 170 s failed wide job queries at about 3 minutes.
+func Test_FragmentTimeoutFor_OnlyAQueryJobRunsPastTheDefault(t *testing.T) {
+	long, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	short, cancelShort := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancelShort()
+	tooLong, cancelTooLong := context.WithTimeout(context.Background(), 5*time.Hour)
+	defer cancelTooLong()
+
+	require.Equal(t, fragmentTimeout, fragmentTimeoutFor(long), "only a job's context opts in")
+	require.Equal(t, fragmentTimeout, fragmentTimeoutFor(WithFragmentsUntilDeadline(context.Background())))
+	require.InDelta(t, float64(10*time.Minute), float64(fragmentTimeoutFor(WithFragmentsUntilDeadline(long))),
+		float64(time.Second))
+	require.Equal(t, fragmentTimeout, fragmentTimeoutFor(WithFragmentsUntilDeadline(short)))
+	require.Equal(t, maxFragmentTimeout, fragmentTimeoutFor(WithFragmentsUntilDeadline(tooLong)))
 }

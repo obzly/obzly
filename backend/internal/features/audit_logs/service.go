@@ -1,6 +1,7 @@
 package audit_logs
 
 import (
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"time"
@@ -10,6 +11,9 @@ import (
 
 	"github.com/google/uuid"
 )
+
+// ErrInvalidTokenFilter: the tokenId filter is not a token id.
+var ErrInvalidTokenFilter = errors.New("tokenId must be an access token or connected app id")
 
 type AuditLogService struct {
 	auditLogRepository *AuditLogRepository
@@ -33,6 +37,55 @@ func (s *AuditLogService) WriteAuditLog(
 		s.logger.Error("failed to create audit log", "error", err)
 		return
 	}
+}
+
+// WriteMCPActivity records one MCP call made with tokenID (an access token or
+// an OAuth grant), so the user and admins can list a token's activity.
+func (s *AuditLogService) WriteMCPActivity(
+	message string, userID uuid.UUID, tokenID *uuid.UUID, details MCPCallDetails,
+) {
+	encoded, _ := json.Marshal(details)
+	text, category := string(encoded), CategoryMCP
+	auditLog := &AuditLog{
+		UserID: &userID, Message: message, CreatedAt: time.Now().UTC(), TokenID: tokenID, Category: &category,
+		Details: &text,
+	}
+	if err := s.auditLogRepository.Create(auditLog); err != nil {
+		s.logger.Error("failed to create audit log", "error", err)
+	}
+}
+
+// TokenActivity is the user's MCP activity per token since a time (no
+// permission check: it only reads the user's own entries).
+func (s *AuditLogService) TokenActivity(
+	userID uuid.UUID, tokenIDs []uuid.UUID, since time.Time,
+) (map[uuid.UUID]TokenActivity, error) {
+	rows, err := s.auditLogRepository.TokenActivity(userID, tokenIDs, since)
+	if err != nil {
+		return nil, err
+	}
+	activity := make(map[uuid.UUID]TokenActivity, len(rows))
+	for _, row := range rows {
+		activity[row.TokenID] = row
+	}
+	return activity, nil
+}
+
+// RecentTokenCalls is the user's newest MCP calls made with one token, newest first.
+func (s *AuditLogService) RecentTokenCalls(userID, tokenID uuid.UUID, limit int) ([]TokenCall, error) {
+	logs, err := s.auditLogRepository.RecentTokenCalls(userID, tokenID, limit)
+	if err != nil {
+		return nil, err
+	}
+	calls := make([]TokenCall, 0, len(logs))
+	for _, log := range logs {
+		call := TokenCall{CreatedAt: log.CreatedAt}
+		if log.Details != nil {
+			_ = json.Unmarshal([]byte(*log.Details), &call.MCPCallDetails)
+		}
+		calls = append(calls, call)
+	}
+	return calls, nil
 }
 
 // WriteOrgAuditLog records an action on an organization made by no signed-in
@@ -75,6 +128,14 @@ func (s *AuditLogService) GetGlobalAuditLogs(
 		Action:     request.Action,
 		SortBy:     request.SortBy,
 		SortOrder:  request.SortOrder,
+		Category:   request.Category,
+	}
+	if request.TokenID != "" {
+		tokenID, err := uuid.Parse(request.TokenID)
+		if err != nil {
+			return nil, ErrInvalidTokenFilter
+		}
+		filter.TokenID = &tokenID
 	}
 	auditLogs, err := s.auditLogRepository.List(limit, offset, filter)
 	if err != nil {

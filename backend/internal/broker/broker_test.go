@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -92,7 +93,7 @@ func Test_ThreeBrokerCluster_R3StreamSurvivesOneBrokerLoss(t *testing.T) {
 	for _, port := range clientPorts {
 		urls = append(urls, fmt.Sprintf("nats://127.0.0.1:%d", port))
 	}
-	client, err := Connect(strings.Join(urls, ","), testToken, "test")
+	client, err := Connect(strings.Join(urls, ","), testToken, "test", nil)
 	require.NoError(t, err)
 	t.Cleanup(client.Close)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -159,6 +160,61 @@ func Test_ServerOptions_NetworkedBrokerRequiresToken(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, testToken, opts.Authorization)
 	require.Equal(t, routeUser, opts.Routes[0].User.Username(), "routes carry the peer credentials")
+}
+
+func Test_ServerOptions_StoreLimit_IsTheVolumeSizeNotItsFreeSpace(t *testing.T) {
+	dir := t.TempDir()
+
+	opts, err := serverOptions(ServerConfig{Name: "all-1", StoreDir: dir, InProcess: true})
+
+	require.NoError(t, err)
+	var fs syscall.Statfs_t
+	require.NoError(t, syscall.Statfs(dir, &fs))
+	require.EqualValues(t, uint64(fs.Blocks)*uint64(fs.Bsize), opts.JetStreamMaxStore)
+}
+
+func Test_EnsureIngestStreams_UpdateNeedsMoreStorageThanTheBrokersHave_KeepsTheExistingStreams(t *testing.T) {
+	client := startLimitedServer(t, 8<<20)
+	ctx := context.Background()
+	require.NoError(t, client.EnsureIngestStreams(ctx, StreamSettings{Replicas: 1, MaxBytes: 2 << 20}))
+	logs := &lockedBuffer{}
+
+	err := client.EnsureIngestStreamsWithRetry(StreamSettings{Replicas: 1, MaxBytes: 6 << 20},
+		slog.New(slog.NewTextHandler(logs, nil)))
+
+	require.NoError(t, err, "the api starts with the streams it has")
+	require.Equal(t, 3, strings.Count(logs.String(), "Kept an ingest stream as it is"))
+	stream, err := client.JetStream.Stream(ctx, "INGEST_LOGS")
+	require.NoError(t, err)
+	require.EqualValues(t, 2<<20, stream.CachedInfo().Config.MaxBytes)
+}
+
+func Test_EnsureIngestStreams_NewStreamsNeedMoreStorageThanTheBrokersHave_Fails(t *testing.T) {
+	client := startLimitedServer(t, 8<<20)
+
+	err := client.EnsureIngestStreams(context.Background(), StreamSettings{Replicas: 1, MaxBytes: 6 << 20})
+
+	require.ErrorContains(t, err, "insufficient storage")
+}
+
+// startLimitedServer starts an in-process server whose store holds maxStore.
+func startLimitedServer(t *testing.T, maxStore int64) *Client {
+	t.Helper()
+	opts, err := serverOptions(ServerConfig{Name: "all-1", StoreDir: t.TempDir(), InProcess: true})
+	require.NoError(t, err)
+	opts.JetStreamMaxStore = maxStore
+	srv, err := server.NewServer(opts)
+	require.NoError(t, err)
+	srv.Start()
+	t.Cleanup(func() {
+		srv.Shutdown()
+		srv.WaitForShutdown()
+	})
+	require.True(t, srv.ReadyForConnections(readyTimeout))
+	client, err := ConnectInProcess(srv, "test")
+	require.NoError(t, err)
+	t.Cleanup(client.Close)
+	return client
 }
 
 // startTestServer's log is shown only if the test fails: the cluster test

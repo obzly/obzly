@@ -3,6 +3,8 @@ package spans_core
 import (
 	"time"
 
+	time_parser "obzly/internal/util/time"
+
 	"github.com/google/uuid"
 )
 
@@ -34,3 +36,15 @@ type SpanEvent struct {
 
 // RowID is the row's id (ingest.Identified).
 func (r *Span) RowID() uuid.UUID { return r.ID }
+
+// KeepStorable drops spans whose start or end a segment can't hold (one
+// would fail the project's flushes) and returns how many it dropped.
+func KeepStorable(spans []*Span) ([]*Span, int) {
+	kept := spans[:0]
+	for _, span := range spans {
+		if time_parser.IsStorable(span.StartTime) && time_parser.IsStorable(span.EndTime) {
+			kept = append(kept, span)
+		}
+	}
+	return kept, len(spans) - len(kept)
+}

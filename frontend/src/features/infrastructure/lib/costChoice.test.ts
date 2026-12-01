@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 
-import { costDraftFrom, costDraftReady, costSettingsFrom, estimateCost } from './costChoice';
+import {
+  awsExportPrefixMissing,
+  costDraftFrom,
+  costDraftReady,
+  costSettingsFrom,
+  estimateCost,
+} from './costChoice';
 
 describe('cost choices', () => {
   it('estimates Cost Explorer calls per month and keeps Azure free', () => {
@@ -16,7 +22,9 @@ describe('cost choices', () => {
   it('needs the export location only for export only, and drops it for the API', () => {
     const draft = { ...costDraftFrom(), source: 'export' as const };
     expect(costDraftReady(draft, 'aws')).toBe(false);
-    expect(costDraftReady({ ...draft, bucket: 'contoso-billing' }, 'aws')).toBe(true);
+    expect(costDraftReady({ ...draft, bucket: 'contoso-billing', prefix: 'focus' }, 'aws')).toBe(
+      true,
+    );
     expect(costDraftReady({ ...draft, storageAccount: 'contosobilling' }, 'azure')).toBe(false);
     expect(costSettingsFrom({ ...draft, source: 'api' }, 'aws')).toEqual({
       source: 'api',
@@ -26,5 +34,23 @@ describe('cost choices', () => {
     expect(costSettingsFrom({ ...draft, scope: 'via', viaConnectionId: 'payer' }, 'azure')).toEqual(
       { source: 'auto', scope: 'via', viaConnectionId: 'payer' },
     );
+  });
+
+  it('requires the S3 prefix wherever a bucket is set', () => {
+    const auto = { ...costDraftFrom(), bucket: 'contoso-billing' };
+    for (const prefix of ['', '  ', '/', '//']) {
+      expect(awsExportPrefixMissing({ ...auto, prefix })).toBe(true);
+      expect(costDraftReady({ ...auto, prefix }, 'aws')).toBe(false);
+      expect(costDraftReady({ ...auto, source: 'export', prefix }, 'aws')).toBe(false);
+    }
+    expect(costDraftReady({ ...auto, prefix: 'focus' }, 'aws')).toBe(true);
+    expect(costDraftReady({ ...auto, bucket: '' }, 'aws')).toBe(true);
+    expect(costDraftReady({ ...auto, source: 'api' }, 'aws')).toBe(true);
+    expect(
+      costDraftReady(
+        { ...auto, source: 'export', storageAccount: 'contosobilling', container: 'cost' },
+        'azure',
+      ),
+    ).toBe(true);
   });
 });

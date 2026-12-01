@@ -1,12 +1,6 @@
 package metrics_promapi
 
-import (
-	api_keys "obzly/internal/features/api_keys"
-)
-
-var metricsQueryService = &MetricsQueryService{
-	api_keys.GetApiKeyService(),
-}
+var metricsQueryService = &MetricsQueryService{}
 
 var controller = &Controller{metricsQueryService}
 

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"obzly/internal/authz"
 	metrics_core "obzly/internal/features/metrics/core"
 	projects_services "obzly/internal/features/projects/services"
 	users_models "obzly/internal/features/users/models"
@@ -19,6 +20,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/prometheus/common/model"
 )
+
+// errForbidden: the user has no role on the project (handleError maps its text to 403).
+var errForbidden = errors.New("insufficient permissions to access project metrics")
 
 // metadataQueryTimeout bounds metadata lookups, which have no row LIMIT; the
 // request context alone could be held open indefinitely by the client.
@@ -61,6 +65,27 @@ func (s *MetricQueryService) ListLabelValues(
 	normalized.LabelName = attrnames.Normalize(request.LabelName)
 	normalized.Matchers = normalizeMatchers(request.Matchers)
 	return metrics_core.GetMetricCoreRepository().ListLabelValues(ctx, projectID, &normalized)
+}
+
+// ListLabelNames lists label names, of one metric when the matchers name it.
+func (s *MetricQueryService) ListLabelNames(
+	ctx context.Context,
+	projectID uuid.UUID,
+	request *metrics_core.ListLabelNamesRequestDTO,
+	user *users_models.User,
+) (*metrics_core.ListLabelNamesResponseDTO, error) {
+	decision, err := authz.Authorize(ctx, user, authz.ProjectRead, authz.Project(projectID))
+	if err != nil {
+		return nil, fmt.Errorf("failed to check project access: %w", err)
+	}
+	if !decision.Allowed {
+		return nil, errForbidden
+	}
+	ctx, cancel := context.WithTimeout(ctx, metadataQueryTimeout)
+	defer cancel()
+	normalized := *request
+	normalized.Matchers = normalizeMatchers(request.Matchers)
+	return metrics_core.GetMetricCoreRepository().ListLabelNames(ctx, projectID, &normalized)
 }
 
 // normalizeMatchers accepts dotted OTel names, as PromQL queries do.

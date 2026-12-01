@@ -6,6 +6,8 @@ import (
 
 type CreateApiKeyRequestDTO struct {
 	Name string `json:"name" binding:"required,min=1,max=100"`
+	// Scopes beyond ingest, which every key has: "cloud", "read" or none.
+	Scopes []string `json:"scopes,omitempty"`
 }
 
 type VerifyApiKeyRequestDTO struct {
@@ -15,6 +17,7 @@ type VerifyApiKeyRequestDTO struct {
 type VerifyApiKeyResponseDTO struct {
 	IsValid  bool      `json:"isValid"`
 	ApiKeyID uuid.UUID `json:"apiKeyId,omitempty"`
+	Scopes   []string  `json:"scopes,omitempty"`
 }
 
 type GetApiKeysResponseDTO struct {
@@ -24,6 +27,8 @@ type GetApiKeysResponseDTO struct {
 type UpdateApiKeyRequestDTO struct {
 	Name   *string       `json:"name,omitempty"   binding:"omitempty,min=1,max=100"`
 	Status *ApiKeyStatus `json:"status,omitempty"`
+	// Scopes replaces the key's scopes when set; ingest always stays.
+	Scopes *[]string `json:"scopes,omitempty"`
 }
 
 // DeleteApiKeyRequestDTO is the optional DELETE body; MFACode is required only
@@ -50,10 +55,17 @@ type ValidateTokenResponse struct {
 	IsValid   bool      `json:"isValid"`
 	ApiKeyID  uuid.UUID `json:"apiKeyId,omitempty"`
 	ProjectID uuid.UUID `json:"projectId,omitempty"`
+	Scopes    Scopes    `json:"scopes,omitempty"`
 }
 
 type CachedApiKey struct {
 	ID        uuid.UUID    `json:"id"`
 	ProjectID uuid.UUID    `json:"projectId"`
 	Status    ApiKeyStatus `json:"status"`
+	// Scopes is empty only on an entry cached before scopes existed.
+	Scopes Scopes `json:"scopes,omitempty"`
+}
+
+func (r *ValidateTokenResponse) HasScope(scope string) bool {
+	return r != nil && r.IsValid && r.Scopes.Has(scope)
 }

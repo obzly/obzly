@@ -140,3 +140,47 @@ func Test_ListLabelValues_AcceptsDottedNames(t *testing.T) {
 		assert.Equal(t, []string{"api-1"}, response.Values, matcher.Value)
 	}
 }
+
+func Test_ListLabelNames_ForOneMetric_ReturnsItsLabelsOnly(t *testing.T) {
+	router := createTestRouter()
+	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
+	project, _ := projects_testing.CreateTestProjectWithToken("Label Names", owner.Token, router)
+	now := time.Now().UTC()
+	samples := []*metrics_core.MetricSample{
+		{ID: uuid.New(), ProjectID: project.ID, MetricName: "http_server_duration",
+			Labels: map[string]string{"http_route": "/checkout", "service_name": "api"}, Value: 1, Timestamp: now,
+			Type: metrics_core.MetricTypeGauge},
+		{ID: uuid.New(), ProjectID: project.ID, MetricName: "queue_depth",
+			Labels: map[string]string{"queue": "orders"}, Value: 1, Timestamp: now, Type: metrics_core.MetricTypeGauge},
+	}
+	require.NoError(t, metrics_core.GetMetricCoreRepository().StoreSamplesBatch(
+		map[uuid.UUID][]*metrics_core.MetricSample{project.ID: samples},
+	))
+	require.NoError(t, metrics_core.GetMetricCoreRepository().ForceFlush())
+	path := fmt.Sprintf("/api/v1/metrics/query/label-names/%s", project.ID.String())
+
+	var one metrics_core.ListLabelNamesResponseDTO
+	test_utils.MakePostRequestAndUnmarshal(t, router, path, "Bearer "+owner.Token,
+		metrics_core.ListLabelNamesRequestDTO{Matchers: []metrics_core.MatcherDTO{
+			{Name: "__name__", Type: metrics_core.MatchEqual, Value: "http.server.duration"},
+		}}, http.StatusOK, &one)
+	assert.Contains(t, one.Names, "http_route")
+	assert.Contains(t, one.Names, "service_name")
+	assert.NotContains(t, one.Names, "queue")
+
+	var all metrics_core.ListLabelNamesResponseDTO
+	test_utils.MakePostRequestAndUnmarshal(t, router, path, "Bearer "+owner.Token,
+		metrics_core.ListLabelNamesRequestDTO{}, http.StatusOK, &all)
+	assert.Contains(t, all.Names, "queue")
+	assert.Contains(t, all.Names, "http_route")
+}
+
+func Test_ListLabelNames_NonMember_ReturnsForbidden(t *testing.T) {
+	router := createTestRouter()
+	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
+	project, _ := projects_testing.CreateTestProjectWithToken("Label Names Forbidden", owner.Token, router)
+	outsider := users_testing.CreateTestUser(users_enums.UserRoleMember)
+
+	test_utils.MakePostRequest(t, router, fmt.Sprintf("/api/v1/metrics/query/label-names/%s", project.ID.String()),
+		"Bearer "+outsider.Token, metrics_core.ListLabelNamesRequestDTO{}, http.StatusForbidden)
+}

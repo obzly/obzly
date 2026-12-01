@@ -3,6 +3,8 @@ package users_middleware
 import (
 	"errors"
 	"net/http"
+	"time"
+
 	users_enums "obzly/internal/features/users/enums"
 	users_models "obzly/internal/features/users/models"
 	users_services "obzly/internal/features/users/services"
@@ -46,6 +48,9 @@ func AuthMiddleware(userService *users_services.UserService) gin.HandlerFunc {
 			ctx.Set(AuthOriginContextKey, origin)
 		}
 		ctx.Set(mfaSatisfiedContextKey, users_services.ClaimsSatisfyMFA(claims))
+		if issuedAt, ok := claims["iat"].(float64); ok {
+			ctx.Set(sessionIssuedAtContextKey, time.Unix(int64(issuedAt), 0).UTC())
+		}
 		ctx.Next()
 	}
 }
@@ -54,6 +59,8 @@ func AuthMiddleware(userService *users_services.UserService) gin.HandlerFunc {
 const AuthOriginContextKey = "auth_origin"
 
 const mfaSatisfiedContextKey = "mfa_satisfied_elsewhere"
+
+const sessionIssuedAtContextKey = "session_issued_at"
 
 // IsControlPlaneSession reports whether the session came from a control-plane
 // token exchange.
@@ -65,6 +72,13 @@ func IsControlPlaneSession(ctx *gin.Context) bool {
 // by the control plane or a trusted SSO provider.
 func SessionSatisfiesMFA(ctx *gin.Context) bool {
 	return ctx.GetBool(mfaSatisfiedContextKey)
+}
+
+// SessionIssuedAt is when the session token was issued; zero if unknown.
+func SessionIssuedAt(ctx *gin.Context) time.Time {
+	issuedAt, _ := ctx.Get(sessionIssuedAtContextKey)
+	value, _ := issuedAt.(time.Time)
+	return value
 }
 
 // RequireMFAIfEnforced blocks any account without MFA set up on every request,

@@ -25,6 +25,9 @@ type User struct {
 	// authenticated request, written at most every activityWriteInterval.
 	LastLoginAt  *time.Time `json:"lastLoginAt,omitempty"  gorm:"column:last_login_at"`
 	LastActiveAt *time.Time `json:"lastActiveAt,omitempty" gorm:"column:last_active_at"`
+	// LastSSOLoginAt: the last sign-in through an SSO connector; see
+	// SSOSignInTooOld.
+	LastSSOLoginAt *time.Time `json:"-" gorm:"column:last_sso_login_at"`
 
 	// MFASecretEncrypted is written when setup starts, before MFAEnabled.
 	// MFALastUsedStep is the anti-replay guard (last consumed TOTP step).
@@ -61,9 +64,17 @@ type User struct {
 	// plane sends it to Sites, which match a local account by email only when true.
 	EmailVerified bool `json:"-" gorm:"column:email_verified"`
 
+	// DeactivatedBy is DeactivatedByAdmin or DeactivatedBySCIM while INACTIVE.
+	DeactivatedBy *string `json:"-" gorm:"column:deactivated_by"`
+
 	// UIPreferences is NULL until the user first saves a preference.
 	UIPreferences *UIPreferences `json:"-" gorm:"column:ui_preferences;type:jsonb"`
 }
+
+const (
+	DeactivatedByAdmin = "admin"
+	DeactivatedBySCIM  = "scim"
+)
 
 func (User) TableName() string {
 	return "users"
@@ -102,4 +113,14 @@ func (u *User) HasPassword() bool {
 
 func (u *User) HasMFASecret() bool {
 	return u.MFASecretEncrypted != nil && *u.MFASecretEncrypted != ""
+}
+
+// SSOSignInTooOld reports whether an account that can sign in only through
+// SSO last did so more than maxAge ago (0 turns the rule off). Its access
+// tokens then stop working: removal at the identity provider must end them.
+func (u *User) SSOSignInTooOld(now time.Time, maxAge time.Duration) bool {
+	if maxAge <= 0 || u.LastSSOLoginAt == nil || u.HasPassword() || u.GitHubOAuthID != nil || u.GoogleOAuthID != nil {
+		return false
+	}
+	return now.Sub(*u.LastSSOLoginAt) > maxAge
 }

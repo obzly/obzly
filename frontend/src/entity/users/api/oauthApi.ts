@@ -2,6 +2,7 @@ import { getApplicationServer } from '../../../constants';
 import RequestOptions from '../../../shared/api/RequestOptions';
 import { accessTokenHelper } from '../../../shared/api/accessTokenHelper';
 import { apiHelper } from '../../../shared/api/apiHelper';
+import type { TokenScope } from '../model/AccessToken';
 import type {
   OAuthConnectedApp,
   OAuthConsentInfo,
@@ -20,6 +21,7 @@ const postConsent = async (path: string, body: Record<string, unknown>) => {
       Authorization: accessTokenHelper.getAccessToken() ?? '',
     },
     body: JSON.stringify(body),
+    redirect: 'error',
   });
   const json = (await response.json().catch(() => ({}))) as Record<string, unknown>;
   return { ok: response.ok, json };
@@ -38,16 +40,21 @@ export const oauthApi = {
     };
   },
 
-  /** allowWrite is the consent page's write toggle; it only matters when the client asked for write. */
+  /**
+   * allowWrite is the consent page's write toggle; it only matters when the client asked for write.
+   * scope limits the grant: sites and projects (empty = all) and toolsets added to core.
+   */
   async decide(
     params: Record<string, string>,
     approve: boolean,
     allowWrite = false,
+    scope?: TokenScope,
   ): Promise<string> {
     const { ok, json } = await postConsent('/authorize/decision', {
       ...params,
       approve,
       allowWrite,
+      ...scope,
     });
     if (!ok || typeof json.redirectTo !== 'string') {
       throw new Error(String(json.error ?? 'Authorization failed'));

@@ -7,9 +7,8 @@ import (
 	"net/http"
 )
 
-// MaxBodyBytes caps an OTLP/HTTP body both raw and gunzipped. The API key is
-// checked only after decoding, so without it an unauthenticated body or gzip
-// bomb could OOM the process. Matches MaxGRPCRecvMsgBytes.
+// MaxBodyBytes caps an OTLP/HTTP body both raw and gunzipped, so even a valid
+// key's body or gzip bomb can't OOM the process. Matches the gRPC limit.
 const MaxBodyBytes = 32 << 20
 
 // ReadBody reads an OTLP/HTTP body, gunzipping it on Content-Encoding: gzip

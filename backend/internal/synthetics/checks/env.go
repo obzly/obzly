@@ -1,6 +1,7 @@
 package checks
 
 import (
+	"encoding/json"
 	"net/url"
 	"strings"
 
@@ -76,7 +77,11 @@ func redact(result *spec.RunResult, secrets []string) {
 			continue
 		}
 		pairs = append(pairs, secret, "[redacted]")
-		for _, escaped := range []string{url.QueryEscape(secret), url.PathEscape(secret)} {
+		// A response body may carry the value JSON-escaped, "/" as "\/" too.
+		jsonEscaped := jsonEscape(secret)
+		for _, escaped := range []string{
+			url.QueryEscape(secret), url.PathEscape(secret), jsonEscaped, strings.ReplaceAll(jsonEscaped, "/", `\/`),
+		} {
 			if escaped != secret {
 				pairs = append(pairs, escaped, "[redacted]")
 			}
@@ -115,4 +120,12 @@ func redact(result *spec.RunResult, secrets []string) {
 			step.Extracted[j].Value = replacer.Replace(step.Extracted[j].Value)
 		}
 	}
+}
+
+func jsonEscape(value string) string {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return value
+	}
+	return string(encoded[1 : len(encoded)-1])
 }

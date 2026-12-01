@@ -17,6 +17,7 @@ import (
 	users_enums "obzly/internal/features/users/enums"
 	users_models "obzly/internal/features/users/models"
 	users_repositories "obzly/internal/features/users/repositories"
+	users_services "obzly/internal/features/users/services"
 	users_testing "obzly/internal/features/users/testing"
 	test_utils "obzly/internal/util/testing"
 
@@ -169,6 +170,28 @@ func Test_SCIM_EntraSequence_ProvisionsAndDeprovisions(t *testing.T) {
 // by an organization's IdP: deprovisioning suspends the membership, so
 // the organization's teams stop granting access, and the account stays.
 // SCIM never joins one by email: an owner adds it, the IdP finds it.
+// An identity provider that still lists the user as active must not undo an
+// administrator's deactivation; what SCIM deactivated it may re-activate.
+func Test_SCIM_ActiveTrue_DoesNotUndoAnAdminDeactivation(t *testing.T) {
+	router, base, admin := scimSetup(t)
+	scim := scimClient{t, router, createSCIMToken(t, router, base, admin.Token)}
+	email := "incident-" + uuid.NewString()[:8] + "@example.com"
+	created := scim.do("POST", "/Users", json.RawMessage(`{"userName": "`+email+`", "active": true}`), 201)
+	id := created["id"].(string)
+	adminUser := getAccount(t, admin.UserID.String())
+
+	require.NoError(t, users_services.GetManagementService().DeactivateUser(uuid.MustParse(id), adminUser))
+	replaced := scim.do("PUT", "/Users/"+id, json.RawMessage(`{"userName": "`+email+`", "active": true}`), 200)
+
+	assert.Equal(t, false, replaced["active"])
+	assert.Equal(t, users_enums.UserStatusInactive, getAccount(t, id).Status)
+
+	require.NoError(t, users_services.GetManagementService().ActivateUser(uuid.MustParse(id), adminUser))
+	scim.do("PATCH", "/Users/"+id, json.RawMessage(`{"Operations": [{"op": "replace", "value": {"active": false}}]}`), 200)
+	scim.do("PATCH", "/Users/"+id, json.RawMessage(`{"Operations": [{"op": "replace", "value": {"active": true}}]}`), 200)
+	assert.Equal(t, users_enums.UserStatusActive, getAccount(t, id).Status)
+}
+
 func Test_SCIM_ExistingAccount_SuspendsMembershipNotAccount(t *testing.T) {
 	router, base, admin := scimSetup(t)
 	scim := scimClient{t, router, createSCIMToken(t, router, base, admin.Token)}

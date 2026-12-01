@@ -3,6 +3,7 @@ package logs_querier
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	logs_core "obzly/internal/features/logs/core"
 	"obzly/internal/query"
@@ -34,8 +36,28 @@ var userSQLErrorTypes = map[duckdb.ErrorType]bool{
 // against a query without its own LIMIT. SQL mode is not for bulk export.
 const maxSQLResultRows = 10_000
 
-// sqlQueryTimeout bounds one user-submitted (untrusted) SQL statement.
+// MaxSQLResultBytes caps what a user statement's rows may hold in Go memory:
+// DuckDB's memory_limit does not cover rows the driver hands over, and a few
+// repeat() or string_agg() values per row took 3-10 GB in 10,000 rows.
+const MaxSQLResultBytes = 16 << 20
+
+// MaxSQLValueBytes caps one text value of a user statement's rows; longer ones
+// are cut and end with sqlValueCutNote.
+const MaxSQLValueBytes = 1 << 20
+
+const sqlValueCutNote = "... (cut: value over 1 MB)"
+
+// maxSQLErrorBytes caps the DuckDB message an invalid query answers with.
+const maxSQLErrorBytes = 500
+
+// sqlQueryTimeout bounds one user-submitted (untrusted) SQL statement unless
+// the request sets its own (logs_core.InteractiveSQLStatementTimeout).
 const sqlQueryTimeout = 15 * time.Second
+
+// sqlTotalTimeout bounds building the table plus the statement, so a slow SQL
+// request ends with a timeout (408) before the control plane's 180 s proxy
+// timeout turns it into a 502.
+const sqlTotalTimeout = 170 * time.Second
 
 // sqlPrepareTimeout bounds materializing the "logs" table, which
 // sqlQueryTimeout doesn't cover. Under the control plane's 180 s proxy timeout.
@@ -48,7 +70,8 @@ const sqlPrepareTimeout = 120 * time.Second
 //  1. segments.ValidateSingleStatementSelect (single SELECT, keyword
 //     blocklist), confirmed by DuckDB's parser (segments.ParsesAsSingleSelect).
 //  2. The SQL sees only the TEMP table, never file paths.
-//  3. Timeouts (sqlQueryTimeout, sqlPrepareTimeout), row cap, scan budget,
+//  3. Timeouts (sqlQueryTimeout or the request's StatementTimeout,
+//     sqlPrepareTimeout, sqlTotalTimeout), row cap, scan budget,
 //     memory limit and spill cap (segments.ConfigureMemory).
 //  4. SET enable_external_access=false (blocks read_parquet/read_csv, ATTACH,
 //     COPY TO), then lock_configuration=true so limits can't be changed.
@@ -67,17 +90,28 @@ func (q *LogQuerier) ExecuteSQLQueryContext(
 	request *logs_core.ExecuteSQLQueryRequestDTO,
 ) (*logs_core.SQLQueryResponseDTO, error) {
 	startTime := time.Now()
+	totalTimeout := sqlTotalTimeout
+	if request.TotalTimeout > 0 {
+		totalTimeout = request.TotalTimeout
+	}
+	parent, cancelTotal := context.WithTimeout(parent, totalTimeout)
+	defer cancelTotal()
 
 	statement, err := segments.ValidateSingleStatementSelect(request.SQL)
 	if err != nil {
 		return nil, fmt.Errorf("invalid query: %w", err)
 	}
-	if err := segments.ParsesAsSingleSelect(q.db, statement); err != nil {
+	if err := segments.ParsesAsSingleSelect(q.db, statement, "logs"); err != nil {
 		return nil, fmt.Errorf("invalid query: %w", err)
 	}
 
 	from, to := resolveTimeRange(request.TimeRange)
-	prepareCtx, cancelPrepare := context.WithTimeout(parent, sqlPrepareTimeout)
+	// A query job's table may take all of its time.
+	prepareTimeout := sqlPrepareTimeout
+	if request.TotalTimeout > 0 {
+		prepareTimeout = request.TotalTimeout
+	}
+	prepareCtx, cancelPrepare := context.WithTimeout(parent, prepareTimeout)
 	defer cancelPrepare()
 	sandbox, err := q.openLogsSandbox(prepareCtx, projectID, from, to, tableShape{}, request.ScanBudget)
 	if err != nil {
@@ -85,7 +119,11 @@ func (q *LogQuerier) ExecuteSQLQueryContext(
 	}
 	defer sandbox.close()
 
-	ctx, cancel := context.WithTimeout(parent, sqlQueryTimeout)
+	statementTimeout := sqlQueryTimeout
+	if request.StatementTimeout > 0 {
+		statementTimeout = request.StatementTimeout
+	}
+	ctx, cancel := context.WithTimeout(parent, statementTimeout)
 	defer cancel()
 
 	rows, err := sandbox.db.QueryContext(ctx, statement)
@@ -94,13 +132,29 @@ func (q *LogQuerier) ExecuteSQLQueryContext(
 	}
 	defer func() { _ = rows.Close() }()
 
-	columns, resultRows, truncated, err := scanSQLRows(rows, maxSQLResultRows)
+	maxRows := maxSQLResultRows
+	if request.MaxRows > 0 {
+		maxRows = request.MaxRows
+	}
+	// Before reading the rows: the driver has no types once they are read.
+	var columnTypes []string
+	if types, err := rows.ColumnTypes(); err == nil {
+		for _, columnType := range types {
+			columnTypes = append(columnTypes, columnType.DatabaseTypeName())
+		}
+	}
+	maxBytes := int64(MaxSQLResultBytes)
+	if request.MaxBytes > 0 {
+		maxBytes = request.MaxBytes
+	}
+	columns, resultRows, truncated, err := scanSQLRows(rows, maxRows, maxBytes)
 	if err != nil {
 		return nil, userSQLError(err)
 	}
 
 	return &logs_core.SQLQueryResponseDTO{
 		Columns:      columns,
+		ColumnTypes:  columnTypes,
 		Rows:         resultRows,
 		RowCount:     len(resultRows),
 		Truncated:    truncated,
@@ -155,7 +209,8 @@ func (q *LogQuerier) ExecuteScopedSQL(
 		if err != nil {
 			return nil, fmt.Errorf("query execution failed: %w", err)
 		}
-		columns, resultRows, truncated, err := scanSQLRows(rows, maxRows)
+		// Server-built statements: no byte budget (Web analytics reads 200,000 rows).
+		columns, resultRows, truncated, err := scanSQLRows(rows, maxRows, 0)
 		_ = rows.Close()
 		if err != nil {
 			return nil, err
@@ -387,14 +442,32 @@ func createShapedTable(ctx context.Context, sandboxDB *sql.DB, rawSQL string, ra
 	return err
 }
 
-func scanSQLRows(rows *sql.Rows, maxRows int) ([]string, [][]any, bool, error) {
+// ScanResultRows reads up to maxRows rows, and at most maxBytes of values
+// (0: no byte budget), as JSON-safe values (time as RFC3339Nano, bytes as
+// strings); truncated is true when more were left.
+func ScanResultRows(
+	rows *sql.Rows, maxRows int, maxBytes int64,
+) (columns []string, values [][]any, truncated bool, err error) {
+	return scanSQLRows(rows, maxRows, maxBytes)
+}
+
+func scanSQLRows(rows *sql.Rows, maxRows int, maxBytes int64) ([]string, [][]any, bool, error) {
 	columns, err := rows.Columns()
 	if err != nil {
 		return nil, nil, false, fmt.Errorf("failed to read result columns: %w", err)
 	}
 
+	// A UUID column scans as its 16 raw bytes.
+	uuidColumns := map[int]bool{}
+	if types, err := rows.ColumnTypes(); err == nil {
+		for i, columnType := range types {
+			uuidColumns[i] = columnType.DatabaseTypeName() == "UUID"
+		}
+	}
+
 	resultRows := make([][]any, 0)
 	truncated := false
+	var totalBytes int64
 	for rows.Next() {
 		if len(resultRows) >= maxRows {
 			truncated = true
@@ -410,9 +483,26 @@ func scanSQLRows(rows *sql.Rows, maxRows int) ([]string, [][]any, bool, error) {
 			return nil, nil, false, fmt.Errorf("failed to scan result row: %w", err)
 		}
 
+		var rowBytes int64
 		for i, v := range values {
+			if raw, ok := v.([]byte); ok && uuidColumns[i] && len(raw) == 16 {
+				if id, err := uuid.FromBytes(raw); err == nil {
+					values[i] = id.String()
+					rowBytes += 36
+					continue
+				}
+			}
+			if maxBytes > 0 {
+				v = capValue(v)
+			}
 			values[i] = jsonSafeValue(v)
+			rowBytes += valueBytes(values[i])
 		}
+		if maxBytes > 0 && totalBytes+rowBytes > maxBytes {
+			truncated = true
+			break
+		}
+		totalBytes += rowBytes
 		resultRows = append(resultRows, values)
 	}
 	if err := rows.Err(); err != nil {
@@ -422,14 +512,80 @@ func scanSQLRows(rows *sql.Rows, maxRows int) ([]string, [][]any, bool, error) {
 	return columns, resultRows, truncated, nil
 }
 
+// capValue cuts a text value past MaxSQLValueBytes, and replaces a nested
+// one (list, struct, map) that large with a note.
+func capValue(v any) any {
+	switch typed := v.(type) {
+	case string:
+		if len(typed) > MaxSQLValueBytes {
+			return cutUTF8(typed, MaxSQLValueBytes) + sqlValueCutNote
+		}
+	case []byte:
+		if len(typed) > MaxSQLValueBytes {
+			return cutUTF8(string(typed[:MaxSQLValueBytes]), MaxSQLValueBytes) + sqlValueCutNote
+		}
+	case []any, map[string]any, duckdb.Map:
+		if size := valueBytes(typed); size > MaxSQLValueBytes {
+			return fmt.Sprintf("(value of about %d bytes left out: over 1 MB)", size)
+		}
+	}
+	return v
+}
+
+// valueBytes estimates what a scanned value holds in memory and in JSON.
+func valueBytes(v any) int64 {
+	switch typed := v.(type) {
+	case nil:
+		return 4
+	case string:
+		return int64(len(typed)) + 2
+	case []byte:
+		return int64(len(typed)) + 2
+	case []any:
+		total := int64(2)
+		for _, item := range typed {
+			total += valueBytes(item) + 1
+		}
+		return total
+	case map[string]any:
+		total := int64(2)
+		for key, item := range typed {
+			total += int64(len(key)) + 4 + valueBytes(item)
+		}
+		return total
+	case duckdb.Map:
+		total := int64(2)
+		for key, item := range typed {
+			total += valueBytes(key) + 2 + valueBytes(item)
+		}
+		return total
+	default:
+		return 16
+	}
+}
+
+// cutUTF8 shortens s to at most limit bytes without splitting a character.
+func cutUTF8(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
+	for limit > 0 && !utf8.RuneStart(s[limit]) {
+		limit--
+	}
+	return s[:limit]
+}
+
 // jsonSafeValue converts a DuckDB driver value for encoding/json: time.Time as
-// RFC3339Nano, []byte as a string.
+// RFC3339Nano, []byte as a string, DECIMAL as a number.
 func jsonSafeValue(v any) any {
 	switch typed := v.(type) {
 	case time.Time:
 		return typed.UTC().Format(time.RFC3339Nano)
 	case []byte:
 		return string(typed)
+	// A DECIMAL came back as {"Width","Scale","Value"}: a number, exactly.
+	case duckdb.Decimal:
+		return json.Number(typed.String())
 	default:
 		return v
 	}
@@ -441,7 +597,12 @@ func jsonSafeValue(v any) any {
 func userSQLError(err error) error {
 	var duckErr *duckdb.Error
 	if errors.As(err, &duckErr) && userSQLErrorTypes[duckErr.Type] {
-		return fmt.Errorf("invalid query: %s", duckErr.Msg)
+		// A conversion error quotes the value, which is log content: keep it short.
+		message := duckErr.Msg
+		if len(message) > maxSQLErrorBytes {
+			message = cutUTF8(message, maxSQLErrorBytes) + "..."
+		}
+		return fmt.Errorf("invalid query: %s", message)
 	}
 	if wrapped := outOfMemoryError(err); wrapped != err {
 		return wrapped

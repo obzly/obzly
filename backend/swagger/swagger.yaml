@@ -2,6 +2,10 @@ basePath: /api/v1
 definitions:
   access_tokens.AccessTokenDTO:
     properties:
+      activity:
+        allOf:
+        - $ref: '#/definitions/access_tokens.TokenActivityDTO'
+        description: 'Activity: MCP calls in the last ActivityDays days (list only).'
       createdAt:
         type: string
       expiresAt:
@@ -12,6 +16,8 @@ definitions:
         type: string
       name:
         type: string
+      scope:
+        $ref: '#/definitions/access_tokens.TokenScope'
       scopes:
         items:
           type: string
@@ -33,6 +39,21 @@ definitions:
         maxLength: 100
         minLength: 1
         type: string
+      projects:
+        items:
+          type: string
+        type: array
+      sites:
+        description: |-
+          Sites and Projects limit the token (empty = all); Toolsets are added to
+          core (the write toolset comes with write).
+        items:
+          type: string
+        type: array
+      toolsets:
+        items:
+          type: string
+        type: array
       write:
         description: Write adds the mcp:write scope (MCP write tools). Needs a session
           that passed MFA.
@@ -55,9 +76,76 @@ definitions:
         items:
           $ref: '#/definitions/access_tokens.AccessTokenDTO'
         type: array
+      activityDays:
+        type: integer
+      toolsets:
+        description: Toolsets a token can be given; ActivityDays is the activity period.
+        items:
+          $ref: '#/definitions/access_tokens.ToolsetInfo'
+        type: array
       writeAvailable:
         description: 'WriteAvailable: new tokens can ask for write access (MCP_WRITE_ENABLED).'
         type: boolean
+    type: object
+  access_tokens.TokenActivityDTO:
+    properties:
+      calls:
+        type: integer
+      failed:
+        type: integer
+      lastCallAt:
+        type: string
+    type: object
+  access_tokens.TokenActivityResponseDTO:
+    properties:
+      calls:
+        items:
+          $ref: '#/definitions/audit_logs.TokenCall'
+        type: array
+    type: object
+  access_tokens.TokenScope:
+    properties:
+      projects:
+        items:
+          type: string
+        type: array
+      sites:
+        items:
+          type: string
+        type: array
+      toolsets:
+        description: |-
+          Toolsets the token is served; ToolsetAll (tokens from before toolsets
+          existed) is every toolset, including ones added later.
+        items:
+          type: string
+        type: array
+    type: object
+  access_tokens.ToolsetInfo:
+    properties:
+      description:
+        type: string
+      name:
+        type: string
+      title:
+        type: string
+    type: object
+  access_tokens.UpdateAccessTokenRequestDTO:
+    properties:
+      mfaCode:
+        type: string
+      projects:
+        items:
+          type: string
+        type: array
+      sites:
+        items:
+          type: string
+        type: array
+      toolsets:
+        items:
+          type: string
+        type: array
     type: object
   aiusage.BreakdownRowDTO:
     properties:
@@ -1192,6 +1280,10 @@ definitions:
         type: string
       projectId:
         type: string
+      scopes:
+        items:
+          type: string
+        type: array
       status:
         $ref: '#/definitions/api_keys.ApiKeyStatus'
       token:
@@ -1233,6 +1325,12 @@ definitions:
         maxLength: 100
         minLength: 1
         type: string
+      scopes:
+        description: 'Scopes beyond ingest, which every key has: "cloud", "read" or
+          none.'
+        items:
+          type: string
+        type: array
     required:
     - name
     type: object
@@ -1249,6 +1347,11 @@ definitions:
         maxLength: 100
         minLength: 1
         type: string
+      scopes:
+        description: Scopes replaces the key's scopes when set; ingest always stays.
+        items:
+          type: string
+        type: array
       status:
         $ref: '#/definitions/api_keys.ApiKeyStatus'
     type: object
@@ -1265,9 +1368,15 @@ definitions:
         type: string
       isValid:
         type: boolean
+      scopes:
+        items:
+          type: string
+        type: array
     type: object
   audit_logs.AuditLogDTO:
     properties:
+      category:
+        type: string
       createdAt:
         type: string
       id:
@@ -1277,6 +1386,8 @@ definitions:
       projectId:
         type: string
       projectName:
+        type: string
+      tokenId:
         type: string
       userEmail:
         type: string
@@ -1296,6 +1407,27 @@ definitions:
       offset:
         type: integer
       total:
+        type: integer
+    type: object
+  audit_logs.TokenCall:
+    properties:
+      bytes:
+        type: integer
+      createdAt:
+        type: string
+      kind:
+        description: tool, resource or write
+        type: string
+      name:
+        type: string
+      outcome:
+        description: ok, failed or refused
+        type: string
+      project:
+        type: string
+      site:
+        type: string
+      status:
         type: integer
     type: object
   baseline.Remediation:
@@ -3768,6 +3900,11 @@ definitions:
     type: object
   logs_core.SQLQueryResponseDTO:
     properties:
+      columnTypes:
+        description: ColumnTypes are DuckDB's type names, one per column.
+        items:
+          type: string
+        type: array
       columns:
         items:
           type: string
@@ -3929,6 +4066,112 @@ definitions:
       window:
         $ref: '#/definitions/logs_core.SearchWindowDTO'
     type: object
+  logs_queryjobs.JobDTO:
+    properties:
+      continueCursor:
+        type: string
+      createdAt:
+        type: string
+      error:
+        type: string
+      errorStatus:
+        type: integer
+      expiresAt:
+        type: string
+      finishedAt:
+        type: string
+      id:
+        type: string
+      kind:
+        type: string
+      page:
+        $ref: '#/definitions/logs_queryjobs.PageDTO'
+      phase:
+        type: string
+      result:
+        description: Result is a done document job's result.
+        type: object
+      retryAfterSeconds:
+        description: 'RetryAfterSeconds: when to ask again, while the job runs.'
+        type: integer
+      reused:
+        description: 'Reused: the start found the same query already running (or kept).'
+        type: boolean
+      rows:
+        type: integer
+      searchedThrough:
+        type: string
+      status:
+        type: string
+      truncated:
+        type: boolean
+    type: object
+  logs_queryjobs.PageDTO:
+    properties:
+      columnTypes:
+        items:
+          type: string
+        type: array
+      columns:
+        items:
+          type: string
+        type: array
+      nextOffset:
+        description: NextOffset is where the next page starts; absent after the last
+          row.
+        type: integer
+      offset:
+        type: integer
+      rows:
+        items:
+          items: {}
+          type: array
+        type: array
+    type: object
+  logs_queryjobs.ResultSQLRequestDTO:
+    properties:
+      sql:
+        type: string
+    required:
+    - sql
+    type: object
+  logs_queryjobs.StartJobRequestDTO:
+    properties:
+      dedupKey:
+        description: |-
+          DedupKey names the request for de-duplication (default: the request
+          itself): a start while the user's job with the same project, kind and
+          key is queued or running returns that job.
+        type: string
+      kind:
+        type: string
+      limit:
+        description: 'Limit is the first page''s rows when the job is done in time
+          (0: none).'
+        type: integer
+      maxRows:
+        description: |-
+          MaxRows is how many rows to keep: a search's default is 200, SQL's
+          MaxRows; at most MaxRows.
+        type: integer
+      request:
+        type: object
+      reuseSeconds:
+        description: |-
+          ReuseSeconds also returns such a job that finished at most this long
+          ago, while its result is kept (0: never).
+        type: integer
+      search:
+        $ref: '#/definitions/logs_core.LogQueryRequestDTO'
+      sql:
+        $ref: '#/definitions/logs_core.ExecuteSQLQueryRequestDTO'
+      waitSeconds:
+        description: 'WaitSeconds: answer once the job finished or this passed (at
+          most 20).'
+        type: integer
+    required:
+    - kind
+    type: object
   logs_receiving.LogItemRequestDTO:
     properties:
       fields:
@@ -3979,6 +4222,22 @@ definitions:
         type: array
       rejected:
         type: integer
+    type: object
+  metrics_core.ListLabelNamesRequestDTO:
+    properties:
+      matchers:
+        items:
+          $ref: '#/definitions/metrics_core.MatcherDTO'
+        type: array
+      timeRange:
+        $ref: '#/definitions/metrics_core.TimeRangeDTO'
+    type: object
+  metrics_core.ListLabelNamesResponseDTO:
+    properties:
+      names:
+        items:
+          type: string
+        type: array
     type: object
   metrics_core.ListLabelValuesRequestDTO:
     properties:
@@ -4215,6 +4474,11 @@ definitions:
         type: string
       scope:
         type: string
+      toolsets:
+        description: Toolsets the user can choose from; core is always granted.
+        items:
+          $ref: '#/definitions/access_tokens.ToolsetInfo'
+        type: array
       verifiedIdentity:
         type: boolean
       writeNeedsMfa:
@@ -4240,6 +4504,10 @@ definitions:
         type: string
       code_challenge_method:
         type: string
+      projects:
+        items:
+          type: string
+        type: array
       redirect_uri:
         type: string
       resource:
@@ -4248,8 +4516,16 @@ definitions:
         type: string
       scope:
         type: string
+      sites:
+        items:
+          type: string
+        type: array
       state:
         type: string
+      toolsets:
+        items:
+          type: string
+        type: array
     type: object
   oauth.RegisterRequest:
     properties:
@@ -6071,7 +6347,7 @@ definitions:
         $ref: '#/definitions/spec.HTTPRequest'
       steps:
         description: |-
-          Multi-step only: the steps, starting values for {{name}}, and whether
+          Multi-step only: the steps, starting values for their variables, and whether
           cookies carry from step to step (default on).
         items:
           $ref: '#/definitions/spec.Step'
@@ -8710,7 +8986,8 @@ paths:
       - application/json
       description: The full token is returned once. Requires the MFA code when MFA
         is enabled. write=true adds the mcp:write scope (MCP write tools) and needs
-        a session that passed MFA.
+        a session that passed MFA. sites and projects limit the token (empty = all);
+        toolsets are added to core.
       parameters:
       - description: Token name, lifetime, MFA code and write access
         in: body
@@ -8780,6 +9057,96 @@ paths:
       security:
       - BearerAuth: []
       summary: Revoke one of the current user's access tokens
+      tags:
+      - access-tokens
+    patch:
+      consumes:
+      - application/json
+      description: Replaces the token's scope. Requires the MFA code when MFA is enabled.
+        The write toolset needs a token created with write access.
+      parameters:
+      - description: Access token ID
+        in: path
+        name: tokenId
+        required: true
+        type: string
+      - description: Sites, projects, toolsets and MFA code
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/access_tokens.UpdateAccessTokenRequestDTO'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/access_tokens.AccessTokenDTO'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "404":
+          description: Not Found
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "429":
+          description: Too Many Requests
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Change the sites, projects and toolsets of one of the current user's
+        access tokens
+      tags:
+      - access-tokens
+  /access-tokens/{tokenId}/activity:
+    get:
+      description: The newest 50 calls (tool or resource, site, project, outcome,
+        time) made with the token or connected app (by its id). Only the caller's
+        own calls are returned.
+      parameters:
+      - description: Access token or connected app ID
+        in: path
+        name: tokenId
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/access_tokens.TokenActivityResponseDTO'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: The current user's recent MCP calls made with one of their access tokens
+        or connected apps
       tags:
       - access-tokens
   /ai-usage/events/{projectId}:
@@ -9231,6 +9598,16 @@ paths:
         in: query
         name: sortOrder
         type: string
+      - description: 'Only entries of this category: mcp (MCP tool calls, resource
+          reads and writes)'
+        in: query
+        name: category
+        type: string
+      - description: Only MCP entries made with this access token or connected app
+          (OAuth grant)
+        in: query
+        name: tokenId
+        type: string
       produces:
       - application/json
       responses:
@@ -9238,6 +9615,12 @@ paths:
           description: OK
           schema:
             $ref: '#/definitions/audit_logs.GetAuditLogsResponse'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
         "401":
           description: Unauthorized
           schema:
@@ -10628,7 +11011,7 @@ paths:
       - correlation
   /disk/usage:
     get:
-      description: Returns information about disk space usage
+      description: Returns information about disk space usage (administrators only)
       produces:
       - application/json
       responses:
@@ -10636,8 +11019,16 @@ paths:
           description: OK
           schema:
             $ref: '#/definitions/disk.DiskUsage'
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
         "500":
           description: Internal Server Error
+      security:
+      - BearerAuth: []
       summary: Get disk usage information
       tags:
       - disk
@@ -11350,6 +11741,217 @@ paths:
       summary: Log health map (Logs › Health map)
       tags:
       - logs-query
+  /logs/query/jobs/{projectId}:
+    post:
+      consumes:
+      - application/json
+      description: 'Runs a search or a SQL query in the background (up to QUERY_JOB_TIMEOUT_SECONDS)
+        and keeps up to 100,000 rows, at most QUERY_JOB_RESULT_MAX_MB, for QUERY_JOB_RESULT_TTL_MINUTES.
+        The kinds patterns, pattern_trends, explain, volume, health_map, trace_summary,
+        service_errors, service_map, promql and web_analytics run that route''s query
+        with request as its body (service_map: from, to; web_analytics: from, to,
+        sources, host) and keep its answer as result (at most 16 MiB). Waits up to
+        waitSeconds (at most 20) and returns the job: its rows'' first page (limit)
+        or its result when it finished, else its status and progress. The same request
+        (same kind and dedupKey, or the same request without dedupKey) while the user''s
+        job for it is queued or running returns that job (reused), as does one done
+        at most reuseSeconds ago. A job nobody read within QUERY_JOB_ORPHAN_SECONDS
+        of its start is stopped. 429 when the user already has QUERY_JOBS_PER_USER
+        queries queued or running, or their kept results reach QUERY_JOB_RESULTS_PER_USER_MB;
+        503 when this server''s kept results reach QUERY_JOB_RESULTS_TOTAL_MB.'
+      parameters:
+      - description: Project ID
+        in: path
+        name: projectId
+        required: true
+        type: string
+      - description: What to run
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/logs_queryjobs.StartJobRequestDTO'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/logs_queryjobs.JobDTO'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "429":
+          description: Too Many Requests
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "503":
+          description: Service Unavailable
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Start a long-running log search, SQL query or insight
+      tags:
+      - logs-query
+  /logs/query/jobs/{projectId}/{jobId}:
+    delete:
+      parameters:
+      - description: Project ID
+        in: path
+        name: projectId
+        required: true
+        type: string
+      - description: Job ID
+        in: path
+        name: jobId
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "404":
+          description: Not Found
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Cancel a query job and delete its rows
+      tags:
+      - logs-query
+    get:
+      description: Waits up to waitSeconds (at most 20) for the job to finish, then
+        returns its status and progress, or rows [offset, offset+limit) once it is
+        done (limit at most 1,000), or a document kind's result. Only the user who
+        started the job can read it.
+      parameters:
+      - description: Project ID
+        in: path
+        name: projectId
+        required: true
+        type: string
+      - description: Job ID
+        in: path
+        name: jobId
+        required: true
+        type: string
+      - description: Seconds to wait for the job to finish (at most 20)
+        in: query
+        name: waitSeconds
+        type: integer
+      - description: First row of the page
+        in: query
+        name: offset
+        type: integer
+      - description: 'Rows in the page (0: none)'
+        in: query
+        name: limit
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/logs_queryjobs.JobDTO'
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "404":
+          description: Not Found
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "410":
+          description: Gone
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Get a query job's status, or a page of its rows
+      tags:
+      - logs-query
+  /logs/query/jobs/{projectId}/{jobId}/sql:
+    post:
+      consumes:
+      - application/json
+      description: Runs one read-only DuckDB SELECT over the job's rows as table "result"
+        (60 s, at most 10,000 rows returned). Only the user who started the job can
+        query it.
+      parameters:
+      - description: Project ID
+        in: path
+        name: projectId
+        required: true
+        type: string
+      - description: Job ID
+        in: path
+        name: jobId
+        required: true
+        type: string
+      - description: The SELECT
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/logs_queryjobs.ResultSQLRequestDTO'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/logs_core.SQLQueryResponseDTO'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "404":
+          description: Not Found
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "409":
+          description: Conflict
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Run a SQL SELECT over a finished query job's rows
+      tags:
+      - logs-query
   /logs/query/pattern-trends/{projectId}:
     post:
       consumes:
@@ -11827,6 +12429,54 @@ paths:
       summary: Stream matching logs in real time (Live Tail)
       tags:
       - logs-query
+  /metrics/query/label-names/{projectId}:
+    post:
+      consumes:
+      - application/json
+      description: Lists the label names recorded within a project, optionally only
+        on series matching the matchers (e.g. one metric's __name__)
+      parameters:
+      - description: Project ID
+        in: path
+        name: projectId
+        required: true
+        type: string
+      - description: Matchers and time range
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/metrics_core.ListLabelNamesRequestDTO'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/metrics_core.ListLabelNamesResponseDTO'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: List metric label names
+      tags:
+      - metrics-query
   /metrics/query/label-values/{projectId}:
     post:
       consumes:
@@ -12015,7 +12665,8 @@ paths:
       description: allowWrite grants mcp:write only when the client requested it and
         the session passed MFA; otherwise the grant is read-only.
       parameters:
-      - description: Authorization request parameters, decision and write toggle
+      - description: Authorization request parameters, decision, write toggle, and
+          the sites, projects and toolsets granted
         in: body
         name: request
         required: true
@@ -12131,6 +12782,10 @@ paths:
             $ref: '#/definitions/oauth.RegisterResponse'
         "400":
           description: Bad Request
+          schema:
+            $ref: '#/definitions/oauth.TokenError'
+        "503":
+          description: Service Unavailable
           schema:
             $ref: '#/definitions/oauth.TokenError'
       summary: OAuth dynamic client registration (RFC 7591, public clients)
@@ -14831,7 +15486,7 @@ paths:
     get:
       consumes:
       - application/json
-      description: Retrieve audit logs for a specific project (member access required)
+      description: Retrieve audit logs for a specific project (project admin or owner)
       parameters:
       - description: Project ID
         in: path
@@ -16141,7 +16796,7 @@ paths:
     put:
       consumes:
       - application/json
-      description: Update API key name or status
+      description: Update API key name, status or scopes (scope changes are audited)
       parameters:
       - description: Project ID
         in: path
@@ -21581,6 +22236,12 @@ paths:
           description: OK
           schema:
             $ref: '#/definitions/mfa_dto.SetupResponseDTO'
+        "403":
+          description: 'The session is older than 10 minutes: sign in again'
+          schema:
+            additionalProperties:
+              type: string
+            type: object
       security:
       - BearerAuth: []
       summary: Start MFA setup for the current user
@@ -21772,7 +22433,7 @@ paths:
         each section that came back ok replaces the connection's data once every chunk
         has arrived
       parameters:
-      - description: The destination project's ingest key
+      - description: An API key of the destination project with the cloud scope
         in: header
         name: X-API-Key
         required: true
@@ -21793,6 +22454,18 @@ paths:
             type: object
         "401":
           description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "429":
+          description: Too Many Requests
           schema:
             additionalProperties:
               type: string
@@ -21808,7 +22481,7 @@ paths:
         of the destination project); a batch replaces its days once every chunk has
         arrived
       parameters:
-      - description: The destination project's ingest key
+      - description: An API key of the destination project with the cloud scope
         in: header
         name: X-API-Key
         required: true
@@ -21829,6 +22502,18 @@ paths:
             type: object
         "401":
           description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "429":
+          description: Too Many Requests
           schema:
             additionalProperties:
               type: string
@@ -21844,7 +22529,7 @@ paths:
         X-API-Key of the destination project); a batch applies once every chunk has
         arrived
       parameters:
-      - description: The destination project's ingest key
+      - description: An API key of the destination project with the cloud scope
         in: header
         name: X-API-Key
         required: true
@@ -21865,6 +22550,18 @@ paths:
             type: object
         "401":
           description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "429":
+          description: Too Many Requests
           schema:
             additionalProperties:
               type: string

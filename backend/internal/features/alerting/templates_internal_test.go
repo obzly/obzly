@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -271,6 +272,31 @@ func Test_Execute_SlowTemplate_TimesOut(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "too long")
 	require.Less(t, time.Since(start), time.Second)
+}
+
+// Nested ranges that write nothing never reach the writer's stop check: the
+// render must still stop, not spin on after the timeout.
+func Test_Execute_NestedRangesWithoutOutput_StopRunning(t *testing.T) {
+	n := sampleNotifications(time.Now().UTC())[6].Notification
+	n.Incident.SignalCount = 1_000_000
+	before := runtime.NumGoroutine()
+	start := time.Now()
+	_, err := executeWithin(2*time.Second, FieldBody,
+		`{{range .Incident.SignalCount}}{{range $.Incident.SignalCount}}{{range $.Incident.SignalCount}}{{end}}{{end}}{{end}}`,
+		buildData(n, renderContext{}, escapePlain))
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "too long")
+	require.Less(t, time.Since(start), time.Second)
+	// Polled here: Eventually runs its condition in a goroutine of its own.
+	for deadline := time.Now().Add(3 * time.Second); runtime.NumGoroutine() > before && time.Now().Before(deadline); {
+		time.Sleep(20 * time.Millisecond)
+	}
+	require.LessOrEqual(t, runtime.NumGoroutine(), before, "the render goroutine stopped")
+
+	out, err := executeWithin(2*time.Second, FieldBody, `{{range .SortedLabels}}{{.Name}};{{end}}`,
+		buildData(sampleNotifications(time.Now().UTC())[1].Notification, renderContext{}, escapePlain))
+	require.NoError(t, err)
+	require.NotContains(t, out, rangeTickFunc)
 }
 
 // A template that fails at send time doesn't drop the notification: the

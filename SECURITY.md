@@ -16,6 +16,63 @@ Fixes go into the latest release. Upgrade to it to receive them - releases are c
 and published as `ghcr.io/obzly/obzly:<version>` for `linux/amd64` and `linux/arm64`; the
 [upgrade runbook](docs/runbooks/upgrade.md) lists any release that needs action.
 
+## Verifying a release
+
+From v1.2.5, the release workflow ([`.github/workflows/release.yml`](.github/workflows/release.yml),
+run on a `vX.Y.Z` tag) signs what it publishes with keyless [Sigstore](https://www.sigstore.dev)
+signatures: there is no long-lived key, the signing certificate names this repository's release
+workflow and the tag, and every signature is recorded in the public Rekor transparency log. It
+publishes:
+
+- **Images** `ghcr.io/obzly/obzly` and `ghcr.io/obzly/obzly-probe`: a cosign signature on the
+  multi-platform index digest, a GitHub build provenance attestation, and, inside the index, an
+  SPDX SBOM and a SLSA provenance (`mode=max`) for each platform.
+- **Release files**: `checksums.txt` (SHA-256 of every other file) with its signature bundle
+  `checksums.txt.sigstore.json`; build provenance attestations for the probe binaries, the
+  installers, the systemd unit and `checksums.txt`; SPDX SBOMs of the probe binaries
+  (`obzly-probe_linux_*.spdx.json`), also attested.
+
+The commands use [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) v3 or
+later and, optionally, the [GitHub CLI](https://cli.github.com) (`gh attestation verify` needs
+`gh auth login`).
+
+An image (by tag, or better by the digest you deploy):
+
+```bash
+VERSION=v1.2.5
+cosign verify "ghcr.io/obzly/obzly:${VERSION}" \
+  --certificate-identity-regexp '^https://github\.com/obzly/obzly/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+gh attestation verify "oci://ghcr.io/obzly/obzly:${VERSION}" --repo obzly/obzly \
+  --signer-workflow obzly/obzly/.github/workflows/release.yml --source-ref "refs/tags/${VERSION}"
+# One platform's SBOM (inside the index the cosign signature covers):
+docker buildx imagetools inspect "ghcr.io/obzly/obzly:${VERSION}" \
+  --format '{{ json (index .SBOM "linux/amd64").SPDX }}'
+```
+
+The same works for `ghcr.io/obzly/obzly-probe`. To accept exactly one release, pass
+`--certificate-identity "https://github.com/obzly/obzly/.github/workflows/release.yml@refs/tags/${VERSION}"`
+instead of the regexp.
+
+The VM installer, or any other release file, before running it:
+
+```bash
+VERSION=v1.2.5
+curl -fsSL --remote-name-all \
+  "https://github.com/obzly/obzly/releases/download/${VERSION}/"{checksums.txt,checksums.txt.sigstore.json,install-obzly.sh}
+cosign verify-blob checksums.txt --bundle checksums.txt.sigstore.json \
+  --certificate-identity-regexp '^https://github\.com/obzly/obzly/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+sha256sum --check --ignore-missing checksums.txt
+gh attestation verify install-obzly.sh --repo obzly/obzly   # optional: its build provenance
+sudo bash install-obzly.sh
+```
+
+The probe's `install.sh` always checks the binary against `checksums.txt`, and when `cosign` is on
+the `PATH` it verifies the `checksums.txt` signature too (`OBZLY_PROBE_SKIP_SIGNATURE=1` installs a
+release older than v1.2.5). A probe binary's SBOM:
+`gh attestation verify obzly-probe_linux_amd64 --repo obzly/obzly --predicate-type https://spdx.dev/Document/v2.3`.
+
 ## Scope
 
 In scope: the Obzly server (every `SERVICE_MODE`), its web UI, the published image and the

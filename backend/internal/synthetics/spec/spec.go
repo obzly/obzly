@@ -94,7 +94,7 @@ type Definition struct {
 	DNS            *DNSOptions  `json:"dns,omitempty"`
 	ICMP           *ICMPOptions `json:"icmp,omitempty"`
 	TimeoutSeconds int          `json:"timeoutSeconds"`
-	// Multi-step only: the steps, starting values for {{name}}, and whether
+	// Multi-step only: the steps, starting values for their variables, and whether
 	// cookies carry from step to step (default on).
 	Steps     []Step            `json:"steps,omitempty"`
 	Variables map[string]string `json:"variables,omitempty"`

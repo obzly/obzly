@@ -26,7 +26,10 @@ services:
       # images (they manage a version-specific subdirectory internally, to
       # support in-place major-version upgrades) - mounting at the old
       # .../data path makes the container refuse to start.
-      - ./obzly-data/pgdata:/var/lib/postgresql
+      # Outside ./obzly-data, which belongs to the obzly container. Copied this
+      # file before v1.2.5 with ./obzly-data/pgdata here? It keeps working; see
+      # docs/runbooks/upgrade.md to move it.
+      - ./pgdata:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres"]
       interval: 5s
@@ -38,7 +41,7 @@ services:
     container_name: obzly-valkey
     restart: unless-stopped
     volumes:
-      - ./obzly-data/valkey-data:/data
+      - ./valkey-data:/data
     healthcheck:
       test: ["CMD", "valkey-cli", "ping"]
       interval: 5s
@@ -98,6 +101,9 @@ services:
       dockerfile: Dockerfile
     container_name: obzly
     restart: unless-stopped
+    # Published on every interface. Docker's port rules bypass ufw, so ufw
+    # can't restrict these: use "127.0.0.1:4005:4005" for local-only access
+    # (e.g. behind a reverse proxy on this host), or a cloud firewall.
     ports:
       - "4005:4005"
       # OTLP gRPC logs receiver (ARCHITECTURE.md, Phase 3). OTLP/HTTP needs

@@ -3,6 +3,7 @@ package mcp_server_tests
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -62,7 +63,7 @@ func Test_MCP_ReadToken_NeitherListsNorCallsWriteTools(t *testing.T) {
 	require.NoError(t, err)
 	for _, tool := range tools.Tools {
 		assert.NotContains(t, writeTools, tool.Name)
-		assert.True(t, tool.Annotations.ReadOnlyHint, tool.Name)
+		assert.Equal(t, tool.Name != "cancel_query", tool.Annotations.ReadOnlyHint, tool.Name)
 	}
 
 	result, err := session.CallTool(context.Background(), &mcp.CallToolParams{
@@ -133,7 +134,13 @@ func Test_MCP_CreateSilence_PreviewThenConfirm_LabelsAndAuditsIt(t *testing.T) {
 	assert.Contains(t, preview, `"preview":true`)
 	assert.Empty(t, listSilences(t, env), "a preview changes nothing")
 
-	done := callText(t, session, "create_silence", silenceArgs(env, true))
+	claimed := callText(t, session, "create_silence", silenceArgs(env, true))
+	assert.Contains(t, claimed, `"preview":true`, "confirm: true without the preview's token")
+	assert.Empty(t, listSilences(t, env))
+
+	confirmed := silenceArgs(env, true)
+	confirmed["confirmToken"] = tokenOf(t, preview)
+	done := callText(t, session, "create_silence", confirmed)
 	assert.Contains(t, done, `"changed":true`)
 	silences := listSilences(t, env)
 	require.Len(t, silences, 1)
@@ -200,7 +207,9 @@ func Test_MCP_OlderProtocolClient_FallsBackToThePreview(t *testing.T) {
 	assert.Empty(t, asker.messages)
 	assert.Empty(t, listSilences(t, env))
 
-	callText(t, session, "create_silence", silenceArgs(env, true))
+	confirmed := silenceArgs(env, true)
+	confirmed["confirmToken"] = tokenOf(t, preview)
+	callText(t, session, "create_silence", confirmed)
 	assert.Len(t, listSilences(t, env), 1)
 }
 
@@ -220,7 +229,7 @@ func Test_MCP_ExpireSilence_SaysWhatItEnded(t *testing.T) {
 	assert.Contains(t, preview, "disk swap")
 	assert.Len(t, listSilences(t, env), 1)
 
-	args["confirm"] = true
+	args["confirm"], args["confirmToken"] = true, tokenOf(t, preview)
 	done := callText(t, session, "expire_silence", args)
 	assert.Contains(t, done, created.ID.String())
 	assert.Contains(t, done, `"expired"`)
@@ -228,6 +237,7 @@ func Test_MCP_ExpireSilence_SaysWhatItEnded(t *testing.T) {
 	assert.Empty(t, listSilences(t, env))
 	latestAudit(t, env, "MCP write expire_silence")
 
+	delete(args, "confirmToken")
 	result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "expire_silence", Arguments: args})
 	require.NoError(t, err)
 	assert.True(t, result.IsError, "an ended silence isn't listed any more")
@@ -243,10 +253,10 @@ func Test_MCP_ExpireSilence_ByProjectViewer_IsRefused(t *testing.T) {
 	viewer := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	projects_testing.AddMemberToProject(env.project, viewer, users_enums.ProjectRoleViewer, env.owner.Token, env.router)
 
-	result, err := connect(t, env.baseURL, writeToken(t, viewer)).CallTool(context.Background(),
-		&mcp.CallToolParams{Name: "expire_silence", Arguments: map[string]any{
-			"project": env.project.ID.String(), "silenceId": created.ID.String(), "confirm": true,
-		}})
+	session := connect(t, env.baseURL, writeToken(t, viewer))
+	args := map[string]any{"project": env.project.ID.String(), "silenceId": created.ID.String()}
+	args["confirm"], args["confirmToken"] = true, tokenOf(t, callText(t, session, "expire_silence", args))
+	result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "expire_silence", Arguments: args})
 	require.NoError(t, err)
 	assert.True(t, result.IsError)
 	assert.Contains(t, text(result), "insufficient permissions")
@@ -257,8 +267,8 @@ func Test_MCP_CreateDashboardThenAddPanel_KeepsExistingPanels(t *testing.T) {
 	env := newWriteEnv(t)
 	session := connect(t, env.baseURL, env.token)
 
-	created := callText(t, session, "create_dashboard", map[string]any{
-		"project": env.project.Name, "title": "Checkout", "confirm": true,
+	created := confirmedCall(t, session, "create_dashboard", map[string]any{
+		"project": env.project.Name, "title": "Checkout",
 		"panels": []map[string]any{
 			{"title": "Errors", "query": "level:error", "groupField": "service_name"},
 			{"title": "CPU", "type": "gauge", "promql": "avg(system_cpu_utilization)", "max": 1},
@@ -278,8 +288,8 @@ func Test_MCP_CreateDashboardThenAddPanel_KeepsExistingPanels(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, bad.IsError, "thresholds aren't a line panel setting")
 
-	added := callText(t, session, "add_dashboard_panel", map[string]any{
-		"project": env.project.Name, "dashboardId": result.Result.ID, "confirm": true,
+	added := confirmedCall(t, session, "add_dashboard_panel", map[string]any{
+		"project": env.project.Name, "dashboardId": result.Result.ID,
 		"panel": map[string]any{"title": "Latency", "type": "stat", "service": "api", "metric": "p95_duration_ms"},
 	})
 	assert.Contains(t, added, `"changed":true`)
@@ -338,6 +348,25 @@ func writeToken(t *testing.T, signIn *users_dto.SignInResponseDTO) string {
 		}, false)
 	require.NoError(t, err)
 	return created.Token
+}
+
+// confirmedCall previews a write, then confirms it with the preview's token,
+// as a client without elicitation does once the user agreed.
+func confirmedCall(t *testing.T, session *mcp.ClientSession, name string, args map[string]any) string {
+	t.Helper()
+	confirmed := maps.Clone(args)
+	confirmed["confirm"], confirmed["confirmToken"] = true, tokenOf(t, callText(t, session, name, args))
+	return callText(t, session, name, confirmed)
+}
+
+func tokenOf(t *testing.T, preview string) string {
+	t.Helper()
+	var decoded struct {
+		ConfirmToken string `json:"confirmToken"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(preview), &decoded), preview)
+	require.NotEmpty(t, decoded.ConfirmToken, preview)
+	return decoded.ConfirmToken
 }
 
 func silenceArgs(env *writeEnv, confirm bool) map[string]any {

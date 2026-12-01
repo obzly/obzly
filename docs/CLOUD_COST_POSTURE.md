@@ -66,8 +66,13 @@ Obzly stays read-only: it never changes a resource and never buys a commitment.
 | Saved views | Control plane | Per user, optionally shared with everyone |
 
 - **Delivery:** the probe posts each batch to the destination Site's `POST /v1/cloud/cost`
-  (gzip JSON), authenticated with the destination project's API key like its other ingest. It
-  goes straight to the Site, never through the control plane. Inventory keeps sending metrics;
+  (gzip JSON), authenticated with the destination project's API key like its other ingest. The
+  key needs the **Cloud data** scope (`cloud`), since a batch replaces stored days: a plain ingest
+  key, the kind every collector holds, is refused with a 403 that names the scope. New keys get
+  the scope only when the creator ticks it (Site → project → API keys, or the destination drawer
+  when it creates the key); an admin can turn it on or off for an existing key there, and keys
+  created before v1.2.5 have it. Advice (`POST /v1/cloud/advice`) and posture use the same
+  check. It goes straight to the Site, never through the control plane. Inventory keeps sending metrics;
   cost rows aren't telemetry, so they get their own receiver rather than riding on log records.
 - **Batches:** each delivery is a batch with an ID, the days it covers and chunks of at most
   20,000 rows, each numbered `seq` of `total`. The Site stages chunks and applies a batch only
@@ -264,7 +269,7 @@ The source can be changed later without losing history.
 ### Findings
 
 - **Delivery:** the probe posts each refresh to the Site's `POST /v1/cloud/posture` with the
-  project's API key, in chunks of up to 5,000 findings; the Site applies it once every chunk has
+  project's API key (with the Cloud data scope, as for cost), in chunks of up to 5,000 findings; the Site applies it once every chunk has
   arrived, like cost.
 - **`posture_findings`:** one row per connection, control and resource key (the source is a column,
   so it can change). It holds:
@@ -413,7 +418,11 @@ The source can be changed later without losing history.
 ## Permissions per use
 
 Every permission is read-only. The cost use reads only the export prefix, never other data in the
-bucket or storage account.
+bucket or storage account: wherever an AWS export bucket is set, its prefix is required (the
+template, the wizard, its CLI scripts and the control plane all refuse an empty one, which would
+cover the whole bucket). For an Organization, every use also needs `organizations:ListAccounts` in
+the management account, which the template always grants. `SecurityAudit` returns resource configuration, which can carry secrets put there
+(see [INFRASTRUCTURE.md](INFRASTRUCTURE.md#permissions-per-use)).
 
 | Use | AWS | Azure |
 | --- | --- | --- |

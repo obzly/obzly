@@ -33,6 +33,17 @@ type testSeriesSet struct {
 	at     int
 }
 
+func Test_RedactAddress_DropsCredentialsAndQuery_KeepsBareTargets(t *testing.T) {
+	for raw, want := range map[string]string{
+		"https://user:pass@api.example.com/health?token=abc#x": "https://api.example.com/health",
+		"api.example.com:443":  "api.example.com:443",
+		"10.0.0.1:53":          "10.0.0.1:53",
+		"user@api.example.com": "",
+	} {
+		require.Equal(t, want, redactAddress(raw), raw)
+	}
+}
+
 func Test_FailingQuery_WhenALocationHasSeveralSeries_CountsItOnce(t *testing.T) {
 	check := &Check{ID: uuid.New(), IntervalSeconds: 300}
 	id := check.ID.String()

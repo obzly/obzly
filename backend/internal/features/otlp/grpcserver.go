@@ -19,11 +19,13 @@ import (
 
 // NewGRPCServer builds the shared OTLP gRPC server; callers register their
 // services on it. MaxRecvMsgSize matches ReadBody's cap (gRPC's default is
-// 4 MiB). A nil tlsConfig serves plaintext.
+// 4 MiB); the API key is checked before a message is read (AuthorizeStream).
+// A nil tlsConfig serves plaintext.
 func NewGRPCServer(tlsConfig *tls.Config) *grpc.Server {
 	options := []grpc.ServerOption{
 		grpc.MaxRecvMsgSize(MaxBodyBytes),
 		grpc.ChainUnaryInterceptor(telemetry.UnaryServerInterceptor()),
+		grpc.InTapHandle(AuthorizeStream),
 	}
 	if tlsConfig != nil {
 		options = append(options, grpc.Creds(credentials.NewTLS(tlsConfig)))

@@ -1,6 +1,7 @@
 package audit_logs
 
 import (
+	"errors"
 	"net/http"
 
 	user_models "obzly/internal/features/users/models"
@@ -35,7 +36,10 @@ func (c *AuditLogController) RegisterRoutes(router *gin.RouterGroup) {
 // @Param action query string false "Search the log message (case-insensitive substring)"
 // @Param sortBy query string false "createdAt (default) or user" Enums(createdAt, user)
 // @Param sortOrder query string false "desc (default) or asc" Enums(asc, desc)
+// @Param category query string false "Only entries of this category: mcp (MCP tool calls, resource reads and writes)"
+// @Param tokenId query string false "Only MCP entries made with this access token or connected app (OAuth grant)"
 // @Success 200 {object} GetAuditLogsResponse
+// @Failure 400 {object} map[string]string
 // @Failure 401 {object} map[string]string
 // @Failure 403 {object} map[string]string
 // @Router /audit-logs/global [get]
@@ -56,6 +60,10 @@ func (c *AuditLogController) GetGlobalAuditLogs(ctx *gin.Context) {
 	if err != nil {
 		if err.Error() == "only administrators can view global audit logs" {
 			ctx.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+			return
+		}
+		if errors.Is(err, ErrInvalidTokenFilter) {
+			ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
 		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to retrieve audit logs"})

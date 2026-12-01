@@ -38,6 +38,28 @@ func (r *AccessTokenRepository) ListActiveByUser(userID uuid.UUID, now time.Time
 	return tokens, err
 }
 
+// GetActiveByUser is one of the user's active personal tokens, or nil.
+func (r *AccessTokenRepository) GetActiveByUser(userID, tokenID uuid.UUID, now time.Time) (*AccessToken, error) {
+	var token AccessToken
+	err := storage.GetDb().
+		Where("id = ? AND user_id = ? AND kind = ? AND revoked_at IS NULL AND expires_at > ?",
+			tokenID, userID, KindPersonal, now).
+		First(&token).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &token, nil
+}
+
+func (r *AccessTokenRepository) UpdateScope(tokenID uuid.UUID, sites, projects, toolsets string) error {
+	return storage.GetDb().Model(&AccessToken{}).Where("id = ?", tokenID).Updates(map[string]any{
+		"scope_sites": sites, "scope_projects": projects, "toolsets": toolsets,
+	}).Error
+}
+
 // Revoke marks the user's token revoked; false if it isn't theirs or is already revoked.
 func (r *AccessTokenRepository) Revoke(userID, tokenID uuid.UUID, now time.Time) (bool, error) {
 	result := storage.GetDb().Model(&AccessToken{}).

@@ -15,10 +15,6 @@ import (
 	collectorlogsv1 "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 )
 
-// apiKeyMetadataKey carries the API key in gRPC metadata, the X-API-Key header
-// lowercased (gRPC lowercases metadata keys).
-const apiKeyMetadataKey = "x-api-key"
-
 // GRPCServer implements collectorlogsv1.LogsServiceServer, the OTLP gRPC logs
 // receiver on OTLP_GRPC_PORT (default 4317).
 type GRPCServer struct {
@@ -33,7 +29,13 @@ func (s *GRPCServer) Export(
 	apiKey := apiKeyFromMetadata(ctx)
 	clientIP := clientIPFromPeer(ctx)
 
-	accepted, rejected, err := s.service.Export(apiKey, clientIP, request.GetResourceLogs())
+	var accepted, rejected int
+	var err error
+	if projectID, ok := otlp.ProjectFromContext(ctx); ok {
+		accepted, rejected, err = s.service.ExportForProject(projectID, apiKey, clientIP, request.GetResourceLogs())
+	} else {
+		accepted, rejected, err = s.service.Export(apiKey, clientIP, request.GetResourceLogs())
+	}
 	if err != nil {
 		return nil, grpcStatusFor(err)
 	}
@@ -55,7 +57,7 @@ func apiKeyFromMetadata(ctx context.Context) string {
 		return ""
 	}
 
-	values := md.Get(apiKeyMetadataKey)
+	values := md.Get(otlp.APIKeyMetadataKey)
 	if len(values) == 0 {
 		return ""
 	}

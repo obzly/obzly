@@ -1,3 +1,5 @@
+import { clearUserStorage } from './userStorage';
+
 const AUTHORIED_USER_TOKEN_KEY = 'obzly_user_token';
 const AUTHORIED_USER_ID_KEY = 'obzly_user_id';
 
@@ -24,6 +26,8 @@ export const accessTokenHelper = {
     }
 
     localStorage.removeItem(AUTHORIED_USER_TOKEN_KEY);
+    // Sign-out and an expired session both end here.
+    clearUserStorage(localStorage);
   },
 
   saveUserId: (id: string) => {

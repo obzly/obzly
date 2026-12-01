@@ -25,13 +25,20 @@ func (c *HTTPController) RegisterRoutes(router gin.IRouter) {
 }
 
 func (c *HTTPController) Export(ctx *gin.Context) {
+	isJSON := strings.HasPrefix(ctx.GetHeader("Content-Type"), "application/json")
+
+	// The key first: an unauthenticated body is never read or decoded.
+	projectID, err := c.service.Resolve(ctx.GetHeader("X-API-Key"))
+	if err != nil {
+		c.writeError(ctx, err, isJSON)
+		return
+	}
+
 	body, err := otlp.ReadBody(ctx.Request)
 	if err != nil {
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": "failed to read request body"})
 		return
 	}
-
-	isJSON := strings.HasPrefix(ctx.GetHeader("Content-Type"), "application/json")
 
 	var request collectortracev1.ExportTraceServiceRequest
 	if isJSON {
@@ -46,9 +53,7 @@ func (c *HTTPController) Export(ctx *gin.Context) {
 		}
 	}
 
-	apiKey := ctx.GetHeader("X-API-Key")
-
-	accepted, rejected, err := c.service.Export(apiKey, request.GetResourceSpans())
+	accepted, rejected, err := c.service.ExportForProject(projectID, request.GetResourceSpans())
 	if err != nil {
 		c.writeError(ctx, err, isJSON)
 		return
@@ -77,7 +82,8 @@ func (c *HTTPController) writeError(ctx *gin.Context, err error, isJSON bool) {
 	case ExportErrorUnauthenticated:
 		statusCode = http.StatusUnauthorized
 	case ExportErrorResourceExhausted, ExportErrorUnavailable:
-		statusCode = otlp.WriteRetryableHTTPStatus(ctx, exportErr.Code == ExportErrorResourceExhausted, 0)
+		statusCode = otlp.WriteRetryableHTTPStatus(
+			ctx, exportErr.Code == ExportErrorResourceExhausted, exportErr.RetryAfter)
 	}
 
 	response := &collectortracev1.ExportTraceServiceResponse{

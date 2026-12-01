@@ -77,6 +77,12 @@ func (r *ReloadingCertificate) GetCertificate(*tls.ClientHelloInfo) (*tls.Certif
 	return r.cert, nil
 }
 
+// GetClientCertificate is a tls.Config.GetClientCertificate, for a process
+// that presents the same reloading pair as a client (NATS routes, mTLS).
+func (r *ReloadingCertificate) GetClientCertificate(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+	return r.GetCertificate(nil)
+}
+
 // ServerConfig is a TLS 1.2+ server config serving the reloading pair.
 func ServerConfig(certFile, keyFile string) (*tls.Config, error) {
 	cert, err := NewReloadingCertificate(certFile, keyFile)
@@ -94,6 +100,16 @@ func ClientConfig(caFile, serverName string) (*tls.Config, error) {
 	if caFile == "" {
 		return config, nil
 	}
+	pool, err := LoadCAPool(caFile)
+	if err != nil {
+		return nil, err
+	}
+	config.RootCAs = pool
+	return config, nil
+}
+
+// LoadCAPool reads a PEM bundle of CA certificates.
+func LoadCAPool(caFile string) (*x509.CertPool, error) {
 	pem, err := os.ReadFile(caFile)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read TLS CA file %s: %w", caFile, err)
@@ -102,8 +118,7 @@ func ClientConfig(caFile, serverName string) (*tls.Config, error) {
 	if !pool.AppendCertsFromPEM(pem) {
 		return nil, fmt.Errorf("TLS CA file %s holds no PEM certificates", caFile)
 	}
-	config.RootCAs = pool
-	return config, nil
+	return pool, nil
 }
 
 // ValidatePair: a certificate needs its key and the other way round.

@@ -41,6 +41,8 @@ spec:
         prometheus.io/path: /metrics
     spec:
       serviceAccountName: obzly
+      # Obzly never calls the Kubernetes API (IRSA mounts its own token).
+      automountServiceAccountToken: false
       # Buffered rows are flushed first; then running queries (up to 170s) get
       # SHUTDOWN_REQUEST_GRACE_SECONDS (default 180) to finish.
       terminationGracePeriodSeconds: 240

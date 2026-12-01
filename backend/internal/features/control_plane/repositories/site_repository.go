@@ -37,6 +37,14 @@ func (r *SiteRepository) Update(site *control_plane_models.Site) error {
 	return storage.GetDb().Save(site).Error
 }
 
+// Delete removes the Site and its team grants: team_grants.site_id has no
+// foreign key (” is the local instance), and a Site re-registered under the
+// same id must not inherit them.
 func (r *SiteRepository) Delete(id string) error {
-	return storage.GetDb().Where("id = ?", id).Delete(&control_plane_models.Site{}).Error
+	return storage.GetDb().Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec("DELETE FROM team_grants WHERE site_id = ?", id).Error; err != nil {
+			return err
+		}
+		return tx.Where("id = ?", id).Delete(&control_plane_models.Site{}).Error
+	})
 }

@@ -84,6 +84,13 @@
       "allowedVersions": "/^v?1\\.11\\.0$|^v?2\\.30\\./"
     },
     {
+      "description": "Dockerfile base images stay pinned by digest (tag@sha256); Renovate moves the digest with the tag",
+      "matchManagers": [
+        "dockerfile"
+      ],
+      "pinDigests": true
+    },
+    {
       "description": "Floating tags in local/demo compose files are intentional",
       "matchCurrentValue": "/^(latest|main)$/",
       "enabled": false

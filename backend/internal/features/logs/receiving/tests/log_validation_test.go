@@ -248,6 +248,32 @@ func Test_SubmitLogs_WithFutureTimestamp_LogRejected(t *testing.T) {
 	assert.Contains(t, response.Errors[0].Message, "FUTURE_TIMESTAMP")
 }
 
+func Test_SubmitLogs_WithTimestampOutsideStorableRange_OnlyThatLogRejected(t *testing.T) {
+	users_testing.CleanupPlans()
+	testData := setupValidationTest("Ancient Timestamp Test")
+
+	items := []logs_receiving.LogItemRequestDTO{
+		{
+			Level:     logs_core.LogLevelInfo,
+			Message:   fmt.Sprintf("Test ancient log %s", testData.UniqueID),
+			Timestamp: "1000-01-01T00:00:00Z",
+		},
+		{
+			Level:     logs_core.LogLevelInfo,
+			Message:   fmt.Sprintf("Test current log %s", testData.UniqueID),
+			Timestamp: time.Now().UTC().Format(time.RFC3339),
+		},
+	}
+
+	response := submitLogsForValidation(t, testData.Router, testData.Project.ID, items)
+
+	assert.Equal(t, 1, response.Accepted)
+	assert.Equal(t, 1, response.Rejected)
+	require.Len(t, response.Errors, 1)
+	assert.Equal(t, 0, response.Errors[0].Index)
+	assert.Equal(t, "INVALID_TIMESTAMP", response.Errors[0].Message)
+}
+
 type ValidationTestData struct {
 	Router   *gin.Engine
 	User     *users_dto.SignInResponseDTO

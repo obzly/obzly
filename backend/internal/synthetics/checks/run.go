@@ -7,6 +7,8 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"regexp"
+	"strings"
 	"time"
 
 	"obzly/internal/synthetics/spec"
@@ -34,6 +36,9 @@ var (
 		net.ParseIP("fd00:ec2::254"), net.ParseIP("168.63.129.16"), net.ParseIP("100.100.100.200"),
 		net.ParseIP("192.0.0.192"),
 	}
+	// ipv4Literal and ipv6Literal find addresses in error text to scrub.
+	ipv4Literal      = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
+	ipv6Literal      = regexp.MustCompile(`[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}`)
 	nat64Network     = mustCIDR("64:ff9b::/96")
 	sixToFourNetwork = mustCIDR("2002::/16")
 	compatNetwork    = mustCIDR("::/96")
@@ -70,7 +75,12 @@ func (r *Runner) Run(ctx context.Context, check spec.ProbeCheck) (result spec.Ru
 		CheckID: check.ID, Check: check.Name, Type: definition.Type, Target: label,
 		Location: r.Location, Probe: r.Probe, StartedAt: time.Now().UTC(), FromControlPlane: r.FromControlPlane,
 	}
-	defer func() { redact(&result, secrets) }()
+	defer func() {
+		redact(&result, secrets)
+		if r.FromControlPlane {
+			scrubInternalAddresses(&result)
+		}
+	}()
 	if missing := definition.Placeholders(); len(missing) > 0 {
 		result.Status = spec.StatusDown
 		result.Error = fmt.Sprintf(
@@ -108,6 +118,9 @@ func (r *Runner) Run(ctx context.Context, check spec.ProbeCheck) (result spec.Ru
 		runTCP(ctx, policy, definition, &result)
 	case spec.TypeDNS:
 		runDNS(ctx, policy, definition, &result)
+		if r.FromControlPlane {
+			screenDNSAnswers(ctx, policy, definition, &result)
+		}
 	case spec.TypeICMP:
 		runICMP(ctx, policy, definition, &result)
 	case spec.TypeMulti:
@@ -303,4 +316,44 @@ func ipStrings(ips []net.IP) []string {
 
 func millis(d time.Duration) float64 {
 	return float64(d.Microseconds()) / 1000
+}
+
+// screenDNSAnswers: the control plane resolves with its own cluster's DNS, so a
+// Test must not report what an internal name resolves to.
+func screenDNSAnswers(ctx context.Context, policy egress.Policy, definition spec.Definition, result *spec.RunResult) {
+	for _, answer := range result.DNSAnswers {
+		if ip := net.ParseIP(answer); ip != nil {
+			if policy(ip) == nil {
+				continue
+			}
+		} else if definition.DNS.RecordType == "TXT" {
+			continue
+		} else if _, err := resolve(ctx, policy, answer); err == nil || !strings.HasPrefix(err.Error(), "refusing") {
+			// A CNAME, MX or NS host: refused only when it resolves to a non-public address.
+			continue
+		}
+		result.DNSAnswers = nil
+		result.Error = fmt.Sprintf("refusing %s: it resolves to a non-public address", definition.Target)
+		return
+	}
+}
+
+// scrubInternalAddresses removes non-public addresses from a control-plane
+// Test's error text (a refusal, the cluster's DNS server in a lookup error).
+func scrubInternalAddresses(result *spec.RunResult) {
+	scrub := func(text string) string {
+		for _, pattern := range []*regexp.Regexp{ipv4Literal, ipv6Literal} {
+			text = pattern.ReplaceAllStringFunc(text, func(match string) string {
+				if ip := net.ParseIP(match); ip != nil && !egress.IsPublic(ip) {
+					return "[internal address]"
+				}
+				return match
+			})
+		}
+		return text
+	}
+	result.Error = scrub(result.Error)
+	for i := range result.Steps {
+		result.Steps[i].Error = scrub(result.Steps[i].Error)
+	}
 }

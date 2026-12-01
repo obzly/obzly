@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	test_utils "obzly/internal/util/testing"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -116,4 +118,18 @@ func Test_OtlpHttpExport_WithJSONContentType_Accepted(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	fixture.Router.ServeHTTP(recorder, req)
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+}
+
+func Test_OtlpHttpExport_WithInvalidApiKey_RefusedWithoutReadingBody(t *testing.T) {
+	fixture := SetUpFixture("OTLP HTTP Bad Key Unread")
+
+	req, err := http.NewRequest(http.MethodPost, "/v1/logs", test_utils.UnreadableBody(t))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/x-protobuf")
+	req.Header.Set("Content-Encoding", "gzip")
+	req.Header.Set("X-API-Key", "lb_not-a-real-key")
+	recorder := httptest.NewRecorder()
+	fixture.Router.ServeHTTP(recorder, req)
+
+	assert.Equal(t, http.StatusUnauthorized, recorder.Code)
 }

@@ -52,6 +52,7 @@ type alertState struct {
 	FiredAt        *time.Time        `json:"firedAt"`
 	ResolvedAt     *time.Time        `json:"resolvedAt"`
 	LastNotifiedAt *time.Time        `json:"lastNotifiedAt"`
+	UIURL          string            `json:"uiUrl,omitempty"`
 }
 
 type alertRule struct {
@@ -145,6 +146,10 @@ func (t *toolSet) listAlerts(ctx context.Context, user *users_models.User, args 
 	page, offset, err := pageOf("list_alerts", filter, args.Cursor, alerts, clampRows(args.Limit, defaultRows))
 	if err != nil {
 		return nil, err
+	}
+	links := t.links(args.Site, projectID)
+	for i := range page {
+		page[i].UIURL = links.alertRule(page[i].RuleID)
 	}
 	return pageResult("list_alerts", filter, "alerts", page, offset, len(alerts),
 		map[string]any{"countsByState": counts}), nil

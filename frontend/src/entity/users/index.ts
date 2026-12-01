@@ -45,8 +45,16 @@ export type { CreateSSOConnectorRequest } from './model/CreateSSOConnectorReques
 export type { UpdateSSOConnectorRequest } from './model/UpdateSSOConnectorRequest';
 export type { PublicSSOConnector } from './model/PublicSSOConnector';
 export type { MFAStatus } from './model/MFAStatus';
-export type { AccessToken, CreateAccessTokenResponse } from './model/AccessToken';
-export { MCP_WRITE_SCOPE } from './model/AccessToken';
+export type {
+  AccessToken,
+  CreateAccessTokenResponse,
+  ListAccessTokensResponse,
+  TokenActivity,
+  TokenCall,
+  TokenScope,
+  ToolsetInfo,
+} from './model/AccessToken';
+export { MCP_WRITE_SCOPE, TOOLSET_ALL, TOOLSET_CORE, TOOLSET_WRITE } from './model/AccessToken';
 export type {
   OAuthConnectedApp,
   OAuthConsentInfo,

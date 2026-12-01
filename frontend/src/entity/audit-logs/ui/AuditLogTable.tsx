@@ -1,5 +1,5 @@
 import { DownloadOutlined, SearchOutlined } from '@ant-design/icons';
-import { App, Button, Input, Table } from 'antd';
+import { App, Button, Input, Switch, Table, Tag } from 'antd';
 import type { ColumnType, ColumnsType, TablePaginationConfig } from 'antd/es/table';
 import type { FilterValue, SorterResult } from 'antd/es/table/interface';
 import dayjs from 'dayjs';
@@ -23,6 +23,7 @@ interface Query {
   action: string;
   sortBy: NonNullable<GetAuditLogsRequest['sortBy']>;
   sortOrder: NonNullable<GetAuditLogsRequest['sortOrder']>;
+  mcpOnly: boolean;
 }
 
 const initialQuery: Query = {
@@ -32,6 +33,7 @@ const initialQuery: Query = {
   action: '',
   sortBy: 'createdAt',
   sortOrder: 'desc',
+  mcpOnly: false,
 };
 
 // Text search in a column header; filtering, sorting and paging run on the server.
@@ -84,6 +86,8 @@ interface Props {
   showProjectColumn?: boolean;
   /** Shows Export CSV, saving the logs matching the search under this file name. */
   exportName?: string;
+  /** Offers a switch to show only MCP activity (tool calls, resource reads, writes). */
+  showMcpFilter?: boolean;
 }
 
 export function AuditLogTable({
@@ -92,6 +96,7 @@ export function AuditLogTable({
   scopeKey,
   showProjectColumn = true,
   exportName,
+  showMcpFilter = false,
 }: Props) {
   const { message } = App.useApp();
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
@@ -113,6 +118,7 @@ export function AuditLogTable({
           action: query.action,
           sortBy: query.sortBy,
           sortOrder: query.sortOrder,
+          category: query.mcpOnly ? 'mcp' : undefined,
         });
         rows.push(...page.auditLogs);
         if (page.auditLogs.length < EXPORT_PAGE) break;
@@ -158,6 +164,7 @@ export function AuditLogTable({
       action: query.action,
       sortBy: query.sortBy,
       sortOrder: query.sortOrder,
+      category: query.mcpOnly ? 'mcp' : undefined,
     })
       .then((response) => {
         if (seq !== requestSeq.current) return;
@@ -186,6 +193,7 @@ export function AuditLogTable({
       user !== query.user || action !== query.action || pageSize !== query.pageSize;
 
     setQuery({
+      ...query,
       // A new search or page size starts again from the first page.
       page: filtersChanged ? 1 : (pagination.current ?? 1),
       pageSize,
@@ -233,8 +241,15 @@ export function AuditLogTable({
       dataIndex: 'message',
       key: 'message',
       ...searchColumn('Search actions', query.action),
-      render: (text: string) => (
-        <span className="text-xs text-gray-900 dark:text-gray-100">{text}</span>
+      render: (text: string, record: AuditLog) => (
+        <span className="text-xs text-gray-900 dark:text-gray-100">
+          {record.category === 'mcp' && (
+            <Tag color="purple" className="!mr-1 !text-[11px]">
+              MCP
+            </Tag>
+          )}
+          {text}
+        </span>
       ),
     },
     {
@@ -284,6 +299,16 @@ export function AuditLogTable({
       <div className="mb-4 flex items-center justify-between">
         <h2 className="m-0 text-[15px] font-semibold text-gray-900 dark:text-gray-50">{title}</h2>
         <div className="flex items-center gap-3 text-sm text-gray-500 dark:text-gray-300">
+          {showMcpFilter && (
+            <label className="flex cursor-pointer items-center gap-1.5">
+              <Switch
+                size="small"
+                checked={query.mcpOnly}
+                onChange={(checked) => setQuery({ ...query, page: 1, mcpOnly: checked })}
+              />
+              <span>Only MCP activity</span>
+            </label>
+          )}
           <span>
             {total} {isFiltered ? 'matching' : 'total'} {total === 1 ? 'log' : 'logs'}
           </span>

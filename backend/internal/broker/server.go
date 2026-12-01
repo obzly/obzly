@@ -5,11 +5,17 @@
 package broker
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/url"
+	"os"
+	"syscall"
 	"time"
+
+	"obzly/internal/util/tlsutil"
 
 	"github.com/nats-io/nats-server/v2/server"
 )
@@ -44,6 +50,16 @@ type ServerConfig struct {
 	// join the broker pods; empty Routes means a single broker.
 	ClusterName string
 	Routes      []string
+	// TLS for the client and cluster ports; off while CertFile is empty.
+	TLS ServerTLS
+}
+
+// ServerTLS is a broker's certificate (served on both ports and presented to
+// peers on routes) and the CA that peers, and clients with VerifyClients,
+// must chain to.
+type ServerTLS struct {
+	CertFile, KeyFile, CAFile string
+	VerifyClients             bool
 }
 
 // slogAdapter routes the NATS server's log lines into Obzly's logger.
@@ -88,11 +104,16 @@ func serverOptions(cfg ServerConfig) (*server.Options, error) {
 		return nil, errors.New("JetStream store directory is required")
 	}
 
+	maxStore, err := storeCapacity(cfg.StoreDir)
+	if err != nil {
+		return nil, err
+	}
 	opts := &server.Options{
-		ServerName: cfg.Name,
-		JetStream:  true,
-		StoreDir:   cfg.StoreDir,
-		MaxPayload: maxServerPayload,
+		ServerName:        cfg.Name,
+		JetStream:         true,
+		StoreDir:          cfg.StoreDir,
+		JetStreamMaxStore: maxStore,
+		MaxPayload:        maxServerPayload,
 		// Room for a few shards' fetches at once on one worker's connection
 		// before the broker calls it a slow consumer (default 64 MB).
 		MaxPending: maxClientPending,
@@ -113,6 +134,14 @@ func serverOptions(cfg ServerConfig) (*server.Options, error) {
 	opts.Authorization = cfg.Token
 	opts.HTTPPort = cfg.MonitorPort
 
+	var clusterTLS *tls.Config
+	if cfg.TLS.CertFile != "" {
+		opts.TLSConfig, clusterTLS, err = serverTLSConfigs(cfg.TLS)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	if len(cfg.Routes) > 0 {
 		routes, err := routeURLs(cfg.Routes, cfg.Token)
 		if err != nil {
@@ -120,14 +149,61 @@ func serverOptions(cfg ServerConfig) (*server.Options, error) {
 		}
 		opts.Routes = routes
 		opts.Cluster = server.ClusterOpts{
-			Name:     cfg.ClusterName,
-			Host:     "0.0.0.0",
-			Port:     cfg.ClusterPort,
-			Username: routeUser,
-			Password: cfg.Token,
+			Name:      cfg.ClusterName,
+			Host:      "0.0.0.0",
+			Port:      cfg.ClusterPort,
+			Username:  routeUser,
+			Password:  cfg.Token,
+			TLSConfig: clusterTLS,
 		}
 	}
 	return opts, nil
+}
+
+// serverTLSConfigs builds the client-port and cluster-port configs. Both
+// re-read a renewed certificate. On routes each broker is also the other's
+// client, so both sides present the certificate and verify the peer, as
+// nats-server does for a cluster tls block.
+func serverTLSConfigs(cfg ServerTLS) (client, cluster *tls.Config, err error) {
+	cert, err := tlsutil.NewReloadingCertificate(cfg.CertFile, cfg.KeyFile)
+	if err != nil {
+		return nil, nil, err
+	}
+	var pool *x509.CertPool
+	if cfg.CAFile != "" {
+		if pool, err = tlsutil.LoadCAPool(cfg.CAFile); err != nil {
+			return nil, nil, err
+		}
+	}
+	client = &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: cert.GetCertificate}
+	if cfg.VerifyClients {
+		client.ClientAuth = tls.RequireAndVerifyClientCert
+		client.ClientCAs = pool
+	}
+	cluster = &tls.Config{
+		MinVersion:           tls.VersionTLS12,
+		GetCertificate:       cert.GetCertificate,
+		GetClientCertificate: cert.GetClientCertificate,
+		ClientAuth:           tls.RequireAndVerifyClientCert,
+		ClientCAs:            pool,
+		RootCAs:              pool,
+	}
+	return client, cluster, nil
+}
+
+// storeCapacity is the size of the volume holding the store. NATS's own
+// default is 75% of the space free at startup, so a volume under 4/3 of the
+// three streams, or a disk other data had filled, left every api pod waiting
+// on "insufficient storage" after a restart.
+func storeCapacity(dir string) (int64, error) {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return 0, fmt.Errorf("failed to create the JetStream store directory: %w", err)
+	}
+	var fs syscall.Statfs_t
+	if err := syscall.Statfs(dir, &fs); err != nil {
+		return 0, fmt.Errorf("failed to read the JetStream store volume's size: %w", err)
+	}
+	return int64(uint64(fs.Blocks) * uint64(fs.Bsize)), nil //nolint:gosec // a volume is far below 8 EiB
 }
 
 // routeURLs parses peer route URLs and adds the route credentials.

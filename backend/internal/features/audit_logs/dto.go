@@ -16,6 +16,9 @@ type GetAuditLogsRequest struct {
 	Action    string `form:"action"    json:"action"`    // the log message
 	SortBy    string `form:"sortBy"    json:"sortBy"`    // createdAt (default) or user
 	SortOrder string `form:"sortOrder" json:"sortOrder"` // desc (default) or asc
+	// Global log only: "mcp" for MCP activity; tokenId for one token's or OAuth grant's.
+	Category string `form:"category" json:"category"`
+	TokenID  string `form:"tokenId"  json:"tokenId"`
 }
 
 type GetAuditLogsResponse struct {
@@ -34,4 +37,20 @@ type AuditLogDTO struct {
 	UserEmail   *string    `json:"userEmail"   gorm:"column:user_email"`
 	UserName    *string    `json:"userName"    gorm:"column:user_name"`
 	ProjectName *string    `json:"projectName" gorm:"column:project_name"`
+	TokenID     *uuid.UUID `json:"tokenId"     gorm:"column:token_id"`
+	Category    *string    `json:"category"    gorm:"column:category"`
+}
+
+// TokenActivity sums one token's MCP calls over a period.
+type TokenActivity struct {
+	TokenID    uuid.UUID `json:"-"          gorm:"column:token_id"`
+	Calls      int64     `json:"calls"      gorm:"column:calls"`
+	Failed     int64     `json:"failed"     gorm:"column:failed"`
+	LastCallAt time.Time `json:"lastCallAt" gorm:"column:last_call_at"`
+}
+
+// TokenCall is one MCP call in a token's recent activity.
+type TokenCall struct {
+	CreatedAt time.Time `json:"createdAt"`
+	MCPCallDetails
 }

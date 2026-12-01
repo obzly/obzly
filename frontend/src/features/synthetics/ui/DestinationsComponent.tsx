@@ -1,5 +1,5 @@
 import { DeleteOutlined, EditOutlined, PlusOutlined } from '@ant-design/icons';
-import { App, Button, Drawer, Input, Popconfirm, Radio, Select, Table } from 'antd';
+import { App, Button, Checkbox, Drawer, Input, Popconfirm, Radio, Select, Table } from 'antd';
 import { useEffect, useState } from 'react';
 
 import { projectApi } from '../../../entity/projects/api/projectApi';
@@ -28,6 +28,7 @@ export const DestinationsComponent = ({ destinations, onChanged }: Props) => {
   const [editing, setEditing] = useState<Destination | 'new'>();
   const [form, setForm] = useState<DestinationRequest>(empty);
   const [keySource, setKeySource] = useState<KeySource>('create');
+  const [cloudScope, setCloudScope] = useState(false);
   const [projects, setProjects] = useState<ProjectResponse[]>([]);
   const [saving, setSaving] = useState(false);
 
@@ -45,6 +46,7 @@ export const DestinationsComponent = ({ destinations, onChanged }: Props) => {
   const open = (destination?: Destination) => {
     setEditing(destination ?? 'new');
     setKeySource(destination ? 'paste' : 'create');
+    setCloudScope(false);
     setForm(
       destination
         ? {
@@ -67,7 +69,8 @@ export const DestinationsComponent = ({ destinations, onChanged }: Props) => {
         const key = await syntheticsApi.createSiteApiKey(
           form.siteId,
           form.projectId,
-          `synthetics probes (${form.name})`,
+          `${cloudScope ? 'cloud and synthetics' : 'synthetics'} probes (${form.name})`,
+          cloudScope ? ['cloud'] : [],
         );
         request = { ...form, apiKey: key };
       }
@@ -230,6 +233,20 @@ export const DestinationsComponent = ({ destinations, onChanged }: Props) => {
               <Radio value="create">Create a key on the Site for the probes</Radio>
               <Radio value="paste">Paste an existing key</Radio>
             </Radio.Group>
+            {keySource === 'create' && (
+              <Checkbox
+                className="mt-2"
+                checked={cloudScope}
+                onChange={(event) => setCloudScope(event.target.checked)}
+              >
+                Cloud data scope, for cloud connections that send results here
+              </Checkbox>
+            )}
+            <span className="text-[11px] text-gray-500 dark:text-gray-400">
+              Cloud cost and posture results need a key with the Cloud data scope; the Site refuses
+              them from a plain ingest key. A pasted key&apos;s scopes are set on the Site, under
+              the project&apos;s API keys.
+            </span>
             {keySource === 'paste' && (
               <Input.Password
                 className="mt-2"

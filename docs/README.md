@@ -14,10 +14,14 @@
 - [`CLOUD_COST_POSTURE.md`](CLOUD_COST_POSTURE.md) - the cost and posture uses of cloud
   connections (since v1.1.0): FOCUS exports or billing APIs, native posture with the Obzly baseline
   as fallback, explorer and trends, recommendations and the commitment planner.
+- [`MCP_ACCESS.md`](MCP_ACCESS.md) - MCP access tokens and connected apps: limiting them to
+  sites, projects and toolsets, the MCP activity log, and the `whoami` tool.
 - [`runbooks/`](runbooks/) - operating Obzly:
   - [`backup-restore.md`](runbooks/backup-restore.md) - what to back up, key material
-    (`secret_keys`), the restore order, `obzly reconcile`, the integrity audit and the restore
+    (master keys), the restore order, `obzly reconcile`, the integrity audit and the restore
     drill with its measured results.
+  - [`master-key-rotation.md`](runbooks/master-key-rotation.md) - keeping the master key outside
+    the database, rotating it, and what to do after a leak.
   - [`dr.md`](runbooks/dr.md) - failure scenarios, what each loses, and the order for a rebuild.
   - [`upgrade.md`](runbooks/upgrade.md) - Upgrade status verdicts, rollout order, rollback.
 - [`ARCHITECTURE.drawio`](ARCHITECTURE.drawio) - system architecture diagram, four pages (open in

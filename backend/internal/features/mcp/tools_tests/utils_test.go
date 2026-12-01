@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -110,7 +111,8 @@ func createToken(t *testing.T, router *gin.Engine, user *users_dto.SignInRespons
 	code := users_testing.EnableRealMFAForTestUser(user.UserID, user.Email)
 	var created access_tokens.CreateAccessTokenResponseDTO
 	test_utils.MakePostRequestAndUnmarshal(t, router, "/api/v1/access-tokens", "Bearer "+user.Token,
-		access_tokens.CreateAccessTokenRequestDTO{Name: "test agent", ExpiresInDays: 30, MFACode: &code},
+		access_tokens.CreateAccessTokenRequestDTO{Name: "test agent", ExpiresInDays: 30, MFACode: &code,
+			Toolsets: readToolsets()},
 		http.StatusOK, &created)
 	return created.Token
 }
@@ -180,4 +182,11 @@ func storeLogs(t *testing.T, projectID uuid.UUID, items ...*logs_core.LogItem) {
 
 func logAt(at time.Time, level logs_core.LogLevel, message string, fields map[string]any) *logs_core.LogItem {
 	return &logs_core.LogItem{Timestamp: at, Level: level, Message: message, Fields: fields}
+}
+
+// readToolsets is every toolset but write: these tests use every read tool.
+func readToolsets() []string {
+	return slices.DeleteFunc(access_tokens.AllToolsets(), func(name string) bool {
+		return name == access_tokens.ToolsetWrite
+	})
 }

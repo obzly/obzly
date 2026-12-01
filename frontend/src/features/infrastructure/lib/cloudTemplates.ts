@@ -5,6 +5,7 @@ import azureCostExportTemplate from '../templates/obzly-cost-export.bicep?raw';
 import azureIdentityTemplate from '../templates/obzly-identity.bicep?raw';
 import azureReaderTemplate from '../templates/obzly-reader.bicep?raw';
 import awsRoleTemplate from '../templates/obzly-readonly-role.yaml?raw';
+import { hasExportPrefix } from './costChoice';
 
 export type TemplateFormat = 'template' | 'cli';
 
@@ -47,16 +48,28 @@ export interface GeneratedTemplate {
   files: { name: string; content: string }[];
 }
 
+// The calls inventory discovery and health scans make: the role template's inventory statement and
+// the probe's own role's policy. A backend test keeps both equal to what the probe calls.
+export const AWS_INVENTORY_ACTIONS = [
+  'ec2:DescribeRegions',
+  'ec2:DescribeInstances',
+  'ec2:DescribeInstanceStatus',
+  'elasticloadbalancing:DescribeLoadBalancers',
+  'elasticloadbalancing:DescribeTargetGroups',
+  'elasticloadbalancing:DescribeTargetHealth',
+  'eks:ListClusters',
+  'eks:DescribeCluster',
+  'rds:DescribeDBInstances',
+  'autoscaling:DescribeAutoScalingGroups',
+  'lambda:ListFunctions',
+  's3:ListAllMyBuckets',
+];
+
+// Every use of an Organization lists its accounts from the management account.
+export const AWS_ORGANIZATION_ACTIONS = ['organizations:ListAccounts'];
+
 export const AWS_PERMISSIONS: Record<CloudUse, { managed: string[]; actions: string[] }> = {
-  inventory: {
-    managed: ['ViewOnlyAccess'],
-    actions: [
-      'elasticloadbalancing:DescribeTargetHealth',
-      'tag:GetResources',
-      'eks:DescribeCluster',
-      'ec2:DescribeInstanceStatus',
-    ],
-  },
+  inventory: { managed: [], actions: AWS_INVENTORY_ACTIONS },
   // Kept equal to the cost statement of obzly-readonly-role.yaml: billing, recommendations
   // (Cost Explorer, Compute Optimizer, Obzly's idle checks) and the export's definition.
   cost: {
@@ -94,24 +107,6 @@ export const AWS_PERMISSIONS: Record<CloudUse, { managed: string[]; actions: str
     ],
   },
 };
-
-// The calls inventory discovery makes, for a policy on the probe's own role
-// (CloudFormation can't attach AWS managed policies to an existing role).
-export const AWS_INVENTORY_ACTIONS = [
-  'ec2:DescribeRegions',
-  'ec2:DescribeInstances',
-  'ec2:DescribeInstanceStatus',
-  'elasticloadbalancing:DescribeLoadBalancers',
-  'elasticloadbalancing:DescribeTargetGroups',
-  'elasticloadbalancing:DescribeTargetHealth',
-  'eks:ListClusters',
-  'eks:DescribeCluster',
-  'rds:DescribeDBInstances',
-  'autoscaling:DescribeAutoScalingGroups',
-  'lambda:ListFunctions',
-  's3:ListAllMyBuckets',
-  'tag:GetResources',
-];
 
 // The calls posture makes (Security Hub, then the baseline checks), for a policy on the probe's
 // own role, which can't take the SecurityAudit managed policy through CloudFormation.
@@ -158,9 +153,10 @@ const has = (input: TemplateInput, use: CloudUse) => input.uses.includes(use);
 /** The export bucket and prefix when cost reads an AWS export. */
 const awsExport = (input: TemplateInput) => {
   const bucket = input.costExport?.bucket?.trim();
-  return has(input, 'cost') && bucket
-    ? { bucket, prefix: input.costExport?.prefix?.trim() ?? '' }
-    : undefined;
+  if (!has(input, 'cost') || !bucket) return undefined;
+  const prefix = input.costExport?.prefix?.trim() ?? '';
+  // Never an empty prefix: the statements would cover the whole bucket.
+  return { bucket, prefix: hasExportPrefix(prefix) ? prefix : '<the export prefix>' };
 };
 
 /** Read access to the export's objects only: GetObject under the prefix, ListBucket of it. */
@@ -224,8 +220,7 @@ const awsUseParameters = (input: TemplateInput) => {
   ];
   const exported = awsExport(input);
   if (exported) {
-    parameters.push(`ExportBucket=${exported.bucket}`);
-    if (exported.prefix) parameters.push(`ExportPrefix=${exported.prefix}`);
+    parameters.push(`ExportBucket=${exported.bucket}`, `ExportPrefix=${exported.prefix}`);
   }
   return parameters;
 };
@@ -335,14 +330,23 @@ const awsCLI = (input: TemplateInput): GeneratedTemplate => {
   );
   for (const use of input.uses) {
     for (const policy of AWS_PERMISSIONS[use].managed) {
-      const path = policy === 'ViewOnlyAccess' ? 'job-function/' : '';
       lines.push(
-        `aws iam attach-role-policy --role-name "$ROLE" --policy-arn arn:aws:iam::aws:policy/${path}${policy}`,
+        `aws iam attach-role-policy --role-name "$ROLE" --policy-arn arn:aws:iam::aws:policy/${policy}`,
       );
     }
   }
   const exported = awsExport(input);
   const statements: object[] = [
+    ...(input.scope === 'organization'
+      ? [
+          {
+            Sid: 'organization',
+            Effect: 'Allow',
+            Action: AWS_ORGANIZATION_ACTIONS,
+            Resource: '*',
+          },
+        ]
+      : []),
     ...input.uses
       .filter((use) => AWS_PERMISSIONS[use].actions.length > 0)
       .map((use) => ({
@@ -370,6 +374,7 @@ const awsCLI = (input: TemplateInput): GeneratedTemplate => {
 const awsProbePolicy = (input: TemplateInput, format: TemplateFormat): GeneratedTemplate => {
   const actions = [
     ...new Set([
+      ...(input.scope === 'organization' ? AWS_ORGANIZATION_ACTIONS : []),
       ...(has(input, 'inventory') ? AWS_INVENTORY_ACTIONS : []),
       ...(has(input, 'cost') ? AWS_PERMISSIONS.cost.actions : []),
       ...(has(input, 'posture') ? AWS_POSTURE_ACTIONS : []),

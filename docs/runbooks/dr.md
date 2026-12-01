@@ -11,8 +11,8 @@ Scenarios, what is lost, and what to do. Backups and the restore procedure are i
 | Postgres primary | writes since the last shipped WAL (RPO < 70 s at `archive_timeout = 60s`) | Fail over to a replica (RDS Multi-AZ, CNPG), or point-in-time restore, then [the restore order](backup-restore.md#restore-order). |
 | Object storage objects (deleted, corrupted) | the segments affected | Restore object versions; `reconcile` reports what's missing; the integrity audit finds silent damage within a week. |
 | A whole region | everything not replicated off-region | Restore Postgres from the cross-region backup copy, point at the replicated bucket, start the release in the new region with the same config, run the restore order. RPO is the backup copy's lag; brokers start empty. |
-| A control plane | Sites keep serving their own users and data | Restore its Postgres first (identity root for every Site), then start it. Sites validate assertions against its JWKS; the key comes back with `secret_keys`. |
-| `secret_keys` lost | sessions, SSO secrets, MFA seeds, channel credentials | See [key material](backup-restore.md#key-material-secret_keys): re-entry only. |
+| A control plane | Sites keep serving their own users and data | Restore its Postgres first (identity root for every Site), then start it. Sites validate assertions against its JWKS; the key comes back with the database (and its `OBZLY_MASTER_KEY`, when set). |
+| Master key lost (`master_keys` / `secret_keys`, or the `OBZLY_MASTER_KEY` value) | sessions, SSO secrets, MFA seeds, channel credentials | See [key material](backup-restore.md#key-material): re-entry only. |
 
 ## Order for a full rebuild
 

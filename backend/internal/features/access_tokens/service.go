@@ -23,7 +23,7 @@ import (
 )
 
 // AccessTokenService manages personal access tokens, which authenticate a user
-// on the MCP endpoint only.
+// on the MCP endpoint and the Prometheus/Jaeger read APIs (readauth).
 type AccessTokenService struct {
 	repository                *AccessTokenRepository
 	userRepository            *users_repositories.UserRepository
@@ -41,9 +41,15 @@ const (
 	ScopeMCPWrite    = "mcp:write"
 	maxActivePerUser = 20
 	tokenRandomBytes = 32
+	// ActivityDays is how far back a token's MCP call counts go.
+	ActivityDays     = 30
+	recentCallsLimit = 50
 )
 
-var writeEnabledOverride atomic.Pointer[bool]
+var (
+	writeEnabledOverride atomic.Pointer[bool]
+	ssoSignInAgeOverride atomic.Pointer[time.Duration]
+)
 
 var (
 	ErrInvalidToken    = errors.New("invalid or expired access token")
@@ -51,11 +57,17 @@ var (
 	ErrMFACodeInvalid  = errors.New("invalid MFA code")
 	ErrTooManyTokens   = fmt.Errorf("at most %d active access tokens per user - revoke one first", maxActivePerUser)
 	ErrTokenNotFound   = errors.New("access token not found")
+	// ErrSSOSignInRequired is an ErrInvalidToken that says how to fix it.
+	ErrSSOSignInRequired = fmt.Errorf(
+		"%w: sign in to Obzly through your identity provider again to keep using access tokens", ErrInvalidToken)
 	// ErrWriteRequiresMFA: write access needs a creating session that passed MFA.
 	ErrWriteDisabled    = errors.New("write access for MCP is turned off on this server")
 	ErrWriteRequiresMFA = errors.New(
 		"write access needs two-factor authentication: turn it on in your profile (or sign in through a " +
 			"provider that enforces it), then create the token again")
+	// ErrWriteNotGranted: the write toolset needs the write access chosen at creation.
+	ErrWriteNotGranted = errors.New("changes (the write toolset) need write access, which is chosen when a " +
+		"token is created - create a new token for it")
 )
 
 // Create issues a personal access token. sessionSatisfiesMFA is whether the
@@ -74,6 +86,13 @@ func (s *AccessTokenService) Create(
 	mfaSatisfied := user.MFAEnabled || sessionSatisfiesMFA
 	if request.Write && !mfaSatisfied {
 		return nil, ErrWriteRequiresMFA
+	}
+	if slices.Contains(request.Toolsets, ToolsetWrite) && !request.Write {
+		return nil, ErrWriteNotGranted
+	}
+	scope, err := NewScope(request.Sites, request.Projects, request.Toolsets, request.Write)
+	if err != nil {
+		return nil, err
 	}
 	scopes := ScopeMCPRead
 	if request.Write {
@@ -108,6 +127,7 @@ func (s *AccessTokenService) Create(
 		// are promoted to Admin.
 		MFASatisfied: mfaSatisfied,
 	}
+	token.ScopeSites, token.ScopeProjects, token.Toolsets = scope.Columns()
 	if err := s.repository.Create(token); err != nil {
 		return nil, fmt.Errorf("failed to create access token: %w", err)
 	}
@@ -117,7 +137,8 @@ func (s *AccessTokenService) Create(
 		access = "read and write"
 	}
 	s.auditLogService.WriteAuditLog(
-		fmt.Sprintf("Access token created: %s (%s), %s", token.Name, token.TokenPrefix, access), &user.ID, nil,
+		fmt.Sprintf("Access token created: %s (%s), %s, %s", token.Name, token.TokenPrefix, access,
+			scope.Describe()), &user.ID, nil,
 	)
 
 	return &CreateAccessTokenResponseDTO{Token: fullToken, AccessToken: toDTO(token)}, nil
@@ -129,14 +150,90 @@ func (s *AccessTokenService) List(user *users_models.User) (*ListAccessTokensRes
 		return nil, fmt.Errorf("failed to list access tokens: %w", err)
 	}
 
+	ids := make([]uuid.UUID, 0, len(tokens))
+	for _, token := range tokens {
+		ids = append(ids, token.ID)
+	}
+	activity, err := s.Activity(user.ID, ids)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read token activity: %w", err)
+	}
+
 	response := &ListAccessTokensResponseDTO{
 		AccessTokens:   make([]AccessTokenDTO, 0, len(tokens)),
 		WriteAvailable: WriteEnabled(),
+		Toolsets:       Toolsets,
+		ActivityDays:   ActivityDays,
 	}
 	for _, token := range tokens {
-		response.AccessTokens = append(response.AccessTokens, toDTO(token))
+		dto := toDTO(token)
+		dto.Activity = activity[token.ID]
+		response.AccessTokens = append(response.AccessTokens, dto)
 	}
 	return response, nil
+}
+
+// Update replaces the scope of one of the user's tokens. Widening it is as
+// sensitive as creating a token, so it asks for the MFA code the same way.
+func (s *AccessTokenService) Update(
+	user *users_models.User, tokenID uuid.UUID, request *UpdateAccessTokenRequestDTO,
+) (*AccessTokenDTO, error) {
+	token, err := s.repository.GetActiveByUser(user.ID, tokenID, time.Now().UTC())
+	if err != nil {
+		return nil, fmt.Errorf("failed to read access token: %w", err)
+	}
+	if token == nil {
+		return nil, ErrTokenNotFound
+	}
+	if err := s.requireMFAIfEnabled(user, request.MFACode); err != nil {
+		return nil, err
+	}
+	canWrite := HasScope(splitScopes(token.Scopes), ScopeMCPWrite)
+	wantsWrite := slices.Contains(request.Toolsets, ToolsetWrite)
+	if wantsWrite && !canWrite {
+		return nil, ErrWriteNotGranted
+	}
+	scope, err := NewScope(request.Sites, request.Projects, request.Toolsets, wantsWrite)
+	if err != nil {
+		return nil, err
+	}
+	sites, projects, toolsets := scope.Columns()
+	if err := s.repository.UpdateScope(token.ID, sites, projects, toolsets); err != nil {
+		return nil, fmt.Errorf("failed to update access token: %w", err)
+	}
+	token.ScopeSites, token.ScopeProjects, token.Toolsets = sites, projects, toolsets
+
+	s.auditLogService.WriteAuditLog(
+		fmt.Sprintf("Access token scope changed: %s (%s), %s", token.Name, token.TokenPrefix, scope.Describe()),
+		&user.ID, nil,
+	)
+	dto := toDTO(token)
+	return &dto, nil
+}
+
+// Activity sums the user's MCP calls over the last ActivityDays days per
+// token or OAuth grant id; ids without calls are left out.
+func (s *AccessTokenService) Activity(userID uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]*TokenActivityDTO, error) {
+	rows, err := s.auditLogService.TokenActivity(userID, ids, time.Now().UTC().AddDate(0, 0, -ActivityDays))
+	if err != nil {
+		return nil, err
+	}
+	activity := make(map[uuid.UUID]*TokenActivityDTO, len(rows))
+	for id, row := range rows {
+		lastCallAt := row.LastCallAt
+		activity[id] = &TokenActivityDTO{Calls: row.Calls, Failed: row.Failed, LastCallAt: &lastCallAt}
+	}
+	return activity, nil
+}
+
+// RecentCalls is the user's newest MCP calls made with one of their tokens or
+// connected apps (by grant id); other users' entries never match.
+func (s *AccessTokenService) RecentCalls(userID, grantID uuid.UUID) (*TokenActivityResponseDTO, error) {
+	calls, err := s.auditLogService.RecentTokenCalls(userID, grantID, recentCallsLimit)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read token activity: %w", err)
+	}
+	return &TokenActivityResponseDTO{Calls: calls}, nil
 }
 
 func (s *AccessTokenService) Revoke(user *users_models.User, tokenID uuid.UUID) error {
@@ -155,7 +252,7 @@ func (s *AccessTokenService) Revoke(user *users_models.User, tokenID uuid.UUID) 
 // IssueOAuth creates a short-lived OAuth access token bound to audience.
 func (s *AccessTokenService) IssueOAuth(
 	userID uuid.UUID, clientID, clientName, audience, scopes string, familyID uuid.UUID, ttl time.Duration,
-	mfaSatisfied bool,
+	mfaSatisfied bool, scope TokenScope,
 ) (string, time.Time, error) {
 	fullToken, err := generateToken(OAuthTokenPrefix)
 	if err != nil {
@@ -180,6 +277,7 @@ func (s *AccessTokenService) IssueOAuth(
 		FamilyID:     &familyID,
 		MFASatisfied: mfaSatisfied,
 	}
+	token.ScopeSites, token.ScopeProjects, token.Toolsets = scope.Columns()
 	if err := s.repository.Create(token); err != nil {
 		return "", time.Time{}, fmt.Errorf("failed to store access token: %w", err)
 	}
@@ -216,6 +314,9 @@ func (s *AccessTokenService) Authenticate(rawToken, audience string) (*users_mod
 	// Password changes revoke tokens; this also covers ones that predate it.
 	if token.CreatedAt.Before(user.PasswordCreationTime) {
 		return nil, nil, ErrInvalidToken
+	}
+	if user.SSOSignInTooOld(now, SSOSignInMaxAge()) {
+		return nil, nil, ErrSSOSignInRequired
 	}
 
 	s.recordLastUsed(token.ID)
@@ -282,6 +383,19 @@ func WriteEnabled() bool {
 // SetWriteEnabled overrides MCP_WRITE_ENABLED for tests.
 func SetWriteEnabled(enabled bool) {
 	writeEnabledOverride.Store(&enabled)
+}
+
+// SSOSignInMaxAge is SSO_TOKEN_SIGN_IN_MAX_AGE_DAYS (see User.SSOSignInTooOld).
+func SSOSignInMaxAge() time.Duration {
+	if override := ssoSignInAgeOverride.Load(); override != nil {
+		return *override
+	}
+	return config.GetEnv().SSOTokenSignInMaxAge
+}
+
+// SetSSOSignInMaxAge overrides SSO_TOKEN_SIGN_IN_MAX_AGE_DAYS for tests.
+func SetSSOSignInMaxAge(maxAge time.Duration) {
+	ssoSignInAgeOverride.Store(&maxAge)
 }
 
 // HasScope reports whether a space-separated scope list holds scope.

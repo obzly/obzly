@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -550,21 +551,64 @@ func Test_LocalExecutor_PastItsDeadline_FailsRatherThanSkippingSegments(t *testi
 	require.ErrorIs(t, err, context.Canceled)
 }
 
-// The results listener refuses a caller without the executor token.
-func Test_RemoteExecutor_WrongToken_IsRefused(t *testing.T) {
-	dir := t.TempDir()
-	records := writeSegments(t, dir, 2, 10)
+// A coordinator and an executor with different tokens don't work together:
+// the coordinator never sends its token or files to that executor.
+func Test_Registry_ExecutorWithAnotherToken_IsNotUsed(t *testing.T) {
 	client := startBroker(t)
-	serveExecutor(t, client, filepath.Join(dir, "executor"), "secret", nil)
-	registry := query.NewRegistry(client.Conn, "wrong", nil, discard())
-	require.Eventually(t, func() bool { return len(registry.Executors()) == 1 }, 10*time.Second, 100*time.Millisecond)
+	serveExecutor(t, client, filepath.Join(t.TempDir(), "executor"), "secret", nil)
+	right := query.NewRegistry(client.Conn, "secret", nil, discard())
+	require.Eventually(t, func() bool { return len(right.Executors()) == 1 }, 10*time.Second, 100*time.Millisecond)
 
-	err := registry.Executors()[0].Execute(context.Background(), query.Fragment{
-		ID: uuid.NewString(), Stream: "logs", Segments: records,
-		SQL: countSQL, Args: []any{"error", time.Time{}},
-	}, filepath.Join(dir, "result.parquet"))
+	wrong := query.NewRegistry(client.Conn, "wrong", nil, discard())
 
-	require.ErrorContains(t, err, "invalid query executor token")
+	require.Never(t, func() bool { return len(wrong.Executors()) > 0 }, time.Second, 100*time.Millisecond)
+}
+
+// Anything on NATS can answer the discovery ping. One that can't prove it
+// holds QUERIER_TOKEN (or an executor from before the proof) is never used,
+// so it is sent neither the token nor shipped files: queries run in-process.
+func Test_Registry_FakeExecutorWithoutTheToken_IsNeverContacted(t *testing.T) {
+	client := startBroker(t)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+	var dialled atomic.Int64
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			dialled.Add(1)
+			_ = conn.Close()
+		}
+	}()
+	for _, metadata := range []map[string]string{
+		{"results": listener.Addr().String(), "capabilities": "ship"},
+		{"results": listener.Addr().String(), "capabilities": "ship", "proof": "0123abcd"},
+	} {
+		service, err := micro.AddService(client.Conn, micro.Config{
+			Name: query.ServiceName, Version: "1.0.0", Metadata: metadata,
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = service.Stop() })
+	}
+	registry := query.NewRegistry(client.Conn, "secret", nil, discard())
+
+	require.Never(t, func() bool { return len(registry.Executors()) > 0 }, time.Second, 100*time.Millisecond)
+	dir := t.TempDir()
+	records := writeSegments(t, dir, 4, 100)
+	db := duckDB(t)
+	coordinator, err := query.NewCoordinator(filepath.Join(dir, "results"), db,
+		query.NewLocalExecutor("local", db, nil, ""), registry.Executors, discard())
+	require.NoError(t, err)
+
+	total, page := countAndPage(t, coordinator, records, nil)
+
+	wantTotal, wantPage := singleQuery(t, records)
+	require.Equal(t, wantTotal, total)
+	require.Equal(t, wantPage, page)
+	require.Zero(t, dialled.Load(), "nothing was sent to the fake executor's address")
 }
 
 // Any client with the NATS token can reach an executor's subject: SQL it

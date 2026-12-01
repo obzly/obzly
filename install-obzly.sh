@@ -12,6 +12,7 @@
 # Install from a release (the copy attached to each GitHub release has its
 # image tag pinned to that release):
 #   curl -fsSL https://github.com/obzly/obzly/releases/latest/download/install-obzly.sh | sudo bash
+# To verify its signature before running it, see SECURITY.md "Verifying a release".
 #
 # Options (arguments, e.g. `| sudo bash -s -- --open-firewall`):
 #   --open-firewall     If ufw is active, open the HTTP and OTLP ports
@@ -19,7 +20,8 @@
 #   --no-open-firewall  Never touch ufw.
 #   Without either, the script asks on the terminal, and leaves ufw alone
 #   when there is no terminal to ask on. OBZLY_OPEN_FIREWALL=yes|no does
-#   the same as the flags.
+#   the same as the flags. With ufw active and left alone, a new install
+#   binds both ports to 127.0.0.1 (Docker's published ports bypass ufw).
 #
 # Env vars you can set before running this script to override defaults:
 #   OBZLY_IMAGE_TAG   Image tag to install (default: this installer's
@@ -205,7 +207,7 @@ log "Using Compose command: $COMPOSE"
 # Generate (once) a random Postgres password, kept in .env. Never
 # regenerated on re-run: Postgres only reads POSTGRES_PASSWORD on the very
 # first startup against an empty data volume, so a changed password here
-# would stop matching what's actually in ./obzly-data/pgdata and lock
+# would stop matching what's already in the Postgres data directory and lock
 # Obzly out of its own database.
 ENV_FILE="$INSTALL_DIR/.env"
 if [ ! -f "$ENV_FILE" ]; then
@@ -237,6 +239,47 @@ else
         echo "OBZLY_IMAGE_TAG=$OBZLY_IMAGE_TAG" >> "$ENV_FILE"
     fi
     log "Image tag set to $OBZLY_IMAGE_TAG in $ENV_FILE"
+fi
+
+# Docker publishes ports past ufw (its own iptables rules come first), so
+# ufw can't keep a published port private: when ufw is active and isn't
+# opened, the ports are bound to 127.0.0.1 instead. That applies to a newly
+# written docker-compose.yml; an existing one keeps its bindings.
+#
+# SECURITY_REVIEW.md #23 ("installer exposes plaintext HTTP/gRPC"): both
+# ports are plain HTTP/gRPC with no TLS, which needs a domain name this
+# script can't know unattended - see the warning after startup. So it asks
+# first (on the terminal - stdin is this script when piped from curl), and
+# without a terminal or --open-firewall it leaves ufw alone.
+OBZLY_FIREWALL_OPENED_TO_INTERNET=false
+UFW_ACTIVE=false
+PORT_BIND=""
+if command -v ufw &> /dev/null && ufw status | grep -q "Status: active"; then
+    UFW_ACTIVE=true
+fi
+if [ "$UFW_ACTIVE" = true ]; then
+    if [ "$OPEN_FIREWALL" = "ask" ]; then
+        OPEN_FIREWALL=no
+        # The subshell probes /dev/tty: a failed redirect there can't end the script.
+        if (exec </dev/tty) 2>/dev/null; then
+            printf 'ufw is active. Open ports %s/tcp and %s/tcp (plain HTTP and OTLP gRPC, no TLS) to every network? [y/N] ' \
+                "$OBZLY_HTTP_PORT" "$OBZLY_OTLP_PORT" >/dev/tty
+            answer=""
+            read -r answer </dev/tty || true
+            case "$answer" in
+                y|Y|yes|YES) OPEN_FIREWALL=yes ;;
+            esac
+        fi
+    fi
+    if [ "$OPEN_FIREWALL" = "yes" ]; then
+        log "ufw is active - allowing ports $OBZLY_HTTP_PORT/tcp and $OBZLY_OTLP_PORT/tcp"
+        ufw allow "$OBZLY_HTTP_PORT"/tcp || true
+        ufw allow "$OBZLY_OTLP_PORT"/tcp || true
+        OBZLY_FIREWALL_OPENED_TO_INTERNET=true
+    else
+        log "ufw is active and was left alone"
+        PORT_BIND="127.0.0.1:"
+    fi
 fi
 
 # Write docker-compose.yml, but only on first install - never overwrite an
@@ -300,7 +343,8 @@ services:
       # images (they manage a version-specific subdirectory internally, to
       # support in-place major-version upgrades) - mounting at the old
       # .../data path makes the container refuse to start.
-      - ./obzly-data/pgdata:/var/lib/postgresql
+      # Outside ./obzly-data, which belongs to the obzly container.
+      - ./pgdata:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres"]
       interval: 5s
@@ -312,7 +356,7 @@ services:
     container_name: obzly-valkey
     restart: unless-stopped
     volumes:
-      - ./obzly-data/valkey-data:/data
+      - ./valkey-data:/data
     healthcheck:
       test: ["CMD", "valkey-cli", "ping"]
       interval: 5s
@@ -324,10 +368,10 @@ services:
     image: ghcr.io/obzly/obzly:\${OBZLY_IMAGE_TAG:-$OBZLY_IMAGE_TAG}
     restart: unless-stopped
     ports:
-      - "$OBZLY_HTTP_PORT:4005"
+      - "$PORT_BIND$OBZLY_HTTP_PORT:4005"
       # OTLP gRPC logs receiver. OTLP/HTTP needs no separate port - it
       # shares the port above (POST /v1/logs).
-      - "$OBZLY_OTLP_PORT:4317"
+      - "$PORT_BIND$OBZLY_OTLP_PORT:4317"
     volumes:
       - ./obzly-data:/obzly-data
     environment:
@@ -361,56 +405,30 @@ else
     log "docker-compose.yml already exists at $COMPOSE_FILE - leaving it as-is"
 fi
 
-# If ufw is active, open the ports Obzly needs - otherwise the install
-# can succeed and pass its own health check (which runs from inside the
-# container's network namespace) while still being unreachable from
-# anywhere else, which is a confusing failure mode on a fresh VM.
-#
-# SECURITY_REVIEW.md #23 ("installer exposes plaintext HTTP/gRPC"): on a
-# typical cloud VM (a fresh EC2/Droplet/etc. instance, ufw active by
-# default in a lot of hardening guides/images) this line is what actually
-# punches both ports straight through to the public internet - and
-# neither one has any TLS. Login credentials, session tokens, API keys,
-# and every log/metric/trace byte ingested all travel in the clear to
-# anyone on the network path. Automating real TLS here (Let's Encrypt via
-# Caddy/certbot) needs a domain name pointed at this server, which this
-# script has no way to know unattended - see the loud warning after
-# startup below instead, which is the honest, in-scope fix: make sure
-# nobody walks away from this install without knowing HTTP-only is what
-# they got, before they put anything sensitive through it.
-#
-# So it asks first (on the terminal - stdin is this script when piped from
-# curl), and without a terminal or --open-firewall it leaves ufw alone.
-OBZLY_FIREWALL_OPENED_TO_INTERNET=false
-if [ "$OPEN_FIREWALL" != "no" ] && command -v ufw &> /dev/null && ufw status | grep -q "Status: active"; then
-    if [ "$OPEN_FIREWALL" = "ask" ]; then
-        OPEN_FIREWALL=no
-        # The subshell probes /dev/tty: a failed redirect there can't end the script.
-        if (exec </dev/tty) 2>/dev/null; then
-            printf 'ufw is active. Open ports %s/tcp and %s/tcp (plain HTTP and OTLP gRPC, no TLS) to every network? [y/N] ' \
-                "$OBZLY_HTTP_PORT" "$OBZLY_OTLP_PORT" >/dev/tty
-            answer=""
-            read -r answer </dev/tty || true
-            case "$answer" in
-                y|Y|yes|YES) OPEN_FIREWALL=yes ;;
-            esac
-        fi
-    fi
-    if [ "$OPEN_FIREWALL" = "yes" ]; then
-        log "ufw is active - allowing ports $OBZLY_HTTP_PORT/tcp and $OBZLY_OTLP_PORT/tcp"
-        ufw allow "$OBZLY_HTTP_PORT"/tcp || true
-        ufw allow "$OBZLY_OTLP_PORT"/tcp || true
-        OBZLY_FIREWALL_OPENED_TO_INTERNET=true
-    else
-        log "ufw is active and was left alone: Obzly is reachable only from this host until you"
-        log "  allow it, e.g. ufw allow from 192.0.2.0/24 to any port $OBZLY_HTTP_PORT proto tcp"
-    fi
+# What the compose file in use (new or kept) actually does.
+LOCAL_ONLY=false
+if grep -qE "^[[:space:]]*- \"?127\.0\.0\.1:[0-9]+:4005" "$COMPOSE_FILE"; then
+    LOCAL_ONLY=true
+fi
+# Installs before v1.2.5 kept Postgres and Valkey data inside ./obzly-data,
+# where older images re-owned it on every start. It is left in place (the
+# image no longer touches it); see docs/runbooks/upgrade.md to move it.
+OLD_DATA_LAYOUT=false
+if grep -qE "\./obzly-data/(pgdata|valkey-data):" "$COMPOSE_FILE"; then
+    OLD_DATA_LAYOUT=true
 fi
 
 # Start Obzly
 log "Pulling the Obzly image and starting containers..."
 cd "$INSTALL_DIR"
 $COMPOSE pull
+if [ "$OLD_DATA_LAYOUT" = true ]; then
+    # Restarting Postgres and Valkey with obzly stopped lets their
+    # entrypoints take back files an older obzly image re-owned.
+    log "Postgres/Valkey data is inside ./obzly-data: restarting them once to restore its ownership"
+    $COMPOSE stop obzly || true
+    $COMPOSE restart postgres valkey
+fi
 $COMPOSE up -d
 
 # Quick health check
@@ -426,6 +444,7 @@ done
 
 SERVER_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
 ACCESS_URL="http://${SERVER_IP:-localhost}:${OBZLY_HTTP_PORT}"
+[ "$LOCAL_ONLY" = true ] && ACCESS_URL="http://127.0.0.1:${OBZLY_HTTP_PORT}"
 
 if [ "$READY" = true ]; then
     log "✅ Obzly is healthy and ready!"
@@ -458,6 +477,24 @@ log "   on the network path between a client and this server."
 if [ "$OBZLY_FIREWALL_OPENED_TO_INTERNET" = true ]; then
     log "   ufw was active, so ports $OBZLY_HTTP_PORT and $OBZLY_OTLP_PORT were just"
     log "   opened to the public internet, not just your own network."
+fi
+if [ "$LOCAL_ONLY" = true ]; then
+    log "   The ports are bound to 127.0.0.1: Obzly is reachable only from this host."
+    log "   Docker's published ports bypass ufw, so to reach it from elsewhere either put"
+    log "   a TLS reverse proxy on this host (and allow that in ufw), or drop the"
+    log "   \"127.0.0.1:\" prefix from the ports in $COMPOSE_FILE and filter them with"
+    log "   your cloud firewall or DOCKER-USER iptables rules (ufw won't)."
+else
+    log "   Ports $OBZLY_HTTP_PORT and $OBZLY_OTLP_PORT are published on every interface."
+    if [ "$UFW_ACTIVE" = true ] && [ "$OBZLY_FIREWALL_OPENED_TO_INTERNET" != true ]; then
+        log "   ufw does not filter them (Docker's published ports bypass it): Obzly is"
+        log "   reachable from every network this host is on. Bind them to 127.0.0.1 in"
+        log "   $COMPOSE_FILE (\"127.0.0.1:PORT:4005\") if it should be local only."
+    fi
+fi
+if [ "$OLD_DATA_LAYOUT" = true ]; then
+    log "   Postgres/Valkey data is still under ./obzly-data (the layout before v1.2.5)."
+    log "   It keeps working; moving it out is optional - see docs/runbooks/upgrade.md."
 fi
 log "   Before using this for anything beyond local/trusted-network"
 log "   testing, put a TLS-terminating reverse proxy (nginx, Caddy,"

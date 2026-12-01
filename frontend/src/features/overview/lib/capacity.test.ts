@@ -107,6 +107,10 @@ describe('hotStorageGauge', () => {
     expect(gauge.caption).toBe('of 200 GB');
     expect(gauge.pill.tone).toBe('good');
   });
+
+  it('is unknown without disk figures (only administrators get them)', () => {
+    expect(hotStorageGauge(stats(30 * 1024, 10 * 1024), undefined, undefined).value).toBe('n/a');
+  });
 });
 
 describe('aiBudgetGauge', () => {

@@ -1,6 +1,8 @@
 package mcp_server
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"io"
 	"net/http"
@@ -167,4 +169,49 @@ func Test_Call_HandlerPanics_ReturnsAnErrorInsteadOfCrashing(t *testing.T) {
 		"/projects", nil, nil, nil)
 
 	assert.EqualError(t, err, "internal error while running the query")
+}
+
+// A Site's response was buffered whole on the control plane: past the cap the
+// write fails (stopping the proxy's copy) and the tool says to narrow it.
+func Test_Call_ResponseOverTheCap_FailsCleanly(t *testing.T) {
+	chunk := []byte(strings.Repeat("x", 1<<20))
+	written := 0
+	engine := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		for range maxResponseBytes/len(chunk) + 4 {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+			written += len(chunk)
+		}
+	})
+	exec := &apiExecutor{engine: engine}
+
+	var out map[string]any
+	err := exec.siteCall(context.Background(), &users_models.User{ID: uuid.New()}, "", http.MethodGet,
+		"/projects", nil, nil, &out)
+
+	require.ErrorIs(t, err, errResponseTooLarge)
+	assert.LessOrEqual(t, written, maxResponseBytes)
+}
+
+func Test_Call_GzipResponseInflatingPastTheCap_FailsCleanly(t *testing.T) {
+	var compressed bytes.Buffer
+	writer := gzip.NewWriter(&compressed)
+	zeros := make([]byte, 1<<20)
+	for range maxResponseBytes/len(zeros) + 2 {
+		_, _ = writer.Write(zeros)
+	}
+	require.NoError(t, writer.Close())
+	engine := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		_, _ = w.Write(compressed.Bytes())
+	})
+	exec := &apiExecutor{engine: engine}
+
+	var out map[string]any
+	err := exec.siteCall(context.Background(), &users_models.User{ID: uuid.New()}, "", http.MethodGet,
+		"/projects", nil, nil, &out)
+
+	require.Less(t, compressed.Len(), maxResponseBytes)
+	require.ErrorIs(t, err, errResponseTooLarge)
 }

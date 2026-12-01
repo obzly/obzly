@@ -51,6 +51,9 @@ export default class RequestOptions {
     const requestJsonOptions: RequestInit = {
       headers: headersMatrix as [string, string][],
       cache: 'no-cache',
+      // A followed redirect would resend the Authorization header to wherever a
+      // proxied Site's Location points on this origin.
+      redirect: 'error',
     };
 
     if (this.method) {

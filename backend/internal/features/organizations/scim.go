@@ -8,6 +8,7 @@ import (
 
 	users_enums "obzly/internal/features/users/enums"
 	users_models "obzly/internal/features/users/models"
+	users_services "obzly/internal/features/users/services"
 	"obzly/internal/storage"
 
 	"github.com/google/uuid"
@@ -410,7 +411,15 @@ func (s *Service) scimSetActive(token *SCIMToken, row *scimUserRow, active bool)
 	if row.owned(token.OrgID) {
 		user := &users_models.User{ID: row.UserID, Email: row.Email}
 		if row.Status == users_enums.UserStatusInactive || !active {
-			if err := s.management.SetStatusByProvisioning(user, active); err != nil {
+			err := s.management.SetStatusByProvisioning(user, active)
+			if errors.Is(err, users_services.ErrDeactivatedByAdmin) {
+				// Not an error for the IdP, which would only retry: the account stays off.
+				s.audit.WriteOrgAuditLog(fmt.Sprintf(
+					"SCIM (%s): user %s left inactive - an administrator deactivated it", token.Name, row.Email,
+				), token.OrgID)
+				return nil
+			}
+			if err != nil {
 				return err
 			}
 			verb := "deactivated"

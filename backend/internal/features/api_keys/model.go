@@ -13,6 +13,7 @@ type ApiKey struct {
 	TokenPrefix string       `json:"tokenPrefix" gorm:"column:token_prefix"`
 	TokenHash   string       `json:"-"           gorm:"column:token_hash"` // Never expose in JSON
 	Status      ApiKeyStatus `json:"status"      gorm:"column:status"`
+	Scopes      Scopes       `json:"scopes"      gorm:"column:scopes"       swaggertype:"array,string"`
 	CreatedAt   time.Time    `json:"createdAt"   gorm:"column:created_at"`
 	// LastUsedAt is nil when the key has never been used to authenticate a
 	// request, and otherwise lags real usage by up to the throttle window -

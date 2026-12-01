@@ -14,6 +14,7 @@ import (
 	users_testing "obzly/internal/features/users/testing"
 	test_utils "obzly/internal/util/testing"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/pquerna/otp"
 	"github.com/pquerna/otp/totp"
@@ -210,6 +211,57 @@ func Test_AdminResetsAnotherUsersMFA_ThenTheySetItUpAgain(t *testing.T) {
 	assert.False(t, signIn.MFARequired, "the old authenticator is gone")
 	assert.True(t, signIn.MFASetupRequired, "and MFA is still required, so they set up a new one")
 	assert.Empty(t, signIn.Token)
+}
+
+// After a lost device, the browser session left on it must die with the
+// reset, not enrol a new authenticator.
+func Test_AdminResetsMFA_EndsTheUsersSessions(t *testing.T) {
+	router := createE2ETestRouter()
+	adminAccess := users_testing.CreateTestUser(users_enums.UserRoleAdmin)
+	member := createUserWithPassword(t, users_enums.UserRoleMember, "memberpass123")
+	require.NoError(t, (&users_repositories.UserRepository{}).EnableMFA(member.ID, 0))
+	reloaded, err := (&users_repositories.UserRepository{}).GetUserByID(member.ID)
+	require.NoError(t, err)
+	session, err := users_services.GetUserService().GenerateAccessToken(reloaded)
+	require.NoError(t, err)
+	test_utils.MakeGetRequest(t, router, "/api/v1/users/mfa/status", "Bearer "+session.Token, http.StatusOK)
+	// Sessions are bound to a whole second.
+	time.Sleep(1100 * time.Millisecond)
+
+	test_utils.MakePostRequest(
+		t, router, "/api/v1/users/"+member.ID.String()+"/reset-mfa", "Bearer "+adminAccess.Token, nil, http.StatusOK,
+	)
+
+	test_utils.MakeGetRequest(t, router, "/api/v1/users/mfa/status", "Bearer "+session.Token, http.StatusUnauthorized)
+	test_utils.MakePostRequest(t, router, "/api/v1/users/mfa/setup", "Bearer "+session.Token, nil,
+		http.StatusUnauthorized)
+}
+
+// Enrolling from a session needs a recent sign-in: an old session (left
+// signed in somewhere) can't add its own authenticator.
+func Test_MFASetup_WithAnOldSession_RequiresSigningInAgain(t *testing.T) {
+	router := createE2ETestRouter()
+	member := createUserWithPassword(t, users_enums.UserRoleMember, "memberpass123")
+	issued := time.Now().UTC().Add(-20 * time.Minute)
+	old, err := (&users_repositories.SecretKeyRepository{}).SignJWT(users_repositories.JWTPurposeSession,
+		jwt.MapClaims{
+			"sub": member.ID.String(), "iat": issued.Unix(), "exp": issued.Add(30 * 24 * time.Hour).Unix(),
+			"jti": uuid.NewString(), "role": string(member.Role),
+			"passwordCreationTime": member.PasswordCreationTime.Unix(),
+		})
+	require.NoError(t, err)
+
+	resp := test_utils.MakePostRequest(t, router, "/api/v1/users/mfa/setup", "Bearer "+old, nil, http.StatusForbidden)
+	assert.Contains(t, string(resp.Body), "reauthRequired")
+	stored, err := (&users_repositories.UserRepository{}).GetUserByID(member.ID)
+	require.NoError(t, err)
+	assert.False(t, stored.HasMFASecret(), "no pending secret was stored")
+
+	reloaded, err := (&users_repositories.UserRepository{}).GetUserByID(member.ID)
+	require.NoError(t, err)
+	fresh, err := users_services.GetUserService().GenerateAccessToken(reloaded)
+	require.NoError(t, err)
+	test_utils.MakePostRequest(t, router, "/api/v1/users/mfa/setup", "Bearer "+fresh.Token, nil, http.StatusOK)
 }
 
 func Test_ResetUserMFA_WhenNotAdmin_Forbidden(t *testing.T) {

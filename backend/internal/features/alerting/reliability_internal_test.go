@@ -121,18 +121,10 @@ func Test_ClaimOutbox_ClaimedRows_AreLeasedToOneDispatcher(t *testing.T) {
 	require.NotEmpty(t, first)
 	second, err := f.repo.claimOutbox(1000, f.clock, f.clock.Add(claimLease))
 	require.NoError(t, err)
-	for _, item := range second {
-		require.NotEqual(t, f.projectID, item.ProjectID, "a leased row isn't claimed again")
-	}
+	require.Empty(t, second, "a leased row isn't claimed again")
 	again, err := f.repo.claimOutbox(1000, f.clock.Add(claimLease), f.clock.Add(2*claimLease))
 	require.NoError(t, err)
-	var ours int
-	for _, item := range again {
-		if item.ProjectID == f.projectID {
-			ours++
-		}
-	}
-	require.Equal(t, len(first), ours, "an expired lease makes the row due again")
+	require.Len(t, again, len(first), "an expired lease makes the row due again")
 }
 
 func Test_Prune_OldFinishedNotifications_AreDeletedRecentOnesKept(t *testing.T) {

@@ -18,13 +18,13 @@ spec:
     metadata:
       {{- include "obzly.podMetadata" (merge (dict "metrics" true) $ctx) | nindent 6 }}
     spec:
-      {{- include "obzly.podSpec" (dict "root" . "tier" .Values.controlPlane) | nindent 6 }}
+      {{- include "obzly.podSpec" (dict "root" . "tier" .Values.controlPlane "component" "control-plane") | nindent 6 }}
       # Above the drain + in-flight request grace (it proxies Site queries of
       # up to 170 s) + the HTTP shutdown.
       terminationGracePeriodSeconds: {{ add .Values.controlPlane.drainSeconds .Values.controlPlane.requestGraceSeconds 45 }}
       containers:
         - name: obzly
-          {{- include "obzly.containerBase" . | nindent 10 }}
+          {{- include "obzly.containerBase" (dict "root" . "tier" "control-plane") | nindent 10 }}
           ports:
             - name: http
               containerPort: 4005

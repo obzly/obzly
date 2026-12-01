@@ -58,6 +58,7 @@ export async function streamNdjson<F extends Frame, R>(
       },
       body: JSON.stringify(body),
       signal: controller.signal,
+      redirect: 'error',
     });
     if (!response.ok || !response.body) {
       throw new StreamUnavailableError(response.status);

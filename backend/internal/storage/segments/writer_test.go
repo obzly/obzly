@@ -365,3 +365,59 @@ func idsIn(t *testing.T, path string) []string {
 	require.NoError(t, rows.Err())
 	return ids
 }
+
+func Test_FlushProject_WithRowsOutsideTimestampRange_WritesTheOthers(t *testing.T) {
+	schema := segments.Schema{
+		Stream: "test_stream_ns",
+		Columns: []segments.ColumnDef{
+			{Name: "id", Type: "VARCHAR"},
+			{Name: "ts", Type: "TIMESTAMP_NS"},
+		},
+	}
+	writer, err := segments.NewWriter(t.TempDir(), schema, segments.WithMaxRows(1000))
+	require.NoError(t, err)
+	defer writer.Close()
+
+	projectID := uuid.New()
+	now := time.Now().UTC()
+	year1000 := time.Date(1000, 1, 1, 0, 0, 0, 0, time.UTC)
+	year3000 := time.Date(3000, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, ts := range []time.Time{now, year1000, now.Add(time.Second), year3000} {
+		_, err := writer.Append(projectID, []any{uuid.NewString(), ts}, 32, ts)
+		require.NoError(t, err)
+	}
+
+	segment, err := writer.FlushProject(projectID)
+
+	require.NoError(t, err)
+	require.NotNil(t, segment)
+	require.Equal(t, 2, segment.RowCount)
+	require.Equal(t, int64(2), rowCountIn(t, segment.Path))
+	require.False(t, segment.MinTime.Before(now.Add(-time.Second)), "dropped rows must not widen the segment's time range")
+	require.True(t, segment.MaxTime.Before(now.Add(time.Minute)))
+}
+
+func Test_FlushProject_WhenAppenderRefusesOneRow_WritesTheOthers(t *testing.T) {
+	writer, err := segments.NewWriter(t.TempDir(), testSchema(), segments.WithMaxRows(1000))
+	require.NoError(t, err)
+	defer writer.Close()
+
+	projectID := uuid.New()
+	now := time.Now()
+	rows := [][]any{
+		{"a", now, int64(1)},
+		{"b", now, "not a number"},
+		{"c", now, int64(3)},
+	}
+	for _, row := range rows {
+		_, err := writer.Append(projectID, row, 32, now)
+		require.NoError(t, err)
+	}
+
+	segment, err := writer.FlushProject(projectID)
+
+	require.NoError(t, err)
+	require.NotNil(t, segment)
+	require.Equal(t, 2, segment.RowCount)
+	require.Equal(t, int64(2), rowCountIn(t, segment.Path))
+}

@@ -48,6 +48,7 @@ func Test_IsProxyPathAllowed(t *testing.T) {
 		{"traces service errors allowed", http.MethodPost, "/api/v1/traces/query/service-errors/abc", true},
 		{"incident impact allowed", http.MethodGet, "/api/v1/correlation/sessions/abc/def/impact", true},
 		{"metrics query allowed", http.MethodPost, "/api/v1/metrics/query/abc", true},
+		{"metric label names allowed", http.MethodPost, "/api/v1/metrics/query/label-names/abc", true},
 		{"disk usage allowed", http.MethodGet, "/api/v1/disk/usage", true},
 		{"audit logs allowed", http.MethodGet, "/api/v1/audit-logs/global", true},
 		{"project api keys allowed", http.MethodGet, "/api/v1/projects/api-keys/abc", true},

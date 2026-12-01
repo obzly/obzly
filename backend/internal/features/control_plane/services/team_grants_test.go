@@ -2,6 +2,7 @@ package control_plane_services
 
 import (
 	"testing"
+	"time"
 
 	control_plane_models "obzly/internal/features/control_plane/models"
 	"obzly/internal/storage"
@@ -120,4 +121,32 @@ func Test_SSOMappings_ResolveToTheSameRoleWithTeams(t *testing.T) {
 	require.NoError(t, storage.GetDb().Raw("SELECT count(*) FROM sso_site_group_mappings WHERE connector_id = ?",
 		connector.ID).Scan(&mappings).Error)
 	assert.Equal(t, int64(2), mappings)
+}
+
+// A Site re-registered under a deleted Site's id starts with no team grants.
+func Test_DeleteSite_RemovesTeamGrants_SoReusedIdInheritsNone(t *testing.T) {
+	site := createTestSiteRow(t, "https://reused.example.com")
+	user := createTestUserRow(t)
+	addTeamGrant(t, site.ID, nil, "ADMIN", user.ID)
+	before, err := grantService.ResolveEffectiveGrant(user.ID, site.ID)
+	require.NoError(t, err)
+	require.True(t, before.IsAdmin())
+
+	require.NoError(t, GetSiteService().DeleteSite(adminActor(), site.ID))
+	reused := createTestSiteRowWithID(t, site.ID, "https://reused.example.com")
+
+	after, err := grantService.ResolveEffectiveGrant(user.ID, reused.ID)
+	require.NoError(t, err)
+	assert.False(t, after.HasAnyAccess())
+}
+
+func createTestSiteRowWithID(t *testing.T, id, apiURL string) *control_plane_models.Site {
+	t.Helper()
+	site := &control_plane_models.Site{
+		ID: id, Name: "Test Site", ApiURL: apiURL, Enabled: true,
+		CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	}
+	require.NoError(t, siteRepository.Create(site))
+	t.Cleanup(func() { _ = siteRepository.Delete(id) })
+	return site
 }

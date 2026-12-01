@@ -102,7 +102,8 @@ func runStep(
 				out.Error = fmt.Sprintf("timed out after %s", timeout)
 			}
 		}
-		out.BodySnippet = snippet(outcome.body)
+		registerSecretExtracts(step, outcome, addSecret)
+		out.BodySnippet = redactSensitive(snippet(outcome.body))
 		return
 	}
 
@@ -130,9 +131,26 @@ func runStep(
 		}
 	}
 	if out.Status != spec.StatusUp {
-		out.BodySnippet = snippet(outcome.body)
+		// A failed step skipped its extracts, so its secrets aren't known
+		// for redaction yet; the snippet goes into the project's logs.
+		registerSecretExtracts(step, outcome, addSecret)
+		out.BodySnippet = redactSensitive(snippet(outcome.body))
+		for i := range out.Assertions {
+			out.Assertions[i].Actual = redactSensitive(out.Assertions[i].Actual)
+		}
 	}
 }
+
+// Likely credentials in a failed step's response, redacted whether or not a
+// secret extract named them: JSON fields and form or query parameters whose
+// names say they hold one, and Authorization-style values.
+var (
+	sensitiveJSONField = regexp.MustCompile(`(?i)("[^"\\]*(?:password|passwd|secret|token|api[_-]?key|` +
+		`authorization|cookie|session|credential|private[_-]?key)[^"\\]*"\s*:\s*)"(?:[^"\\]|\\.)*(?:"|$)`)
+	sensitiveParameter = regexp.MustCompile(`(?i)\b([a-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|` +
+		`session|credential)[a-z0-9_.-]*=)[^&\s"'<]+`)
+	credentialScheme = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[a-z0-9._~+/=-]{8,}`)
+)
 
 // finishMulti settles the run's colour from its steps: red when any
 // failed, amber when any warned. The error names the first failure.
@@ -258,4 +276,23 @@ func newUUID() string {
 	id[8] = id[8]&0x3f | 0x80
 	text := hex.EncodeToString(id[:])
 	return text[0:8] + "-" + text[8:12] + "-" + text[12:16] + "-" + text[16:20] + "-" + text[20:]
+}
+
+// registerSecretExtracts runs the step's secret extracts, best effort, only
+// so their values are redacted from what is reported.
+func registerSecretExtracts(step spec.Step, outcome exchange, addSecret func(string)) {
+	for _, extract := range step.Extract {
+		if !extract.Secret {
+			continue
+		}
+		if value, err := extractValue(extract, outcome); err == nil {
+			addSecret(value)
+		}
+	}
+}
+
+func redactSensitive(text string) string {
+	text = sensitiveJSONField.ReplaceAllString(text, `${1}"[redacted]"`)
+	text = sensitiveParameter.ReplaceAllString(text, "${1}[redacted]")
+	return credentialScheme.ReplaceAllString(text, "${1} [redacted]")
 }
