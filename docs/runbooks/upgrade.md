@@ -453,8 +453,23 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
   - **Verify:** no `web analytics hour failed` lines after an hour; `logs_1m_pods` and
     `logs_1h_patterns` segments appear (Settings › Storage) and Logs › Volume & noise answers in
     seconds once the backfill is done.
-- **Next release after v1.2.3** (MFA for every account, central sign-in for Members-page accounts) -
-  no migration.
+- **v1.2.4** - ingest stability (shard balancing, lanes, no loss or duplicates across broker,
+  worker and Valkey failures), trace and metric views from rollups, MFA for every account, central
+  sign-in for Members-page accounts, MCP write access off by default.
+  - **Migrations:** nine, additive: pattern version 3's start time, `ingestion_refusals`,
+    `ingest_lanes`, the span rollup streams (`spans_1m`, `spans_1h`, `spans_1m_edges`,
+    `spans_1m_traces`, `spans_1h_traces`), the metric partial streams (`metrics_partials_5m`,
+    `metrics_partials_1m`), `metric_series_coverage.backfillable` and `users.email_verified`.
+  - **Upgrade the control plane right after the Sites.** In between, an upgraded Site refuses two
+    things from the older control plane: Members without MFA (it asserts amr `pwd` for them, see
+    below), and a first central sign-in that would link to or activate a local account with the
+    same email (403): the older control plane doesn't send `email_verified`, and a missing claim
+    counts as unverified.
+  - **Verified emails:** the migration marks existing users verified only when they are the root
+    admin, have no password, or their audit log shows a completed invite; new open sign-ups,
+    member invites and self-service email changes start unverified. A central user whose email is
+    unverified gets that 403 on a Site that already holds a local account with the email: a Site
+    admin removes the local account, or a control-plane admin re-invites the email.
   - **MFA is required for every role** and can't be turned off: Settings → Identity & access shows
     it as a fixed statement instead of the **Require MFA for everyone** switch, and
     `PUT /users/settings` ignores `isMfaRequiredForEveryone` (responses still report `true`). Users
@@ -462,9 +477,6 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
     MFA setup screen. Sign-ins through an SSO connector that trusts the provider's MFA, when the
     sign-in satisfies it, still don't ask. API keys are unaffected; MCP access tokens created by a
     Member without MFA work again once that Member has set it up. Tell users before upgrading.
-  - **Control plane:** between upgrading a Site and the control plane, Members without MFA reached
-    through an older control plane get "MFA setup required" on that Site; upgrade the control plane
-    right after the Sites, as usual.
   - **MCP write access is off by default** (`MCP_WRITE_ENABLED`, default `false`): tokens and
     connected apps that were granted write access keep working but are read-only, the write tools
     are no longer listed, and new tokens and app connections can't ask for it. Set
@@ -474,6 +486,28 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
     `INVITED` accounts) can now sign in centrally; their first central sign-in activates them.
     Adding an email the Site doesn't know is refused there with a pointer to inviting the person on
     the control plane (Users, then Sites → Access); people already on the Site are still added.
+  - **Rollup backfill:** workers build the span rollups and the hourly metric partials for existing
+    segments in the background, newest first. Until a segment has them, its queries read raw spans
+    or samples as before, so a 30-day trace view (service errors, MCP `service_errors` and
+    `trace_summary`, now up to 31 days) can answer 422 (`QUERY_MAX_SCAN_GB`) or 408 for the first
+    hours. The 1-minute metric partials are about 75% of the raw samples' size and are kept
+    `METRICS_PARTIALS_1M_DAYS` days (default 7; `0` never builds them): plan object storage for it.
+  - **Brokers** request a full CPU (was 250m), wait up to `broker.startupSeconds` (default 1800)
+    to rebuild a stream after an unclean stop, and spread one per node (`broker.hostSpread`,
+    default on; `querier.hostSpread` prefers it for queriers). With your own manifests, copy the
+    CPU request and the hostname spread from `deploy/kubernetes/eks/ha`. Queriers joining running
+    ones warm their cache first (`QUERIER_WARM_WAIT_SECONDS`, default 300).
+  - **Ingest:** shards are placed by load (`INGEST_SHARD_BALANCE=count` keeps the old split) and a
+    busy project gets up to 8 lanes (`INGEST_LANES=off`, `INGEST_MAX_LANES`). Over its logs per
+    second limit a whole batch now gets 429 with `Retry-After` instead of partial success, so
+    senders retry rather than drop; new projects start at 5,000 lines/s (existing ones keep
+    theirs: raise the limit of a project that recovers from outages slowly). An API key or project
+    lookup that fails on a database error answers 503, which senders retry, instead of 401/400.
+  - **Changed responses:** a Prometheus API timeout answers 503 (was 422); trace, metric and
+    service-map views out of time answer 408 (was 400); storage errors in PromQL, panels and the
+    Prometheus API are a generic 500. The service and operation pickers list services seen in the
+    last 31 days. MCP `service_errors` reports `clamped` instead of `clampedTo7Days`. Sign-in audit
+    entries read "User signed in: <email> (MFA verified | MFA set up)".
 
 ## Order
 
