@@ -508,10 +508,15 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
     Prometheus API are a generic 500. The service and operation pickers list services seen in the
     last 31 days. MCP `service_errors` reports `clamped` instead of `clampedTo7Days`. Sign-in audit
     entries read "User signed in: <email> (MFA verified | MFA set up)".
-- **Next release after v1.2.4** (long-running MCP queries, SQL mode 60 s, Web analytics auto refresh
-  opt-in, security fixes) - migrations run at startup (team grants of deleted Sites are removed,
-  `oauth_clients.used_at`, `users.deactivated_by`, `users.last_sso_login_at`, `master_keys`,
-  `api_keys.scopes`, MCP token scope and audit columns).
+- **v1.2.5** - long-running MCP queries as query jobs, MCP improvements (token scope, toolsets,
+  activity), fixes from a security review of the whole app, signed releases, SQL mode 60 s, Web
+  analytics auto refresh opt-in.
+  - **Migrations:** seven, run at startup: team grants of deleted Sites are removed, then
+    `oauth_clients.used_at`, `users.deactivated_by`, `users.last_sso_login_at`, `master_keys`,
+    `api_keys.scopes`, and the MCP token scope and audit log columns.
+  - **Order:** upgrade the Sites, then the control plane, as usual; on each Site upgrade the querier
+    pods right after the api pods (see below). Ingest keys stop reading metrics and traces (see
+    "API key scopes"): give Grafana data sources that use one a read-scoped key first.
   - **MCP searches and SQL queries run as query jobs** on the Site (see
     [MCP_ASYNC_QUERIES.md](../MCP_ASYNC_QUERIES.md)). A query that takes longer than 20 s returns a
     `queryId` that the new `get_query_result` tool waits on, instead of failing at the time limit;

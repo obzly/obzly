@@ -130,7 +130,6 @@ func Test_NormalizeScopes_AlwaysKeepsIngestInDisplayOrder(t *testing.T) {
 
 func scopesFixture(t *testing.T, name string) (router *gin.Engine, ownerToken string, projectID uuid.UUID) {
 	t.Helper()
-	users_testing.CleanupPlans()
 	engine := CreateApiKeyTestRouter(projects_controllers.GetProjectController())
 	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	project, _ := projects_testing.CreateTestProjectViaAPI(name, owner, engine)
