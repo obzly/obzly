@@ -218,7 +218,7 @@ export const TimeRangePickerComponent = ({
       // Compact mode drops the visible "Time Range" label.
       aria-label="Time range"
       className={compact ? 'w-36' : 'w-48'}
-      suffixIcon={<ClockCircleOutlined />}
+      suffix={<ClockCircleOutlined />}
     >
       <Select.Option value="custom">Custom Range</Select.Option>
 

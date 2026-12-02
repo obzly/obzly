@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	access_tokens "obzly/internal/features/access_tokens"
 	audit_logs "obzly/internal/features/audit_logs"
@@ -14,7 +15,9 @@ import (
 	users_repositories "obzly/internal/features/users/repositories"
 	users_services "obzly/internal/features/users/services"
 	users_testing "obzly/internal/features/users/testing"
+	"obzly/internal/storage"
 
+	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -47,6 +50,59 @@ func Test_AccessAndOAuthTokens_AfterPasswordChange_AreRejected(t *testing.T) {
 		"grant_type": {"refresh_token"}, "client_id": {clientID},
 		"refresh_token": {oauthTokens["refresh_token"].(string)},
 	}, http.StatusBadRequest)
+}
+
+// An account that signs in only through SSO keeps its access tokens only
+// while it signs in there now and then, so removal at the identity provider
+// ends them; a fresh SSO sign-in brings personal tokens back.
+func Test_AccessAndOAuthTokens_OfSSOOnlyAccount_StopAfterNoSSOSignIn(t *testing.T) {
+	access_tokens.SetSSOSignInMaxAge(30 * 24 * time.Hour)
+	t.Cleanup(func() { access_tokens.SetSSOSignInMaxAge(30 * 24 * time.Hour) })
+	router := createRouter()
+	server := httptest.NewServer(router)
+	defer server.Close()
+
+	user := users_testing.CreateTestUser(users_enums.UserRoleMember)
+	setSSOAccount(t, user.UserID, true, time.Now().UTC().Add(-29*24*time.Hour))
+	pat := createToken(t, router, user)
+	require.Equal(t, http.StatusOK, postMCP(t, server.URL, pat))
+	clientID := registerClient(t, server.URL)
+	verifier := strings.Repeat("s", 60)
+	code, _ := authorize(t, router, server.URL, user, clientID, verifier)
+	oauthTokens := exchange(t, server.URL, url.Values{
+		"grant_type": {"authorization_code"}, "client_id": {clientID}, "code": {code},
+		"redirect_uri": {redirectURI}, "code_verifier": {verifier},
+	}, http.StatusOK)
+	require.Equal(t, http.StatusOK, postMCP(t, server.URL, oauthTokens["access_token"].(string)))
+
+	setSSOAccount(t, user.UserID, true, time.Now().UTC().Add(-31*24*time.Hour))
+	assert.Equal(t, http.StatusUnauthorized, postMCP(t, server.URL, pat))
+	assert.Equal(t, http.StatusUnauthorized, postMCP(t, server.URL, oauthTokens["access_token"].(string)))
+	exchange(t, server.URL, url.Values{
+		"grant_type": {"refresh_token"}, "client_id": {clientID},
+		"refresh_token": {oauthTokens["refresh_token"].(string)},
+	}, http.StatusBadRequest)
+
+	setSSOAccount(t, user.UserID, true, time.Now().UTC())
+	assert.Equal(t, http.StatusOK, postMCP(t, server.URL, pat))
+
+	setSSOAccount(t, user.UserID, true, time.Now().UTC().Add(-365*24*time.Hour))
+	access_tokens.SetSSOSignInMaxAge(0)
+	assert.Equal(t, http.StatusOK, postMCP(t, server.URL, pat), "0 turns the rule off")
+}
+
+// An account with a password can sign in without the identity provider, so
+// an old SSO sign-in doesn't end its tokens.
+func Test_AccessToken_OfAccountWithPassword_IgnoresOldSSOSignIn(t *testing.T) {
+	access_tokens.SetSSOSignInMaxAge(30 * 24 * time.Hour)
+	router := createRouter()
+	server := httptest.NewServer(router)
+	defer server.Close()
+
+	user := users_testing.CreateTestUser(users_enums.UserRoleMember)
+	pat := createToken(t, router, user)
+	setSSOAccount(t, user.UserID, false, time.Now().UTC().Add(-200*24*time.Hour))
+	assert.Equal(t, http.StatusOK, postMCP(t, server.URL, pat))
 }
 
 func Test_AccessToken_AfterMFAReset_IsRejected(t *testing.T) {
@@ -94,4 +150,15 @@ func Test_MCP_TokenFromAMemberWithoutMFA_WorksOnceTheyHaveSetItUp(t *testing.T) 
 
 	users_testing.EnableRealMFAForTestUser(signIn.UserID, signIn.Email)
 	callText(t, session, "list_projects", map[string]any{})
+}
+
+// setSSOAccount makes the user's last SSO sign-in lastSSO and, with ssoOnly,
+// drops their password.
+func setSSOAccount(t *testing.T, userID uuid.UUID, ssoOnly bool, lastSSO time.Time) {
+	t.Helper()
+	query := "UPDATE users SET last_sso_login_at = ? WHERE id = ?"
+	if ssoOnly {
+		query = "UPDATE users SET last_sso_login_at = ?, hashed_password = NULL WHERE id = ?"
+	}
+	require.NoError(t, storage.GetDb().Exec(query, lastSSO, userID).Error)
 }

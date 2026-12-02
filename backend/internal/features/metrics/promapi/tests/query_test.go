@@ -12,8 +12,10 @@ import (
 	metrics_core "obzly/internal/features/metrics/core"
 	metrics_promapi "obzly/internal/features/metrics/promapi"
 	metrics_testsupport "obzly/internal/features/metrics/testsupport"
+	otlp_metrics "obzly/internal/features/otlp/metrics"
 	projects_controllers "obzly/internal/features/projects/controllers"
 	projects_testing "obzly/internal/features/projects/testing"
+	users_dto "obzly/internal/features/users/dto"
 	users_enums "obzly/internal/features/users/enums"
 	users_middleware "obzly/internal/features/users/middleware"
 	users_services "obzly/internal/features/users/services"
@@ -25,11 +27,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type promapiFixture struct {
+	router    *gin.Engine
+	owner     *users_dto.SignInResponseDTO
+	apiKey    string
+	projectID uuid.UUID
+}
+
 func createTestRouter() *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 
 	metrics_promapi.GetController().RegisterRoutes(router)
+	otlp_metrics.GetHTTPController().RegisterRoutes(router)
 
 	v1 := router.Group("/api/v1")
 	protected := v1.Group("").Use(users_middleware.AuthMiddleware(users_services.GetUserService()))
@@ -42,10 +52,17 @@ func createTestRouter() *gin.Engine {
 	return router
 }
 
-func setUpFixtureWithData(t *testing.T, name string) (router *gin.Engine, apiKey string, projectID uuid.UUID) {
+// setUpFixtureWithData returns the project owner's session token, a reader.
+func setUpFixtureWithData(t *testing.T, name string) (router *gin.Engine, token string, projectID uuid.UUID) {
+	t.Helper()
+	fixture := setUpFixtureWithKey(t, name)
+	return fixture.router, fixture.owner.Token, fixture.projectID
+}
+
+func setUpFixtureWithKey(t *testing.T, name string) *promapiFixture {
 	t.Helper()
 
-	router = createTestRouter()
+	router := createTestRouter()
 	user := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	project := projects_testing.CreateTestProject(name, user, router)
 	key := api_keys.CreateTestApiKey("Promapi Test Key", project.ID, user.Token, router)
@@ -67,7 +84,7 @@ func setUpFixtureWithData(t *testing.T, name string) (router *gin.Engine, apiKey
 	))
 	require.NoError(t, metrics_core.GetMetricCoreRepository().ForceFlush())
 
-	return router, key.Token, project.ID
+	return &promapiFixture{router: router, owner: user, apiKey: key.Token, projectID: project.ID}
 }
 
 type apiEnvelope struct {
@@ -77,12 +94,12 @@ type apiEnvelope struct {
 }
 
 func Test_InstantQuery_ReturnsVectorResult(t *testing.T) {
-	router, apiKey, projectID := setUpFixtureWithData(t, "Promapi Instant Query")
+	router, token, projectID := setUpFixtureWithData(t, "Promapi Instant Query")
 
 	url := fmt.Sprintf("/api/v1/metrics/%s/api/v1/query?query=%s", projectID, "sum(http_requests_total)")
 	req, err := http.NewRequest(http.MethodGet, url, nil)
 	require.NoError(t, err)
-	req.Header.Set("X-API-Key", apiKey)
+	req.Header.Set("Authorization", "Bearer "+token)
 
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, req)
@@ -95,7 +112,7 @@ func Test_InstantQuery_ReturnsVectorResult(t *testing.T) {
 }
 
 func Test_RangeQuery_ReturnsMatrixResult(t *testing.T) {
-	router, apiKey, projectID := setUpFixtureWithData(t, "Promapi Range Query")
+	router, token, projectID := setUpFixtureWithData(t, "Promapi Range Query")
 
 	now := time.Now().UTC()
 	start := now.Add(-15 * time.Minute).Format(time.RFC3339)
@@ -107,7 +124,7 @@ func Test_RangeQuery_ReturnsMatrixResult(t *testing.T) {
 	)
 	req, err := http.NewRequest(http.MethodGet, url, nil)
 	require.NoError(t, err)
-	req.Header.Set("X-API-Key", apiKey)
+	req.Header.Set("Authorization", "Bearer "+token)
 
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, req)
@@ -122,7 +139,7 @@ func Test_RangeQuery_ReturnsMatrixResult(t *testing.T) {
 // Test_RangeQuery_ExcessiveResolution_RejectedBeforeExecuting: a query over
 // MaxRangeQueryPoints is rejected up front; the engine's limits miss it.
 func Test_RangeQuery_ExcessiveResolution_RejectedBeforeExecuting(t *testing.T) {
-	router, apiKey, projectID := setUpFixtureWithData(t, "Promapi Range Query Resolution Cap")
+	router, token, projectID := setUpFixtureWithData(t, "Promapi Range Query Resolution Cap")
 
 	now := time.Now().UTC()
 	// 30 days at a 1 s step is ~2.6 million points.
@@ -135,7 +152,7 @@ func Test_RangeQuery_ExcessiveResolution_RejectedBeforeExecuting(t *testing.T) {
 	)
 	req, err := http.NewRequest(http.MethodGet, url, nil)
 	require.NoError(t, err)
-	req.Header.Set("X-API-Key", apiKey)
+	req.Header.Set("Authorization", "Bearer "+token)
 
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, req)
@@ -149,12 +166,12 @@ func Test_RangeQuery_ExcessiveResolution_RejectedBeforeExecuting(t *testing.T) {
 }
 
 func Test_LabelValues_ReturnsServiceValues(t *testing.T) {
-	router, apiKey, projectID := setUpFixtureWithData(t, "Promapi Label Values")
+	router, token, projectID := setUpFixtureWithData(t, "Promapi Label Values")
 
 	url := fmt.Sprintf("/api/v1/metrics/%s/api/v1/label/service/values", projectID)
 	req, err := http.NewRequest(http.MethodGet, url, nil)
 	require.NoError(t, err)
-	req.Header.Set("X-API-Key", apiKey)
+	req.Header.Set("Authorization", "Bearer "+token)
 
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, req)
@@ -169,8 +186,8 @@ func Test_LabelValues_ReturnsServiceValues(t *testing.T) {
 	assert.Contains(t, values, "api")
 }
 
-func Test_Query_WithoutApiKey_Unauthorized(t *testing.T) {
-	router, _, projectID := setUpFixtureWithData(t, "Promapi No Key")
+func Test_Query_WithoutCredentials_Unauthorized(t *testing.T) {
+	router, _, projectID := setUpFixtureWithData(t, "Promapi No Credentials")
 
 	url := fmt.Sprintf("/api/v1/metrics/%s/api/v1/query?query=up", projectID)
 	req, err := http.NewRequest(http.MethodGet, url, nil)
@@ -182,12 +199,12 @@ func Test_Query_WithoutApiKey_Unauthorized(t *testing.T) {
 }
 
 func Test_Query_WithInvalidSyntax_BadRequest(t *testing.T) {
-	router, apiKey, projectID := setUpFixtureWithData(t, "Promapi Bad Syntax")
+	router, token, projectID := setUpFixtureWithData(t, "Promapi Bad Syntax")
 
 	url := fmt.Sprintf("/api/v1/metrics/%s/api/v1/query?query=%s", projectID, "sum(")
 	req, err := http.NewRequest(http.MethodGet, url, nil)
 	require.NoError(t, err)
-	req.Header.Set("X-API-Key", apiKey)
+	req.Header.Set("Authorization", "Bearer "+token)
 
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, req)
@@ -198,14 +215,14 @@ func Test_Query_WithInvalidSyntax_BadRequest(t *testing.T) {
 // message: the cause, which names the fragment, the executor and the segment
 // file, used to be the 422's error text.
 func Test_Query_WhenStorageFails_Returns500WithoutTheCause(t *testing.T) {
-	router, apiKey, projectID := setUpFixtureWithData(t, "Promapi Storage Failure")
+	router, token, projectID := setUpFixtureWithData(t, "Promapi Storage Failure")
 	metrics_testsupport.FailSampleReads(t, nil)
 
 	for _, expression := range []string{"sum(rate(http_requests_total[5m]))", "http_requests_total"} {
 		url := fmt.Sprintf("/api/v1/metrics/%s/api/v1/query?query=%s", projectID, expression)
 		req, err := http.NewRequest(http.MethodGet, url, nil)
 		require.NoError(t, err)
-		req.Header.Set("X-API-Key", apiKey)
+		req.Header.Set("Authorization", "Bearer "+token)
 
 		recorder := httptest.NewRecorder()
 		router.ServeHTTP(recorder, req)
@@ -222,12 +239,12 @@ func Test_Query_WhenStorageFails_Returns500WithoutTheCause(t *testing.T) {
 
 // A mistake in the expression still comes back with its text, as a 422.
 func Test_Query_InvalidExpression_ReturnsTheParseError(t *testing.T) {
-	router, apiKey, projectID := setUpFixtureWithData(t, "Promapi Parse Error")
+	router, token, projectID := setUpFixtureWithData(t, "Promapi Parse Error")
 
 	url := fmt.Sprintf("/api/v1/metrics/%s/api/v1/query?query=%s", projectID, "rate(http_requests_total[5m")
 	req, err := http.NewRequest(http.MethodGet, url, nil)
 	require.NoError(t, err)
-	req.Header.Set("X-API-Key", apiKey)
+	req.Header.Set("Authorization", "Bearer "+token)
 
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, req)

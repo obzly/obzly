@@ -29,7 +29,9 @@ type cachedSegmentFile struct {
 // evicted first, even a file a running query had just resolved.
 //
 // Safe to run concurrently with itself and with downloads: a deleted file
-// re-requested by a query is just a cache miss.
+// re-requested by a query is just a cache miss. Files a running query has
+// resolved are never deleted (isHeld), so the cache can stay over maxBytes
+// by what running queries read; each query's scan budget bounds that.
 func EvictColdCache(cacheDir string, maxBytes int64) error {
 	if maxBytes <= 0 {
 		return fmt.Errorf("maxBytes must be positive, got %d", maxBytes)
@@ -86,6 +88,9 @@ func EvictColdCache(cacheDir string, maxBytes int64) error {
 	for _, f := range files {
 		if totalSize <= targetSize {
 			break
+		}
+		if isHeld(f.path) {
+			continue
 		}
 		if strings.HasSuffix(f.path, partialSuffix) {
 			_ = os.Remove(f.path + partialMeta) // its column list goes with it

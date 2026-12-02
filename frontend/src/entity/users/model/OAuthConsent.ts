@@ -1,3 +1,5 @@
+import type { TokenActivity, TokenScope, ToolsetInfo } from './AccessToken';
+
 export interface OAuthConsentInfo {
   clientId: string;
   clientName: string;
@@ -10,6 +12,8 @@ export interface OAuthConsentInfo {
   writeRequested: boolean;
   // Write was requested but this session hasn't passed MFA, so it can't be granted.
   writeNeedsMfa: boolean;
+  // Toolsets the user can grant; core is always granted.
+  toolsets?: ToolsetInfo[];
 }
 
 export interface OAuthConnectedApp {
@@ -19,6 +23,8 @@ export interface OAuthConnectedApp {
   lastUsedAt: string;
   expiresAt: string;
   scopes?: string[];
+  scope?: TokenScope;
+  activity?: TokenActivity | null;
 }
 
 export type OAuthValidateResult =

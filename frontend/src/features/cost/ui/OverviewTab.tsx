@@ -22,6 +22,7 @@ import {
 } from '../lib/merge';
 import { addDays, resolveRange } from '../lib/ranges';
 import { fanOut } from '../lib/sites';
+import { trendTooltip } from '../lib/trendTooltip';
 import { DimensionIcon, IconLabel, ProviderMark } from './CloudIcon';
 import { Loading, SiteErrors, SourceBadge, TileRow, TipTile } from './parts';
 
@@ -116,16 +117,7 @@ export const OverviewTab = ({ sites, refresh, onExplore, onManageCloud, onAnomal
             const [first] = params as { dataIndex: number }[];
             const point = points[first?.dataIndex ?? -1];
             if (!point) return '';
-            const anomaly = flagged.get(point.day);
-            return [
-              `<b>${point.day}</b>`,
-              `${money(point.amount)}${point.estimated ? ' (estimated, not final yet)' : ''}`,
-              anomaly
-                ? `<span style="color:${colors.status.bad}">Anomaly: ${anomaly.service || 'whole account'} expected ${money(anomaly.expected)}, was ${money(anomaly.actual)}</span>`
-                : '',
-            ]
-              .filter(Boolean)
-              .join('<br/>');
+            return trendTooltip(point, flagged.get(point.day), money, colors.status.bad);
           },
         },
         xAxis: {

@@ -31,6 +31,7 @@ const (
 	metadataTimeout    = 5 * time.Second
 	maxRedirectURIs    = 10
 	maxClientNameChars = 100
+	maxClientURIChars  = 2048
 )
 
 var errUnknownClient = errors.New("unknown client_id")
@@ -38,6 +39,9 @@ var errUnknownClient = errors.New("unknown client_id")
 // validateRedirectURI accepts https URIs, http on loopback, and private-use
 // schemes for native apps; never fragments or script-capable schemes.
 func validateRedirectURI(raw string) error {
+	if len(raw) > maxClientURIChars {
+		return fmt.Errorf("a redirect_uri is longer than %d characters", maxClientURIChars)
+	}
 	parsed, err := url.Parse(raw)
 	if err != nil || parsed.Scheme == "" || parsed.Fragment != "" {
 		return fmt.Errorf("invalid redirect_uri %q", raw)
@@ -58,6 +62,21 @@ func validateRedirectURI(raw string) error {
 	default:
 		return nil
 	}
+}
+
+// validateClientURI: optional, an http(s) URL of bounded length.
+func validateClientURI(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	if len(raw) > maxClientURIChars {
+		return fmt.Errorf("client_uri is longer than %d characters", maxClientURIChars)
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "https" && parsed.Scheme != "http") {
+		return errors.New("client_uri must be an http or https URL")
+	}
+	return nil
 }
 
 // redirectMatches is exact matching, except that loopback redirects may use

@@ -54,3 +54,16 @@ func ParseTimestamp(timestamp any) time.Time {
 		return time.Now().UTC()
 	}
 }
+
+// Segments store time as TIMESTAMP_NS (1677-09-21 to 2262-04-11) and the
+// DuckDB appender refuses a row outside it, failing the whole segment write.
+// The bounds keep a margin inside that range.
+var (
+	StorableMin = time.Date(1700, 1, 1, 0, 0, 0, 0, time.UTC)
+	StorableMax = time.Date(2200, 1, 1, 0, 0, 0, 0, time.UTC)
+)
+
+// IsStorable reports whether t fits a segment's timestamp column.
+func IsStorable(t time.Time) bool {
+	return !t.Before(StorableMin) && t.Before(StorableMax)
+}

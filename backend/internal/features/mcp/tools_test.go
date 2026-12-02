@@ -289,7 +289,7 @@ func Test_SearchLogs_PartialSearch_ReportsWhatWasNotSearched(t *testing.T) {
 	tools := &toolSet{exec: &apiExecutor{engine: engine}}
 
 	out, err := tools.searchLogs(context.Background(), &users_models.User{ID: uuid.New()}, searchLogsArgs{
-		projectArgs: projectArgs{Project: uuid.NewString()}, Cursor: "previous-page",
+		projectArgs: projectArgs{Project: uuid.NewString()}, Cursor: "previous-page", CountTotal: true,
 	})
 
 	require.NoError(t, err)
@@ -391,11 +391,10 @@ func Test_ToolList_MatchesTheSnapshot(t *testing.T) {
 		"service_errors", "incident_impact", "log_pattern_trends", "explain_logs", "log_volume", "log_health_map",
 		"query_dashboard_panel", "ingestion_status", "list_assets", "get_asset", "asset_changes",
 		"ai_usage_overview", "ai_budget_status", "list_monitors", "monitor_status", "web_analytics_report",
+		"get_query_result", "query_result_sql", "metric_labels", "list_saved_queries", "run_saved_query",
+		"cost_budgets", "list_projects", "list_sites", "posture_coverage", "posture_scores", "inventory_summary",
 	}
-	trustedTools := []string{
-		"cost_budgets", "list_projects", "list_sites", "posture_coverage", "posture_scores",
-		"alert_summary", "trace_summary", "inventory_summary",
-	}
+	trustedTools := []string{"alert_summary", "trace_summary", "cancel_query", "whoami"}
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
 	server := newServer(http.NotFoundHandler(), false, "test")
 	serverSession, err := server.Connect(context.Background(), serverTransport, nil)
@@ -413,10 +412,18 @@ func Test_ToolList_MatchesTheSnapshot(t *testing.T) {
 	for _, tool := range tools.Tools {
 		names = append(names, tool.Name)
 		require.NotNil(t, tool.Annotations, tool.Name)
-		assert.True(t, tool.Annotations.ReadOnlyHint, tool.Name)
 		require.NotNil(t, tool.Annotations.OpenWorldHint, tool.Name)
 		assert.False(t, *tool.Annotations.OpenWorldHint, tool.Name)
-		assert.Nil(t, tool.Annotations.DestructiveHint, tool.Name)
+		if tool.Name == "cancel_query" {
+			// It deletes the query's kept rows: not read-only, but not destructive of any data either.
+			assert.False(t, tool.Annotations.ReadOnlyHint, tool.Name)
+			require.NotNil(t, tool.Annotations.DestructiveHint, tool.Name)
+			assert.False(t, *tool.Annotations.DestructiveHint, tool.Name)
+			assert.True(t, tool.Annotations.IdempotentHint, tool.Name)
+		} else {
+			assert.True(t, tool.Annotations.ReadOnlyHint, tool.Name)
+			assert.Nil(t, tool.Annotations.DestructiveHint, tool.Name)
+		}
 		marked := strings.Contains(tool.Description, "untrusted")
 		assert.Equal(t, slices.Contains(untrustedTools, tool.Name), marked, tool.Name)
 	}

@@ -14,6 +14,25 @@ type AuditLog struct {
 	CreatedAt time.Time  `json:"createdAt" gorm:"column:created_at"`
 	// OrgID: the organization the entry is about (SCIM provisioning).
 	OrgID *uuid.UUID `json:"orgId,omitempty" gorm:"column:org_id"`
+	// TokenID: the access token or OAuth grant an MCP call was made with.
+	TokenID  *uuid.UUID `json:"tokenId,omitempty"  gorm:"column:token_id"`
+	Category *string    `json:"category,omitempty" gorm:"column:category"`
+	// Details: JSON, an MCPCallDetails for MCP entries.
+	Details *string `json:"-" gorm:"column:details"`
+}
+
+// CategoryMCP marks entries for MCP tool calls, resource reads and writes.
+const CategoryMCP = "mcp"
+
+// MCPCallDetails is what an MCP entry records beyond its message.
+type MCPCallDetails struct {
+	Kind    string `json:"kind"` // tool, resource or write
+	Name    string `json:"name"`
+	Site    string `json:"site,omitempty"`
+	Project string `json:"project,omitempty"`
+	Outcome string `json:"outcome"` // ok, failed or refused
+	Status  int    `json:"status,omitempty"`
+	Bytes   int    `json:"bytes,omitempty"`
 }
 
 func (AuditLog) TableName() string {

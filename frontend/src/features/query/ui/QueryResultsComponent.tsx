@@ -833,7 +833,7 @@ export const QueryResultsComponent = ({
           )}
           <div className="min-w-0">
             <h2 className="m-0 text-[15px] font-semibold text-gray-900 dark:text-gray-50">Lines</h2>
-            <p className="m-0 mt-0.5 flex items-center gap-1 text-xs text-gray-500 dark:text-gray-400">
+            <div className="mt-0.5 flex items-center gap-1 text-xs text-gray-500 dark:text-gray-400">
               {isExecuting && queryResults.length === 0 && (
                 <Spin indicator={<LoadingOutlined spin />} size="small" />
               )}
@@ -841,7 +841,7 @@ export const QueryResultsComponent = ({
                 {countText} · {presetLabel ? `${presetLabel} layout` : 'Custom layout'}
                 {!selectedLog && queryResults.length > 0 && ' · click a line for its details'}
               </span>
-            </p>
+            </div>
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">

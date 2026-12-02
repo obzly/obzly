@@ -1,6 +1,7 @@
 package segments
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -93,4 +94,49 @@ func Test_EvictColdCache_InvalidMaxBytes_ReturnsError(t *testing.T) {
 	dir := t.TempDir()
 	assert.Error(t, EvictColdCache(dir, 0))
 	assert.Error(t, EvictColdCache(dir, -1))
+}
+
+func Test_EvictColdCache_FileARunningQueryResolved_StaysUntilTheQueryEnds(t *testing.T) {
+	dir := t.TempDir()
+	inUse := filepath.Join(dir, "logs", "proj1", "in-use.parquet")
+	other := filepath.Join(dir, "logs", "proj1", "other.parquet")
+	writeCachedFile(t, inUse, 800, 2*time.Hour)
+	writeCachedFile(t, other, 800, time.Hour)
+	query, endQuery := context.WithCancel(context.Background())
+	holdUntilDone(query)(inUse)
+
+	require.NoError(t, EvictColdCache(dir, 1000))
+
+	_, err := os.Stat(inUse)
+	assert.NoError(t, err, "the oldest file, but a running query reads it")
+	_, err = os.Stat(other)
+	assert.True(t, os.IsNotExist(err))
+
+	endQuery()
+	require.Eventually(t, func() bool { return !isHeld(inUse) }, time.Second, 10*time.Millisecond)
+	writeCachedFile(t, other, 800, time.Hour)
+	require.NoError(t, EvictColdCache(dir, 1000))
+	_, err = os.Stat(inUse)
+	assert.True(t, os.IsNotExist(err), "once the query ended it is evicted like any file")
+}
+
+func Test_HoldUntilDone_HeldByTwoQueries_ReleasedWhenBothEnd(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "a.parquet")
+	first, endFirst := context.WithCancel(context.Background())
+	second, endSecond := context.WithCancel(context.Background())
+	holdUntilDone(first)(path)
+	holdUntilDone(second)(path)
+
+	endFirst()
+	time.Sleep(20 * time.Millisecond)
+	assert.True(t, isHeld(path))
+	endSecond()
+	require.Eventually(t, func() bool { return !isHeld(path) }, time.Second, 10*time.Millisecond)
+
+	ended, endIt := context.WithCancel(context.Background())
+	endIt()
+	hold := holdUntilDone(ended)
+	time.Sleep(20 * time.Millisecond)
+	hold(path)
+	assert.False(t, isHeld(path), "a query already over holds nothing")
 }

@@ -25,13 +25,21 @@ func (c *HTTPController) RegisterRoutes(router gin.IRouter) {
 }
 
 func (c *HTTPController) Export(ctx *gin.Context) {
+	isJSON := strings.HasPrefix(ctx.GetHeader("Content-Type"), "application/json")
+	apiKey := ctx.GetHeader("X-API-Key")
+
+	// The key first: an unauthenticated body is never read or decoded.
+	projectID, err := c.service.Resolve(apiKey)
+	if err != nil {
+		c.writeError(ctx, err, isJSON)
+		return
+	}
+
 	body, err := otlp.ReadBody(ctx.Request)
 	if err != nil {
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": "failed to read request body"})
 		return
 	}
-
-	isJSON := strings.HasPrefix(ctx.GetHeader("Content-Type"), "application/json")
 
 	var request collectorlogsv1.ExportLogsServiceRequest
 	if isJSON {
@@ -46,10 +54,7 @@ func (c *HTTPController) Export(ctx *gin.Context) {
 		}
 	}
 
-	apiKey := ctx.GetHeader("X-API-Key")
-	clientIP := ctx.ClientIP()
-
-	accepted, rejected, err := c.service.Export(apiKey, clientIP, request.GetResourceLogs())
+	accepted, rejected, err := c.service.ExportForProject(projectID, apiKey, ctx.ClientIP(), request.GetResourceLogs())
 	if err != nil {
 		c.writeError(ctx, err, isJSON)
 		return

@@ -76,12 +76,15 @@ func Test_MCP_InventoryTools_ReadAssetsAndChangesOfTheCallersProjects(t *testing
 	})
 	assert.Len(t, list(t, assets, "assets"), 2)
 	assert.Equal(t, float64(3), assets["total"])
-	assert.Equal(t, true, assets["truncated"])
 	first := list(t, assets, "assets")[0].(map[string]any)
 	assert.Equal(t, "critical", first["health"])
 	assert.NotContains(t, first, "attributes", "attributes only in get_asset")
+	rest := call(t, e.session, "list_assets", map[string]any{
+		"project": e.project.ID.String(), "kind": []any{"pod"}, "limit": 2, "cursor": assets["nextCursor"],
+	})
+	assert.Len(t, list(t, rest, "assets"), 1, "the cursor reaches the third pod")
 
-	detail := call(t, e.session, "get_asset", map[string]any{"id": cluster.ID.String()})
+	detail := call(t, e.session, "get_asset", map[string]any{"assetId": cluster.ID.String()})
 	assert.Equal(t, "prd", detail["asset"].(map[string]any)["name"])
 	assert.Len(t, list(t, detail, "children"), 3)
 	podDetail := call(t, e.session, "get_asset", map[string]any{"id": pods[0].ID.String()})

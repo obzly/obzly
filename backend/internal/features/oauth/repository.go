@@ -1,6 +1,7 @@
 package oauth
 
 import (
+	"context"
 	"errors"
 	"time"
 
@@ -23,6 +24,29 @@ func (r *OAuthRepository) GetClient(clientID string) (*RegisteredClient, error) 
 		return nil, nil
 	}
 	return &client, err
+}
+
+// CountUnusedClientsSince counts registered clients created after since that
+// were never used.
+func (r *OAuthRepository) CountUnusedClientsSince(since time.Time) (int64, error) {
+	var count int64
+	err := storage.GetDb().Model(&RegisteredClient{}).
+		Where("used_at IS NULL AND created_at > ?", since).Count(&count).Error
+	return count, err
+}
+
+func (r *OAuthRepository) MarkClientUsed(clientID string, now time.Time) error {
+	return storage.GetDb().Model(&RegisteredClient{}).
+		Where("client_id = ? AND used_at IS NULL", clientID).Update("used_at", now).Error
+}
+
+// DeleteUnusedClients deletes registered clients created before cutoff that
+// never got a token.
+func (r *OAuthRepository) DeleteUnusedClients(ctx context.Context, cutoff time.Time) (int64, error) {
+	result := storage.GetDb().WithContext(ctx).Exec(`DELETE FROM oauth_clients c
+		WHERE c.used_at IS NULL AND c.created_at < ?
+		  AND NOT EXISTS (SELECT 1 FROM oauth_refresh_tokens r WHERE r.client_id = c.client_id)`, cutoff)
+	return result.RowsAffected, result.Error
 }
 
 func (r *OAuthRepository) CreateRefreshToken(token *RefreshToken) error {

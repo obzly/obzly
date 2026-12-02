@@ -48,11 +48,35 @@ func Test_Middleware_SPAResponse_SendsScriptRestrictingCSP(t *testing.T) {
 	assert.Contains(t, csp, "object-src 'none'")
 	assert.Contains(t, csp, "base-uri 'self'")
 	assert.Contains(t, csp, "frame-ancestors 'none'")
-	assert.Contains(t, csp, "https://fonts.googleapis.com")
-	assert.Contains(t, csp, "https://fonts.gstatic.com")
+	assert.Contains(t, csp, "form-action 'self'", "injected markup must not post a form to another origin")
+	assert.NotContains(t, csp, "https:", "fonts are self-hosted; nothing third-party is allowed")
 }
 
-func Test_Middleware_SwaggerUI_KeepsOnlyFrameAncestors(t *testing.T) {
+func Test_Middleware_APIResponse_IsNotStored(t *testing.T) {
+	router := testRouter()
+	router.GET("/api/v1/users/me", func(ctx *gin.Context) { ctx.Status(http.StatusOK) })
+	router.GET("/sites/eu/api/v1/projects", func(ctx *gin.Context) { ctx.Status(http.StatusOK) })
+	router.GET("/api/v1/own", func(ctx *gin.Context) {
+		ctx.Header("Cache-Control", "public, max-age=60")
+		ctx.Status(http.StatusOK)
+	})
+	router.GET("/assets/index-abc.js", func(ctx *gin.Context) { ctx.Status(http.StatusOK) })
+	cacheControl := func(path string) string {
+		req, _ := http.NewRequest(http.MethodGet, path, nil)
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, req)
+		return recorder.Header().Get("Cache-Control")
+	}
+
+	assert.Equal(t, "no-store", cacheControl("/api/v1/users/me"))
+	assert.Equal(t, "no-store", cacheControl("/sites/eu/api/v1/projects"))
+	assert.Equal(t, "public, max-age=60", cacheControl("/api/v1/own"), "a handler's own value wins")
+	assert.Empty(t, cacheControl("/assets/index-abc.js"), "static assets keep their own caching")
+}
+
+// The Swagger UI bundle (swaggo/files v2) has no inline script, so it runs
+// under the app's policy instead of a frame-ancestors-only one.
+func Test_Middleware_SwaggerUI_GetsTheAppPolicy(t *testing.T) {
 	router := testRouter()
 	router.GET("/api/v1/docs/swagger/*any", func(ctx *gin.Context) { ctx.Status(http.StatusOK) })
 
@@ -60,7 +84,7 @@ func Test_Middleware_SwaggerUI_KeepsOnlyFrameAncestors(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, req)
 
-	assert.Equal(t, "frame-ancestors 'none'", recorder.Header().Get("Content-Security-Policy"))
+	assert.Equal(t, security_headers.ContentSecurityPolicy, recorder.Header().Get("Content-Security-Policy"))
 	assert.Equal(t, "DENY", recorder.Header().Get("X-Frame-Options"))
 }
 

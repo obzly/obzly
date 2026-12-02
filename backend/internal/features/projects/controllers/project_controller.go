@@ -425,7 +425,7 @@ func (c *ProjectController) DeleteProject(ctx *gin.Context) {
 
 // GetProjectAuditLogs
 // @Summary Get project audit logs
-// @Description Retrieve audit logs for a specific project (member access required)
+// @Description Retrieve audit logs for a specific project (project admin or owner)
 // @Tags projects
 // @Accept json
 // @Produce json

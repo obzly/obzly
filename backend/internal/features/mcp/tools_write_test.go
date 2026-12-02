@@ -54,7 +54,8 @@ func Test_WriteTools_AreListedOnlyOnTheWriteServer_WithWriteAnnotations(t *testi
 	found := 0
 	for _, tool := range writeTools {
 		if !strings.Contains(strings.Join(writeToolNames, " "), tool.Name) {
-			assert.True(t, tool.Annotations.ReadOnlyHint, tool.Name)
+			// cancel_query only deletes a query's kept rows (see Test_ToolList_MatchesTheSnapshot).
+			assert.Equal(t, tool.Name != "cancel_query", tool.Annotations.ReadOnlyHint, tool.Name)
 			continue
 		}
 		found++
@@ -72,6 +73,7 @@ func Test_WriteTools_AreListedOnlyOnTheWriteServer_WithWriteAnnotations(t *testi
 		schema, ok := tool.OutputSchema.(map[string]any)
 		require.True(t, ok, "%s has no outputSchema", tool.Name)
 		assert.Contains(t, schema["properties"], "changed", tool.Name)
+		assert.Contains(t, schema["properties"], confirmTokenKey, tool.Name)
 	}
 	assert.Equal(t, len(writeToolNames), found)
 }
@@ -163,8 +165,9 @@ func Test_WriteTool_WithoutConfirm_ReturnsAPreviewAndWritesNothing(t *testing.T)
 	site := newFakeSite(t)
 	tools := &toolSet{exec: &apiExecutor{engine: site}}
 	handler := wrapWrite("create_silence", tools.planCreateSilence)
+	request := writeRequest(uuid.New(), writeScopes(), true)
 
-	result, _, err := handler(context.Background(), writeRequest(uuid.New(), writeScopes(), true), site.silenceArgs())
+	result, _, err := handler(context.Background(), request, site.silenceArgs())
 	require.NoError(t, err)
 	text := resultText(result)
 	assert.Contains(t, text, `"preview":true`)
@@ -175,8 +178,8 @@ func Test_WriteTool_WithoutConfirm_ReturnsAPreviewAndWritesNothing(t *testing.T)
 	assert.Empty(t, site.writes)
 
 	args := site.silenceArgs()
-	args.Confirm = true
-	result, _, err = handler(context.Background(), writeRequest(uuid.New(), writeScopes(), true), args)
+	args.Confirm, args.ConfirmToken = true, previewToken(t, result)
+	result, _, err = handler(context.Background(), request, args)
 	require.NoError(t, err)
 	assert.Contains(t, resultText(result), `"changed":true`)
 	require.Equal(t, []string{"POST /api/v1/projects/" + site.projectID + "/silences"}, site.writes)
@@ -189,6 +192,7 @@ func Test_WriteTool_WithoutConfirm_ReturnsAPreviewAndWritesNothing(t *testing.T)
 
 func Test_WriteTool_WhenTheWriteLimitIsReached_RefusesBeforeWriting(t *testing.T) {
 	useOpenLimiters(t)
+	useConfirmTokens(t, acceptingTokens{})
 	limiter := &stubWriteLimiter{allowed: false}
 	writeRateLimiter = limiter
 	site := newFakeSite(t)
@@ -260,7 +264,48 @@ func Test_Confirmation_FollowsTheUsersElicitationAnswer(t *testing.T) {
 
 	plain := &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{}}
 	assert.Equal(t, confirmPreview, confirmation(plain, confirmArg{}, state))
-	assert.Equal(t, confirmGranted, confirmation(plain, confirmArg{Confirm: true}, state))
+	assert.Equal(t, confirmClaimed, confirmation(plain, confirmArg{Confirm: true}, state))
+}
+
+// confirm: true is set by the model: a prompt-injected first call with it
+// must get a preview, and only that preview's token (once, for exactly
+// those arguments) lets the write run.
+func Test_WriteTool_ConfirmWithoutTheirPreviewsToken_OnlyPreviews(t *testing.T) {
+	useOpenLimiters(t)
+	site := newFakeSite(t)
+	tools := &toolSet{exec: &apiExecutor{engine: site}}
+	handler := wrapWrite("create_silence", tools.planCreateSilence)
+	userID := uuid.New()
+	request := writeRequest(userID, writeScopes(), true)
+	call := func(request *mcp.CallToolRequest, args createSilenceArgs) string {
+		result, _, err := handler(context.Background(), request, args)
+		require.NoError(t, err)
+		return resultText(result)
+	}
+	preview := func() string {
+		result, _, err := handler(context.Background(), request, site.silenceArgs())
+		require.NoError(t, err)
+		return previewToken(t, result)
+	}
+
+	claimed := site.silenceArgs()
+	claimed.Confirm = true
+	assert.Contains(t, call(request, claimed), `"preview":true`, "confirm: true on the first call")
+
+	other := site.silenceArgs()
+	other.Comment, other.Confirm, other.ConfirmToken = "something else", true, preview()
+	assert.Contains(t, call(request, other), `"preview":true`, "a token for other arguments")
+
+	confirmed := site.silenceArgs()
+	confirmed.Confirm, confirmed.ConfirmToken = true, preview()
+	anotherToken := writeRequest(userID, writeScopes(), true)
+	assert.Contains(t, call(anotherToken, confirmed), `"preview":true`, "a token of another access token")
+	assert.Empty(t, site.writes)
+
+	confirmed.ConfirmToken = preview()
+	assert.Contains(t, call(request, confirmed), `"changed":true`)
+	assert.Contains(t, call(request, confirmed), `"preview":true`, "a token works once")
+	assert.Len(t, site.writes, 1)
 }
 
 func Test_AuditArgs_AreCanonicalAndLeaveOutConfirm(t *testing.T) {
@@ -387,6 +432,28 @@ func (openLimiter) CheckRateLimit(uuid.UUID, int, int) (*rate_limit.RateLimitRes
 func (l *stubWriteLimiter) allowWrite(uuid.UUID) (bool, time.Duration, error) {
 	l.calls++
 	return l.allowed, time.Minute, nil
+}
+
+// acceptingTokens accepts any confirmToken.
+type acceptingTokens struct{}
+
+func (acceptingTokens) issue(string) (string, error)        { return "token", nil }
+func (acceptingTokens) redeem(string, string) (bool, error) { return true, nil }
+
+func useConfirmTokens(t *testing.T, store confirmTokenStore) {
+	t.Helper()
+	previous := confirmTokens
+	confirmTokens = store
+	t.Cleanup(func() { confirmTokens = previous })
+}
+
+func previewToken(t *testing.T, result *mcp.CallToolResult) string {
+	t.Helper()
+	var preview map[string]any
+	require.NoError(t, json.Unmarshal([]byte(resultText(result)), &preview))
+	token, _ := preview[confirmTokenKey].(string)
+	require.NotEmpty(t, token, resultText(result))
+	return token
 }
 
 func useOpenLimiters(t *testing.T) {

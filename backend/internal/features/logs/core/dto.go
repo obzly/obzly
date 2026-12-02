@@ -21,6 +21,12 @@ type LogQueryRequestDTO struct {
 	// TimestampsOnly: rows carry only id and timestamp. The quota cutoff's deep
 	// offset holds offset+limit rows, which exceeded worker memory with every column.
 	TimestampsOnly bool `json:"-"`
+	// CountTimeout bounds the total count (SEARCH_COUNT_TIMEOUT_SECONDS); a
+	// count past it is skipped (CountSkipped) and the page still returned.
+	CountTimeout time.Duration `json:"-"`
+	// SearchDeadline replaces the page search's 170 s (a query job's longer
+	// budget); 0 keeps it.
+	SearchDeadline time.Duration `json:"-"`
 }
 
 // TotalNotCounted is LogQueryResponseDTO.Total when no count was made.
@@ -39,12 +45,29 @@ type ExecuteSQLQueryRequestDTO struct {
 	TimeRange *TimeRangeDTO `json:"timeRange,omitempty"`
 	// ScanBudget: set by the HTTP service from QUERY_MAX_SCAN_GB.
 	ScanBudget int64 `json:"-"`
+	// StatementTimeout bounds the user's statement once the "logs" table is
+	// built: the HTTP service sets InteractiveSQLStatementTimeout; 0 (dashboard
+	// SQL panels, SQL alert rules) keeps the querier's 15 s.
+	StatementTimeout time.Duration `json:"-"`
+	// TotalTimeout replaces the 170 s bound on table plus statement, and
+	// MaxRows the 10,000-row cap (a query job's limits); 0 keeps them.
+	TotalTimeout time.Duration `json:"-"`
+	MaxRows      int           `json:"-"`
+	// MaxBytes replaces the querier's MaxSQLResultBytes (a query job's budget).
+	MaxBytes int64 `json:"-"`
 }
+
+// InteractiveSQLStatementTimeout is the statement limit for SQL someone runs
+// by hand (SQL mode, MCP query_logs_sql). Panels and alert rules run on
+// every refresh and evaluation, so they keep the shorter default.
+const InteractiveSQLStatementTimeout = 60 * time.Second
 
 // SQLQueryResponseDTO is generic (columns + rows) because user SQL can
 // project any columns.
 type SQLQueryResponseDTO struct {
-	Columns      []string `json:"columns"`
+	Columns []string `json:"columns"`
+	// ColumnTypes are DuckDB's type names, one per column.
+	ColumnTypes  []string `json:"columnTypes,omitempty"`
 	Rows         [][]any  `json:"rows"`
 	RowCount     int      `json:"rowCount"`
 	Truncated    bool     `json:"truncated"`

@@ -18,8 +18,10 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/valkey-io/valkey-go"
 	"gorm.io/gorm"
 
+	"obzly/internal/cache"
 	control_plane_models "obzly/internal/features/control_plane/models"
 	control_plane_services "obzly/internal/features/control_plane/services"
 	"obzly/internal/storage"
@@ -34,6 +36,8 @@ const (
 	// siteKeyCheckInterval: the least time between two reads of a Site's
 	// key, which unauthenticated requests can trigger.
 	siteKeyCheckInterval = time.Minute
+	// requestSeenPrefix keys the MACs of accepted document requests.
+	requestSeenPrefix = "sharedconfig:request:"
 	// requestMaxSkew: how far a Site's signed request time may be off.
 	requestMaxSkew = 5 * time.Minute
 
@@ -301,6 +305,12 @@ func Document(ctx context.Context, siteID string, auth SiteAuth) (string, error)
 	if err != nil {
 		return "", err
 	}
+	// A replayed request still gets the document (sealed to the Site, so useless to
+	// anyone else) but must not move the Site's reported state. A twin replica signing
+	// the same second and version lands here too; the first one already reported it.
+	if !firstUse(ctx, siteID, auth.MAC) {
+		return raw, nil
+	}
 	// The Site proved it holds the pinned key, so a different key read from
 	// its address since is not its own.
 	updates := map[string]any{
@@ -567,6 +577,27 @@ func readSiteKey(ctx context.Context, site *control_plane_models.Site) (string, 
 		return "", errors.New("the Site publishes no shared-config key (it is older than this control plane)")
 	}
 	return info.SharedConfigKey, nil
+}
+
+// firstUse records a signed request's MAC for longer than the accepted time window and
+// reports whether it was new. Valkey trouble counts as seen: a missed status update is
+// harmless, an unchecked replay is not.
+func firstUse(ctx context.Context, siteID, mac string) bool {
+	client := cache.GetCache()
+	err := client.Do(ctx, client.B().Set().
+		Key(requestSeenPrefix+siteID+":"+mac).
+		Value("1").
+		Nx().
+		ExSeconds(int64((2*requestMaxSkew + time.Minute).Seconds())).
+		Build()).Error()
+	if err == nil {
+		return true
+	}
+	if !valkey.IsValkeyNil(err) {
+		logger.GetLogger().Warn("failed to record a shared-config request; not recording the Site's status",
+			"site", siteID, "error", err)
+	}
+	return false
 }
 
 // authentic checks the Site signed this request with the key pinned for it.

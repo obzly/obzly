@@ -41,6 +41,13 @@ spec:
     - name: client
       port: 4222
 ---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: obzly-broker
+  namespace: obzly
+automountServiceAccountToken: false
+---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -76,7 +83,10 @@ spec:
         prometheus.io/port: "9464"
         prometheus.io/path: /metrics
     spec:
-      serviceAccountName: obzly
+      # Its own account, without the S3 role: a broker never touches object
+      # storage, nor the Kubernetes API.
+      serviceAccountName: obzly-broker
+      automountServiceAccountToken: false
       # Above the 30s lame-duck period.
       terminationGracePeriodSeconds: 60
       nodeSelector:
@@ -130,11 +140,21 @@ spec:
                 nats-route://obzly-broker-2.obzly-broker-headless.obzly.svc:6222
             - name: JETSTREAM_DIR
               value: /jetstream
+            # A broker's credentials, not the rest of the Secret (database
+            # password, OAuth secrets): every process connects to Valkey at start.
+            - name: NATS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: obzly-secrets
+                  key: NATS_TOKEN
+            - name: VALKEY_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: obzly-secrets
+                  key: VALKEY_PASSWORD
           envFrom:
             - configMapRef:
                 name: obzly-config
-            - secretRef:
-                name: obzly-secrets
           ports:
             - name: client
               containerPort: 4222

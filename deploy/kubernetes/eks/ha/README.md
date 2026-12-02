@@ -46,7 +46,10 @@ no executors running, `api` pods run queries themselves.
 Same prerequisites as `../README.md` (IRSA role, S3 bucket, external Postgres), plus:
 
 - **`NATS_TOKEN` and `QUERIER_TOKEN` in `../secret.yaml`**: replace both `<RANDOM_SECRET>`
-  placeholders with different long random strings (`openssl rand -hex 32`).
+  placeholders with different long random strings (`openssl rand -hex 32`). Brokers read only
+  `NATS_TOKEN` and `VALKEY_PASSWORD` from the Secret and run as their own `obzly-broker` service
+  account, without the S3 role. For a Secret per tier, or TLS between brokers and clients (`NATS_TLS_*` in
+  `docs/configuration.md`), see the Helm chart, which does both.
 - **On-demand nodes for the brokers**: `broker.yaml` selects `eks.amazonaws.com/capacityType:
   ON_DEMAND`; change it to your cluster's on-demand label (e.g. `karpenter.sh/capacity-type:
   on-demand`). Brokers must never run on Spot. The PVCs use the cluster's default storage class.

@@ -1,0 +1,56 @@
+name: GeoIP pin
+
+# DB-IP keeps only the current and previous month online, so a release
+# build fails once the Dockerfile's GeoIP pin is two months old. This opens
+# (or updates) a PR moving it to the current month. CHORE: the new database
+# ships with the next release instead of cutting one.
+on:
+  schedule:
+    - cron: "23 4 3 * *" # the 3rd, 04:23 UTC: DB-IP publishes a month on the 1st
+  workflow_dispatch:
+
+concurrency:
+  group: geoip-pin
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Pin this month's database
+        id: pin
+        run: .github/scripts/update-geoip-pin.sh Dockerfile
+
+      # A PR opened with GITHUB_TOKEN starts no workflows, so its required
+      # checks never report; a GEOIP_PR_TOKEN secret (GitHub App or
+      # fine-grained token: contents + pull requests write) avoids that.
+      - name: Open or update the PR
+        if: steps.pin.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
+        with:
+          token: ${{ secrets.GEOIP_PR_TOKEN || github.token }}
+          branch: chore/geoip-pin
+          delete-branch: true
+          add-paths: Dockerfile
+          sign-commits: true
+          commit-message: "CHORE (docker): pin DB-IP Lite GeoIP to ${{ steps.pin.outputs.month }}"
+          title: "CHORE (docker): pin DB-IP Lite GeoIP to ${{ steps.pin.outputs.month }}"
+          body: |
+            Moves the Dockerfile's DB-IP Lite country database to `${{ steps.pin.outputs.month }}`
+            (`GEOIP_SHA256=${{ steps.pin.outputs.sha256 }}`, SHA-256 of the decompressed `.mmdb`).
+            Its SHA1 matched the one on db-ip.com's download page. DB-IP keeps only two months
+            online, so release builds fail once the pin is older than that.
+
+            Opened by `.github/workflows/geoip-pin.yml`. If no checks started (the PR came from
+            `GITHUB_TOKEN`), close and reopen it.

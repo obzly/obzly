@@ -2,11 +2,8 @@ package metrics_promapi
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"time"
 
-	api_keys "obzly/internal/features/api_keys"
 	metrics_promql "obzly/internal/features/metrics/promql"
 	"obzly/internal/util/attrnames"
 
@@ -17,40 +14,18 @@ import (
 	"github.com/prometheus/prometheus/util/annotations"
 )
 
-var errUnauthenticated = errors.New("invalid or missing API key")
-
 // queryTimeout bounds every call: metadata lookups bypass the engine's
 // Timeout, which also only fires between evaluation steps, so a hung
 // storage read would outlive it.
 const queryTimeout = 2 * time.Minute
 
-// MetricsQueryService authenticates every call by the project's API key:
-// Prometheus clients can't send a user Bearer token.
-type MetricsQueryService struct {
-	apiKeyService *api_keys.ApiKeyService
-}
-
-func (s *MetricsQueryService) authenticate(projectID uuid.UUID, apiKey string) error {
-	if apiKey == "" {
-		return errUnauthenticated
-	}
-
-	result, err := s.apiKeyService.ValidateApiKey(apiKey, projectID)
-	if err != nil {
-		return fmt.Errorf("failed to validate API key: %w", err)
-	}
-	if !result.IsValid {
-		return errUnauthenticated
-	}
-	return nil
-}
+// MetricsQueryService answers the Prometheus API; the controller has
+// authenticated the reader (readauth).
+type MetricsQueryService struct{}
 
 func (s *MetricsQueryService) InstantQuery(
-	projectID uuid.UUID, apiKey, query string, ts time.Time,
+	projectID uuid.UUID, query string, ts time.Time,
 ) (parser.Value, annotations.Annotations, error) {
-	if err := s.authenticate(projectID, apiKey); err != nil {
-		return nil, nil, err
-	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
 	defer cancel()
@@ -69,11 +44,8 @@ func (s *MetricsQueryService) InstantQuery(
 }
 
 func (s *MetricsQueryService) RangeQuery(
-	projectID uuid.UUID, apiKey, query string, start, end time.Time, step time.Duration,
+	projectID uuid.UUID, query string, start, end time.Time, step time.Duration,
 ) (parser.Value, annotations.Annotations, error) {
-	if err := s.authenticate(projectID, apiKey); err != nil {
-		return nil, nil, err
-	}
 
 	if err := metrics_promql.ValidateRangeQueryResolution(start, end, step); err != nil {
 		return nil, nil, err
@@ -98,11 +70,8 @@ func (s *MetricsQueryService) RangeQuery(
 // Series answers /api/v1/series with match[] semantics: a union across
 // matcherSets, an intersection within one.
 func (s *MetricsQueryService) Series(
-	projectID uuid.UUID, apiKey string, matcherSets [][]*labels.Matcher, start, end time.Time,
+	projectID uuid.UUID, matcherSets [][]*labels.Matcher, start, end time.Time,
 ) ([]map[string]string, error) {
-	if err := s.authenticate(projectID, apiKey); err != nil {
-		return nil, err
-	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
 	defer cancel()
@@ -139,11 +108,8 @@ func (s *MetricsQueryService) Series(
 }
 
 func (s *MetricsQueryService) LabelNames(
-	projectID uuid.UUID, apiKey string, matchers []*labels.Matcher, start, end time.Time,
+	projectID uuid.UUID, matchers []*labels.Matcher, start, end time.Time,
 ) ([]string, error) {
-	if err := s.authenticate(projectID, apiKey); err != nil {
-		return nil, err
-	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
 	defer cancel()
@@ -159,11 +125,8 @@ func (s *MetricsQueryService) LabelNames(
 }
 
 func (s *MetricsQueryService) LabelValues(
-	projectID uuid.UUID, apiKey, labelName string, matchers []*labels.Matcher, start, end time.Time,
+	projectID uuid.UUID, labelName string, matchers []*labels.Matcher, start, end time.Time,
 ) ([]string, error) {
-	if err := s.authenticate(projectID, apiKey); err != nil {
-		return nil, err
-	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
 	defer cancel()

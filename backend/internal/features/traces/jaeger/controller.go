@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"time"
 
+	"obzly/internal/features/readauth"
 	spans_core "obzly/internal/features/spans/core"
 	"obzly/internal/query"
 	"obzly/internal/util/logger"
@@ -22,7 +23,7 @@ type JaegerController struct {
 }
 
 func (c *JaegerController) RegisterRoutes(router gin.IRouter) {
-	jaegerRoutes := router.Group("/api/v1/jaeger/:projectId/api")
+	jaegerRoutes := router.Group("/api/v1/jaeger/:projectId/api", c.authenticate)
 
 	jaegerRoutes.GET("/services", c.ListServices)
 	jaegerRoutes.GET("/services/:service/operations", c.ListOperations)
@@ -38,7 +39,7 @@ func (c *JaegerController) ListServices(ctx *gin.Context) {
 		return
 	}
 
-	services, err := c.service.ListServices(ctx.Request.Context(), projectID, apiKeyFromRequest(ctx))
+	services, err := c.service.ListServices(ctx.Request.Context(), projectID)
 	if err != nil {
 		writeError(ctx, err)
 		return
@@ -54,7 +55,7 @@ func (c *JaegerController) ListOperations(ctx *gin.Context) {
 	}
 
 	operations, err := c.service.ListOperations(
-		ctx.Request.Context(), projectID, apiKeyFromRequest(ctx), ctx.Param("service"))
+		ctx.Request.Context(), projectID, ctx.Param("service"))
 	if err != nil {
 		writeError(ctx, err)
 		return
@@ -70,7 +71,7 @@ func (c *JaegerController) ListOperationsLegacy(ctx *gin.Context) {
 	}
 
 	operations, err := c.service.ListOperations(
-		ctx.Request.Context(), projectID, apiKeyFromRequest(ctx), ctx.Query("service"))
+		ctx.Request.Context(), projectID, ctx.Query("service"))
 	if err != nil {
 		writeError(ctx, err)
 		return
@@ -103,7 +104,7 @@ func (c *JaegerController) SearchTraces(ctx *gin.Context) {
 	// "tags" filtering is unsupported and ignored rather than rejected, so
 	// a client with a tag filter still gets (unfiltered) results.
 
-	traces, err := c.service.SearchTraces(ctx.Request.Context(), projectID, apiKeyFromRequest(ctx), request)
+	traces, err := c.service.SearchTraces(ctx.Request.Context(), projectID, request)
 	if err != nil {
 		writeError(ctx, err)
 		return
@@ -118,7 +119,7 @@ func (c *JaegerController) GetTrace(ctx *gin.Context) {
 		return
 	}
 
-	trace, err := c.service.GetTrace(projectID, apiKeyFromRequest(ctx), ctx.Param("traceId"))
+	trace, err := c.service.GetTrace(projectID, ctx.Param("traceId"))
 	if err != nil {
 		writeError(ctx, err)
 		return
@@ -136,13 +137,22 @@ func parseProjectID(ctx *gin.Context) (uuid.UUID, bool) {
 	return projectID, true
 }
 
-// apiKeyFromRequest accepts the X-API-Key header or an "?api_key=" query
-// param: some Jaeger clients can only add query params, not headers.
-func apiKeyFromRequest(ctx *gin.Context) string {
-	if apiKey := ctx.GetHeader("X-API-Key"); apiKey != "" {
-		return apiKey
+// authenticate needs a reader with access to the project: API keys only ingest.
+func (c *JaegerController) authenticate(ctx *gin.Context) {
+	projectID, ok := parseProjectID(ctx)
+	if !ok {
+		ctx.Abort()
+		return
 	}
-	return ctx.Query("api_key")
+	if _, err := readauth.Authenticate(ctx, projectID); err != nil {
+		status := readauth.Status(err)
+		if status >= http.StatusInternalServerError {
+			logger.GetLogger().Warn("Jaeger API sign-in check failed", "error", err)
+		}
+		ctx.AbortWithStatusJSON(status, Response{Errors: []string{readauth.Message(err)}})
+		return
+	}
+	ctx.Next()
 }
 
 func writeData(ctx *gin.Context, data any) {
@@ -159,8 +169,6 @@ func writeError(ctx *gin.Context, err error) {
 		return
 	}
 	switch err {
-	case errUnauthenticated:
-		ctx.JSON(http.StatusUnauthorized, Response{Errors: []string{err.Error()}})
 	case errTraceNotFound:
 		ctx.JSON(http.StatusNotFound, Response{Errors: []string{err.Error()}})
 	default:

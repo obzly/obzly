@@ -68,10 +68,16 @@ export const syntheticsApi = {
   getTest: (id: string): Promise<TestRun> => apiHelper.fetchGetJson(`${base()}/tests/${id}`),
 
   /** Mints an ingest key on a destination's Site (not the Site picked in the UI). */
-  async createSiteApiKey(siteId: string, projectId: string, name: string): Promise<string> {
+  /** scopes: beyond ingest; 'cloud' lets cloud connections post cost and posture data with it. */
+  async createSiteApiKey(
+    siteId: string,
+    projectId: string,
+    name: string,
+    scopes: string[] = [],
+  ): Promise<string> {
     const key: { token?: string } = await apiHelper.fetchPostJson(
       `${siteBase(siteId)}/projects/api-keys/${projectId}`,
-      body({ name }),
+      body({ name, scopes }),
     );
     if (!key.token) throw new Error('The Site returned no key');
     return key.token;

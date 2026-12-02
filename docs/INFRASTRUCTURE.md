@@ -234,7 +234,12 @@ that provider's options, names and templates.
      management account; cost and billing reads from the management account);
    - Azure: one subscription (subscription ID), or a management group.
 
-   Plus the connection's name and the **probe group** that runs the scans.
+   Plus the connection's name, the **probe group** that runs the scans and the **destination**
+   its results go to. Cost and posture batches need the destination's API key to have the
+   **Cloud data** scope (`cloud`): tick it when the destination creates its key, or turn it on
+   under the project's API keys on the Site. A key without it is refused with a 403 that names
+   the scope; inventory, which is ordinary metrics, works with any key. Keys created before
+   v1.2.5 have the scope already.
 4. **Access method**, in the provider's own terms:
    - **the probe's own identity:**
      - AWS: the IAM identity (EC2 instance profile, IRSA, EKS Pod Identity);
@@ -261,11 +266,24 @@ that provider's options, names and templates.
 
 | Use | AWS | Azure |
 | --- | --- | --- |
-| Inventory | `ViewOnlyAccess`, plus `elasticloadbalancing:DescribeTargetHealth`, `tag:GetResources`, `eks:DescribeCluster`, `ec2:DescribeInstanceStatus` | `Reader` |
+| Inventory | Exactly the calls discovery and health scans make: `ec2:DescribeRegions`, `DescribeInstances`, `DescribeInstanceStatus`; `elasticloadbalancing:DescribeLoadBalancers`, `DescribeTargetGroups`, `DescribeTargetHealth`; `eks:ListClusters`, `DescribeCluster`; `rds:DescribeDBInstances`; `autoscaling:DescribeAutoScalingGroups`; `lambda:ListFunctions`; `s3:ListAllMyBuckets` | `Reader` |
+| Organization (any use) | `organizations:ListAccounts`, used in the management account to list the member accounts (the template always grants it; elsewhere AWS refuses it) | - |
 | Cost and billing, security posture | See [Permissions per use](CLOUD_COST_POSTURE.md#permissions-per-use) in `CLOUD_COST_POSTURE.md` | Same |
 
-Every permission is read-only. Nothing in a template lets Obzly change a resource or read data in
-buckets, databases or secrets, apart from the billing export bucket when one is chosen.
+The AWS inventory list is kept next to the code: a test in `internal/cloud/discovery` runs discovery
+and a health scan and fails if the probe calls an action the template's `inventory` statement
+doesn't grant, or the statement grants one it no longer calls. Before v1.2.5 the template attached
+the AWS managed `ViewOnlyAccess` policy instead; a stack keeps it until it's updated with the new
+template.
+
+Every permission is read-only. Nothing in a template lets Obzly change a resource, read objects in
+buckets (apart from the billing export's prefix when one is chosen; the AWS template requires a
+non-empty prefix), read database rows or read Secrets Manager / Key Vault values. The roles do
+return resource configuration, which can carry secrets put there: inventory's
+`lambda:ListFunctions` returns Lambda environment variables, and posture's `SecurityAudit` can read,
+for example, EC2 user data, ECS task definitions and CloudFormation parameters (Azure `Reader` sees
+resource properties alike). Obzly keeps none of it apart from the names and attributes it shows.
+Keep secrets out of configuration, and treat the probe and its token as able to read it.
 
 ### Credentials are never stored in Obzly
 
@@ -285,8 +303,7 @@ buckets, databases or secrets, apart from the billing export bucket when one is 
 
 ### Inventory discovery
 
-- **AWS, per region:** EC2, ELBv2 with target health, EKS, RDS, Auto Scaling, Lambda and S3, plus
-  `tag:GetResources` for everything else.
+- **AWS, per region:** EC2, ELBv2 with target health, EKS, RDS, Auto Scaling, Lambda and S3.
 - **Azure:** one Resource Graph query plus Resource Health.
 - **Follow-up:** CloudWatch / Azure Monitor health metrics for load balancers and databases.
 - **Delivery:** OTLP log records shaped as OTel entity events (`entity.type`, `entity.id`,
@@ -333,7 +350,7 @@ Where the build differs from, or adds to, the cloud design above:
     Organization it lists the accounts with the management account's role, then assumes the role
     of the same name in each (up to 200 accounts), four accounts and four regions per account at
     a time. An account without the role is listed in the scan's errors; the rest are scanned.
-    `tag:GetResources` breadth is not built yet.
+    `tag:GetResources` breadth is not built yet (it would add that action to the role).
   - Azure is plain REST: a token from IMDS or Entra (client assertion), then one Resource Graph
     query, paged.
   - A denied call marks the use "needs permission" with the missing action; the rest is still

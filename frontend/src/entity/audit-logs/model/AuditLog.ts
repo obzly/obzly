@@ -7,4 +7,7 @@ export interface AuditLog {
   userEmail?: string;
   userName?: string;
   projectName?: string;
+  /** The access token or connected app an MCP entry was made with. */
+  tokenId?: string | null;
+  category?: 'mcp' | null;
 }

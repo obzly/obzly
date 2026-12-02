@@ -88,7 +88,8 @@ func Test_MCP_MonitorStatus_OnControlPlane_ReadsResultsThroughTheSiteProxy(t *te
 	require.NoError(t, err)
 	checkID = check.ID.String()
 	token, err := access_tokens.GetAccessTokenService().Create(user,
-		&access_tokens.CreateAccessTokenRequestDTO{Name: "cp", ExpiresInDays: 30}, true)
+		&access_tokens.CreateAccessTokenRequestDTO{Name: "cp", ExpiresInDays: 30, Toolsets: []string{"synthetics"}},
+		true)
 	require.NoError(t, err)
 
 	gin.SetMode(gin.TestMode)

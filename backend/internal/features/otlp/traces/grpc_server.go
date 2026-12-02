@@ -13,10 +13,6 @@ import (
 	collectortracev1 "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 )
 
-// apiKeyMetadataKey carries the API key in gRPC metadata, as for every OTLP
-// signal.
-const apiKeyMetadataKey = "x-api-key"
-
 // GRPCServer implements collectortracev1.TraceServiceServer on the shared OTLP
 // gRPC server.
 type GRPCServer struct {
@@ -28,9 +24,13 @@ func (s *GRPCServer) Export(
 	ctx context.Context,
 	request *collectortracev1.ExportTraceServiceRequest,
 ) (*collectortracev1.ExportTraceServiceResponse, error) {
-	apiKey := apiKeyFromMetadata(ctx)
-
-	accepted, rejected, err := s.service.Export(apiKey, request.GetResourceSpans())
+	var accepted, rejected int
+	var err error
+	if projectID, ok := otlp.ProjectFromContext(ctx); ok {
+		accepted, rejected, err = s.service.ExportForProject(projectID, request.GetResourceSpans())
+	} else {
+		accepted, rejected, err = s.service.Export(apiKeyFromMetadata(ctx), request.GetResourceSpans())
+	}
 	if err != nil {
 		return nil, grpcStatusFor(err)
 	}
@@ -52,7 +52,7 @@ func apiKeyFromMetadata(ctx context.Context) string {
 		return ""
 	}
 
-	values := md.Get(apiKeyMetadataKey)
+	values := md.Get(otlp.APIKeyMetadataKey)
 	if len(values) == 0 {
 		return ""
 	}
@@ -70,7 +70,8 @@ func grpcStatusFor(err error) error {
 	case ExportErrorUnauthenticated:
 		return status.Error(codes.Unauthenticated, exportErr.Message)
 	case ExportErrorResourceExhausted, ExportErrorUnavailable:
-		return otlp.RetryableGRPCError(exportErr.Code == ExportErrorResourceExhausted, exportErr.Message, 0)
+		return otlp.RetryableGRPCError(
+			exportErr.Code == ExportErrorResourceExhausted, exportErr.Message, exportErr.RetryAfter)
 	default:
 		return status.Error(codes.InvalidArgument, exportErr.Message)
 	}

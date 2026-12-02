@@ -38,7 +38,7 @@ func signOAuthStateWithExpiry(
 	provider string,
 	expiresAt time.Time,
 ) (string, error) {
-	key, err := secretKeyRepository.DeriveKey()
+	key, err := secretKeyRepository.MACKey(users_repositories.MACPurposeOAuthState)
 	if err != nil {
 		return "", err
 	}
@@ -79,15 +79,17 @@ func verifyOAuthState(
 		return errOAuthStateMalformed
 	}
 
-	key, err := secretKeyRepository.DeriveKey()
+	keys, err := secretKeyRepository.MACKeys(users_repositories.MACPurposeOAuthState)
 	if err != nil {
 		return err
 	}
-
-	mac := hmac.New(sha256.New, key)
-	mac.Write(payloadBytes)
-	expectedSignature := mac.Sum(nil)
-	if subtle.ConstantTimeCompare(signature, expectedSignature) != 1 {
+	valid := false
+	for _, key := range keys {
+		mac := hmac.New(sha256.New, key)
+		mac.Write(payloadBytes)
+		valid = valid || subtle.ConstantTimeCompare(signature, mac.Sum(nil)) == 1
+	}
+	if !valid {
 		return errOAuthStateInvalid
 	}
 

@@ -38,7 +38,7 @@ func signStateWithExpiry(
 	connectorID uuid.UUID,
 	expiresAt time.Time,
 ) (string, error) {
-	key, err := secretKeyRepository.DeriveKey()
+	key, err := secretKeyRepository.MACKey(user_repositories.MACPurposeSSOState)
 	if err != nil {
 		return "", err
 	}
@@ -83,15 +83,11 @@ func verifyState(secretKeyRepository *user_repositories.SecretKeyRepository, sta
 		return uuid.Nil, errStateMalformed
 	}
 
-	key, err := secretKeyRepository.DeriveKey()
+	keys, err := secretKeyRepository.MACKeys(user_repositories.MACPurposeSSOState)
 	if err != nil {
 		return uuid.Nil, err
 	}
-
-	mac := hmac.New(sha256.New, key)
-	mac.Write(payloadBytes)
-	expectedSignature := mac.Sum(nil)
-	if subtle.ConstantTimeCompare(signature, expectedSignature) != 1 {
+	if !macMatchesAny(keys, payloadBytes, signature) {
 		return uuid.Nil, errStateInvalid
 	}
 
@@ -114,4 +110,16 @@ func verifyState(secretKeyRepository *user_repositories.SecretKeyRepository, sta
 	}
 
 	return connectorID, nil
+}
+
+// macMatchesAny: a state signed just before a rotation still verifies.
+func macMatchesAny(keys [][]byte, payload, signature []byte) bool {
+	for _, key := range keys {
+		mac := hmac.New(sha256.New, key)
+		mac.Write(payload)
+		if subtle.ConstantTimeCompare(signature, mac.Sum(nil)) == 1 {
+			return true
+		}
+	}
+	return false
 }

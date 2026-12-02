@@ -3,6 +3,8 @@ package oauth
 import (
 	"time"
 
+	access_tokens "obzly/internal/features/access_tokens"
+
 	"github.com/google/uuid"
 )
 
@@ -13,6 +15,8 @@ type RegisteredClient struct {
 	ClientURI    *string   `gorm:"column:client_uri"`
 	RedirectURIs string    `gorm:"column:redirect_uris"` // JSON array
 	CreatedAt    time.Time `gorm:"column:created_at"`
+	// UsedAt: first code exchange; clients never used are deleted after a day.
+	UsedAt *time.Time `gorm:"column:used_at"`
 }
 
 func (RegisteredClient) TableName() string {
@@ -34,6 +38,10 @@ type RefreshToken struct {
 	RevokedAt       *time.Time `gorm:"column:revoked_at"`
 	CreatedAt       time.Time  `gorm:"column:created_at"`
 	MFASatisfied    bool       `gorm:"column:mfa_satisfied"`
+	// The grant's scope, copied to every access token it issues.
+	ScopeSites    string `gorm:"column:scope_sites"`
+	ScopeProjects string `gorm:"column:scope_projects"`
+	Toolsets      string `gorm:"column:toolsets"`
 }
 
 func (RefreshToken) TableName() string {
@@ -50,4 +58,7 @@ type authorizationCode struct {
 	Scope         string    `json:"scope"`
 	Resource      string    `json:"resource"`
 	MFASatisfied  bool      `json:"mfaSatisfied"`
+	// Grant: the sites, projects and toolsets the user chose; nil from a code
+	// an older replica issued, whose consent page granted everything.
+	Grant *access_tokens.TokenScope `json:"grant,omitempty"`
 }

@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	logs_core "obzly/internal/features/logs/core"
 	users_models "obzly/internal/features/users/models"
 	users_services "obzly/internal/features/users/services"
 	"obzly/internal/util/logger"
@@ -33,6 +34,23 @@ type apiExecutor struct {
 var siteIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 
 const internalSessionTTL = 2 * time.Minute
+
+// maxResponseBytes caps a tool's REST response as read and as unzipped: the
+// control plane holds it, decodes it and re-renders it several times to fit
+// maxResultBytes, so a huge trace or series list could take the pod down.
+const maxResponseBytes = 32 << 20
+
+// errResponseTooLarge: the REST response passed maxResponseBytes.
+var errResponseTooLarge = errors.New("the result is too large to return - narrow the window or add filters")
+
+// querySlotWait is how long a call waits for one of the user's log query
+// slots, which the browser shares and refuses at once when all are taken:
+// agents call tools in parallel (a variable so tests can shorten it).
+var querySlotWait = 10 * time.Second
+
+// querySlotsBusyMessage replaces the Site's "(3/3)" once the wait is over.
+var querySlotsBusyMessage = "your log queries are all in use (the Logs page in your browser counts too) - retry in " +
+	"a few seconds, or run these tools one at a time"
 
 // The internal session carries the user's full rights, so tools may only
 // call these read endpoints (paths under /api/v1; {name} matches one path
@@ -64,7 +82,8 @@ func init() {
 		"/logs/query/execute/{project}", "/logs/query/context/{project}", "/logs/query/execute-sql/{project}",
 		"/logs/query/patterns/{project}",
 		"/traces/query/list/{project}",
-		"/metrics/query/label-values/{project}", "/metrics/query/promql/{project}",
+		"/metrics/query/label-values/{project}", "/metrics/query/label-names/{project}",
+		"/metrics/query/promql/{project}",
 		"/cloud-cost/explore", "/posture/findings",
 	)
 }
@@ -107,6 +126,9 @@ func (e *apiExecutor) siteCall(
 	if err := checkSiteCall(ctx, method, path); err != nil {
 		return err
 	}
+	if err := checkCallScope(ctx, e.controlPlane, site, method, path, query, body); err != nil {
+		return err
+	}
 	prefix := "/api/v1"
 	if e.controlPlane {
 		if site == "" {
@@ -117,6 +139,13 @@ func (e *apiExecutor) siteCall(
 		}
 		prefix = "/sites/" + site + "/api/v1"
 	}
+	if filter := scopedResponse(ctx, false, method, path); filter != nil {
+		var raw json.RawMessage
+		if err := e.call(ctx, user, method, prefix+path, query, body, &raw); err != nil {
+			return err
+		}
+		return decodeScoped(raw, filter, out)
+	}
 	return e.call(ctx, user, method, prefix+path, query, body, out)
 }
 
@@ -126,6 +155,13 @@ func (e *apiExecutor) centralCall(
 ) error {
 	if err := centralCallAllowlist.check(method, path); err != nil {
 		return err
+	}
+	if filter := scopedResponse(ctx, true, method, path); filter != nil {
+		var raw json.RawMessage
+		if err := e.call(ctx, user, method, "/api/v1"+path, query, nil, &raw); err != nil {
+			return err
+		}
+		return decodeScoped(raw, filter, out)
 	}
 	return e.call(ctx, user, method, "/api/v1"+path, query, nil, out)
 }
@@ -187,41 +223,42 @@ func (e *apiExecutor) call(
 		return fmt.Errorf("failed to authorize the call: %w", err)
 	}
 
-	// Never nil: handlers (the control-plane proxy) read the body the way
-	// a real server request always allows.
-	var reader io.Reader = http.NoBody
+	var encoded []byte
 	if body != nil {
-		encoded, err := json.Marshal(body)
-		if err != nil {
+		if encoded, err = json.Marshal(body); err != nil {
 			return fmt.Errorf("failed to encode request: %w", err)
 		}
-		reader = bytes.NewReader(encoded)
 	}
-
 	target := path
 	if len(query) > 0 {
 		target += "?" + query.Encode()
 	}
-	req, err := http.NewRequestWithContext(ctx, method, target, reader)
-	if err != nil {
-		return fmt.Errorf("failed to build request: %w", err)
-	}
-	req.Header.Set("Authorization", "Bearer "+session.Token)
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if remote, ok := ctx.Value(remoteAddrKey{}).(string); ok {
-		req.RemoteAddr = remote
-	}
 
-	recorder := &closeNotifyingRecorder{httptest.NewRecorder()}
-	if err := e.serve(ctx, recorder, req); err != nil {
-		return err
+	var recorder *cappedRecorder
+	waitUntil := time.Now().Add(querySlotWait)
+	for pause := 250 * time.Millisecond; ; pause = min(2*pause, time.Second) {
+		if recorder, err = e.serveOnce(ctx, session.Token, method, target, encoded); err != nil {
+			return err
+		}
+		if !outOfQuerySlots(recorder) {
+			break
+		}
+		if !time.Now().Add(pause).Before(waitUntil) {
+			return &apiError{status: http.StatusTooManyRequests, message: querySlotsBusyMessage}
+		}
+		select {
+		case <-ctx.Done():
+			return &apiError{status: http.StatusTooManyRequests, message: querySlotsBusyMessage}
+		case <-time.After(pause):
+		}
 	}
 
 	payload := recorder.Body.Bytes()
 	if strings.EqualFold(recorder.Header().Get("Content-Encoding"), "gzip") {
-		if payload, err = gunzip(payload); err != nil {
+		if payload, err = gunzip(payload, maxResponseBytes); err != nil {
+			if errors.Is(err, errResponseTooLarge) {
+				return err
+			}
 			return fmt.Errorf("failed to read response: %w", err)
 		}
 	}
@@ -236,6 +273,56 @@ func (e *apiExecutor) call(
 		return fmt.Errorf("failed to decode response: %w", err)
 	}
 	return nil
+}
+
+// serveOnce sends one request and records its response.
+func (e *apiExecutor) serveOnce(
+	ctx context.Context, token, method, target string, body []byte,
+) (*cappedRecorder, error) {
+	// Never nil: handlers (the control-plane proxy) read the body the way
+	// a real server request always allows.
+	var reader io.Reader = http.NoBody
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, target, reader)
+	if err != nil {
+		return nil, fmt.Errorf("failed to build request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if remote, ok := ctx.Value(remoteAddrKey{}).(string); ok {
+		req.RemoteAddr = remote
+	}
+	recorder := &cappedRecorder{ResponseRecorder: httptest.NewRecorder(), limit: maxResponseBytes}
+	if err := e.serve(ctx, recorder, req); err != nil {
+		return nil, err
+	}
+	if recorder.overflow {
+		return nil, errResponseTooLarge
+	}
+	return recorder, nil
+}
+
+// outOfQuerySlots: the Site refused the call because the user's log query
+// slots were all taken, not for any reason waiting can't fix.
+func outOfQuerySlots(recorder *cappedRecorder) bool {
+	if recorder.Code != http.StatusTooManyRequests {
+		return false
+	}
+	payload := recorder.Body.Bytes()
+	if strings.EqualFold(recorder.Header().Get("Content-Encoding"), "gzip") {
+		var err error
+		if payload, err = gunzip(payload, maxResponseBytes); err != nil {
+			return false
+		}
+	}
+	var body struct {
+		Code string `json:"code"`
+	}
+	return json.Unmarshal(payload, &body) == nil && body.Code == logs_core.ErrorTooManyConcurrentQueries
 }
 
 // serve runs the handler and stops waiting when ctx ends (tool timeout,
@@ -265,14 +352,34 @@ func (e *apiExecutor) serve(ctx context.Context, recorder http.ResponseWriter, r
 
 type remoteAddrKey struct{}
 
+// requestContextKey holds the MCP HTTP request's own context (see wrap).
+type requestContextKey struct{}
+
 // tokenMFAKey marks a tool call made with a token whose creator passed MFA.
 type tokenMFAKey struct{}
 
-// closeNotifyingRecorder: the control-plane reverse proxy asks its writer
-// for CloseNotify, which a bare recorder lacks (it would panic).
-type closeNotifyingRecorder struct{ *httptest.ResponseRecorder }
+// cappedRecorder keeps at most limit body bytes; a write past it fails, which
+// stops the control-plane proxy copying the rest. It also answers
+// CloseNotify, which the proxy asks its writer for (a bare recorder panics).
+type cappedRecorder struct {
+	*httptest.ResponseRecorder
+	limit    int
+	overflow bool
+}
 
-func (r *closeNotifyingRecorder) CloseNotify() <-chan bool { return make(chan bool) }
+func (r *cappedRecorder) Write(p []byte) (int, error) {
+	if r.overflow || r.Body.Len()+len(p) > r.limit {
+		r.overflow = true
+		return 0, errResponseTooLarge
+	}
+	return r.ResponseRecorder.Write(p)
+}
+
+func (r *cappedRecorder) WriteString(s string) (int, error) {
+	return r.Write([]byte(s))
+}
+
+func (r *cappedRecorder) CloseNotify() <-chan bool { return make(chan bool) }
 
 func errorMessage(status int, payload []byte) string {
 	var body struct {
@@ -310,11 +417,19 @@ func matchSegments(pattern, segments []string) bool {
 	return true
 }
 
-func gunzip(payload []byte) ([]byte, error) {
+// gunzip inflates payload, failing with errResponseTooLarge past limit bytes.
+func gunzip(payload []byte, limit int) ([]byte, error) {
 	reader, err := gzip.NewReader(bytes.NewReader(payload))
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = reader.Close() }()
-	return io.ReadAll(reader)
+	inflated, err := io.ReadAll(io.LimitReader(reader, int64(limit)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(inflated) > limit {
+		return nil, errResponseTooLarge
+	}
+	return inflated, nil
 }

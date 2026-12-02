@@ -20,6 +20,7 @@ import (
 	"golang.org/x/net/ipv4"
 
 	"obzly/internal/synthetics/spec"
+	"obzly/internal/util/egress"
 )
 
 func Test_RunHTTP_AllAssertionsPass_IsUpWithPhaseTimings(t *testing.T) {
@@ -182,6 +183,25 @@ func Test_RunDNS_ResolvesLocalhostThroughTheSystemResolver(t *testing.T) {
 
 	require.Equal(t, spec.StatusUp, result.Status, result.Error)
 	require.Contains(t, result.DNSAnswers, "127.0.0.1")
+}
+
+// A control-plane Test resolves with the cluster's own DNS: it must not tell
+// the admin what an internal name resolves to, in answers or refusals.
+func Test_Run_FromControlPlane_DoesNotRevealInternalAddresses(t *testing.T) {
+	runner := &Runner{Location: "control-plane", Probe: "control-plane", Policy: egress.PublicOnly(nil, nil),
+		FromControlPlane: true}
+
+	refused := runner.Run(context.Background(), httpCheck("http://localhost:8080/health"))
+	dns := runner.Run(context.Background(), spec.ProbeCheck{Definition: spec.Definition{
+		Type: spec.TypeDNS, Target: "localhost", TimeoutSeconds: 3, DNS: &spec.DNSOptions{RecordType: "A"},
+	}})
+
+	require.Equal(t, spec.StatusDown, refused.Status)
+	require.Contains(t, refused.Error, "refusing localhost")
+	require.NotContains(t, refused.Error, "127.0.0.1")
+	require.Equal(t, spec.StatusDown, dns.Status)
+	require.Empty(t, dns.DNSAnswers)
+	require.Contains(t, dns.Error, "non-public address")
 }
 
 func Test_IcmpStats_LossAndJitter(t *testing.T) {

@@ -15,8 +15,16 @@ import (
 
 type OAuthController struct {
 	service     *OAuthService
-	rateLimiter *rate_limit.RateLimiter
+	rateLimiter rateLimiter
 }
+
+type rateLimiter interface {
+	CheckRateLimit(id uuid.UUID, rpsLimit, burstLimit int) (*rate_limit.RateLimitResult, error)
+}
+
+// maxRegisterBodyBytes bounds a registration request; ten redirect URIs and a
+// name fit easily.
+const maxRegisterBodyBytes = 32 << 10
 
 // RegisterPublicRoutes mounts discovery, token and registration endpoints
 // at the server root (RFC 8414 / 9728 locations).
@@ -130,6 +138,7 @@ func (c *OAuthController) Token(ctx *gin.Context) {
 // @Param request body RegisterRequest true "Client metadata"
 // @Success 201 {object} RegisterResponse
 // @Failure 400 {object} TokenError
+// @Failure 503 {object} TokenError
 // @Router /oauth/register [post]
 func (c *OAuthController) Register(ctx *gin.Context) {
 	corsHeaders(ctx)
@@ -137,6 +146,7 @@ func (c *OAuthController) Register(ctx *gin.Context) {
 		return
 	}
 
+	ctx.Request.Body = http.MaxBytesReader(ctx.Writer, ctx.Request.Body, maxRegisterBodyBytes)
 	var request RegisterRequest
 	if err := ctx.ShouldBindJSON(&request); err != nil {
 		ctx.JSON(http.StatusBadRequest, TokenError{"invalid_client_metadata", "invalid JSON client metadata"})
@@ -144,7 +154,14 @@ func (c *OAuthController) Register(ctx *gin.Context) {
 	}
 	response, tokenErr := c.service.Register(&request)
 	if tokenErr != nil {
-		ctx.JSON(http.StatusBadRequest, tokenErr)
+		status := http.StatusBadRequest
+		switch tokenErr.Code {
+		case "server_error":
+			status = http.StatusInternalServerError
+		case "temporarily_unavailable":
+			status = http.StatusServiceUnavailable
+		}
+		ctx.JSON(status, tokenErr)
 		return
 	}
 	ctx.JSON(http.StatusCreated, response)
@@ -187,11 +204,13 @@ func (c *OAuthController) ValidateAuthorize(ctx *gin.Context) {
 }
 
 // DecisionRequest: AllowWrite is the consent page's write toggle; it grants
-// mcp:write only when the client requested it.
+// mcp:write only when the client requested it. ScopeChoice limits the grant
+// to sites, projects and toolsets (new grants get core plus those chosen).
 type DecisionRequest struct {
 	AuthorizeRequest
 	Approve    bool `json:"approve"`
 	AllowWrite bool `json:"allowWrite"`
+	ScopeChoice
 }
 
 // Decide
@@ -201,7 +220,7 @@ type DecisionRequest struct {
 // @Produce json
 // @Description allowWrite grants mcp:write only when the client requested it and the session passed MFA; otherwise the grant is read-only.
 // @Security BearerAuth
-// @Param request body DecisionRequest true "Authorization request parameters, decision and write toggle"
+// @Param request body DecisionRequest true "Authorization request parameters, decision, write toggle, and the sites, projects and toolsets granted"
 // @Success 200 {object} map[string]string
 // @Failure 400 {object} map[string]any
 // @Router /oauth/authorize/decision [post]
@@ -219,7 +238,8 @@ func (c *OAuthController) Decide(ctx *gin.Context) {
 
 	base := publicurl.BaseURL(ctx.Request)
 	redirectTo, authErr := c.service.Decide(ctx.Request.Context(), user, &request.AuthorizeRequest,
-		request.Approve, request.AllowWrite, base, base+"/mcp", users_middleware.SessionSatisfiesMFA(ctx))
+		request.Approve, request.AllowWrite, base, base+"/mcp", users_middleware.SessionSatisfiesMFA(ctx),
+		request.ScopeChoice)
 	if authErr != nil {
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": authErr.Description, "fatal": true})
 		return
@@ -279,11 +299,18 @@ func (c *OAuthController) RevokeConnectedApp(ctx *gin.Context) {
 	ctx.JSON(http.StatusOK, gin.H{"message": "Access revoked"})
 }
 
-// allow applies a per-IP limit of perMinute requests (bursts allowed).
+// allow applies a per-IP limit of perMinute requests (bursts allowed). Fails
+// closed like the MCP limiter: without Valkey there is no limit to apply.
 func (c *OAuthController) allow(ctx *gin.Context, perMinute int) bool {
 	key := uuid.NewSHA1(uuid.NameSpaceURL, []byte("oauth:"+ctx.FullPath()+":"+ctx.ClientIP()))
 	result, err := c.rateLimiter.CheckRateLimit(key, max(perMinute/60, 1), perMinute)
-	if err == nil && !result.Allowed {
+	if err != nil {
+		ctx.Header("Retry-After", "5")
+		ctx.JSON(http.StatusServiceUnavailable,
+			TokenError{"temporarily_unavailable", "rate limit unavailable, retry shortly"})
+		return false
+	}
+	if !result.Allowed {
 		ctx.JSON(http.StatusTooManyRequests, TokenError{"slow_down", "too many requests, retry shortly"})
 		return false
 	}

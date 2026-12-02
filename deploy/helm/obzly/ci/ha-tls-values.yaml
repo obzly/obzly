@@ -1,0 +1,26 @@
+mode: ha
+config:
+  objectStorageUrl: s3://obzly-ci?region=eu-west-1
+secrets:
+  databaseDsn: host=pg user=obzly password=x dbname=obzly port=5432 sslmode=require
+  extra:
+    GITHUB_CLIENT_SECRET: ci-github-secret
+    AWS_SECRET_ACCESS_KEY: ci-aws-secret
+  extraTiers:
+    GITHUB_CLIENT_SECRET: [api]
+serviceAccount:
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/obzly-ci
+  perTier: true
+  tierAnnotations:
+    querier:
+      eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/obzly-ci-read
+tls:
+  broker:
+    secretName: obzly-broker-tls
+    clientSecretName: obzly-broker-client-tls
+  queryResults:
+    secretName: obzly-query-results-tls
+querier:
+  persistence:
+    enabled: true

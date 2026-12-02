@@ -5,14 +5,17 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	access_tokens "obzly/internal/features/access_tokens"
 	"obzly/internal/features/cloudcost"
+	dashboards_controllers "obzly/internal/features/dashboards/controllers"
 	logs_core "obzly/internal/features/logs/core"
 	logs_querying "obzly/internal/features/logs/querying"
+	logs_queryjobs "obzly/internal/features/logs/queryjobs"
 	mcp_server "obzly/internal/features/mcp"
 	metrics_querying "obzly/internal/features/metrics/querying"
 	"obzly/internal/features/oauth"
@@ -54,7 +57,7 @@ func Test_MCP_WithAccessToken_ListsToolsAndSearchesLogs(t *testing.T) {
 	names := map[string]bool{}
 	for _, tool := range tools.Tools {
 		names[tool.Name] = true
-		assert.True(t, tool.Annotations.ReadOnlyHint, tool.Name)
+		assert.Equal(t, tool.Name != "cancel_query", tool.Annotations.ReadOnlyHint, tool.Name)
 	}
 	for _, name := range []string{
 		"list_projects", "search_logs", "log_context", "query_logs_sql", "query_metrics", "get_trace",
@@ -69,11 +72,13 @@ func Test_MCP_WithAccessToken_ListsToolsAndSearchesLogs(t *testing.T) {
 		"project": project.Name, "query": marker + " level:ERROR", "since": "2h",
 	})
 	var result struct {
-		TotalMatches int              `json:"totalMatches"`
+		TotalMatches *int             `json:"totalMatches"`
 		Logs         []map[string]any `json:"logs"`
+		Status       string           `json:"status"`
 	}
 	require.NoError(t, json.Unmarshal([]byte(byName), &result), byName)
-	assert.Equal(t, 1, result.TotalMatches, byName)
+	assert.Equal(t, "done", result.Status, byName)
+	assert.Nil(t, result.TotalMatches, "not counted unless asked: "+byName)
 	assert.Contains(t, byName, `"untrustedData":`)
 	require.Len(t, result.Logs, 1)
 	assert.Equal(t, "error", result.Logs[0]["level"])
@@ -196,8 +201,10 @@ func createRouter() *gin.Engine {
 	projects_controllers.GetProjectController().RegisterRoutes(protected)
 	projects_controllers.GetMembershipController().RegisterRoutes(protected)
 	logs_querying.GetLogQueryController().RegisterRoutes(protected)
+	logs_queryjobs.GetQueryJobController().RegisterRoutes(protected)
 	traces_querying.GetTraceQueryController().RegisterRoutes(protected)
 	metrics_querying.GetMetricQueryController().RegisterRoutes(protected)
+	dashboards_controllers.GetDashboardController().RegisterRoutes(protected)
 	cloudcost.GetController().RegisterRoutes(protected)
 	posture.GetController().RegisterRoutes(protected)
 	users_controllers.GetUserController().RegisterProtectedRoutes(protected)
@@ -214,7 +221,8 @@ func createToken(t *testing.T, router *gin.Engine, user *users_dto.SignInRespons
 	code := users_testing.EnableRealMFAForTestUser(user.UserID, user.Email)
 	var created access_tokens.CreateAccessTokenResponseDTO
 	test_utils.MakePostRequestAndUnmarshal(t, router, "/api/v1/access-tokens", "Bearer "+user.Token,
-		access_tokens.CreateAccessTokenRequestDTO{Name: "test agent", ExpiresInDays: 30, MFACode: &code},
+		access_tokens.CreateAccessTokenRequestDTO{Name: "test agent", ExpiresInDays: 30, MFACode: &code,
+			Toolsets: readToolsets()},
 		http.StatusOK, &created)
 	require.True(t, strings.HasPrefix(created.Token, access_tokens.TokenPrefix))
 	return created.Token
@@ -222,7 +230,9 @@ func createToken(t *testing.T, router *gin.Engine, user *users_dto.SignInRespons
 
 func storeLogs(t *testing.T, projectID uuid.UUID, marker string) {
 	t.Helper()
-	now := time.Now().UTC()
+	// Nanoseconds, as on Linux and in OTLP: a job result kept only microseconds, so
+	// log_context couldn't find a search hit by its timestamp.
+	now := time.Now().UTC().Truncate(time.Microsecond).Add(321 * time.Nanosecond)
 	items := []*logs_core.LogItem{
 		{ID: uuid.New(), ProjectID: projectID, Timestamp: now.Add(-2 * time.Minute), Level: logs_core.LogLevelError,
 			Message: marker + " payment failed", ClientIP: "203.0.113.5"},
@@ -355,7 +365,7 @@ func Test_MCP_SearchLogs_LargeResult_IsTrimmedToValidJSON(t *testing.T) {
 		NextCursor   string           `json:"nextCursor"`
 		Window       struct{ From, To string }
 	}
-	args := map[string]any{"project": project.ID.String(), "limit": 100, "since": "1h"}
+	args := map[string]any{"project": project.ID.String(), "limit": 100, "since": "1h", "countTotal": true}
 	var first page
 	require.NoError(t, json.Unmarshal([]byte(callText(t, session, "search_logs", args)), &first),
 		"result must be valid JSON")
@@ -378,9 +388,16 @@ func Test_MCP_SearchLogs_LargeResult_IsTrimmedToValidJSON(t *testing.T) {
 			break
 		}
 		next := map[string]any{"project": project.ID.String(), "limit": 100, "from": first.Window.From,
-			"to": first.Window.To, "cursor": current.NextCursor}
+			"to": first.Window.To, "cursor": current.NextCursor, "countTotal": true}
 		current = page{}
 		require.NoError(t, json.Unmarshal([]byte(callText(t, session, "search_logs", next)), &current))
 	}
 	assert.Len(t, seen, 120, "no log is skipped between pages")
+}
+
+// readToolsets is every toolset but write: these tests use every read tool.
+func readToolsets() []string {
+	return slices.DeleteFunc(access_tokens.AllToolsets(), func(name string) bool {
+		return name == access_tokens.ToolsetWrite
+	})
 }

@@ -69,6 +69,20 @@ func (s *LogQueryService) StreamQuery(
 	return logs_core.GetLogCoreRepository().StreamQueryForProject(ctx, projectID, request, emit)
 }
 
+// ExecuteQueryForJob is ExecuteQuery for a query job (queryjobs), which counts
+// its own runs per user instead of taking one of the user's query slots.
+func (s *LogQueryService) ExecuteQueryForJob(
+	ctx context.Context,
+	projectID uuid.UUID,
+	request *logs_core.LogQueryRequestDTO,
+	user *users_models.User,
+) (*logs_core.LogQueryResponseDTO, error) {
+	if _, err := s.checkQuery(projectID, request, user, func() {}); err != nil {
+		return nil, err
+	}
+	return logs_core.GetLogCoreRepository().ExecuteQueryForProjectContext(ctx, projectID, request)
+}
+
 // prepareQuery takes a concurrency slot (release frees it), checks access
 // and validates the request.
 func (s *LogQueryService) prepareQuery(
@@ -81,6 +95,16 @@ func (s *LogQueryService) prepareQuery(
 		return nil, err
 	}
 	release := func() { s.concurrentQueryLimiter.ReleaseQuerySlot(user.ID, queryID) }
+	return s.checkQuery(projectID, request, user, release)
+}
+
+// checkQuery checks access and validates request; on an error it calls release.
+func (s *LogQueryService) checkQuery(
+	projectID uuid.UUID,
+	request *logs_core.LogQueryRequestDTO,
+	user *users_models.User,
+	release func(),
+) (func(), error) {
 
 	// Global admins can access any project, regular users only projects they're members
 	canAccess, _, err := s.projectService.CanUserAccessProject(projectID, user)
@@ -111,6 +135,7 @@ func (s *LogQueryService) prepareQuery(
 	}
 
 	request.ScanBudget = config.GetEnv().QueryMaxScanBytes
+	request.CountTimeout = time.Duration(config.GetEnv().SearchCountTimeoutSeconds) * time.Second
 	return release, nil
 }
 
@@ -122,12 +147,11 @@ func (s *LogQueryService) ExecutePatterns(
 	request *logs_core.PatternsRequestDTO,
 	user *users_models.User,
 ) (*logs_core.PatternsResponseDTO, error) {
-	queryID := uuid.New().String()
-
-	if err := s.concurrentQueryLimiter.AcquireQuerySlot(user.ID, queryID); err != nil {
+	release, err := s.querySlot(ctx, user.ID)
+	if err != nil {
 		return nil, err
 	}
-	defer s.concurrentQueryLimiter.ReleaseQuerySlot(user.ID, queryID)
+	defer release()
 
 	canAccess, _, err := s.projectService.CanUserAccessProject(projectID, user)
 	if err != nil {
@@ -339,41 +363,69 @@ func (s *LogQueryService) ExecuteSQLQuery(
 	}
 	defer s.concurrentQueryLimiter.ReleaseQuerySlot(user.ID, queryID)
 
+	if err := s.checkSQLQuery(projectID, request, user); err != nil {
+		return nil, err
+	}
+	request.StatementTimeout = logs_core.InteractiveSQLStatementTimeout
+	return logs_core.GetLogCoreRepository().ExecuteSQLQueryContext(ctx, projectID, request)
+}
+
+// ExecuteSQLQueryForJob is ExecuteSQLQuery for a query job: no query slot
+// (jobs count their own runs), and the caller sets the job's longer limits
+// (StatementTimeout, TotalTimeout, MaxRows) on request.
+func (s *LogQueryService) ExecuteSQLQueryForJob(
+	ctx context.Context,
+	projectID uuid.UUID,
+	request *logs_core.ExecuteSQLQueryRequestDTO,
+	user *users_models.User,
+) (*logs_core.SQLQueryResponseDTO, error) {
+	if err := s.checkSQLQuery(projectID, request, user); err != nil {
+		return nil, err
+	}
+	return logs_core.GetLogCoreRepository().ExecuteSQLQueryContext(ctx, projectID, request)
+}
+
+// checkSQLQuery checks access and validates a SQL mode request.
+func (s *LogQueryService) checkSQLQuery(
+	projectID uuid.UUID,
+	request *logs_core.ExecuteSQLQueryRequestDTO,
+	user *users_models.User,
+) error {
 	canAccess, _, err := s.projectService.CanUserAccessProject(projectID, user)
 	if err != nil {
-		return nil, fmt.Errorf("failed to verify project access: %w", err)
+		return fmt.Errorf("failed to verify project access: %w", err)
 	}
 	if !canAccess {
-		return nil, errors.New("insufficient permissions to query project logs")
+		return errors.New("insufficient permissions to query project logs")
 	}
 
 	if strings.TrimSpace(request.SQL) == "" {
-		return nil, &ValidationError{
+		return &ValidationError{
 			Code:    logs_core.ErrorInvalidQueryStructure,
 			Message: "sql is required",
 		}
 	}
 	if len(request.SQL) > maxSQLQueryLength {
-		return nil, &ValidationError{
+		return &ValidationError{
 			Code:    logs_core.ErrorQueryTooComplex,
 			Message: fmt.Sprintf("query exceeds the %d character limit", maxSQLQueryLength),
 		}
 	}
 
 	if err := s.validateTimeRange(request.TimeRange); err != nil {
-		return nil, err
+		return err
 	}
 	// The whole range is materialized before the query runs, so an open
 	// start would copy the project's whole history.
 	if request.TimeRange.From == nil {
-		return nil, &ValidationError{
+		return &ValidationError{
 			Code:    logs_core.ErrorInvalidQueryStructure,
 			Message: "timeRange.from is required in SQL mode",
 		}
 	}
 
 	request.ScanBudget = config.GetEnv().QueryMaxScanBytes
-	return logs_core.GetLogCoreRepository().ExecuteSQLQueryContext(ctx, projectID, request)
+	return nil
 }
 
 func (s *LogQueryService) GetQueryableFields(

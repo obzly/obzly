@@ -1,4 +1,9 @@
-import { DownloadOutlined, LoadingOutlined, SettingOutlined } from '@ant-design/icons';
+import {
+  DownloadOutlined,
+  LoadingOutlined,
+  ReloadOutlined,
+  SettingOutlined,
+} from '@ant-design/icons';
 import { Alert, Button, Dropdown, Segmented, Select, Spin, Switch, Tooltip } from 'antd';
 import dayjs from 'dayjs';
 import type { JSX } from 'react';
@@ -38,7 +43,15 @@ interface Props {
   onOpenLogs: (clauses: string[], range: TimeRange) => void;
 }
 
-const LIVE_REFRESH_MS = 30_000;
+// Auto refresh is off until the user turns it on: each refresh rebuilds the
+// live part of the report from raw logs, which is heavy on a large site.
+const REFRESH_OPTIONS = [
+  { value: 30_000, label: '30 s' },
+  { value: 60_000, label: '1 min' },
+  { value: 300_000, label: '5 min' },
+  { value: 900_000, label: '15 min' },
+];
+const DEFAULT_REFRESH_MS = 60_000;
 const DB_IP_URL = 'https://db-ip.com';
 
 // A project can have dozens of sources; listing them all buries the message.
@@ -87,7 +100,8 @@ export const WebAnalyticsComponent = ({ projectId, onOpenLogs }: Props): JSX.Ele
   const [range, setRange] = useState<RangePreset>('24h');
   const [sources, setSources] = useState<string[]>([]);
   const [host, setHost] = useState('');
-  const [live, setLive] = useState(true);
+  const [live, setLive] = useState(false);
+  const [refreshMs, setRefreshMs] = useState(DEFAULT_REFRESH_MS);
   const [report, setReport] = useState<WebAnalyticsReport | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -96,12 +110,14 @@ export const WebAnalyticsComponent = ({ projectId, onOpenLogs }: Props): JSX.Ele
   const [refreshToken, setRefreshToken] = useState(0);
   const [loadedAt, setLoadedAt] = useState(() => Date.now());
   const abortRef = useRef<AbortController | null>(null);
+  const loadingRef = useRef(false);
 
   const load = useCallback(() => {
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
     setLoading(true);
+    loadingRef.current = true;
     const now = new Date();
     webAnalyticsApi
       .report(
@@ -119,7 +135,10 @@ export const WebAnalyticsComponent = ({ projectId, onOpenLogs }: Props): JSX.Ele
         setError(e instanceof Error ? e.message : 'Failed to build the report');
       })
       .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
+        if (!controller.signal.aborted) {
+          setLoading(false);
+          loadingRef.current = false;
+        }
       });
   }, [projectId, range, sources, host]);
 
@@ -133,7 +152,16 @@ export const WebAnalyticsComponent = ({ projectId, onOpenLogs }: Props): JSX.Ele
     setHost('');
   }, [projectId]);
 
-  useVisibleInterval(() => setRefreshToken((t) => t + 1), LIVE_REFRESH_MS, live);
+  // A tick while a report is still building would abort and restart it, so a
+  // report slower than the interval would never finish: skip that tick.
+  useVisibleInterval(
+    () => {
+      if (!loadingRef.current) setRefreshToken((t) => t + 1);
+    },
+    refreshMs,
+    live,
+  );
+  const refreshLabel = REFRESH_OPTIONS.find((o) => o.value === refreshMs)?.label ?? '';
 
   const rangeInfo = RANGE_PRESETS.find((p) => p.value === range) ?? RANGE_PRESETS[2];
   const allSources = report?.sources ?? [];
@@ -224,7 +252,7 @@ export const WebAnalyticsComponent = ({ projectId, onOpenLogs }: Props): JSX.Ele
     `(${formatCount(report.live.rows)} requests, ${(report.live.durationMs / 1000).toFixed(1)} s` +
     `${report.live.cached ? ', shared' : ''})` +
     (report.live.partial ? ', partial: some of it took too long to read and is left out' : '') +
-    (live ? ', refreshing every 30 s' : '');
+    (live ? `, refreshing every ${refreshLabel}` : '');
 
   const kpis = (
     <section
@@ -362,10 +390,29 @@ export const WebAnalyticsComponent = ({ projectId, onOpenLogs }: Props): JSX.Ele
             })),
           ]}
         />
-        <Tooltip title="Update the current hour every 30 s">
-          <span className="inline-flex items-center gap-2 rounded-[10px] border border-gray-200 px-3 py-1.5 text-sm text-gray-500 dark:border-gray-700 dark:text-gray-400">
-            Live
-            <Switch size="small" checked={live} onChange={setLive} aria-label="Live" />
+        <Tooltip title="Rebuild the report now">
+          <Button
+            icon={<ReloadOutlined />}
+            aria-label="Refresh"
+            disabled={loading}
+            onClick={() => setRefreshToken((t) => t + 1)}
+          />
+        </Tooltip>
+        <Tooltip title="Rebuild the current hour on a timer. Each refresh reads the latest raw logs, so a longer interval is lighter on a busy site.">
+          <span className="inline-flex items-center gap-2 rounded-[10px] border border-gray-200 px-3 py-1 text-sm text-gray-500 dark:border-gray-700 dark:text-gray-400">
+            Auto refresh
+            <Switch size="small" checked={live} onChange={setLive} aria-label="Auto refresh" />
+            {live && (
+              <Select
+                size="small"
+                variant="borderless"
+                aria-label="Refresh interval"
+                className="w-[84px]"
+                value={refreshMs}
+                onChange={setRefreshMs}
+                options={REFRESH_OPTIONS}
+              />
+            )}
           </span>
         </Tooltip>
         <Tooltip title="Web analytics settings (fields, privacy, bots, GeoIP)">
@@ -428,7 +475,7 @@ export const WebAnalyticsComponent = ({ projectId, onOpenLogs }: Props): JSX.Ele
           }`}
         >
           <span className={`h-2 w-2 rounded-full ${live ? 'bg-accent-500' : 'bg-gray-400'}`} />
-          {live ? 'Live' : 'Live paused'}
+          {live ? `Auto refresh ${refreshLabel}` : 'Auto refresh off'}
         </span>
         <span>{liveNote}</span>
         <span className="flex-1" />

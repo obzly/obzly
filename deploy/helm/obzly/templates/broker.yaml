@@ -5,6 +5,10 @@
 {{- fail "broker.replicas must be 1 or at least 3: two brokers can't form a quorum" }}
 {{- end }}
 {{- $ctx := dict "root" . "component" "broker" }}
+{{- $tls := .Values.tls.broker.secretName }}
+{{- if and .Values.tls.broker.clientSecretName (not $tls) }}
+{{- fail "tls.broker.clientSecretName needs tls.broker.secretName: client certificates only work over TLS" }}
+{{- end }}
 # The NATS JetStream ingest buffer: acknowledged batches wait here until a
 # worker writes them, so brokers keep their disks and roll one at a time.
 apiVersion: v1
@@ -68,7 +72,7 @@ spec:
     metadata:
       {{- include "obzly.podMetadata" (merge (dict "metrics" true) $ctx) | nindent 6 }}
     spec:
-      {{- include "obzly.podSpec" (dict "root" . "tier" .Values.broker) | nindent 6 }}
+      {{- include "obzly.podSpec" (dict "root" . "tier" .Values.broker "component" "broker") | nindent 6 }}
       # Above the 30 s lame-duck period.
       terminationGracePeriodSeconds: 60
       {{- if or .Values.broker.zoneSpread .Values.broker.hostSpread }}
@@ -99,10 +103,26 @@ spec:
       {{- end }}
       containers:
         - name: obzly
-          {{- include "obzly.containerBase" . | nindent 10 }}
+          {{- include "obzly.containerBase" (dict "root" . "tier" "broker") | nindent 10 }}
           env:
             - name: SERVICE_MODE
               value: "broker"
+            # A broker's credentials: no database password, no OAuth or object
+            # storage keys.
+            - name: NATS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "obzly.tierSecretName" (dict "root" . "tier" "broker") }}
+                  key: NATS_TOKEN
+            {{- if not (include "obzly.valkeyAuth" .) }}
+            # An external Valkey's (the bundled one's comes from its Secret).
+            - name: VALKEY_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "obzly.tierSecretName" (dict "root" . "tier" "broker") }}
+                  key: VALKEY_PASSWORD
+                  optional: true
+            {{- end }}
             - name: NATS_SERVER_NAME
               valueFrom:
                 fieldRef:
@@ -116,6 +136,18 @@ spec:
             {{- end }}
             - name: JETSTREAM_DIR
               value: /jetstream
+            {{- if $tls }}
+            - name: NATS_TLS_CERT_FILE
+              value: /etc/obzly/broker-tls/tls.crt
+            - name: NATS_TLS_KEY_FILE
+              value: /etc/obzly/broker-tls/tls.key
+            - name: NATS_TLS_CA_FILE
+              value: /etc/obzly/broker-tls/ca.crt
+            {{- if .Values.tls.broker.clientSecretName }}
+            - name: NATS_TLS_VERIFY_CLIENTS
+              value: "true"
+            {{- end }}
+            {{- end }}
           ports:
             - name: client
               containerPort: 4222
@@ -148,8 +180,20 @@ spec:
           volumeMounts:
             - name: jetstream
               mountPath: /jetstream
+            {{- if $tls }}
+            # A directory mount, so a renewed certificate is picked up live.
+            - name: broker-tls
+              mountPath: /etc/obzly/broker-tls
+              readOnly: true
+            {{- end }}
           resources:
             {{- toYaml .Values.broker.resources | nindent 12 }}
+      {{- if $tls }}
+      volumes:
+        - name: broker-tls
+          secret:
+            secretName: {{ $tls }}
+      {{- end }}
   volumeClaimTemplates:
     - metadata:
         name: jetstream

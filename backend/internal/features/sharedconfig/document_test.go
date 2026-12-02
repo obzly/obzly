@@ -77,6 +77,30 @@ func Test_GetDocument_SignedByTheSite_ServesItAndStatusFollowsTheAppliedVersion(
 	require.Equal(t, Fingerprint(ownKey), status.KeyFingerprint)
 }
 
+// Regression: a captured signed request could be replayed for 5 minutes to set the Site's
+// reported applied version back.
+func Test_GetDocument_WhenASignedRequestIsReplayed_TheReportedVersionDoesNotMove(t *testing.T) {
+	require.NoError(t, control_plane_services.GetSigningKeyService().EnsureActiveKey())
+	ownKey := ownPublicKey(t)
+	site := createTestSite(t, "http://127.0.0.1:1", ownKey)
+	router := documentRouter(&Controller{})
+	get := func(headers map[string]string) {
+		test_utils.MakeRequest(t, router, test_utils.RequestOptions{
+			Method: http.MethodGet, URL: "/api/v1/shared-config/" + site.ID, Headers: headers,
+			ExpectedStatus: http.StatusOK,
+		})
+	}
+	captured := signedHeaders(t, site.ID, "aaaa", ownKey)
+
+	get(captured)
+	require.Equal(t, "aaaa", loadSite(t, site.ID).SharedConfigAppliedVersion)
+	get(signedHeaders(t, site.ID, "bbbb", ownKey))
+	require.Equal(t, "bbbb", loadSite(t, site.ID).SharedConfigAppliedVersion)
+	get(captured)
+
+	require.Equal(t, "bbbb", loadSite(t, site.ID).SharedConfigAppliedVersion)
+}
+
 func Test_GetDocument_WhenTheSitesKeyChanges_SealsToNothingNewUntilAnAdminAccepts(t *testing.T) {
 	require.NoError(t, control_plane_services.GetSigningKeyService().EnsureActiveKey())
 	t.Cleanup(control_plane_services.SetEgressPolicyForTests(func(net.IP) error { return nil }))

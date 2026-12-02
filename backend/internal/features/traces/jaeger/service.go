@@ -3,11 +3,9 @@ package traces_jaeger
 import (
 	"context"
 	"errors"
-	"fmt"
 	"time"
 
 	"obzly/internal/config"
-	api_keys "obzly/internal/features/api_keys"
 	spans_core "obzly/internal/features/spans/core"
 	"obzly/internal/util/querylimit"
 
@@ -18,43 +16,21 @@ import (
 // trace query API's own limit (traces_querying's maxLookupRange).
 const maxLookupRange = 31 * 24 * time.Hour
 
-var (
-	errUnauthenticated = errors.New("invalid or missing API key")
-	errTraceNotFound   = errors.New("trace not found")
-)
+var errTraceNotFound = errors.New("trace not found")
 
-// JaegerService authenticates every call by API key against the project in
-// the URL and reshapes span DTOs into Jaeger's JSON schema.
+// JaegerService reshapes span DTOs into Jaeger's JSON schema; the controller
+// has authenticated the reader (readauth).
 type JaegerService struct {
-	apiKeyService *api_keys.ApiKeyService
 	// lookupLimiter bounds the service and operation lookups running at once
-	// per project: an API key has no user to count them by.
+	// per project.
 	lookupLimiter *querylimit.Limiter
-}
-
-func (s *JaegerService) authenticate(projectID uuid.UUID, apiKey string) error {
-	if apiKey == "" {
-		return errUnauthenticated
-	}
-
-	result, err := s.apiKeyService.ValidateApiKey(apiKey, projectID)
-	if err != nil {
-		return fmt.Errorf("failed to validate API key: %w", err)
-	}
-	if !result.IsValid {
-		return errUnauthenticated
-	}
-	return nil
 }
 
 // ListServices is the services seen in the last maxLookupRange, the range
 // open at its end (a span stamped a little ahead of this clock is still
 // found). Jaeger's API has no range here, so it read from 1970 on, with no
 // scan budget, limiter or way to stop when the client left.
-func (s *JaegerService) ListServices(ctx context.Context, projectID uuid.UUID, apiKey string) ([]string, error) {
-	if err := s.authenticate(projectID, apiKey); err != nil {
-		return nil, err
-	}
+func (s *JaegerService) ListServices(ctx context.Context, projectID uuid.UUID) ([]string, error) {
 	release, err := s.lookupLimiter.Acquire(ctx, projectID)
 	if err != nil {
 		return nil, err
@@ -71,11 +47,8 @@ func (s *JaegerService) ListServices(ctx context.Context, projectID uuid.UUID, a
 
 // ListOperations is serviceName's operations, bounded as ListServices is.
 func (s *JaegerService) ListOperations(
-	ctx context.Context, projectID uuid.UUID, apiKey, serviceName string,
+	ctx context.Context, projectID uuid.UUID, serviceName string,
 ) ([]string, error) {
-	if err := s.authenticate(projectID, apiKey); err != nil {
-		return nil, err
-	}
 	release, err := s.lookupLimiter.Acquire(ctx, projectID)
 	if err != nil {
 		return nil, err
@@ -105,13 +78,8 @@ const (
 func (s *JaegerService) SearchTraces(
 	ctx context.Context,
 	projectID uuid.UUID,
-	apiKey string,
 	request *spans_core.ListTracesRequestDTO,
 ) ([]Trace, error) {
-	if err := s.authenticate(projectID, apiKey); err != nil {
-		return nil, err
-	}
-
 	if request.Limit <= 0 || request.Limit > maxSearchTraces {
 		request.Limit = maxSearchTraces
 	}
@@ -146,11 +114,7 @@ func (s *JaegerService) SearchTraces(
 	return traces, nil
 }
 
-func (s *JaegerService) GetTrace(projectID uuid.UUID, apiKey, traceID string) (*Trace, error) {
-	if err := s.authenticate(projectID, apiKey); err != nil {
-		return nil, err
-	}
-
+func (s *JaegerService) GetTrace(projectID uuid.UUID, traceID string) (*Trace, error) {
 	full, err := spans_core.GetSpanCoreRepository().GetTrace(projectID, traceID, nil)
 	if err != nil {
 		return nil, err

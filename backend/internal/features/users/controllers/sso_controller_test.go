@@ -4,9 +4,11 @@ import (
 	"net/http"
 	"net/url"
 	"testing"
+	"time"
 
 	users_dto "obzly/internal/features/users/dto"
 	users_enums "obzly/internal/features/users/enums"
+	users_repositories "obzly/internal/features/users/repositories"
 	sso_dto "obzly/internal/features/users/sso/dto"
 	sso_models "obzly/internal/features/users/sso/models"
 	users_testing "obzly/internal/features/users/testing"
@@ -82,6 +84,25 @@ func Test_CreateConnector_WithBadIssuer_ReturnsBadRequest(t *testing.T) {
 	test_utils.MakePostRequest(
 		t, router, "/api/v1/sso/connectors", "Bearer "+admin.Token, request, http.StatusBadRequest,
 	)
+}
+
+// Discovery goes through the egress policy: a metadata endpoint is refused
+// before anything is dialed, and its answer never reaches the admin.
+func Test_CreateConnector_WithMetadataIssuer_IsRefusedBeforeDialing(t *testing.T) {
+	router := createSSOTestRouter()
+	admin := users_testing.ReacreateInitAdminAndGetAccess()
+
+	for _, issuer := range []string{"http://169.254.169.254/latest", "http://168.63.129.16/machine"} {
+		start := time.Now()
+		resp := test_utils.MakePostRequest(t, router, "/api/v1/sso/connectors", "Bearer "+admin.Token,
+			sso_dto.CreateConnectorRequestDTO{
+				Name: "Metadata", ProviderType: sso_models.ProviderTypeGenericOIDC, IssuerURL: issuer,
+				ClientID: "whatever", ClientSecret: "shh", ButtonLabel: "Continue", Enabled: true,
+			},
+			http.StatusBadRequest)
+		assert.Contains(t, string(resp.Body), "refusing to dial", issuer)
+		assert.Less(t, time.Since(start), 2*time.Second, issuer)
+	}
 }
 
 func Test_ListUpdateDeleteConnector_FullLifecycle(t *testing.T) {
@@ -245,6 +266,11 @@ func Test_SSOCallback_NewUser_CreatesAndSignsIn(t *testing.T) {
 	session, _ := finishMFASetup(t, callbackResponse.MFAToken)
 	assert.NotEmpty(t, session.Token)
 	assert.Equal(t, email, session.Email)
+	// It keeps the account's access tokens working (User.SSOSignInTooOld).
+	user, err := (&users_repositories.UserRepository{}).GetUserByID(session.UserID)
+	require.NoError(t, err)
+	require.NotNil(t, user.LastSSOLoginAt)
+	assert.WithinDuration(t, time.Now().UTC(), *user.LastSSOLoginAt, time.Minute)
 }
 
 // An email match to a password account must not be auto-linked.
@@ -286,6 +312,54 @@ func Test_SSOCallback_ExistingPasswordAccount_RefusesAutoLink(t *testing.T) {
 	}
 	resp := test_utils.MakePostRequest(
 		t, router, "/api/v1/auth/sso/callback", "", callbackRequest, http.StatusBadRequest,
+	)
+	assert.Contains(t, string(resp.Body), "already exists")
+}
+
+// A second IdP asserting the same email must not take over an account the
+// first IdP provisioned.
+func Test_SSOCallback_AccountProvisionedByAnotherConnector_RefusesAutoLink(t *testing.T) {
+	router := createSSOTestRouter()
+	rootAdmin := users_testing.ReacreateInitAdminAndGetAccess()
+	createConnector := func(fake *fakeOIDCServer, name string) sso_dto.ConnectorResponseDTO {
+		var connector sso_dto.ConnectorResponseDTO
+		test_utils.MakePostRequestAndUnmarshal(
+			t, router, "/api/v1/sso/connectors", "Bearer "+rootAdmin.Token,
+			sso_dto.CreateConnectorRequestDTO{
+				Name: name, ProviderType: sso_models.ProviderTypeGenericOIDC, IssuerURL: fake.Server.URL,
+				ClientID: fake.ClientID, ClientSecret: "shh", ButtonLabel: name, Enabled: true,
+			},
+			http.StatusOK, &connector,
+		)
+		return connector
+	}
+	fakeContoso := newFakeOIDCServer(t, "client-contoso")
+	fakeFabrikam := newFakeOIDCServer(t, "client-fabrikam")
+	contoso := createConnector(fakeContoso, "Contoso SSO")
+	fabrikam := createConnector(fakeFabrikam, "Fabrikam SSO")
+
+	email := "alice-" + uuid.New().String()[:8] + "@contoso.example"
+	redirectURI := "http://localhost:3000/auth/callback"
+	var first users_dto.OAuthCallbackResponseDTO
+	test_utils.MakePostRequestAndUnmarshal(
+		t, router, "/api/v1/auth/sso/callback", "",
+		sso_dto.SSOCallbackRequestDTO{
+			State:       fetchStateForConnector(t, router, contoso.ID, redirectURI),
+			Code:        fakeContoso.IssueCode("alice-at-contoso", email, "Alice"),
+			RedirectUri: redirectURI,
+		},
+		http.StatusOK, &first,
+	)
+	require.True(t, first.MFASetupRequired)
+
+	resp := test_utils.MakePostRequest(
+		t, router, "/api/v1/auth/sso/callback", "",
+		sso_dto.SSOCallbackRequestDTO{
+			State:       fetchStateForConnector(t, router, fabrikam.ID, redirectURI),
+			Code:        fakeFabrikam.IssueCode("mallory-at-fabrikam", email, "Mallory"),
+			RedirectUri: redirectURI,
+		},
+		http.StatusBadRequest,
 	)
 	assert.Contains(t, string(resp.Body), "already exists")
 }

@@ -70,12 +70,15 @@ interface Props {
   // undefined counts as "can write" (the backend lets every role but viewer
   // write), so controls don't vanish while the role loads.
   userRole?: ProjectRole;
+  /** Opens this dashboard (from a link) instead of the first. */
+  initialDashboardId?: string;
 }
 
 export const DashboardsComponent = ({
   projectId,
   contentHeight,
   userRole,
+  initialDashboardId,
 }: Props): React.JSX.Element => {
   const { message } = App.useApp();
   const canWrite = userRole !== ProjectRole.VIEWER;
@@ -188,7 +191,7 @@ export const DashboardsComponent = ({
   };
 
   useEffect(() => {
-    loadDashboards();
+    loadDashboards(initialDashboardId);
     loadFolders();
     setIsEditing(false);
     setCurrentFolderId(undefined);

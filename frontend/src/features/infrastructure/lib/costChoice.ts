@@ -72,13 +72,23 @@ export const costSettingsFrom = (draft: CostDraft, provider: CloudProvider): Cos
   return settings;
 };
 
+/** Whether an S3 export prefix names something: slashes alone are trimmed to nothing. */
+export const hasExportPrefix = (prefix: string): boolean => /[^/\s]/.test(prefix);
+
+/** An AWS export bucket without its prefix: read access is limited to the prefix, so it's required. */
+export const awsExportPrefixMissing = (draft: CostDraft): boolean =>
+  draft.source !== 'api' && !!draft.bucket.trim() && !hasExportPrefix(draft.prefix);
+
 /** Whether the cost step has what the chosen source needs. */
 export const costDraftReady = (draft: CostDraft, provider: CloudProvider): boolean => {
   if (draft.scope === 'via') return !!draft.viaConnectionId;
+  if (draft.source === 'api') return true;
+  if (provider === 'aws') {
+    if (awsExportPrefixMissing(draft)) return false;
+    return draft.source !== 'export' || !!draft.bucket.trim();
+  }
   if (draft.source !== 'export') return true;
-  return provider === 'aws'
-    ? !!draft.bucket.trim()
-    : !!draft.storageAccount.trim() && !!draft.container.trim();
+  return !!draft.storageAccount.trim() && !!draft.container.trim();
 };
 
 /** Connections another one may read its cost through: same provider, billing for members. */

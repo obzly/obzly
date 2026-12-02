@@ -30,6 +30,7 @@ app.kubernetes.io/managed-by: {{ .root.Release.Service }}
 {{- printf "%s:%s" .Values.image.repository (default (printf "v%s" .Chart.AppVersion) .Values.image.tag) -}}
 {{- end -}}
 
+{{/* The shared account (api, worker, querier unless serviceAccount.perTier). */}}
 {{- define "obzly.serviceAccountName" -}}
 {{- if .Values.serviceAccount.create -}}
 {{- default (include "obzly.fullname" .) .Values.serviceAccount.name -}}
@@ -38,8 +39,57 @@ app.kubernetes.io/managed-by: {{ .root.Release.Service }}
 {{- end -}}
 {{- end -}}
 
+{{/* One tier's account: (dict "root" $ "tier" "api"). The broker gets its own,
+without annotations: it never touches object storage. */}}
+{{- define "obzly.tierServiceAccountName" -}}
+{{- $sa := .root.Values.serviceAccount -}}
+{{- $fullname := include "obzly.fullname" .root -}}
+{{- if not $sa.create -}}
+{{- include "obzly.serviceAccountName" .root -}}
+{{- else if eq .tier "broker" -}}
+{{- printf "%s-broker" $fullname -}}
+{{- else if and (eq .root.Values.mode "ha") $sa.perTier (has .tier (list "api" "worker" "querier")) -}}
+{{- printf "%s-%s" $fullname .tier -}}
+{{- else -}}
+{{- include "obzly.serviceAccountName" .root -}}
+{{- end -}}
+{{- end -}}
+
+{{/* The chart-created Secret holding every credential: single and
+control-plane pods read it; in ha mode it keeps the generated tokens and
+each tier reads its own Secret cut from it. */}}
 {{- define "obzly.secretName" -}}
-{{- default (printf "%s-secrets" (include "obzly.fullname" .)) .Values.secrets.existingSecret -}}
+{{- printf "%s-secrets" (include "obzly.fullname" .) -}}
+{{- end -}}
+
+{{/* Non-empty when the chart creates the Secrets: neither
+secrets.existingSecret nor (ha mode) an existingSecretPerTier entry is set. */}}
+{{- define "obzly.createsSecrets" -}}
+{{- $own := .Values.secrets.existingSecret -}}
+{{- if eq .Values.mode "ha" -}}
+{{- range $tier, $name := (.Values.secrets.existingSecretPerTier | default dict) -}}
+{{- if $name }}{{ $own = $name }}{{ end -}}
+{{- end -}}
+{{- end -}}
+{{- if not $own }}true{{ end -}}
+{{- end -}}
+
+{{/* The Secret one tier's pods read: (dict "root" $ "tier" "api"). */}}
+{{- define "obzly.tierSecretName" -}}
+{{- $secrets := .root.Values.secrets -}}
+{{- if include "obzly.createsSecrets" .root -}}
+{{- if eq .root.Values.mode "ha" -}}
+{{- printf "%s-%s-secrets" (include "obzly.fullname" .root) .tier -}}
+{{- else -}}
+{{- include "obzly.secretName" .root -}}
+{{- end -}}
+{{- else -}}
+{{- $perTier := "" -}}
+{{- if eq .root.Values.mode "ha" -}}
+{{- $perTier = get ($secrets.existingSecretPerTier | default dict) .tier | default "" -}}
+{{- end -}}
+{{- required (printf "secrets.existingSecret or secrets.existingSecretPerTier.%s is required" .tier) (default $secrets.existingSecret $perTier) -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "obzly.natsUrl" -}}
@@ -52,7 +102,8 @@ app.kubernetes.io/managed-by: {{ .root.Release.Service }}
 
 {{/* Pod-level settings for one tier: (dict "root" $ "tier" .Values.api "component" "api") */}}
 {{- define "obzly.podSpec" -}}
-serviceAccountName: {{ include "obzly.serviceAccountName" .root }}
+serviceAccountName: {{ include "obzly.tierServiceAccountName" (dict "root" .root "tier" .component) }}
+automountServiceAccountToken: {{ .root.Values.serviceAccount.automountToken }}
 {{- with .root.Values.imagePullSecrets }}
 imagePullSecrets:
   {{- toYaml . | nindent 2 }}
@@ -91,23 +142,27 @@ annotations:
   {{- end }}
 {{- end -}}
 
-{{/* The image, pull policy, config and secret every obzly container uses. */}}
+{{/* The image, pull policy, config and secrets of one tier's obzly container:
+(dict "root" $ "tier" "api"). The broker reads only NATS_TOKEN and
+VALKEY_PASSWORD (broker.yaml). */}}
 {{- define "obzly.containerBase" -}}
-image: {{ include "obzly.image" . }}
-imagePullPolicy: {{ .Values.image.pullPolicy }}
-{{- with .Values.securityContext }}
+image: {{ include "obzly.image" .root }}
+imagePullPolicy: {{ .root.Values.image.pullPolicy }}
+{{- with .root.Values.securityContext }}
 securityContext:
   {{- toYaml . | nindent 2 }}
 {{- end }}
 envFrom:
   - configMapRef:
-      name: {{ include "obzly.fullname" . }}-config
+      name: {{ include "obzly.fullname" .root }}-config
+  {{- if ne .tier "broker" }}
   - secretRef:
-      name: {{ include "obzly.secretName" . }}
-  {{- if include "obzly.valkeyAuth" . }}
+      name: {{ include "obzly.tierSecretName" . }}
+  {{- end }}
+  {{- if include "obzly.valkeyAuth" .root }}
   {{- /* Last, so its VALKEY_PASSWORD wins over one in an existingSecret. */}}
   - secretRef:
-      name: {{ include "obzly.fullname" . }}-valkey
+      name: {{ include "obzly.fullname" .root }}-valkey
   {{- end }}
 {{- end -}}
 
@@ -185,4 +240,53 @@ livenessProbe:
 {{/* The name api pods verify querier certificates against (tls.queryResults). */}}
 {{- define "obzly.queryResultsServerName" -}}
 {{- default (printf "%s-querier.%s.svc" (include "obzly.fullname" .) .Release.Namespace) .Values.tls.queryResults.serverName -}}
+{{- end -}}
+
+{{/* Broker TLS (tls.broker) on a NATS client (api, worker, querier); each part empty when off. */}}
+{{- define "obzly.brokerClientTlsEnv" -}}
+{{- if .Values.tls.broker.secretName -}}
+- name: NATS_TLS_CA_FILE
+  value: /etc/obzly/broker-tls-ca/ca.crt
+{{- with .Values.tls.broker.clientSecretName }}
+- name: NATS_TLS_CLIENT_CERT_FILE
+  value: /etc/obzly/broker-client-tls/tls.crt
+- name: NATS_TLS_CLIENT_KEY_FILE
+  value: /etc/obzly/broker-client-tls/tls.key
+{{- end }}
+{{- end -}}
+{{- end -}}
+
+{{- define "obzly.brokerClientTlsMount" -}}
+{{- if .Values.tls.broker.secretName -}}
+- name: broker-tls-ca
+  mountPath: /etc/obzly/broker-tls-ca
+  readOnly: true
+{{- if .Values.tls.broker.clientSecretName }}
+- name: broker-client-tls
+  mountPath: /etc/obzly/broker-client-tls
+  readOnly: true
+{{- end }}
+{{- end -}}
+{{- end -}}
+
+{{/* Clients mount only the brokers' CA, never their key. */}}
+{{- define "obzly.brokerClientTlsVolume" -}}
+{{- if .Values.tls.broker.secretName -}}
+- name: broker-tls-ca
+  secret:
+    secretName: {{ .Values.tls.broker.secretName }}
+    items:
+      - key: ca.crt
+        path: ca.crt
+{{- with .Values.tls.broker.clientSecretName }}
+- name: broker-client-tls
+  secret:
+    secretName: {{ . }}
+    items:
+      - key: tls.crt
+        path: tls.crt
+      - key: tls.key
+        path: tls.key
+{{- end }}
+{{- end -}}
 {{- end -}}

@@ -22,12 +22,12 @@ spec:
     metadata:
       {{- include "obzly.podMetadata" (merge (dict "metrics" true) $ctx) | nindent 6 }}
     spec:
-      {{- include "obzly.podSpec" (dict "root" . "tier" .Values.api) | nindent 6 }}
+      {{- include "obzly.podSpec" (dict "root" . "tier" .Values.api "component" "api") | nindent 6 }}
       # Above the drain + in-flight request grace + the final flush.
       terminationGracePeriodSeconds: {{ add .Values.api.drainSeconds .Values.api.requestGraceSeconds 45 }}
       containers:
         - name: obzly
-          {{- include "obzly.containerBase" . | nindent 10 }}
+          {{- include "obzly.containerBase" (dict "root" . "tier" "api") | nindent 10 }}
           env:
             - name: SERVICE_MODE
               value: "api"
@@ -38,6 +38,7 @@ spec:
             - name: SHUTDOWN_REQUEST_GRACE_SECONDS
               value: {{ .Values.api.requestGraceSeconds | quote }}
             {{- with include "obzly.otlpTlsEnv" . }}{{ . | nindent 12 }}{{ end }}
+            {{- with include "obzly.brokerClientTlsEnv" . }}{{ . | nindent 12 }}{{ end }}
             {{- if $resultsTLS }}
             - name: QUERY_RESULTS_TLS_CA_FILE
               value: /etc/obzly/query-results-tls/ca.crt
@@ -55,6 +56,7 @@ spec:
             - name: data
               mountPath: /obzly-data
             {{- with include "obzly.otlpTlsMount" . }}{{ . | nindent 12 }}{{ end }}
+            {{- with include "obzly.brokerClientTlsMount" . }}{{ . | nindent 12 }}{{ end }}
             {{- if $resultsTLS }}
             - name: query-results-tls
               mountPath: /etc/obzly/query-results-tls
@@ -67,6 +69,7 @@ spec:
           emptyDir:
             sizeLimit: {{ .Values.api.dataSizeLimit }}
         {{- with include "obzly.otlpTlsVolume" . }}{{ . | nindent 8 }}{{ end }}
+        {{- with include "obzly.brokerClientTlsVolume" . }}{{ . | nindent 8 }}{{ end }}
         {{- if $resultsTLS }}
         # Only the CA: api pods dial querier result ports, they don't serve one.
         - name: query-results-tls

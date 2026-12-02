@@ -49,6 +49,14 @@ const (
 	// QUERIER_TOKEN: any client holding the NATS token can publish to an
 	// executor's subject, so an executor runs only SQL a coordinator signed.
 	signatureHeader = "Obzly-Fragment-Signature"
+	// proofKey carries an executor's proof that it holds QUERIER_TOKEN: an
+	// HMAC of its result address (executorProof). A coordinator sends the
+	// token and shipped files to that address, so it uses no executor
+	// without a valid proof. Copying a real executor's proof gains nothing:
+	// it only names the real executor's address.
+	proofKey = "proof"
+	// maxRefusedLogged bounds the ids remembered for refuse's log-once.
+	maxRefusedLogged = 1000
 )
 
 // discoveryEvery: how often a registry re-pings executors (tests shorten it).
@@ -93,6 +101,8 @@ type Registry struct {
 	executors map[string]*remoteExecutor
 	missed    map[string]int
 	started   bool
+	// refused: executors ignored for a missing or wrong proof, logged once.
+	refused map[string]bool
 }
 
 // remoteExecutor runs fragments on an executor over NATS and fetches the
@@ -166,6 +176,7 @@ func Serve(ctx context.Context, config ServeConfig) error {
 		Version: "1.0.0",
 		Metadata: map[string]string{
 			resultAddrKey: advertise, affinityKey: config.Affinity, capabilitiesKey: shipCapability,
+			proofKey: executorProof(config.Token, advertise),
 		},
 	})
 	if err != nil {
@@ -206,7 +217,7 @@ func Serve(ctx context.Context, config ServeConfig) error {
 			}
 			// Not cancelled with ctx: shutdown lets running fragments finish.
 			// Cancellable while queued for a slot too.
-			fragmentCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), fragmentTimeout)
+			fragmentCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), executorTimeout(fragment))
 			defer cancel()
 			running.Store(fragment.ID, cancel)
 			defer running.Delete(fragment.ID)
@@ -252,7 +263,7 @@ func Serve(ctx context.Context, config ServeConfig) error {
 func NewRegistry(conn *nats.Conn, token string, clientTLS *tls.Config, log *slog.Logger) *Registry {
 	return &Registry{
 		conn: conn, results: newResultsClient(token, clientTLS), log: log, token: token,
-		executors: map[string]*remoteExecutor{}, missed: map[string]int{},
+		executors: map[string]*remoteExecutor{}, missed: map[string]int{}, refused: map[string]bool{},
 	}
 }
 
@@ -367,6 +378,15 @@ func validSignature(token string, payload []byte, signature string) bool {
 	return signature != "" && hmac.Equal([]byte(sign(token, payload)), []byte(signature))
 }
 
+// executorProof binds an executor's result address to QUERIER_TOKEN.
+func executorProof(token, resultAddr string) string {
+	return sign(token, []byte("obzly-query-executor\x00"+resultAddr))
+}
+
+func validProof(token, resultAddr, proof string) bool {
+	return proof != "" && hmac.Equal([]byte(executorProof(token, resultAddr)), []byte(proof))
+}
+
 func runFragment(fragmentCtx context.Context, config ServeConfig, request micro.Request, fragment Fragment) {
 	resultID := uuid.NewString()
 	telemetry.QueryExecutorRunning.Inc()
@@ -414,9 +434,14 @@ func (r *Registry) refresh() {
 			break
 		}
 		var ping micro.Ping
-		if json.Unmarshal(message.Data, &ping) == nil && ping.ID != "" && ping.Metadata[resultAddrKey] != "" {
-			seen[ping.ID] = ping
+		if json.Unmarshal(message.Data, &ping) != nil || ping.ID == "" || ping.Metadata[resultAddrKey] == "" {
+			continue
 		}
+		if !validProof(r.token, ping.Metadata[resultAddrKey], ping.Metadata[proofKey]) {
+			r.refuse(ping)
+			continue
+		}
+		seen[ping.ID] = ping
 	}
 
 	r.mu.Lock()
@@ -452,6 +477,23 @@ func (r *Registry) refresh() {
 	}
 }
 
+// refuse logs, once per executor, that it is not used. An executor from
+// before the proof (a rolling upgrade) is refused too: queries run in this
+// process until it is upgraded.
+func (r *Registry) refuse(ping micro.Ping) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.refused[ping.ID] {
+		return
+	}
+	if len(r.refused) >= maxRefusedLogged {
+		r.refused = map[string]bool{}
+	}
+	r.refused[ping.ID] = true
+	r.log.Warn("query executor ignored: it did not prove it holds QUERIER_TOKEN (wrong token, an older "+
+		"version, or not an Obzly querier)", "id", ping.ID, "results", ping.Metadata[resultAddrKey])
+}
+
 // shippedFiles is the local files of a fragment's shipped ids.
 func shippedFiles(resultsDir string, shipped []wireShipped) ([]segments.ResolvedFile, error) {
 	var files []segments.ResolvedFile
@@ -474,4 +516,13 @@ func removeShipped(resultsDir string, shipped []wireShipped) {
 			_ = os.Remove(resultPath(shippedDir(resultsDir), file.ID))
 		}
 	}
+}
+
+// executorTimeout: the coordinator's timeout for the fragment, within
+// (0, maxFragmentTimeout]; fragmentTimeout when it sent none.
+func executorTimeout(fragment Fragment) time.Duration {
+	if fragment.Timeout <= 0 {
+		return fragmentTimeout
+	}
+	return min(fragment.Timeout, maxFragmentTimeout)
 }

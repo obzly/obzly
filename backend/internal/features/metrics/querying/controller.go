@@ -21,6 +21,7 @@ type MetricQueryController struct {
 func (c *MetricQueryController) RegisterRoutes(router *gin.RouterGroup) {
 	router.GET("/metrics/query/names/:projectId", c.ListMetricNames)
 	router.POST("/metrics/query/label-values/:projectId", c.ListLabelValues)
+	router.POST("/metrics/query/label-names/:projectId", c.ListLabelNames)
 	router.GET("/metrics/query/stats/:projectId", c.GetProjectStats)
 	router.POST("/metrics/query/promql/:projectId", c.PromQLQuery)
 }
@@ -127,6 +128,48 @@ func (c *MetricQueryController) ListLabelValues(ctx *gin.Context) {
 	}
 
 	response, err := c.metricQueryService.ListLabelValues(ctx.Request.Context(), projectID, &request, user)
+	if err != nil {
+		c.handleError(ctx, err)
+		return
+	}
+
+	ctx.JSON(http.StatusOK, response)
+}
+
+// ListLabelNames
+// @Summary List metric label names
+// @Description Lists the label names recorded within a project, optionally only on series matching the matchers (e.g. one metric's __name__)
+// @Tags metrics-query
+// @Accept json
+// @Produce json
+// @Security BearerAuth
+// @Param projectId path string true "Project ID"
+// @Param request body metrics_core.ListLabelNamesRequestDTO true "Matchers and time range"
+// @Success 200 {object} metrics_core.ListLabelNamesResponseDTO
+// @Failure 400 {object} map[string]string
+// @Failure 401 {object} map[string]string
+// @Failure 403 {object} map[string]string
+// @Router /metrics/query/label-names/{projectId} [post]
+func (c *MetricQueryController) ListLabelNames(ctx *gin.Context) {
+	user, ok := users_middleware.GetUserFromContext(ctx)
+	if !ok {
+		ctx.JSON(http.StatusUnauthorized, gin.H{"error": "User not authenticated"})
+		return
+	}
+
+	projectID, err := uuid.Parse(ctx.Param("projectId"))
+	if err != nil {
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": "Invalid project ID"})
+		return
+	}
+
+	var request metrics_core.ListLabelNamesRequestDTO
+	if err := ctx.ShouldBindJSON(&request); err != nil {
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request format"})
+		return
+	}
+
+	response, err := c.metricQueryService.ListLabelNames(ctx.Request.Context(), projectID, &request, user)
 	if err != nil {
 		c.handleError(ctx, err)
 		return

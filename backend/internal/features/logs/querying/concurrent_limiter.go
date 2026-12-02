@@ -22,6 +22,15 @@ const (
 	queryTimeout         = 30 * time.Minute // Auto-cleanup stale queries
 )
 
+// jobRunKey marks a query job's run (ForJob).
+type jobRunKey struct{}
+
+// ForJob marks ctx as a query job's run (logs/queryjobs): jobs are admitted
+// by their own per-user limit, so their insight calls take no query slot.
+func ForJob(ctx context.Context) context.Context {
+	return context.WithValue(ctx, jobRunKey{}, true)
+}
+
 func (l *ConcurrentQueryLimiter) AcquireQuerySlot(userID uuid.UUID, queryID string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -125,4 +134,22 @@ func (l *ConcurrentQueryLimiter) CleanupAllQuerySlots() error {
 	}
 
 	return nil
+}
+
+// querySlot takes one of the user's query slots (release frees it), except
+// on a query job's run.
+func (s *LogQueryService) querySlot(ctx context.Context, userID uuid.UUID) (func(), error) {
+	if job, _ := ctx.Value(jobRunKey{}).(bool); job {
+		return func() {}, nil
+	}
+	queryID := uuid.New().String()
+	if err := s.concurrentQueryLimiter.AcquireQuerySlot(userID, queryID); err != nil {
+		return nil, err
+	}
+	return func() { s.concurrentQueryLimiter.ReleaseQuerySlot(userID, queryID) }, nil
+}
+
+// MaxConcurrentQueries is how many log queries one user may run at once.
+func MaxConcurrentQueries() int {
+	return maxConcurrentQueries
 }

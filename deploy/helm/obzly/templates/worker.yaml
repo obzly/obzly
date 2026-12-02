@@ -19,15 +19,16 @@ spec:
     metadata:
       {{- include "obzly.podMetadata" (merge (dict "metrics" true) $ctx) | nindent 6 }}
     spec:
-      {{- include "obzly.podSpec" (dict "root" . "tier" .Values.worker) | nindent 6 }}
+      {{- include "obzly.podSpec" (dict "root" . "tier" .Values.worker "component" "worker") | nindent 6 }}
       containers:
         - name: obzly
-          {{- include "obzly.containerBase" . | nindent 10 }}
+          {{- include "obzly.containerBase" (dict "root" . "tier" "worker") | nindent 10 }}
           env:
             - name: SERVICE_MODE
               value: "worker"
             - name: INGEST_BUFFER
               value: "jetstream"
+            {{- with include "obzly.brokerClientTlsEnv" . }}{{ . | nindent 12 }}{{ end }}
           {{- if .Values.metrics.enabled }}
           ports:
             {{- include "obzly.metricsPort" . | nindent 12 }}
@@ -35,10 +36,12 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /obzly-data
+            {{- with include "obzly.brokerClientTlsMount" . }}{{ . | nindent 12 }}{{ end }}
           resources:
             {{- toYaml .Values.worker.resources | nindent 12 }}
       volumes:
         - name: data
           emptyDir:
             sizeLimit: {{ .Values.worker.dataSizeLimit }}
+        {{- with include "obzly.brokerClientTlsVolume" . }}{{ . | nindent 8 }}{{ end }}
 {{- end }}

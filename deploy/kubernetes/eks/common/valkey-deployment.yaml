@@ -20,20 +20,41 @@ spec:
       labels:
         app: obzly-valkey
     spec:
+      # Never calls the Kubernetes API.
+      automountServiceAccountToken: false
       # Matches the Graviton (arm64) nodepool this is meant to run on -
       # official valkey images publish arm64 builds. Remove this
       # nodeSelector if your cluster also has amd64 nodes and you don't
       # need to pin it.
       nodeSelector:
         kubernetes.io/arch: arm64
+      # The image's valkey user (uid 999, gid 1000), read-only root filesystem.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: valkey
           image: valkey/valkey:9.2-alpine
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           # Valkey holds the API-key cache, token revocations and Live Tail,
           # so it needs a password (VALKEY_PASSWORD in obzly-secrets; the app
-          # reads the same key). The image's entrypoint prepends
-          # valkey-server to "--" args.
-          args: ["--requirepass", "$(VALKEY_PASSWORD)"]
+          # reads the same key). It goes in a config file written from the
+          # environment: as an argument it would show in the node's process
+          # list. "$$(" keeps Kubernetes from reading "$(" as a variable.
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              umask 077
+              printf 'requirepass "%s"\n' "$$(printf '%s' "$VALKEY_PASSWORD" | sed 's/[\\"]/\\&/g')" > /run/valkey/valkey.conf
+              exec docker-entrypoint.sh /run/valkey/valkey.conf
           env:
             - name: VALKEY_PASSWORD
               valueFrom:
@@ -65,3 +86,17 @@ spec:
             limits:
               cpu: 250m
               memory: 256Mi
+          # The root filesystem is read-only: snapshots and the config file
+          # need these.
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: config
+              mountPath: /run/valkey
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: config
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi

@@ -23,6 +23,8 @@ var (
 	ErrDeleteUsersForbidden = errors.New("insufficient permissions to delete users")
 	ErrUserNotFound         = errors.New("user not found")
 	ErrUserOwnsProjects     = errors.New("user owns projects; transfer their ownership first")
+	// ErrDeactivatedByAdmin: provisioning may re-activate only what it deactivated.
+	ErrDeactivatedByAdmin = errors.New("deactivated by an administrator")
 )
 
 type UserManagementService struct {
@@ -89,7 +91,7 @@ func (s *UserManagementService) DeactivateUser(userID uuid.UUID, deactivatedBy *
 		return errors.New("only the root admin user can deactivate admin accounts")
 	}
 
-	if err := s.userRepository.UpdateUserStatus(userID, user_enums.UserStatusInactive); err != nil {
+	if err := s.userRepository.DeactivateUser(userID, user_models.DeactivatedByAdmin); err != nil {
 		return fmt.Errorf("failed to deactivate user: %w", err)
 	}
 
@@ -110,15 +112,25 @@ func (s *UserManagementService) DeactivateUser(userID uuid.UUID, deactivatedBy *
 // created; deactivating revokes sessions. The caller writes the audit log, with
 // its organization.
 func (s *UserManagementService) SetStatusByProvisioning(user *user_models.User, active bool) error {
-	status := user_enums.UserStatusInactive
-	if active {
-		status = user_enums.UserStatusActive
-	}
-	if err := s.userRepository.UpdateUserStatus(user.ID, status); err != nil {
-		return fmt.Errorf("failed to update user status: %w", err)
-	}
 	if !active {
+		if err := s.userRepository.DeactivateUser(user.ID, user_models.DeactivatedBySCIM); err != nil {
+			return fmt.Errorf("failed to update user status: %w", err)
+		}
 		notifySessionRevocation(user.ID)
+		return nil
+	}
+	current, err := s.userRepository.GetUserByID(user.ID)
+	if err != nil {
+		return fmt.Errorf("failed to get user: %w", err)
+	}
+	// An identity provider still listing the user as active must not undo
+	// an administrator's deactivation (after an incident, say).
+	if current.Status == user_enums.UserStatusInactive &&
+		(current.DeactivatedBy == nil || *current.DeactivatedBy != user_models.DeactivatedBySCIM) {
+		return ErrDeactivatedByAdmin
+	}
+	if err := s.userRepository.UpdateUserStatus(user.ID, user_enums.UserStatusActive); err != nil {
+		return fmt.Errorf("failed to update user status: %w", err)
 	}
 	return nil
 }

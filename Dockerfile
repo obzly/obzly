@@ -11,7 +11,7 @@
 # it's "run this stage natively" either way. BUILDPLATFORM is a global
 # arg buildx predefines automatically, no explicit ARG declaration
 # needed.
-FROM --platform=$BUILDPLATFORM node:26.13.1-alpine AS frontend-build
+FROM --platform=$BUILDPLATFORM node:26.14.0-alpine@sha256:0b8e30cad39525bc7475b098af04fae90f37a981945a51bc129288087ec9129f AS frontend-build
 
 WORKDIR /frontend
 
@@ -44,7 +44,7 @@ RUN npm run build
 # built against a newer glibc fails there with "GLIBC_2.38 not found"
 # (seen after the Phase 6 rebuild). Bookworm's cross toolchains target the
 # same glibc.
-FROM --platform=$BUILDPLATFORM golang:1.27.4-bookworm AS backend-build
+FROM --platform=$BUILDPLATFORM golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS backend-build
 
 ARG TARGETOS
 ARG TARGETARCH
@@ -62,7 +62,7 @@ RUN set -e; \
 
 # goose runs in the image (migrations at startup), so it's built for the
 # target; pure Go. A cross-compiled `go install` lands in bin/<os>_<arch>.
-RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go install github.com/pressly/goose/v3/cmd/goose@v3.30.1 && \
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go install github.com/pressly/goose/v3/cmd/goose@v3.30.2 && \
     if [ -f "/go/bin/${TARGETOS}_${TARGETARCH}/goose" ]; then mv "/go/bin/${TARGETOS}_${TARGETARCH}/goose" /go/bin/goose; fi
 # swag only runs here.
 RUN go install github.com/swaggo/swag/cmd/swag@v1.16.6
@@ -101,18 +101,23 @@ RUN set -e; \
 # ========= GEOIP DATABASE =========
 # DB-IP Lite country (https://db-ip.com, CC BY 4.0): Web analytics looks
 # visitor IPs up in it when it summarises an hour (the UI shows the
-# attribution the licence asks for, see NOTICE). DB-IP publishes it monthly
-# at download.db-ip.com/free/; early in a month the current file may not be
-# out yet, so the previous month's is the fallback. Any GeoIP2-Country
+# attribution the licence asks for, see NOTICE). Any GeoIP2-Country
 # compatible .mmdb can replace it at runtime (WEB_ANALYTICS_GEOIP_DB), and
 # a missing file only turns the Countries panel off.
-# GEOIP_MONTH (YYYY-MM) pins the month; changing it also refreshes this
-# layer, which a cached builder would otherwise keep from its first build.
-# GEOIP_OPTIONAL=true builds without the database when neither month can
-# be downloaded (e.g. offline builds) instead of failing.
-FROM --platform=$BUILDPLATFORM debian:bookworm-slim AS geoip
+# Pinned to one month and the SHA-256 of its decompressed .mmdb: DB-IP
+# publishes no checksum file, only a SHA1 on its download page. It keeps
+# just the current and previous month online, so bump both at least every
+# other month (a gone month fails the build):
+#   m=$(date -u +%Y-%m); curl -fsSL "https://download.db-ip.com/free/dbip-country-lite-$m.mmdb.gz" | gunzip > dbip.mmdb
+#   sha1sum dbip.mmdb     # must equal SHA1SUM on db-ip.com/db/download/ip-to-country-lite
+#   sha256sum dbip.mmdb   # -> GEOIP_SHA256, $m -> GEOIP_MONTH
+# .github/workflows/geoip-pin.yml does this on the 3rd of each month and opens a PR.
+# GEOIP_OPTIONAL=true builds without the database when it can't be
+# downloaded or doesn't match (e.g. offline builds) instead of failing.
+FROM --platform=$BUILDPLATFORM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS geoip
 
-ARG GEOIP_MONTH=
+ARG GEOIP_MONTH=2026-12
+ARG GEOIP_SHA256=83d74f5ddede7aa8a842e4025318f5428e06db969593a9210b92c80b17c09c1d
 ARG GEOIP_OPTIONAL=false
 
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && \
@@ -120,25 +125,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 
 RUN set -eu; \
     mkdir -p /geoip; \
-    current="${GEOIP_MONTH:-$(date -u +%Y-%m)}"; \
-    previous="$(date -u -d "${current}-01 -1 month" +%Y-%m)"; \
-    for month in "$current" "$previous"; do \
-      url="https://download.db-ip.com/free/dbip-country-lite-${month}.mmdb.gz"; \
-      if curl -fsSL --retry 3 --retry-delay 5 -o /tmp/dbip.mmdb.gz "$url" && \
-         gunzip -c /tmp/dbip.mmdb.gz > /geoip/dbip-country-lite.mmdb && \
-         [ -s /geoip/dbip-country-lite.mmdb ]; then \
-        echo "dbip-country-lite-${month}" > /geoip/VERSION; \
-        break; \
-      fi; \
-      rm -f /geoip/dbip-country-lite.mmdb; \
-      echo "DB-IP Lite ${month} not available, trying the previous month" >&2; \
-    done; \
-    rm -f /tmp/dbip.mmdb.gz; \
+    url="https://download.db-ip.com/free/dbip-country-lite-${GEOIP_MONTH}.mmdb.gz"; \
+    if curl -fsSL --retry 3 --retry-delay 5 -o /tmp/dbip.mmdb.gz "$url" && \
+       gunzip -c /tmp/dbip.mmdb.gz > /tmp/dbip.mmdb && \
+       echo "${GEOIP_SHA256}  /tmp/dbip.mmdb" | sha256sum -c -; then \
+      mv /tmp/dbip.mmdb /geoip/dbip-country-lite.mmdb; \
+      echo "dbip-country-lite-${GEOIP_MONTH}" > /geoip/VERSION; \
+    fi; \
+    rm -f /tmp/dbip.mmdb.gz /tmp/dbip.mmdb; \
     if [ ! -s /geoip/dbip-country-lite.mmdb ]; then \
       if [ "$GEOIP_OPTIONAL" = "true" ]; then \
         echo "Building without a GeoIP database: Web analytics shows no countries" >&2; \
       else \
-        echo "Could not download DB-IP Lite for ${current} or ${previous}" >&2; exit 1; \
+        echo "DB-IP Lite ${GEOIP_MONTH} could not be downloaded or doesn't match GEOIP_SHA256; DB-IP keeps only the last two months, see the comment above to bump it" >&2; exit 1; \
       fi; \
     fi
 
@@ -151,7 +150,7 @@ RUN set -eu; \
 # connects to via DATABASE_DSN/VALKEY_HOST (docker-compose.yml.example),
 # matching how local dev already worked. This image now holds only the app
 # itself.
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
 # Add version metadata to runtime image
 ARG APP_VERSION=dev
@@ -177,11 +176,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # predictable across rebuilds and matches the common convention other
 # widely-used images (e.g. node:*) already use. The container still
 # STARTS as root (no static USER instruction here) - start.sh below fixes
-# up /obzly-data's ownership and drops to this user itself before ever
+# up LOGS_DATA_DIR's ownership and drops to this user itself before ever
 # running the app, so an existing deployment's root-owned data needs no
-# manual chown on upgrade; see start.sh's own comment for the full
-# reasoning on why that has to happen at container start rather than here
-# at build time.
+# manual chown on upgrade; a bind mount replaces whatever this image has
+# at that path, which is why that happens at start rather than here.
 RUN groupadd --system --gid 1000 obzly && \
     useradd --system --uid 1000 --gid obzly --no-create-home --shell /usr/sbin/nologin obzly
 
@@ -232,56 +230,18 @@ echo "Generating runtime configuration..."
 
 echo "Starting Obzly..."
 
-# Drop root before actually running the app (SECURITY_REVIEW.md #23:
-# "container runs as root") - but only after fixing up the data
-# directory's ownership, still as root, right here. That ordering is what
-# makes this work unconditionally, for every deployment shape, with zero
-# operator action required:
-#   - A brand-new named/anonymous Docker volume at the default
-#     /obzly-data: already owned by obzly (inherited from the image at
-#     the VOLUME instruction below, which chown'd it at build time) -
-#     this chown is a fast no-op.
-#   - A brand-new HOST BIND MOUNT (docker-compose.yml.example's
-#     ./obzly-data:/obzly-data - the common case): Docker creates that
-#     host directory as root:root the first time, regardless of anything
-#     baked into the image, since a bind mount entirely overlays whatever
-#     the image had at this path - without fixing it up here, a non-root
-#     process would fail its very first write on a totally fresh install.
-#   - An UPGRADE from an older (root-only) version of this image, where
-#     existing files are already root-owned: same fix, same place.
-#   - LOGS_DATA_DIR overridden to somewhere other than the default (every
-#     signal's storage - logs/spans/metrics - shares this one root, see
-#     cmd/main.go's setUpLogsStorage/setUpSpansStorage/setUpMetricsStorage,
-#     all reading config.GetEnv().LogsDataDir) - chowning a hardcoded
-#     /obzly-data here would silently miss this and crash-loop on
-#     startup ("permission denied") the moment a deployment's compose
-#     file bind-mounts somewhere else and points LOGS_DATA_DIR at it
-#     (seen on a test deployment with LOGS_DATA_DIR=/data/segments over a
-#     ./data:/data bind mount). The bind-mounted directory is always
-#     LOGS_DATA_DIR's PARENT (the compose file mounts the root; the app
-#     appends /segments itself) - chown that, not the literal default
-#     path.
-# `id -u` guards this for the one case it'd be wrong: someone runs this
-# image with `docker run --user ...` (or a Kubernetes securityContext)
-# already forcing a non-root UID - chown would just fail there, and
-# there's no need for it anyway since whatever set that up is expected to
-# have prepared the mount's permissions itself.
-if [ "$(id -u)" = "0" ]; then
-    DATA_ROOT="$(dirname "\${LOGS_DATA_DIR:-/obzly-data/segments}")"
-    # The mount root, not LOGS_DATA_DIR itself: a truly fresh deployment
-    # may not have created the "segments" subdirectory yet (the app does
-    # that itself, as obzly, on first write) - chown -R on a path that
-    # doesn't exist yet would fail outright (set -e). The parent is
-    # guaranteed to exist (Docker creates a bind mount's host directory,
-    # or a named volume, before the container ever starts), and -R here
-    # still catches "segments" once the app creates it moments later,
-    # since it'll inherit obzly's ownership from running as obzly by then
-    # anyway. Guard against dirname ever resolving to "/" (LOGS_DATA_DIR
-    # set to a bare top-level path with no subdirectory) - a recursive
-    # chown of the whole filesystem would be catastrophic, and there's
-    # nothing useful to fix up in that shape of misconfiguration anyway.
-    if [ -n "\$DATA_ROOT" ] && [ "\$DATA_ROOT" != "/" ]; then
-        chown -R obzly:obzly "\$DATA_ROOT"
+# Drop root only after making the data directory writable for uid 1000: a
+# fresh bind mount is root-owned, and so are files from images that ran as
+# root. With --user or a Kubernetes runAsUser there's nothing to fix up.
+# Only LOGS_DATA_DIR itself (every signal, cache and the embedded broker live
+# under it) is chowned, never its parent: the mount may also hold another
+# container's data (the old standalone layout kept pgdata and valkey-data in
+# it), and a recursive chown there takes Postgres's files away from it.
+if [ "\$(id -u)" = "0" ]; then
+    DATA_DIR="\${LOGS_DATA_DIR:-/obzly-data/segments}"
+    if [ -n "\$DATA_DIR" ] && [ "\$DATA_DIR" != "/" ]; then
+        mkdir -p "\$DATA_DIR"
+        chown -R obzly:obzly "\$DATA_DIR"
     fi
     exec setpriv --reuid=obzly --regid=obzly --clear-groups ./main
 fi

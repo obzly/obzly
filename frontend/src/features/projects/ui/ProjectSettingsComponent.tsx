@@ -1017,9 +1017,11 @@ export function ProjectSettingsComponent({
             </div>
           </Card>
 
-          <Card>
-            <ProjectAuditLogsComponent projectId={project.id} />
-          </Card>
+          {canEdit && (
+            <Card>
+              <ProjectAuditLogsComponent projectId={project.id} />
+            </Card>
+          )}
         </>
       )}
     </ProjectPageShell>

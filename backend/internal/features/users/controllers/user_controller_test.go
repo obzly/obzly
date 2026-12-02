@@ -62,7 +62,31 @@ func Test_SignUpUser_WithDuplicateEmail_ReturnsBadRequest(t *testing.T) {
 	test_utils.MakePostRequest(t, router, "/api/v1/users/signup", "", request, http.StatusOK)
 
 	resp := test_utils.MakePostRequest(t, router, "/api/v1/users/signup", "", request, http.StatusBadRequest)
-	assert.Contains(t, string(resp.Body), "already exists")
+	assert.Contains(t, string(resp.Body), "may already be registered")
+}
+
+// Sign-up must not tell an existing account, an invited email with a wrong
+// token and (while registration is closed) an unknown email apart.
+func Test_SignUp_ExistingInvitedAndUnknownEmails_GetTheSameAnswer(t *testing.T) {
+	router := createUserTestRouter()
+	admin := users_testing.CreateTestUser(users_enums.UserRoleAdmin)
+	invited := "invited-" + uuid.NewString()[:8] + "@example.com"
+	test_utils.MakePostRequest(t, router, "/api/v1/users/invite", "Bearer "+admin.Token,
+		users_dto.InviteUserRequestDTO{Email: invited}, http.StatusOK)
+	existing := createUserWithPassword(t, users_enums.UserRoleMember, "memberpass123")
+	signUp := func(email string) string {
+		return string(test_utils.MakePostRequest(t, router, "/api/v1/users/signup", "", users_dto.SignUpRequestDTO{
+			Email: email, Password: "somepassword123", Name: "Someone",
+		}, http.StatusBadRequest).Body)
+	}
+
+	users_testing.EnableExternalRegistrations()
+	assert.Equal(t, signUp(existing.Email), signUp(invited))
+	users_testing.DisableExternalRegistrations()
+	defer users_testing.ResetSettingsToDefaults()
+	answer := signUp(existing.Email)
+	assert.Equal(t, answer, signUp(invited))
+	assert.Equal(t, answer, signUp("unknown-"+uuid.NewString()[:8]+"@example.com"))
 }
 
 func Test_SignUpUser_WithValidationErrors_ReturnsBadRequest(t *testing.T) {
@@ -590,6 +614,34 @@ func Test_ChangeUserPassword_WrongCurrentPassword_ReturnsUnauthorized(t *testing
 		http.StatusUnauthorized,
 	)
 	assert.Contains(t, string(resp.Body), "current password is incorrect")
+}
+
+// A stolen session must not guess the password online: wrong current
+// passwords are counted across change-password and change-email.
+func Test_CurrentPasswordChecks_AfterTooManyWrongPasswords_ReturnTooManyRequests(t *testing.T) {
+	router := createUserTestRouter()
+	token, password, _ := signUpAndSignInWithPassword(t, router)
+	newEmail := "renamed-" + uuid.NewString()[:8] + "@example.com"
+
+	for attempt := 1; attempt < 10; attempt++ {
+		if attempt%2 == 0 {
+			test_utils.MakePutRequest(t, router, "/api/v1/users/me", "Bearer "+token,
+				users_dto.UpdateUserInfoRequestDTO{Email: &newEmail, CurrentPassword: "wrong-password"},
+				http.StatusUnauthorized)
+			continue
+		}
+		test_utils.MakePutRequest(t, router, "/api/v1/users/change-password", "Bearer "+token,
+			users_dto.ChangePasswordRequestDTO{CurrentPassword: "wrong-password", NewPassword: "newpassword123"},
+			http.StatusUnauthorized)
+	}
+	test_utils.MakePutRequest(t, router, "/api/v1/users/change-password", "Bearer "+token,
+		users_dto.ChangePasswordRequestDTO{CurrentPassword: "wrong-password", NewPassword: "newpassword123"},
+		http.StatusTooManyRequests)
+
+	resp := test_utils.MakePutRequest(t, router, "/api/v1/users/change-password", "Bearer "+token,
+		users_dto.ChangePasswordRequestDTO{CurrentPassword: password, NewPassword: "newpassword123"},
+		http.StatusTooManyRequests)
+	assert.Contains(t, string(resp.Body), "too many incorrect passwords")
 }
 
 // With MFA enabled, a stolen password alone must not be enough to change it.

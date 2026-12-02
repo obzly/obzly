@@ -7,13 +7,26 @@ import {
   PlusOutlined,
   WarningOutlined,
 } from '@ant-design/icons';
-import { App, Button, Input, Modal, Popconfirm, Spin, Switch, Table, Tooltip } from 'antd';
+import {
+  App,
+  Button,
+  Checkbox,
+  Input,
+  Modal,
+  Popconfirm,
+  Spin,
+  Switch,
+  Table,
+  Tag,
+  Tooltip,
+} from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
 import { useEffect, useState } from 'react';
 
 import {
   type ApiKey,
+  ApiKeyScope,
   type CreateApiKeyRequest,
   type UpdateApiKeyRequest,
   apiKeyApi,
@@ -29,9 +42,21 @@ import { UserRole } from '../../../entity/users/model/UserRole';
 import { copyToClipboard } from '../../../shared/lib';
 import { MFAConfirmModal } from '../../../shared/ui/MFAConfirmModal';
 import { Card } from '../../../shared/ui/v2';
+import {
+  OPTIONAL_SCOPES,
+  SCOPE_HINTS,
+  SCOPE_LABELS,
+  SCOPE_USES,
+  hasScope,
+  orderedScopes,
+  requestScopes,
+  withScope,
+} from '../lib/apiKeyScopes';
 import { BANNER_WARN, ProjectPageShell } from './ProjectPageShell';
 
 const INACTIVE_THRESHOLD_DAYS = 7;
+
+const EMPTY_CREATE_FORM: { name: string; scopes: ApiKeyScope[] } = { name: '', scopes: [] };
 
 interface Props {
   contentHeight: number;
@@ -49,7 +74,7 @@ export function ProjectApiKeysComponent({ contentHeight, projectResponse, user, 
   const [isLoadingApiKeys, setIsLoadingApiKeys] = useState(true);
 
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
-  const [createForm, setCreateForm] = useState({ name: '' });
+  const [createForm, setCreateForm] = useState(EMPTY_CREATE_FORM);
   const [isCreating, setIsCreating] = useState(false);
   const [createNameError, setCreateNameError] = useState(false);
 
@@ -131,10 +156,13 @@ export function ProjectApiKeysComponent({ contentHeight, projectResponse, user, 
     setIsCreating(true);
 
     try {
-      const request: CreateApiKeyRequest = { name: createForm.name.trim() };
+      const request: CreateApiKeyRequest = {
+        name: createForm.name.trim(),
+        scopes: requestScopes(createForm.scopes),
+      };
       const newApiKey = await apiKeyApi.createApiKey(projectResponse.id, request);
 
-      setCreateForm({ name: '' });
+      setCreateForm(EMPTY_CREATE_FORM);
       setIsCreateModalOpen(false);
 
       // Show the token in a modal since it's only shown once
@@ -218,6 +246,35 @@ export function ProjectApiKeysComponent({ contentHeight, projectResponse, user, 
       setProcessingKeys((prev) => {
         const newSet = new Set(prev);
         newSet.delete(apiKeyId);
+        return newSet;
+      });
+    }
+  };
+
+  const handleToggleScope = async (apiKey: ApiKey, scope: ApiKeyScope, on: boolean) => {
+    const previousScopes = apiKey.scopes;
+    const nextScopes = withScope(previousScopes, scope, on);
+    setApiKeys((prev) =>
+      prev.map((key) => (key.id === apiKey.id ? { ...key, scopes: nextScopes } : key)),
+    );
+    setProcessingKeys((prev) => new Set(prev).add(apiKey.id));
+
+    try {
+      await apiKeyApi.updateApiKey(projectResponse.id, apiKey.id, {
+        scopes: requestScopes(nextScopes),
+      });
+      message.success(
+        `${SCOPE_LABELS[scope]} scope ${on ? 'added to' : 'removed from'} "${apiKey.name}"`,
+      );
+    } catch (error: unknown) {
+      message.error(error instanceof Error ? error.message : 'Failed to change the key scopes');
+      setApiKeys((prev) =>
+        prev.map((key) => (key.id === apiKey.id ? { ...key, scopes: previousScopes } : key)),
+      );
+    } finally {
+      setProcessingKeys((prev) => {
+        const newSet = new Set(prev);
+        newSet.delete(apiKey.id);
         return newSet;
       });
     }
@@ -360,6 +417,37 @@ export function ProjectApiKeysComponent({ contentHeight, projectResponse, user, 
         <code className="rounded-md bg-gray-100 px-2 py-0.5 !font-mono text-xs text-gray-700 dark:bg-gray-700 dark:text-gray-200">
           {tokenPrefix}...
         </code>
+      ),
+    },
+    {
+      title: 'Scopes',
+      key: 'scopes',
+      width: 260,
+      render: (_, record: ApiKey) => (
+        <div className="flex flex-wrap items-center gap-1.5">
+          {orderedScopes(record.scopes)
+            .filter((scope) => scope === ApiKeyScope.INGEST || !canManageKeys)
+            .map((scope) => (
+              <Tooltip key={scope} title={SCOPE_HINTS[scope]}>
+                <Tag className="m-0">{SCOPE_LABELS[scope]}</Tag>
+              </Tooltip>
+            ))}
+          {canManageKeys &&
+            OPTIONAL_SCOPES.map((scope) => (
+              <Tooltip key={scope} title={SCOPE_HINTS[scope]}>
+                <Checkbox
+                  aria-label={`${record.name} ${SCOPE_LABELS[scope]} scope`}
+                  checked={hasScope(record, scope)}
+                  disabled={processingKeys.has(record.id)}
+                  onChange={(e) => handleToggleScope(record, scope, e.target.checked)}
+                >
+                  <span className="text-xs text-gray-600 dark:text-gray-300">
+                    {SCOPE_LABELS[scope]}
+                  </span>
+                </Checkbox>
+              </Tooltip>
+            ))}
+        </div>
       ),
     },
     {
@@ -592,7 +680,7 @@ export function ProjectApiKeysComponent({ contentHeight, projectResponse, user, 
             pagination={false}
             rowKey="id"
             size="small"
-            scroll={{ x: 760 }}
+            scroll={{ x: 1020 }}
             locale={{
               emptyText: (
                 <div className="py-8 text-center text-gray-500 dark:text-gray-300">
@@ -665,7 +753,7 @@ export function ProjectApiKeysComponent({ contentHeight, projectResponse, user, 
         onOk={handleCreateApiKey}
         onCancel={() => {
           setIsCreateModalOpen(false);
-          setCreateForm({ name: '' });
+          setCreateForm(EMPTY_CREATE_FORM);
           setCreateNameError(false);
         }}
         confirmLoading={isCreating}
@@ -682,7 +770,7 @@ export function ProjectApiKeysComponent({ contentHeight, projectResponse, user, 
               value={createForm.name}
               onChange={(e) => {
                 setCreateNameError(false);
-                setCreateForm({ name: e.target.value });
+                setCreateForm({ ...createForm, name: e.target.value });
               }}
               placeholder="Enter a descriptive name for this API key"
               maxLength={100}
@@ -690,7 +778,36 @@ export function ProjectApiKeysComponent({ contentHeight, projectResponse, user, 
             />
             <div className="mt-1 text-xs text-gray-500 dark:text-gray-300">
               Choose a name that helps you identify this key&apos;s purpose (e.g.,
-              &quot;Production&quot;, &quot;Development&quot;)
+              &quot;Production&quot;, &quot;Cloud probe&quot;)
+            </div>
+          </div>
+
+          <div>
+            <div className="mb-2 font-medium text-gray-900 dark:text-gray-100">Scopes</div>
+            <div className="text-sm text-gray-600 dark:text-gray-300">
+              <Tag className="m-0">{SCOPE_LABELS[ApiKeyScope.INGEST]}</Tag>{' '}
+              {SCOPE_HINTS[ApiKeyScope.INGEST]}
+            </div>
+            {OPTIONAL_SCOPES.map((scope) => (
+              <div key={scope} className="mt-2">
+                <Checkbox
+                  checked={createForm.scopes.includes(scope)}
+                  onChange={(e) =>
+                    setCreateForm({
+                      ...createForm,
+                      scopes: withScope(createForm.scopes, scope, e.target.checked),
+                    })
+                  }
+                >
+                  {SCOPE_LABELS[scope]} ({SCOPE_USES[scope]})
+                </Checkbox>
+                <div className="mt-1 text-xs text-gray-500 dark:text-gray-300">
+                  {SCOPE_HINTS[scope]}
+                </div>
+              </div>
+            ))}
+            <div className="mt-2 text-xs text-gray-500 dark:text-gray-300">
+              Collectors and SDKs need neither.
             </div>
           </div>
         </div>
@@ -731,6 +848,15 @@ export function ProjectApiKeysComponent({ contentHeight, projectResponse, user, 
             <div className="mb-4">
               <div className="mb-2 font-medium text-gray-900 dark:text-gray-100">API key name:</div>
               <div className="text-gray-700 dark:text-gray-200">{createdApiKey.name}</div>
+            </div>
+
+            <div className="mb-4">
+              <div className="mb-2 font-medium text-gray-900 dark:text-gray-100">Scopes:</div>
+              <div className="text-gray-700 dark:text-gray-200">
+                {orderedScopes(createdApiKey.scopes)
+                  .map((scope) => SCOPE_LABELS[scope])
+                  .join(', ')}
+              </div>
             </div>
 
             <div className="mb-4">

@@ -44,9 +44,14 @@ func (c *Client) EnsureIngestStreamsWithRetry(settings StreamSettings, log *slog
 	deadline := time.Now().Add(ensureDeadline)
 	for {
 		ctx, cancel := context.WithTimeout(context.Background(), ensureAttemptTimeout)
-		err := c.EnsureIngestStreams(ctx, settings)
+		kept, err := c.ensureIngestStreams(ctx, settings)
 		cancel()
 		if err == nil {
+			for _, stream := range kept {
+				log.Warn("Kept an ingest stream as it is: the brokers refused the update for lack of storage",
+					"stream", stream.name, "maxBytes", stream.maxBytes, "wanted", settings.MaxBytes,
+					"error", stream.err)
+			}
 			return nil
 		}
 		if time.Now().After(deadline) {

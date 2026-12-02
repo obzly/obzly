@@ -9,7 +9,7 @@ Kubernetes in the ConfigMap and Secret (`deploy/kubernetes/eks/common/`) or the 
 
 | Variable | Default | |
 | --- | --- | --- |
-| `DATABASE_DSN` | **required** | Postgres, `host=... user=... password=... dbname=... port=5432 sslmode=require` |
+| `DATABASE_DSN` | **required** (not on `broker`) | Postgres, `host=... user=... password=... dbname=... port=5432 sslmode=require`. A `broker` never opens the database and needs none |
 | `ENV_MODE` | **required** | `production` or `development` (development serves Swagger, allows CORS and binds to 127.0.0.1) |
 | `SERVICE_MODE` | `all` | `all`, `api`, `worker`, `broker`, `querier` or `control-plane` - see [Roles](#roles) |
 | `HTTP_PORT` | `4005` | UI, REST API and OTLP/HTTP (`/v1/logs`, `/v1/traces`, `/v1/metrics`) |
@@ -18,7 +18,7 @@ Kubernetes in the ConfigMap and Secret (`deploy/kubernetes/eks/common/`) or the 
 | `METRICS_ADDR` | `:9464` | Prometheus `/metrics` listener (`off` disables it); keep it internal |
 | `LOGS_DATA_DIR` | `/obzly-data/segments` | Local segments, caches and (in `all` mode) the embedded broker's store |
 | `ADMIN_EMAIL` | `admin` (`superadmin` on a control plane) | The bootstrap super-admin's login; changing it renames the account |
-| `PUBLIC_URL` | from the request | The browser-facing origin (`https://obzly.example.com`): OAuth metadata and tokens for MCP clients. **Required on a control plane**, where it is also the `iss` of every assertion it signs |
+| `PUBLIC_URL` | from the request | The browser-facing origin (`https://obzly.example.com`): OAuth metadata and tokens for MCP clients, and the link in invite emails (without it no invite email is sent; the inviter shares the link). **Required on a control plane**, where it is also the `iss` of every assertion it signs |
 | `TRUSTED_PROXIES` | none | CIDRs of load balancers whose `X-Forwarded-For` (and, without `PUBLIC_URL`, `X-Forwarded-Host`/`-Proto`) is trusted; set it behind any proxy |
 | `SHUTDOWN_DRAIN_SECONDS` | `0` | Seconds an HTTP replica keeps serving after SIGTERM with readiness failing; 15 behind a load balancer |
 | `API_MAX_BODY_MB` | `5` | Largest request body on `/api/v1` routes; log receiving, OTLP and remote write keep their own limits |
@@ -28,6 +28,18 @@ Kubernetes in the ConfigMap and Secret (`deploy/kubernetes/eks/common/`) or the 
 | `UPDATE_CHECK` | `true` | Settings > Updates asks GitHub for the latest Obzly release (an anonymous request with a generic User-Agent, cached 6 hours); `false` turns it off |
 | `MCP_WRITE_ENABLED` | `false` | Whether MCP clients can be given write access (create and end silences, create dashboards, add panels). `false`: every access token and connected app is read-only, including ones granted write access earlier, and the option isn't offered |
 | `BACKEND_ROOT_PATH` | working directory | Where `migrations/` is found |
+
+## Master key
+
+The key that encrypts stored secrets and signs sessions. Unset, it is kept in the database
+(`master_keys`), so a database copy holds it too. See
+[runbooks/master-key-rotation.md](runbooks/master-key-rotation.md) for moving it out and rotating
+it with `./main rotate-master-secret`.
+
+| Variable | Default | |
+| --- | --- | --- |
+| `OBZLY_MASTER_KEY` | empty | Master keys supplied from outside the database, comma-separated, each at least 32 characters (`openssl rand -base64 48`). The first is the one `rotate-master-secret` moves to; the others only decrypt and verify. Re-read every 15 seconds. Setting it alone switches nothing on an existing install; a replica without the active key refuses to start. Back it up apart from the database backups |
+| `OBZLY_MASTER_KEY_FILE` | empty | A file holding the same, one key per line (`#` comments allowed), e.g. a mounted Kubernetes Secret; changes are picked up without a restart. Set this or `OBZLY_MASTER_KEY`, not both |
 
 ## Valkey
 
@@ -60,6 +72,10 @@ its memory, the rate limit from its own bucket, and shard workers keep the shard
 | `NATS_SERVER_NAME` | hostname | Unique per broker (the pod name in a StatefulSet) |
 | `NATS_CLUSTER_NAME`, `NATS_ROUTES` | empty | The broker cluster: `nats-route://host:6222` of every broker, itself included |
 | `NATS_PORT`, `NATS_CLUSTER_PORT`, `NATS_MONITOR_PORT` | `4222`, `6222`, `8222` | Broker listeners: clients, peers, monitoring and health probes |
+| `NATS_TLS_CERT_FILE`, `NATS_TLS_KEY_FILE` | empty (plaintext) | On `broker` replicas: PEM certificate and key served with TLS 1.2+ on the client and cluster ports, and presented to peers on routes; set both or neither. Covers the Service name clients use and every route host (e.g. `*.<broker-headless>.<namespace>.svc`), with both server and client auth usages. Re-read when the files change. The monitoring port stays plain HTTP |
+| `NATS_TLS_CA_FILE` | empty (system roots) | On brokers: the CA route peers (and clients, with `NATS_TLS_VERIFY_CLIENTS`) must chain to; required on a TLS broker with routes. On `api` / `worker` / `querier`: setting it turns TLS on towards the brokers, verified against this CA. TLS brokers refuse plaintext clients and the other way round, so switch both together (see the [upgrade runbook](runbooks/upgrade.md)) |
+| `NATS_TLS_VERIFY_CLIENTS` | `false` | On TLS brokers: clients must also present a certificate signed by `NATS_TLS_CA_FILE` (the token is still checked) |
+| `NATS_TLS_CLIENT_CERT_FILE`, `NATS_TLS_CLIENT_KEY_FILE` | empty | On `api` / `worker` / `querier`: the client certificate for `NATS_TLS_VERIFY_CLIENTS` brokers; set both or neither. Re-read when the files change |
 | `JETSTREAM_DIR` | `$LOGS_DATA_DIR/jetstream` | The broker's file store (a PVC) |
 | `JETSTREAM_REPLICAS` | `3` with routes, else `1` | Ingest stream replicas |
 | `INGEST_STREAM_MAX_BYTES` | 10 GiB | Each signal's buffer; when full, ingest answers `429` / `RESOURCE_EXHAUSTED`. The three must fit the broker volume |
@@ -67,6 +83,8 @@ its memory, the rate limit from its own bucket, and shard workers keep the shard
 | `INGEST_L0_MAX_AGE` | `1h` (at least `5m`) | ...or once the oldest batch is this old. Buffered rows are searchable meanwhile |
 | `INGEST_LANES` | `auto` | `auto`: a project busier than half a worker gets more lanes (its batches spread over up to `INGEST_MAX_LANES` shards, so several workers write it) and fewer once it quietens ([design](INGEST_LANES.md)); needs `INGEST_SHARD_BALANCE=load`. `off`: every project on one shard |
 | `INGEST_MAX_LANES` | `8` | Most lanes one project gets per signal (1 to 64) |
+| `INGEST_METRIC_SAMPLES_PER_SECOND` | `200000` | Per-project rate limit on metric samples (OTLP and remote write), bursts of 5x; over it OTLP answers `429` / `RESOURCE_EXHAUSTED` and remote write `503`, with `Retry-After`. Negative turns it off. Logs use each project's own logs-per-second limit |
+| `INGEST_SPANS_PER_SECOND` | `50000` | The same for spans |
 | `INGEST_SHARD_BALANCE` | `load` | How workers share the ingest shards: `load` spreads each signal's weighted bytes per second across workers in proportion to their CPU, moving busy shards to the workers with room ([design](INGEST_SHARD_BALANCING.md)); `count` gives each worker an even number of shards per signal, as before |
 
 ## Queries and executors
@@ -74,9 +92,19 @@ its memory, the rate limit from its own bucket, and shard workers keep the shard
 | Variable | Default | |
 | --- | --- | --- |
 | `QUERY_MAX_SCAN_GB` | `100` | Most stored data one user query may read (GiB); over it the query is refused before reading. `0` off |
+| `SEARCH_COUNT_TIMEOUT_SECONDS` | `30` | How long a log search may spend counting all its matches. Past it the page is returned without a total (Logs shows "not counted"), instead of the whole search timing out |
+| `QUERY_JOB_TIMEOUT_SECONDS` | `600` | How long a long-running query (MCP `search_logs`, `query_logs_sql` and the slow insight tools, see [MCP_ASYNC_QUERIES.md](MCP_ASYNC_QUERIES.md)) may run |
+| `QUERY_JOBS_PER_USER` | `5` | Long-running queries one user may have queued or running at once, over all api replicas; another start is refused (`429`) |
+| `QUERY_JOB_CONCURRENCY` | `4` | Long-running queries one api replica runs at once; more wait as queued for up to 2 minutes |
+| `QUERY_JOB_RESULT_TTL_MINUTES` | `30` | How long a long-running query's rows are kept (under `query-results/` in the object storage bucket, or on local disk without one). A bucket lifecycle rule deleting `query-results/` after a day is a good backstop |
+| `QUERY_JOB_RESULT_MAX_MB` | `64` | Most rows one long-running query keeps (MiB, as written); past it the query stops with `truncated: true` |
+| `QUERY_JOB_RESULTS_PER_USER_MB` | `512` | Most kept results one user may have (MiB, over all api replicas, until they expire or are cancelled); at it new long-running queries are refused (`429`) |
+| `QUERY_JOB_RESULTS_TOTAL_MB` | `4096` | Most kept results on one api replica's data volume (MiB, local copies included); at it new long-running queries on that replica are refused (`503`) |
+| `QUERY_JOB_ORPHAN_SECONDS` | `120` | A long-running query nobody has read since its start (the MCP client gave up during its first 20 s wait, so it never got the queryId) is stopped this long after its start (at least 30 s) |
+| `MCP_ACTIVITY_RETENTION_DAYS` | `90` | MCP activity entries in the audit log (one per tool call, resource read or write) older than this are deleted once a day; other audit entries are kept (1 to 3650) |
 | `QUERY_MEMORY_FRACTION` | `0.6` | Share of the container's memory limit that SQL-mode queries (and the AI usage pages and web analytics, which use the same sandbox) may use at once, beside what the long-lived handles use. A query gets what is free up to its cap and spills past it; with under 256 MB free it waits up to 10 s, then answers `429`. `0` off. See [MEMORY_AND_SIZING.md](MEMORY_AND_SIZING.md) |
 | `GOMEMLIMIT` | managed | Go's soft memory limit. Unset, Obzly keeps it at 90% of the container minus what DuckDB holds (at least a quarter of the container); setting it turns that off |
-| `QUERIER_TOKEN` | empty | Shared by `api` and `querier` replicas: signs query fragments (executors refuse unsigned ones) and authenticates the executors' result listener |
+| `QUERIER_TOKEN` | empty | Shared by `api` and `querier` replicas: signs query fragments (executors refuse unsigned ones), authenticates the executors' result listener, and executors prove with it that they hold it (api replicas use no executor that doesn't, and run its share in-process; querier replicas from before v1.2.5 are not used until upgraded) |
 | `QUERIER_GRPC_ADDR` | `:4319` | An executor's result listener - internal only |
 | `QUERIER_ADVERTISE_ADDR` | hostname + port | How `api` replicas reach it (the pod IP on Kubernetes) |
 | `QUERY_RESULTS_TLS_CERT_FILE`, `QUERY_RESULTS_TLS_KEY_FILE` | empty (plaintext) | On `querier` replicas: PEM certificate and key the result listener serves TLS 1.2+ with; set both or neither. Re-read when the files change |
@@ -182,6 +210,7 @@ not here.
 | --- | --- | --- |
 | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | empty | GitHub sign-in |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | empty | Google sign-in |
+| `SSO_TOKEN_SIGN_IN_MAX_AGE_DAYS` | `30` | Personal access tokens and MCP app connections of an account that can sign in only through SSO (no password, no GitHub/Google) stop working when its last SSO sign-in is older than this, so someone removed at the identity provider loses them as soon as their sessions. Signing in through SSO again brings personal tokens back; apps connect again. `0` turns it off. Other accounts are not affected |
 
 ## Multi-site
 

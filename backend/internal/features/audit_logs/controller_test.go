@@ -205,3 +205,38 @@ func Test_GetGlobalAuditLogs_SortByCreatedAt_OrdersBothWays(t *testing.T) {
 	injected := getGlobalAuditLogs(t, router, admin.Token, "action="+marker+"&sortBy=message;DROP+TABLE+audit_logs")
 	assert.Equal(t, int64(3), injected.Total)
 }
+
+func Test_GetGlobalAuditLogs_FilterByMCPCategoryAndToken_ReturnsThatTokensCalls(t *testing.T) {
+	users_testing.CleanupPlans()
+	admin := users_testing.CreateTestUser(user_enums.UserRoleAdmin)
+	actor := users_testing.CreateTestUser(user_enums.UserRoleMember)
+	router := createRouter()
+	marker := uuid.NewString()[:8]
+	token, otherToken := uuid.New(), uuid.New()
+	service := GetAuditLogService()
+	service.WriteMCPActivity("MCP tool search_logs "+marker, actor.UserID, &token,
+		MCPCallDetails{Kind: "tool", Name: "search_logs", Outcome: "ok"})
+	service.WriteMCPActivity("MCP tool list_projects "+marker, actor.UserID, &otherToken,
+		MCPCallDetails{Kind: "tool", Name: "list_projects", Outcome: "ok"})
+	seedAuditLogs(t, &actor.UserID, "created project "+marker)
+
+	mcp := getGlobalAuditLogs(t, router, admin.Token, "category=mcp&action="+marker)
+	assert.Equal(t, int64(2), mcp.Total)
+	for _, log := range mcp.AuditLogs {
+		assert.Equal(t, CategoryMCP, *log.Category)
+	}
+
+	one := getGlobalAuditLogs(t, router, admin.Token, "category=mcp&tokenId="+token.String())
+	assert.Equal(t, int64(1), one.Total)
+	assert.Equal(t, token, *one.AuditLogs[0].TokenID)
+
+	test_utils.MakeGetRequest(t, router, "/api/v1/audit-logs/global?tokenId=nope", "Bearer "+admin.Token,
+		http.StatusBadRequest)
+
+	activity, err := service.TokenActivity(actor.UserID, []uuid.UUID{token, otherToken}, time.Now().Add(-time.Hour))
+	assert.NoError(t, err)
+	assert.EqualValues(t, 1, activity[token].Calls)
+	none, err := service.TokenActivity(admin.UserID, []uuid.UUID{token}, time.Now().Add(-time.Hour))
+	assert.NoError(t, err)
+	assert.Empty(t, none, "another user's token activity is never counted")
+}

@@ -157,6 +157,18 @@ var (
 		Help:      "Rows in flushes by result; result=error counts rows lost to a failed flush.",
 	}, []string{"stream", "result"})
 
+	WriterDroppedRows = factory.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "segment_writer_dropped_rows_total",
+		Help:      "Rows a segment writer dropped because they could never be written (a timestamp outside the storable range, or the appender refused them).",
+	}, []string{"stream"})
+
+	MetricLabelIndexSkipped = factory.NewCounter(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "metric_label_index_skipped_total",
+		Help:      "New label values and metric names left out of the metric label and name indexes because the project reached their cap.",
+	})
+
 	SegmentFlushDuration = factory.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace: namespace,
 		Name:      "segment_flush_duration_seconds",

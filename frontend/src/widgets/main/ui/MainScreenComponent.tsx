@@ -178,7 +178,11 @@ export const MainScreenComponent = () => {
   // Trace the Traces tab opens (from a log's "Open trace"); cleared on leaving it.
   const [tracesOpenTrace, setTracesOpenTrace] = useState<
     { traceId: string; at: string } | undefined
-  >(undefined);
+  >(
+    INITIAL_LINK?.traceId
+      ? { traceId: INITIAL_LINK.traceId, at: INITIAL_LINK.at ?? new Date().toISOString() }
+      : undefined,
+  );
   // The Posture view the Cost summary's links open; cleared on leaving Posture.
   const [postureView, setPostureView] = useState<PostureView | undefined>(undefined);
   useEffect(() => {
@@ -209,9 +213,18 @@ export const MainScreenComponent = () => {
   // The project and incident a notification link opens, until applied.
   const [linkProjectId, setLinkProjectId] = useState(INITIAL_LINK?.projectId);
   const [linkSessionId, setLinkSessionId] = useState(INITIAL_LINK?.sessionId);
+  // The search and dashboard a link opens, until the user leaves that tab.
+  const [linkSearch, setLinkSearch] = useState(
+    INITIAL_LINK?.tab === 'search'
+      ? { text: INITIAL_LINK.query ?? '', from: INITIAL_LINK.from, to: INITIAL_LINK.to }
+      : undefined,
+  );
+  const [linkDashboardId, setLinkDashboardId] = useState(INITIAL_LINK?.dashboardId);
   const linkSiteApplied = useRef(false);
   useEffect(() => {
     if (selectedTab !== 'incidents') setLinkSessionId(undefined);
+    if (selectedTab !== 'search') setLinkSearch(undefined);
+    if (selectedTab !== 'dashboards') setLinkDashboardId(undefined);
   }, [selectedTab]);
 
   const [isLoading, setIsLoading] = useState(false);
@@ -929,6 +942,9 @@ export const MainScreenComponent = () => {
                     projectId={selectedProject.id}
                     contentHeight={contentHeight}
                     user={user}
+                    initialSearch={
+                      selectedProject.id === INITIAL_LINK?.projectId ? linkSearch : undefined
+                    }
                     onOpenTrace={(traceId, at) => {
                       setTracesOpenTrace({ traceId, at });
                       setSelectedTab('traces');
@@ -977,6 +993,9 @@ export const MainScreenComponent = () => {
                     projectId={selectedProject.id}
                     contentHeight={contentHeight}
                     userRole={selectedProject.userRole}
+                    initialDashboardId={
+                      selectedProject.id === INITIAL_LINK?.projectId ? linkDashboardId : undefined
+                    }
                   />
                 )}
                 {selectedTab === 'alerts' && selectedProject && user && (

@@ -1,12 +1,12 @@
 package metrics_promapi
 
 import (
-	"errors"
 	"net/http"
 	"strconv"
 	"time"
 
 	metrics_promql "obzly/internal/features/metrics/promql"
+	"obzly/internal/features/readauth"
 	"obzly/internal/query"
 	"obzly/internal/util/logger"
 
@@ -19,6 +19,13 @@ import (
 
 const maxWarnings = 10
 
+var authErrorTypes = map[int]string{
+	http.StatusUnauthorized:        "unauthorized",
+	http.StatusForbidden:           "forbidden",
+	http.StatusServiceUnavailable:  "unavailable",
+	http.StatusInternalServerError: "internal",
+}
+
 // Controller serves the Prometheus-compatible query API per project, so a
 // Prometheus datasource's URL is exactly this prefix.
 type Controller struct {
@@ -26,7 +33,8 @@ type Controller struct {
 }
 
 func (c *Controller) RegisterRoutes(router gin.IRouter) {
-	routes := router.Group("/api/v1/metrics/:projectId/api/v1")
+	prefix := "/api/v1/metrics/:projectId/api/v1"
+	routes := router.Group(prefix, c.authenticate)
 
 	routes.GET("/query", c.InstantQuery)
 	routes.POST("/query", c.InstantQuery)
@@ -38,8 +46,8 @@ func (c *Controller) RegisterRoutes(router gin.IRouter) {
 	routes.POST("/labels", c.LabelNames)
 	routes.GET("/label/:name/values", c.LabelValues)
 	// Some clients (Grafana included) probe buildinfo when a datasource is
-	// tested and report it broken on a 404.
-	routes.GET("/status/buildinfo", c.BuildInfo)
+	// tested and report it broken on a 404; it holds no project data.
+	router.GET(prefix+"/status/buildinfo", c.BuildInfo)
 }
 
 func (c *Controller) InstantQuery(ctx *gin.Context) {
@@ -60,7 +68,7 @@ func (c *Controller) InstantQuery(ctx *gin.Context) {
 		return
 	}
 
-	value, warnings, err := c.service.InstantQuery(projectID, apiKeyFromRequest(ctx), query, ts)
+	value, warnings, err := c.service.InstantQuery(projectID, query, ts)
 	if err != nil {
 		writeQueryError(ctx, err)
 		return
@@ -97,7 +105,7 @@ func (c *Controller) RangeQuery(ctx *gin.Context) {
 		return
 	}
 
-	value, warnings, err := c.service.RangeQuery(projectID, apiKeyFromRequest(ctx), query, start, end, step)
+	value, warnings, err := c.service.RangeQuery(projectID, query, start, end, step)
 	if err != nil {
 		writeQueryError(ctx, err)
 		return
@@ -134,7 +142,7 @@ func (c *Controller) Series(ctx *gin.Context) {
 		return
 	}
 
-	result, err := c.service.Series(projectID, apiKeyFromRequest(ctx), matcherSets, start, end)
+	result, err := c.service.Series(projectID, matcherSets, start, end)
 	if err != nil {
 		writeQueryError(ctx, err)
 		return
@@ -165,7 +173,7 @@ func (c *Controller) LabelNames(ctx *gin.Context) {
 		return
 	}
 
-	names, err := c.service.LabelNames(projectID, apiKeyFromRequest(ctx), matchers, start, end)
+	names, err := c.service.LabelNames(projectID, matchers, start, end)
 	if err != nil {
 		writeQueryError(ctx, err)
 		return
@@ -196,7 +204,7 @@ func (c *Controller) LabelValues(ctx *gin.Context) {
 		return
 	}
 
-	values, err := c.service.LabelValues(projectID, apiKeyFromRequest(ctx), ctx.Param("name"), matchers, start, end)
+	values, err := c.service.LabelValues(projectID, ctx.Param("name"), matchers, start, end)
 	if err != nil {
 		writeQueryError(ctx, err)
 		return
@@ -244,13 +252,23 @@ func parseProjectID(ctx *gin.Context) (uuid.UUID, bool) {
 	return projectID, true
 }
 
-// apiKeyFromRequest accepts a header or a query param: Prometheus
-// datasources use either.
-func apiKeyFromRequest(ctx *gin.Context) string {
-	if apiKey := ctx.GetHeader("X-API-Key"); apiKey != "" {
-		return apiKey
+// authenticate needs a reader with access to the project: API keys only ingest.
+func (c *Controller) authenticate(ctx *gin.Context) {
+	projectID, ok := parseProjectID(ctx)
+	if !ok {
+		ctx.Abort()
+		return
 	}
-	return ctx.Query("api_key")
+	if _, err := readauth.Authenticate(ctx, projectID); err != nil {
+		status := readauth.Status(err)
+		if status >= http.StatusInternalServerError {
+			logger.GetLogger().Warn("Prometheus API sign-in check failed", "error", err)
+		}
+		writeError(ctx, status, authErrorTypes[status], readauth.Message(err))
+		ctx.Abort()
+		return
+	}
+	ctx.Next()
 }
 
 func formValue(ctx *gin.Context, name string) string {
@@ -310,10 +328,6 @@ func warningStrings(warnings annotations.Annotations, query string) []string {
 }
 
 func writeQueryError(ctx *gin.Context, err error) {
-	if errors.Is(err, errUnauthenticated) {
-		writeError(ctx, http.StatusUnauthorized, "unauthorized", err.Error())
-		return
-	}
 	if query.IsTimeout(err) {
 		writeError(ctx, http.StatusServiceUnavailable, "timeout", "the query timed out: narrow the time range")
 		return

@@ -18,8 +18,16 @@ func CreateApiKeyTestRouter(additionalControllers ...projects_testing.Controller
 }
 
 func CreateTestApiKey(name string, projectID uuid.UUID, ownerToken string, router *gin.Engine) *ApiKey {
+	return CreateTestApiKeyWithScopes(name, projectID, ownerToken, router)
+}
+
+// CreateTestApiKeyWithScopes creates a key with scopes beyond ingest (ScopeCloud).
+func CreateTestApiKeyWithScopes(
+	name string, projectID uuid.UUID, ownerToken string, router *gin.Engine, scopes ...string,
+) *ApiKey {
 	request := CreateApiKeyRequestDTO{
-		Name: name,
+		Name:   name,
+		Scopes: scopes,
 	}
 
 	w := projects_testing.MakeAPIRequest(

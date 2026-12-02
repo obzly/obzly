@@ -508,6 +508,216 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
     Prometheus API are a generic 500. The service and operation pickers list services seen in the
     last 31 days. MCP `service_errors` reports `clamped` instead of `clampedTo7Days`. Sign-in audit
     entries read "User signed in: <email> (MFA verified | MFA set up)".
+- **Next release after v1.2.4** (long-running MCP queries, SQL mode 60 s, Web analytics auto refresh
+  opt-in, security fixes) - migrations run at startup (team grants of deleted Sites are removed,
+  `oauth_clients.used_at`, `users.deactivated_by`, `users.last_sso_login_at`, `master_keys`,
+  `api_keys.scopes`, MCP token scope and audit columns).
+  - **MCP searches and SQL queries run as query jobs** on the Site (see
+    [MCP_ASYNC_QUERIES.md](../MCP_ASYNC_QUERIES.md)). A query that takes longer than 20 s returns a
+    `queryId` that the new `get_query_result` tool waits on, instead of failing at the time limit;
+    `query_result_sql` runs SQL over a finished query's rows and `cancel_query` stops one. Kept rows
+    go to `query-results/<project>/` in the Site's bucket (local disk without object storage) and
+    are deleted after `QUERY_JOB_RESULT_TTL_MINUTES` (30); add a bucket lifecycle rule on that
+    prefix as a backstop. Jobs on a stopping api replica get the shutdown grace, then report
+    "interrupted by a server restart". New settings: `QUERY_JOB_TIMEOUT_SECONDS`,
+    `QUERY_JOBS_PER_USER`, `QUERY_JOB_CONCURRENCY`, `QUERY_JOB_RESULT_TTL_MINUTES`.
+  - **MCP `search_logs` no longer counts every match by default**: `totalMatches` is `null` unless
+    the call passes `countTotal: true`. A search's total count (Logs page too) is skipped after
+    `SEARCH_COUNT_TIMEOUT_SECONDS` (30) instead of failing the search.
+  - **SQL mode** statements may run 60 s (was 15 s) in SQL mode and MCP; dashboard SQL panels and
+    SQL alert rules keep 15 s. A whole SQL request ends by 170 s. DECIMAL values now come back as
+    numbers and UUID values as text.
+  - **Web analytics** no longer refreshes every 30 s on its own: auto refresh is off until a user
+    turns it on and picks an interval.
+  - **Brokers size their storage limit from their volume**, not from 75% of its free space at
+    startup. A broker volume under 4/3 of the three `broker.streamMaxBytes`, or a disk shared with
+    other data, could leave every api pod waiting on "insufficient storage resources available"
+    after a restart. If the brokers still refuse an update to an existing stream for storage, api
+    pods now start with the stream as it is and log "Kept an ingest stream as it is".
+  - **The segment cache keeps files a running query reads.** Eviction used to delete them, failing
+    the query with "Cannot open file ... No such file or directory" whenever its files didn't fit
+    the cache. The cache (`COLD_CACHE_MAX_SIZE_MB`, `querier.cacheSizeMB`) can now stay above its
+    size by what running queries read, within each query's scan budget; leave room for that in
+    `api.dataSizeLimit` / `querier.dataSizeLimit`.
+  - **Dependencies:** Node 26.14.0, goose 3.30.2, the AWS SDK and the non-major npm batch,
+    `@vitejs/plugin-react` 6, `@trivago/prettier-plugin-sort-imports` 6 and TypeScript 7 for `tsc`
+    (the `typescript` package name keeps the 6.0 API for typescript-eslint). The development-only
+    Swagger UI now comes from `swaggo/files` v2 behind Obzly's own handler, under the app's
+    Content-Security-Policy; its API description, broken since multi-step synthetics, loads again.
+  - **Docker Compose and VM installs (`install-obzly.sh`):** the image now chowns only
+    `LOGS_DATA_DIR` at start, not its parent. Older images re-owned everything in `./obzly-data`,
+    which held `pgdata` and `valkey-data` in the standalone layout: on Linux, Postgres then failed
+    with "Permission denied" until it was restarted. New installs and the Compose example keep
+    `./pgdata` and `./valkey-data` beside `./obzly-data`. An existing install keeps working where
+    it is; re-running the installer restarts Postgres and Valkey once (with obzly stopped) so their
+    entrypoints take their files back. With a hand-made Compose file, after upgrading run
+    `docker compose restart postgres valkey` once. Moving the directories out is optional; back up
+    Postgres first (`docker compose exec postgres pg_dumpall -U postgres > obzly.sql`), then from the
+    directory holding `docker-compose.yml`:
+    ```bash
+    docker compose down
+    mv obzly-data/pgdata pgdata && mv obzly-data/valkey-data valkey-data
+    # docker-compose.yml: ./obzly-data/pgdata -> ./pgdata, ./obzly-data/valkey-data -> ./valkey-data
+    docker compose up -d
+    ```
+  - **VM installer ports:** with ufw active and not opened, a new install now binds 4005 and 4317 to
+    `127.0.0.1` (Docker's published ports bypass ufw, so they were reachable from every network
+    before). Existing `docker-compose.yml` files are not changed; the installer now says when their
+    ports are published on every interface. To keep one local, prefix the ports with `127.0.0.1:`.
+  - **Probe `install.sh`** now checks `obzly-probe.service` against the release's `checksums.txt`
+    too, and installs neither file on a mismatch.
+  - **Helm chart and raw manifests, bundled Valkey:** runs as the image's non-root user (uid 999,
+    gid 1000) with a read-only root filesystem, no capabilities and seccomp `RuntimeDefault`, and
+    reads its password from a config file written at start instead of `--requirepass` on the
+    command line. `/data` is an `emptyDir` (it was the container's own layer; nothing is
+    persisted, as before). The pod restarts once on upgrade. Override `valkey.podSecurityContext`
+    where a platform assigns its own uids (OpenShift).
+  - **AWS cloud connection template:** with `Cost=true` and an `ExportBucket`, `ExportPrefix` is
+    now required (an empty one gave read access to the whole bucket). Updating a stack deployed
+    with an export but no prefix fails until you set the export's prefix. The docs now say what
+    `ViewOnlyAccess` and `SecurityAudit` can read: configuration such as Lambda environment
+    variables, EC2 user data and CloudFormation parameters.
+  - **Build:** base images are pinned by digest (Renovate keeps them current), the bundled DB-IP
+    GeoIP database is pinned to a month and checked against a SHA-256 (`GEOIP_MONTH`,
+    `GEOIP_SHA256` in the `Dockerfile`; DB-IP keeps only two months online, so bump them at least
+    every other month), and CI's goose is pinned to v3.30.2.
+  - **Upgrade querier pods right after the api pods.** Coordinators now use only query executors
+    that prove they hold `QUERIER_TOKEN`; querier pods from older releases are skipped (queries run
+    in the api process, slower) until they are upgraded.
+  - **Query job limits:** `QUERY_JOBS_PER_USER` now counts queued jobs too and refuses a start with
+    429 instead of queueing it. New caps: `QUERY_JOB_RESULT_MAX_MB` (64, a job keeps what fits and
+    is marked truncated), `QUERY_JOB_RESULTS_PER_USER_MB` (512, 429) and
+    `QUERY_JOB_RESULTS_TOTAL_MB` (4096 per replica, 503). Synchronous SQL results stop at 16 MB and
+    values over 1 MB are cut. SQL mode can no longer read DuckDB's catalog views.
+  - **MCP:** every tool call writes an audit log entry (tool, project, a digest of the arguments,
+    outcome; never the argument values). With `MCP_WRITE_ENABLED` on, confirming a write needs the
+    `confirmToken` its preview returned.
+  - **Ingest:** logs dated before 1700 or from 2200 on are refused per item (`INVALID_TIMESTAMP`);
+    such spans and samples are dropped and counted the same way (they used to block the project's
+    writes). OTLP and remote write check the API key before reading the body (a bad key on a
+    malformed body now gets 401/Unauthenticated, not 400). New per-project limits for metric samples
+    (`INGEST_METRIC_SAMPLES_PER_SECOND`, 200,000) and spans (`INGEST_SPANS_PER_SECOND`, 50,000);
+    OTLP answers 429 / RESOURCE_EXHAUSTED, remote write 503. The metric label index keeps at most
+    2,000,000 rows and the name index 100,000 per project. Cloud cost, advice and posture receivers
+    may answer 429. Very deep or very wide JSON log messages are stored as sent instead of
+    pretty-printed. A failed multi-step monitor step's body is scrubbed of credentials.
+  - **API key scopes** (migration `add_api_keys_scopes`): ingest keys only send data. Anything
+    reading metrics or traces with an ingest key (a Grafana Prometheus or Jaeger data source, a
+    script) gets 401 after the upgrade: tick **Read metrics and traces** on a dedicated key in the
+    project's API keys (the only option on a Site behind a control plane), or use a personal access
+    token. Cloud cost, advice and posture batches need the **Cloud data** scope: keys that exist at
+    the upgrade keep it, so deployed probes keep working, and new keys get it only when ticked.
+    Untick it on collector keys that aren't probe keys.
+  - **MCP** (migration `add_mcp_token_scope_and_activity`; see [MCP_ACCESS.md](../MCP_ACCESS.md) and
+    [MCP_ASYNC_QUERIES.md](../MCP_ASYNC_QUERIES.md)). Upgrade Sites before the control plane as usual:
+    a newer control plane falls back to the synchronous routes on an older Site.
+    - **Tokens and toolsets:** tokens and connected apps created before this release keep every tool
+      and no site or project limit. New ones get the core tools (logs, traces, metrics, alerts, query
+      jobs, whoami) unless more toolsets are picked; agents using cost, posture, inventory,
+      synthetics, dashboards, incidents, AI usage or web analytics tools need a token with that
+      toolset. A token can be limited to sites and projects (Profile -> AI assistant access), which
+      also limits it on the Prometheus- and Jaeger-compatible read APIs; `?toolsets=` on the `/mcp`
+      URL narrows one connection.
+    - **Activity:** every MCP call is listed per token on the user's profile and, for admins, under
+      Settings -> Audit logs -> "Only MCP activity". Entries older than `MCP_ACTIVITY_RETENTION_DAYS`
+      (90) are deleted daily.
+    - **Slow tools are jobs:** log_patterns, log_pattern_trends, explain_logs, log_volume,
+      log_health_map, trace_summary, service_errors, service_map, query_metrics and
+      web_analytics_report may return `status: running` with a short `queryId` (old long ids are still
+      accepted). A repeated identical query returns the running one; a query nobody read is stopped
+      after `QUERY_JOB_ORPHAN_SECONDS` (120). Disconnecting cancels a call on every protocol version,
+      parallel log tools wait up to 10 s for a query slot, and clients that send a progressToken get
+      progress notifications (an SSE response).
+    - **Contract:** lists that were cut now page (`limit`, `cursor`, `nextCursor`) and filter;
+      `list_traces` returns `{window, traces, returned, nextCursor}`; `get_trace` leaves attributes and
+      events out unless `detail: "full"` and pages spans; `get_correlation_session` always returns
+      `{session, signals, uiUrl}`; `service_errors` refuses windows over 31 days. Arguments were
+      renamed consistently (`projectId`, `logId`, `assetId`, `since`, `monitorId`), with the old names
+      still accepted in this release. New tools: `metric_labels`, `list_saved_queries`,
+      `run_saved_query`, `whoami`. Results link into the UI (`uiUrl`) when `PUBLIC_URL` is set.
+  - **Accounts and sessions:** an MFA reset or a deactivation signs the user out everywhere and
+    revokes their tokens. Setting up MFA from Settings needs a sign-in within the last 10 minutes.
+    SCIM can re-activate only accounts SCIM deactivated (accounts already inactive before the
+    upgrade need an admin). Change-password and change-email lock after 10 wrong current passwords
+    in 15 minutes. Sign-up gives one generic error for invited, existing and unknown emails.
+  - **Roles:** only the root admin can give a team Site-wide ADMIN or change a Site's address.
+    Organization owners and admins can no longer add new people to an organization (global admins
+    or SCIM do). Cost budgets, cost alerts and posture alerts need project admin; so does the
+    project audit log. `/disk/usage` is admin only. Non-admins see a monitor's address only for
+    monitors in projects they can read.
+  - **OAuth (MCP clients):** dynamically registered clients never used within a day are deleted, and
+    `/oauth/token` and `/oauth/register` answer 503 while Valkey is down instead of running without
+    a rate limit.
+  - **Egress:** an SMTP relay on loopback needs `ALERT_EGRESS_ALLOWLIST`; SSO discovery no longer
+    reaches link-local or metadata addresses; Azure's 168.63.129.16 counts as non-public
+    everywhere.
+  - **Control plane:** a Site's redirects come back as 502 and only content headers from Sites pass
+    through the proxy; `Upgrade` requests get 400; proxied request bodies are capped (40 MiB per
+    user, 256 MiB in total at once). **Invite emails need `PUBLIC_URL`**: without it no invite email
+    is sent (the inviter still gets the link to copy). API responses carry `Cache-Control:
+    no-store`, the CSP adds `form-action 'self'`, and the UI's fonts are self-hosted (Google
+    Fonts is no longer loaded).
+  - **AWS inventory permissions:** the role template (and the wizard's CLI script) no longer
+    attaches the AWS managed `ViewOnlyAccess` policy: inventory gets exactly the calls discovery
+    and health scans make, listed in [INFRASTRUCTURE.md](../INFRASTRUCTURE.md#permissions-per-use),
+    plus `organizations:ListAccounts` for Organizations. Existing stacks keep `ViewOnlyAccess`
+    until updated, and keep working: to narrow them, edit the connection, take the template step's
+    stack update (or StackSet update for an Organization) and run it, then **Test access**. A role
+    made with the CLI script keeps `ViewOnlyAccess` until you run the new script's
+    `aws iam put-role-policy` line (it replaces the `obzly-readonly-extra` inline policy) and then
+    detach it: `aws iam detach-role-policy --role-name obzly-readonly --policy-arn
+    arn:aws:iam::aws:policy/job-function/ViewOnlyAccess`. Posture still uses `SecurityAudit`; cost
+    is unchanged.
+  - **Cost export prefix:** wherever an AWS export bucket is set, the prefix is now required by the
+    wizard, its CLI scripts and probe policies, and the control plane (the CloudFormation template
+    already refused an empty one). A connection saved with a bucket but no prefix keeps scanning,
+    but saving it again needs the export's prefix; if its role was made with the CLI script, run the
+    new script's `aws iam put-role-policy` line so the read access covers the prefix only, not the
+    whole bucket.
+  - **Helm chart:** secrets and service accounts per tier, optional broker TLS (chart
+    [README](../../deploy/helm/obzly/README.md#secrets-per-tier)). `helm upgrade` from the previous
+    chart needs no manual step:
+    - **Chart-created secrets:** each ha tier now reads its own Secret (`<release>-api-secrets`,
+      `-worker-secrets`, `-querier-secrets`, `-broker-secrets`) with only the keys it uses; brokers get
+      `NATS_TOKEN` (and the Valkey password) but no longer `DATABASE_DSN`, OAuth or object storage
+      keys. The values are copied from `<release>-secrets`, which stays and keeps the generated
+      tokens, so old and new pods share the same tokens through the rollout. `secrets.extra` keys go
+      to api, worker and querier (no longer brokers); narrow them with `secrets.extraTiers`.
+    - **`secrets.existingSecret`:** works as before for api, worker and querier; brokers read only
+      `NATS_TOKEN` (and `VALKEY_PASSWORD` for an external Valkey) from it. `secrets.existingSecretPerTier` names a Secret per tier instead.
+    - **Service accounts:** brokers run as a new `<release>-broker` account without annotations; the
+      other tiers keep `<release>` (or `serviceAccount.name`), so IRSA and Pod Identity trust policies
+      still match. `serviceAccount.perTier: true` moves api, worker and querier to their own accounts:
+      update the trust policy first. No pod mounts a Kubernetes API token any more (Obzly never used
+      it; IRSA mounts its own); set `serviceAccount.automountToken: true` for a sidecar that needs one.
+    - **Image:** brokers start without `DATABASE_DSN` from v1.2.5 on. Don't pin `image.tag` to an
+      older release with this chart: its brokers would exit on the missing DSN.
+    - **Broker TLS** (`tls.broker.secretName`, `NATS_TLS_*`) is off by default and changes nothing
+      until set. Turning it on for a running Site restarts all brokers together and pauses ingest for
+      a minute or two (collectors retry; acknowledged batches stay on the broker volumes): TLS and
+      plaintext brokers can't route to each other. Do it after the v1.2.5 upgrade has finished, as
+      its own step - see the chart README's "Broker TLS". Raw manifests: set `NATS_TLS_CERT_FILE`,
+      `NATS_TLS_KEY_FILE` and `NATS_TLS_CA_FILE` on brokers and `NATS_TLS_CA_FILE` on api, worker and
+      querier ([configuration](../configuration.md#ingest-buffer-jetstream-and-brokers)).
+  - **Master key rotation** (migration `add_master_keys`): the key that encrypts stored secrets and
+    signs sessions can now live outside the database (`OBZLY_MASTER_KEY` /
+    `OBZLY_MASTER_KEY_FILE`) and be rotated with `./main rotate-master-secret` (`--status`,
+    `--retire`); see [master-key-rotation.md](master-key-rotation.md). Nothing to do on upgrade: the
+    existing key is imported on first start and keeps writing the old formats, so pods on the
+    previous release read everything during the rollout. Rolling back below this release is safe
+    until the first rotation, not after. Startup now refuses to run when the active key comes from
+    the environment and the pod doesn't have it.
+  - **SSO-only accounts' access tokens follow their SSO sign-ins** (migration
+    `add_users_last_sso_login_at`): personal access tokens and MCP app connections of an account
+    that can sign in only through SSO stop working when its last SSO sign-in is older than
+    `SSO_TOKEN_SIGN_IN_MAX_AGE_DAYS` (30; `0` turns it off), so removal at the identity provider
+    ends them. Existing SSO accounts count from the upgrade, so nothing stops working before 30
+    days; a user whose tokens stopped signs in through SSO once (personal tokens work again; apps
+    connect again). Accounts with a password or GitHub/Google sign-in are not affected.
+  - **Organization admins on a standalone install** may give a team a role only on projects they
+    manage themselves (project admin or owner), and no longer a site-wide team role (every local
+    project); global admins keep full reach. Existing team grants stay.
+
 
 ## Order
 

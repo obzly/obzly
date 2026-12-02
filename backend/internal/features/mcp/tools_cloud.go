@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 
 	users_models "obzly/internal/features/users/models"
 
@@ -21,13 +22,15 @@ const cloudDataNote = " Resource names, tags and finding text come from the moni
 
 type cloudProjectArgs struct {
 	siteArg
-	Project string `json:"project,omitempty" jsonschema:"Project id or exact name; omit for every project you can read"`
+	Project   string `json:"project,omitempty"   jsonschema:"Project id or exact name; omit for every project you can read"`
+	ProjectID string `json:"projectId,omitempty" jsonschema:"Alias of project"`
 }
 
 type costExploreArgs struct {
 	cloudProjectArgs
-	From        string   `json:"from"                  jsonschema:"First day, YYYY-MM-DD (an RFC3339 time means its UTC day)"`
-	To          string   `json:"to"                    jsonschema:"Last day, YYYY-MM-DD (inclusive; an RFC3339 time means its UTC day)"`
+	Since       string   `json:"since,omitempty"       jsonschema:"Days back to today, e.g. 30d (instead of from/to)"`
+	From        string   `json:"from,omitempty"        jsonschema:"First day, YYYY-MM-DD (an RFC3339 time means its UTC day)"`
+	To          string   `json:"to,omitempty"          jsonschema:"Last day, YYYY-MM-DD (inclusive; an RFC3339 time means its UTC day). Default today."`
 	Granularity string   `json:"granularity,omitempty" jsonschema:"daily (ranges up to 92 days), monthly (default), quarterly or yearly"`
 	GroupBy     string   `json:"groupBy,omitempty"     jsonschema:"provider, account, region, service (default), resource, charge, or tag:<key> for a tracked tag"`
 	Metric      string   `json:"metric,omitempty"      jsonschema:"effective (amortized, default) or billed"`
@@ -39,14 +42,14 @@ type costExploreArgs struct {
 
 type costAnomaliesArgs struct {
 	cloudProjectArgs
+	Since  string `json:"since,omitempty"  jsonschema:"Days back to today, e.g. 7d (instead of from)"`
 	From   string `json:"from,omitempty"   jsonschema:"First day, YYYY-MM-DD (default 30 days ago)"`
 	To     string `json:"to,omitempty"     jsonschema:"Last day, YYYY-MM-DD"`
 	Status string `json:"status,omitempty" jsonschema:"open or acknowledged; omit for both"`
 }
 
 type costBudgetsArgs struct {
-	siteArg
-	Project string `json:"project" jsonschema:"Project id or exact name (see list_projects)"`
+	projectArgs
 }
 
 type costRecommendationsArgs struct {
@@ -80,8 +83,8 @@ func (t *toolSet) registerCloud(server *mcp.Server, add func(name, description s
 		"Days whose cost for a service or account was far from the usual for that weekday."+cloudDataNote),
 		wrap("cost_anomalies", untrusted(t.costAnomalies)))
 	mcp.AddTool(server, add("cost_budgets",
-		"A project's monthly cost budgets with this month's spend and projection."),
-		wrap("cost_budgets", t.costBudgets))
+		"A project's monthly cost budgets with this month's spend and projection."+namesNote),
+		wrap("cost_budgets", untrusted(t.costBudgets)))
 	mcp.AddTool(server, add("cost_recommendations",
 		"Savings recommendations (rightsizing, idle, modernize, storage) with their status and expected savings, "+
 			"plus existing commitments flagged unused or ending soon. Obzly never changes anything."+paged+
@@ -89,16 +92,16 @@ func (t *toolSet) registerCloud(server *mcp.Server, add func(name, description s
 		wrap("cost_recommendations", untrusted(t.costRecommendations)))
 	mcp.AddTool(server, add("posture_scores",
 		"Cloud posture: each standard's score (passed of evaluated controls), open findings by severity and "+
-			"coverage."),
-		wrap("posture_scores", t.postureScores))
+			"coverage."+namesNote),
+		wrap("posture_scores", untrusted(t.postureScores)))
 	mcp.AddTool(server, add("posture_findings",
 		"Cloud posture findings, most severe first, with resource, control, source and status."+paged+
 			cloudDataNote),
 		wrap("posture_findings", untrusted(t.postureFindings)))
 	mcp.AddTool(server, add("posture_coverage",
 		"Per connection, account and region: whether posture is read natively, by the Obzly baseline, or not "+
-			"covered, and why."),
-		wrap("posture_coverage", t.postureCoverage))
+			"covered, and why."+namesNote),
+		wrap("posture_coverage", untrusted(t.postureCoverage)))
 }
 
 func (t *toolSet) costSummary(ctx context.Context, user *users_models.User, args cloudProjectArgs) (any, error) {
@@ -111,16 +114,12 @@ func (t *toolSet) costSummary(ctx context.Context, user *users_models.User, args
 }
 
 func (t *toolSet) costExplore(ctx context.Context, user *users_models.User, args costExploreArgs) (any, error) {
-	from, err := dayArg("from", args.From)
+	from, to, err := dayRange(args.Since, args.From, args.To)
 	if err != nil {
 		return nil, err
 	}
-	to, err := dayArg("to", args.To)
-	if err != nil {
-		return nil, err
-	}
-	if from == "" || to == "" {
-		return nil, errors.New("from and to are required (YYYY-MM-DD)")
+	if from == "" {
+		return nil, errors.New("give since (e.g. 30d) or from (YYYY-MM-DD)")
 	}
 	query, err := t.cloudQuery(ctx, user, args.cloudProjectArgs)
 	if err != nil {
@@ -143,11 +142,7 @@ func (t *toolSet) costAnomalies(ctx context.Context, user *users_models.User, ar
 	if err != nil {
 		return nil, err
 	}
-	from, err := dayArg("from", args.From)
-	if err != nil {
-		return nil, err
-	}
-	to, err := dayArg("to", args.To)
+	from, to, err := dayRange(args.Since, args.From, args.To)
 	if err != nil {
 		return nil, err
 	}
@@ -162,7 +157,7 @@ func (t *toolSet) costAnomalies(ctx context.Context, user *users_models.User, ar
 }
 
 func (t *toolSet) costBudgets(ctx context.Context, user *users_models.User, args costBudgetsArgs) (any, error) {
-	projectID, err := t.resolveProject(ctx, user, projectArgs(args))
+	projectID, err := t.resolveProject(ctx, user, args.projectArgs)
 	if err != nil {
 		return nil, err
 	}
@@ -269,7 +264,7 @@ func (t *toolSet) postureCoverage(ctx context.Context, user *users_models.User, 
 // cloudQuery narrows to one project when one is named.
 func (t *toolSet) cloudQuery(ctx context.Context, user *users_models.User, args cloudProjectArgs) (url.Values, error) {
 	query := url.Values{}
-	if strings.TrimSpace(args.Project) == "" {
+	if projectArgs(args).project() == "" {
 		return query, nil
 	}
 	projectID, err := t.resolveProject(ctx, user, projectArgs(args))
@@ -278,6 +273,34 @@ func (t *toolSet) cloudQuery(ctx context.Context, user *users_models.User, args 
 	}
 	query.Set("projectId", projectID)
 	return query, nil
+}
+
+// dayRange reads a range of UTC days: since (days back to today) or from/to;
+// with since or from alone, to is today.
+func dayRange(since, fromArg, toArg string) (string, string, error) {
+	to, err := dayArg("to", toArg)
+	if err != nil {
+		return "", "", err
+	}
+	from, err := dayArg("from", fromArg)
+	if err != nil {
+		return "", "", err
+	}
+	if from == "" && strings.TrimSpace(since) != "" {
+		span, err := parseSince(since)
+		if err != nil {
+			return "", "", err
+		}
+		end := time.Now().UTC()
+		if to != "" {
+			end, _ = time.Parse(time.DateOnly, to)
+		}
+		from = end.Add(-span).Format(time.DateOnly)
+	}
+	if from != "" && to == "" {
+		to = time.Now().UTC().Format(time.DateOnly)
+	}
+	return from, to, nil
 }
 
 func orDefault(value, fallback string) string {

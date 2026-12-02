@@ -30,6 +30,7 @@ import {
 import type { Destination, Probe } from '../../../entity/synthetics';
 import { copyToClipboard, downloadText } from '../../../shared/lib';
 import {
+  AWS_ORGANIZATION_ACTIONS,
   AWS_PERMISSIONS,
   AZURE_ROLES,
   type TemplateFormat,
@@ -79,25 +80,22 @@ const stepsFor = (uses: CloudUse[]): StepKey[] => [
 const TEST_POLL_MS = 2000;
 const TEST_TIMEOUT_MS = 120_000;
 
-const USES: { value: CloudUse; label: string; detail: string; since?: string }[] = [
+const USES: { value: CloudUse; label: string; detail: string }[] = [
   {
     value: 'inventory',
     label: 'Infrastructure inventory',
     detail: 'Resources with no agent: load balancers, databases, buckets, functions',
-    since: 'v0.56.0',
   },
   {
     value: 'cost',
     label: 'Cost and billing',
     detail: 'Spend by service, account, region and tag; forecast; budgets and anomalies',
-    since: 'v1.1.0',
   },
   {
     value: 'posture',
     label: 'Security posture',
     detail:
       'Misconfiguration findings against CIS and provider benchmarks, native or Obzly baseline',
-    since: 'v1.1.0',
   },
 ];
 
@@ -552,11 +550,8 @@ export const CloudWizard = ({
               onChange={(values) => setUses(values as CloudUse[])}
             >
               {USES.map((use) => (
-                <Checkbox key={use.value} value={use.value} disabled={!use.since}>
+                <Checkbox key={use.value} value={use.value}>
                   <span className="font-medium">{use.label}</span>
-                  <span className="ml-2 rounded-full bg-gray-100 px-2 text-[11px] text-gray-500 dark:bg-gray-700 dark:text-gray-300">
-                    {use.since ?? 'later'}
-                  </span>
                   <span className="block text-xs text-gray-500 dark:text-gray-400">
                     {use.detail}
                   </span>
@@ -577,6 +572,12 @@ export const CloudWizard = ({
                     : `${AZURE_ROLES[use].name} role${use === 'posture' ? ' and Reader (the baseline checks read resource settings)' : ''}`}
                 </div>
               ))}
+              {provider === 'aws' && templateUses.length > 0 && (
+                <div className="font-mono text-xs text-gray-700 dark:text-gray-300">
+                  {AWS_ORGANIZATION_ACTIONS.join(' · ')} (an Organization: the management account
+                  lists its accounts)
+                </div>
+              )}
             </div>
           </Section>
         );
@@ -637,7 +638,10 @@ export const CloudWizard = ({
                 notFoundContent="Add a probe group in Synthetics first"
               />
             </Field>
-            <Field label="Results go to">
+            <Field
+              label="Results go to"
+              hint="Cost and posture need the destination's API key to have the Cloud data scope (set on the Site, under the project's API keys); keys created before v1.2.5 have it."
+            >
               <Select
                 value={destinationId || undefined}
                 placeholder="Choose a destination"

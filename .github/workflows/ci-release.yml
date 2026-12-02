@@ -128,7 +128,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
-          node-version: "26.13.1"
+          node-version: "26.14.0"
           cache: "npm"
           cache-dependency-path: frontend/package-lock.json
 
@@ -319,7 +319,7 @@ jobs:
       - name: Run database migrations
         run: |
           cd backend
-          go install github.com/pressly/goose/v3/cmd/goose@latest
+          go install github.com/pressly/goose/v3/cmd/goose@v3.30.2
           goose up
 
       - name: Run Go tests

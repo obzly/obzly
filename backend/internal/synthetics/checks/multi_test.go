@@ -279,3 +279,35 @@ func multiCheck(steps ...spec.Step) spec.ProbeCheck {
 		Type: spec.TypeMulti, TimeoutSeconds: 30, Steps: steps,
 	}}
 }
+
+func Test_RunMulti_FailedStep_RedactsSecretsAndCredentialsInItsBody(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"session":{"token":"tok-login-secret-9"},"user":"pat","password":"pw-in-body-7",` +
+			`"refresh_token":"rt-escaped\/value-3","debug":"Authorization: Bearer abcdefgh12345678",` +
+			`"next":"/home?api_key=key-in-query-5&page=2"}`))
+	}))
+	defer server.Close()
+	check := multiCheck(spec.Step{
+		Name:    "Sign in",
+		Request: spec.HTTPRequest{Method: "POST", URL: server.URL + "/login"},
+		Assertions: []spec.Assertion{
+			{Kind: spec.AssertStatus, Op: spec.OpEquals, Value: "200", Severity: spec.SeverityFail},
+		},
+		Extract: []spec.Extract{{Name: "token", From: spec.ExtractJSON, Path: "$.session.token", Secret: true}},
+	})
+
+	result := testRunner().Run(context.Background(), check)
+
+	require.Equal(t, spec.StatusDown, result.Status)
+	encoded, err := json.Marshal(result)
+	require.NoError(t, err)
+	for _, secret := range []string{
+		"tok-login-secret-9", "pw-in-body-7", "rt-escaped", "abcdefgh12345678", "key-in-query-5",
+	} {
+		require.NotContains(t, string(encoded), secret)
+	}
+	snippet := result.Steps[0].BodySnippet
+	require.Contains(t, snippet, `"user":"pat"`)
+	require.Contains(t, snippet, "page=2")
+}

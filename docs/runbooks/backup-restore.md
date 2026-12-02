@@ -8,7 +8,7 @@ end.
 
 | Store | Holds | Backup |
 | --- | --- | --- |
-| Postgres | users, projects, settings, dashboards, alert rules, the segment catalog (`stream_segments`), and `secret_keys` - the root of trust | continuous WAL archiving + base backups (point-in-time recovery) |
+| Postgres | users, projects, settings, dashboards, alert rules, the segment catalog (`stream_segments`), and the master keys (`master_keys`, `secret_keys`) unless they come from `OBZLY_MASTER_KEY` - the root of trust | continuous WAL archiving + base backups (point-in-time recovery) |
 | Object storage | every uploaded segment (Parquet) | bucket versioning (+ cross-region replication for DR) |
 | JetStream (brokers) | acknowledged batches not yet written to Parquet | none: a buffer, replicated three ways across zones |
 | Valkey | caches, rate limits, leases | none: rebuilt at start |
@@ -31,9 +31,13 @@ minute (RPO measured below: under 70 s).
 - **In-cluster CloudNativePG:** `spec.backup.barmanObjectStore` (WAL archiving to S3, with
   `encryption: AES256` or SSE-KMS) and a `ScheduledBackup`.
 
-**Encrypt backups with a key held outside the database.** They contain `secret_keys` beside the
-ciphertexts it protects (SSO client secrets, MFA seeds, channel credentials, session signing):
-read access to the backup bucket is secret access.
+**Encrypt backups with a key held outside the database.** Unless the master key comes from
+`OBZLY_MASTER_KEY` ([master-key-rotation.md](master-key-rotation.md)), they contain it beside the
+ciphertexts it protects (SSO client secrets, MFA seeds, channel credentials) and it signs
+sessions: read access to the backup bucket is secret access. Moving the key to `OBZLY_MASTER_KEY`
+and retiring the stored one removes it from backups made afterwards; earlier backups still hold
+the old key, so rotate after a suspected leak of one. With the key in the environment, back the
+key up apart from the database, and keep every key a retained backup was made under.
 
 ## Object storage
 
@@ -43,21 +47,24 @@ names - compaction deletes inputs once their merged output is cataloged, and a c
 before that merge needs them back. For regional DR add cross-region replication. Lifecycle rules
 by upload tag or date prefix (retention policies) are unaffected.
 
-## Key material (`secret_keys`)
+## Key material
 
-`secret_keys` is created on first start and read with an unordered `First()`; it has no singleton
-constraint. Therefore:
+The master keys are the `master_keys` rows (one active), plus, on installs from before v1.2.5, the
+original key in `secret_keys` until it is retired, plus any key supplied through
+`OBZLY_MASTER_KEY` / `OBZLY_MASTER_KEY_FILE`, which is never in the database
+([master-key-rotation.md](master-key-rotation.md)). Therefore:
 
 1. **Restores are full-database only, and finish before any obzly process (or migration Job)
    touches the database.** An app starting against an empty database mints a new key; a data-only
-   restore on top of it leaves two rows and an arbitrary one in use - every session, SSO secret and
-   MFA seed then fails to verify or decrypt.
-2. **Acceptance check after every restore:**
-   ```sql
-   SELECT count(*) FROM secret_keys;   -- must be 1
-   ```
-   then one SSO sign-in and one MFA verification succeed, and an existing session still works.
-3. **If the row is lost for good** there is no recovery of what it protected, only re-entry: SSO
+   restore on top of it leaves the restored key unused (or fails on the one-active-key index) -
+   every session, SSO secret and MFA seed then fails to verify or decrypt. Startup logs
+   "secret_keys holds a key the master key ring doesn't" in that case.
+2. **Start the restored database with the same `OBZLY_MASTER_KEY`** (every key the backup was made
+   under) when you use it.
+3. **Acceptance check after every restore:** `./main rotate-master-secret --status` shows one
+   active key, available, and no values on keys it doesn't have; then one SSO sign-in and one MFA
+   verification succeed, and an existing session still works.
+4. **If a key is lost for good** there is no recovery of what it protected, only re-entry: SSO
    client secrets re-entered, MFA re-enrolled (`/app/main --email <user> --reset-mfa`), a new
    control-plane assertion key (Sites refresh the JWKS), everyone signs in again.
 
@@ -111,14 +118,15 @@ Postgres. The procedure:
 
 1. A scratch Postgres with WAL archiving (`archive_mode = on`, `archive_timeout = 60s`), loaded
    with a `pg_dump` of the production database.
-2. Record `SELECT count(*), md5(string_agg(t::text, ',')) FROM secret_keys t`; start an obzly
+2. Record `SELECT count(*), md5(string_agg(t::text, ',')) FROM master_keys t` (and the same for
+   `secret_keys` while it holds the original key); start an obzly
    `api` against it and sign in, keeping the session token.
 3. Take a base backup, then write a heartbeat row every second (`INSERT ... RETURNING n, at`,
    keeping what each insert acknowledged).
 4. Kill the primary (`docker kill`, data directory discarded).
 5. Restore: base backup + `restore_command` from the archive + `recovery.signal`, recovery to
    the end of the archive. RPO = last acknowledged heartbeat - last recovered.
-6. Key material: same `secret_keys` count and checksum; the old session token works against an
+6. Key material: same `master_keys` (and `secret_keys`) count and checksum; the old session token works against an
    obzly started on the restored database.
 7. `reconcile` against the real bucket from the restored database: report, then `--apply
    --adopt-since <dump time>`, then report again.

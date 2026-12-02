@@ -35,19 +35,12 @@ func issueChallengeToken(
 	userID uuid.UUID,
 	purpose challengePurpose,
 ) (string, error) {
-	secretKey, err := secretKeyRepository.GetSecretKey()
-	if err != nil {
-		return "", fmt.Errorf("failed to get secret key: %w", err)
-	}
-
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+	signed, err := secretKeyRepository.SignJWT(user_repositories.JWTPurposeMFAChallenge, jwt.MapClaims{
 		"sub":     userID.String(),
 		"purpose": string(purpose),
 		"exp":     time.Now().UTC().Add(challengeTokenTTL).Unix(),
 		"iat":     time.Now().UTC().Unix(),
 	})
-
-	signed, err := token.SignedString([]byte(secretKey))
 	if err != nil {
 		return "", fmt.Errorf("failed to sign MFA token: %w", err)
 	}
@@ -59,18 +52,9 @@ func parseChallengeToken(
 	tokenString string,
 	expectedPurpose challengePurpose,
 ) (uuid.UUID, error) {
-	secretKey, err := secretKeyRepository.GetSecretKey()
-	if err != nil {
-		return uuid.Nil, fmt.Errorf("failed to get secret key: %w", err)
-	}
-
-	parsed, err := jwt.Parse(tokenString, func(token *jwt.Token) (any, error) {
-		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
-		}
-		return []byte(secretKey), nil
-		// Another replica issued it: allow for clock skew (whole-second iat).
-	}, jwt.WithValidMethods([]string{"HS256"}), jwt.WithIssuedAt(), jwt.WithLeeway(30*time.Second))
+	// Another replica issued it: allow for clock skew (whole-second iat).
+	parsed, err := jwt.Parse(tokenString, secretKeyRepository.JWTKeyFunc(user_repositories.JWTPurposeMFAChallenge),
+		jwt.WithValidMethods([]string{"HS256"}), jwt.WithIssuedAt(), jwt.WithLeeway(30*time.Second))
 	if err != nil || !parsed.Valid {
 		return uuid.Nil, errChallengeTokenInvalid
 	}

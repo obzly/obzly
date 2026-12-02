@@ -12,7 +12,11 @@
 //     raise memory_limit or the spill cap.
 //  5. The caller has DuckDB's own parser confirm a single SELECT
 //     (ParsesAsSingleSelect), so a scanner gap can't pass a second
-//     statement.
+//     statement, that reads only the tables it names (and its own CTEs):
+//     catalog views such as pg_settings or information_schema are plain
+//     table names that read the handle's settings (the spill path), and
+//     the parse tree also catches blocked functions however they are
+//     spelled.
 //
 // The scanner knows only '...' strings and "..." identifiers. DuckDB also
 // lexes E'...' and $$...$$ / $tag$...$tag$ strings, which end elsewhere, so
@@ -24,7 +28,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -45,8 +51,14 @@ var blockedKeywordPattern = regexp.MustCompile(
 // blockedFunctionPattern matches calls of functions that read server state
 // (settings, secrets, temp files) or files instead of the logs table, quoted
 // or not. query() and query_table() would run a string as SQL, past both scans.
-var blockedFunctionPattern = regexp.MustCompile(`(?i)(?:^|[^\w"])"?(duckdb_\w+|pragma_\w+|current_setting|` +
-	`which_secret|getenv|read_\w+|glob|parquet_\w+|sniff_csv|query|query_table)"?\s*\(`)
+var blockedFunctionPattern = regexp.MustCompile(`(?i)(?:^|[^\w"])"?(` + blockedFunctionNames + `)"?\s*\(`)
+
+// blockedFunctionNames: json_execute_serialized_sql runs a serialized
+// statement held in a string, which the scan blanks out.
+const blockedFunctionNames = `duckdb_\w+|pragma_\w+|current_setting|which_secret|getenv|read_\w+|glob|` +
+	`parquet_\w+|sniff_csv|query|query_table|json_execute_serialized_sql`
+
+var blockedFunctionName = regexp.MustCompile(`(?i)^(?:` + blockedFunctionNames + `)$`)
 
 var errNotSelect = errors.New("query must be a single SELECT statement")
 
@@ -100,8 +112,10 @@ func ValidateSingleStatementSelect(sqlText string) (string, error) {
 }
 
 // ParsesAsSingleSelect has DuckDB's own parser confirm statement is exactly
-// one SELECT. json_serialize_sql only parses; nothing runs.
-func ParsesAsSingleSelect(db *sql.DB, statement string) error {
+// one SELECT that reads no relation but tables (case-insensitive) and its
+// own CTEs, and calls no blocked function. json_serialize_sql only parses;
+// nothing runs.
+func ParsesAsSingleSelect(db *sql.DB, statement string, tables ...string) error {
 	var serialized string
 	if err := db.QueryRow("SELECT json_serialize_sql(?::VARCHAR)::VARCHAR", statement).Scan(&serialized); err != nil {
 		return fmt.Errorf("failed to parse query: %w", err)
@@ -123,7 +137,102 @@ func ParsesAsSingleSelect(db *sql.DB, statement string) error {
 	if len(parsed.Statements) != 1 {
 		return errNotSelect
 	}
+	var tree any
+	if err := json.Unmarshal(parsed.Statements[0], &tree); err != nil {
+		return fmt.Errorf("failed to parse query: %w", err)
+	}
+	return checkReferences(tree, tables)
+}
+
+// checkReferences walks a serialized parse tree: every BASE_TABLE must be
+// one of tables or a CTE in scope (in no schema but main or temp), and no
+// function may match blockedFunctionName. A CTE is in scope only inside the
+// query that defines it, so one in a subquery can't make the same name
+// elsewhere (pg_settings) pass.
+func checkReferences(tree any, tables []string) error {
+	allowed := map[string]bool{}
+	for _, table := range tables {
+		allowed[strings.ToLower(table)] = true
+	}
+	return walkReferences(tree, allowed)
+}
+
+func walkReferences(node any, visible map[string]bool) error {
+	switch typed := node.(type) {
+	case map[string]any:
+		if names := cteNames(typed); len(names) > 0 {
+			visible = maps.Clone(visible)
+			for _, name := range names {
+				visible[name] = true
+			}
+		}
+		if name, ok := typed["function_name"].(string); ok && blockedFunctionName.MatchString(name) {
+			return fmt.Errorf("query calls a disallowed function %q", name)
+		}
+		if typed["type"] == "BASE_TABLE" {
+			if err := checkTable(typed, visible); err != nil {
+				return err
+			}
+		}
+		for _, child := range typed {
+			if err := walkReferences(child, visible); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for _, child := range typed {
+			if err := walkReferences(child, visible); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
+}
+
+func checkTable(table map[string]any, allowed map[string]bool) error {
+	name, _ := table["table_name"].(string)
+	schema, _ := table["schema_name"].(string)
+	catalog, _ := table["catalog_name"].(string)
+	schema = strings.ToLower(schema)
+	inOwnSchema := schema == "" || schema == "main" || schema == "temp"
+	if inOwnSchema && (catalog == "" || strings.EqualFold(catalog, "temp")) && allowed[strings.ToLower(name)] {
+		return nil
+	}
+	qualified := name
+	if schema != "" {
+		qualified = schema + "." + name
+	}
+	return fmt.Errorf("query reads %q: only %s can be queried", qualified, allowedList(allowed))
+}
+
+// cteNames are the CTEs a query node defines (cte_map.map[].key).
+func cteNames(node map[string]any) []string {
+	cteMap, ok := node["cte_map"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	entries, _ := cteMap["map"].([]any)
+	var names []string
+	for _, entry := range entries {
+		if pair, ok := entry.(map[string]any); ok {
+			if key, ok := pair["key"].(string); ok {
+				names = append(names, strings.ToLower(key))
+			}
+		}
+	}
+	return names
+}
+
+func allowedList(allowed map[string]bool) string {
+	names := make([]string, 0, len(allowed))
+	for name := range allowed {
+		names = append(names, name)
+	}
+	if len(names) == 0 {
+		return "no tables"
+	}
+	slices.Sort(names)
+	return "table " + strings.Join(names, ", ")
 }
 
 // scanStatements splits sqlText on top-level ';' (outside '...' and "...";

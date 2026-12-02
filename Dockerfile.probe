@@ -1,6 +1,6 @@
 # obzly-probe: the synthetic monitoring agent (docs/SYNTHETICS.md). Static
 # Go, no CGO, cross-compiled on the build platform.
-FROM --platform=$BUILDPLATFORM golang:1.27.4-bookworm AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS build
 ARG TARGETOS
 ARG TARGETARCH
 ARG APP_VERSION=dev
@@ -15,7 +15,7 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
 # distroless/static: CA certificates and nothing else. ICMP checks use
 # unprivileged ping sockets (Docker's default net.ipv4.ping_group_range
 # allows them) or CAP_NET_RAW when it is granted.
-FROM gcr.io/distroless/static-debian12:nonroot
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 COPY --from=build /out/obzly-probe /usr/local/bin/obzly-probe
 COPY --from=build --chown=65532:65532 /out/data /var/lib/obzly-probe
 ENV OBZLY_PROBE_DATA_DIR=/var/lib/obzly-probe

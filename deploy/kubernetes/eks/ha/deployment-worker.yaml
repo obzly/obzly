@@ -38,6 +38,8 @@ spec:
         prometheus.io/path: /metrics
     spec:
       serviceAccountName: obzly
+      # Obzly never calls the Kubernetes API (IRSA mounts its own token).
+      automountServiceAccountToken: false
       nodeSelector:
         kubernetes.io/arch: arm64
       containers:

@@ -1,0 +1,50 @@
+package metrics_ingester
+
+import (
+	"testing"
+	"time"
+
+	"obzly/internal/storage"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+)
+
+func Test_UpdateLabelIndex_WhenProjectAtCap_RefreshesKnownRowsOnly(t *testing.T) {
+	previousLabels, previousNames := maxLabelIndexRowsPerProject, maxNameIndexRowsPerProject
+	maxLabelIndexRowsPerProject, maxNameIndexRowsPerProject = 2, 1
+	t.Cleanup(func() { maxLabelIndexRowsPerProject, maxNameIndexRowsPerProject = previousLabels, previousNames })
+	projectID := uuid.New()
+	t.Cleanup(func() {
+		storage.GetDb().Exec(`DELETE FROM metric_label_index WHERE project_id = ?`, projectID)
+		storage.GetDb().Exec(`DELETE FROM metric_name_index WHERE project_id = ?`, projectID)
+	})
+	start := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	entry := func(name, labels string, seen time.Time) *seriesEntry {
+		return &seriesEntry{metricName: name, labels: labels, metricType: "gauge", firstSeen: seen, lastSeen: seen}
+	}
+
+	require.NoError(t, updateLabelIndex(projectID, map[uint64]*seriesEntry{
+		1: entry("http_requests", `{"pod":"web-1"}`, start),
+		2: entry("http_requests", `{"pod":"web-2"}`, start),
+	}))
+	later := start.Add(30 * time.Minute)
+	require.NoError(t, updateLabelIndex(projectID, map[uint64]*seriesEntry{
+		3: entry("http_requests", `{"pod":"web-1"}`, later),
+		4: entry("http_requests", `{"pod":"web-3"}`, later),
+		5: entry("invented_metric", `{"pod":"web-4"}`, later),
+	}))
+
+	var values []string
+	require.NoError(t, storage.GetDb().Raw(`SELECT label_value FROM metric_label_index WHERE project_id = ?
+		ORDER BY label_value`, projectID).Scan(&values).Error)
+	require.Equal(t, []string{"web-1", "web-2"}, values)
+	var lastSeen time.Time
+	require.NoError(t, storage.GetDb().Raw(`SELECT last_seen FROM metric_label_index WHERE project_id = ?
+		AND label_value = 'web-1'`, projectID).Scan(&lastSeen).Error)
+	require.WithinDuration(t, later, lastSeen, time.Second)
+	var names []string
+	require.NoError(t, storage.GetDb().Raw(`SELECT metric_name FROM metric_name_index WHERE project_id = ?`,
+		projectID).Scan(&names).Error)
+	require.Equal(t, []string{"http_requests"}, names)
+}

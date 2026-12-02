@@ -198,6 +198,10 @@ func costExportFrom(provider string, requested *spec.CostExport) (*spec.CostExpo
 		if !s3BucketPattern.MatchString(export.Bucket) {
 			return nil, errors.New("an S3 bucket name is 3 to 63 lowercase letters, digits, dots or hyphens")
 		}
+		// The role reads the bucket under the prefix only; none would grant all of it.
+		if export.Prefix == "" {
+			return nil, errors.New("the export prefix is required with a bucket: read access is limited to it")
+		}
 		if export.Region == "" {
 			export.Region = "us-east-1"
 		}

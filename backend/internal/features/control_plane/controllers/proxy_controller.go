@@ -29,6 +29,14 @@ var proxySiteIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 // proxy, so legitimate bodies here are small.
 const proxyMaxRequestBytes = 10 << 20 // 10 MiB
 
+// A proxied body is held in memory until the request ends (for the 401 retry), so the
+// bytes held at once are capped per user and in total. Live Tail holds its small body
+// for the whole stream.
+const (
+	proxyBodyBudgetPerUser = 4 * proxyMaxRequestBytes
+	proxyBodyBudgetTotal   = 256 << 20 // 256 MiB
+)
+
 // proxyAccessTTL bounds how stale a cached Site and grant can be: a
 // disabled Site or revoked grant takes effect within this long.
 const proxyAccessTTL = 3 * time.Second
@@ -39,9 +47,17 @@ type proxyAccess struct {
 	expires time.Time
 }
 
+// bodyBudget counts the request-body bytes held by in-flight proxied requests.
+type bodyBudget struct {
+	mu      sync.Mutex
+	total   int64
+	perUser map[uuid.UUID]int64
+}
+
 var (
 	proxyAccessCache  sync.Map // userID|siteID -> proxyAccess
 	proxyAccessStores atomic.Uint64
+	proxyBodyBudget   = &bodyBudget{perUser: map[uuid.UUID]int64{}}
 )
 
 // ProxyController fronts every Site of a control-plane deployment under /sites/{id}/...
@@ -73,6 +89,12 @@ func (c *ProxyController) Handle(ctx *gin.Context) {
 		return
 	}
 
+	// Nothing on a Site upgrades; a tunnel would bypass the path policy.
+	if ctx.GetHeader("Upgrade") != "" {
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": "protocol upgrades are not supported"})
+		return
+	}
+
 	user, ok := users_middleware.GetUserFromContext(ctx)
 	if !ok {
 		ctx.Status(http.StatusUnauthorized)
@@ -98,6 +120,22 @@ func (c *ProxyController) Handle(ctx *gin.Context) {
 		})
 		return
 	}
+
+	if ctx.Request.ContentLength > proxyMaxRequestBytes {
+		ctx.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body too large"})
+		return
+	}
+	// Unknown length (chunked) reserves the maximum.
+	reserve := ctx.Request.ContentLength
+	if reserve < 0 {
+		reserve = proxyMaxRequestBytes
+	}
+	if !proxyBodyBudget.acquire(user.ID, reserve) {
+		ctx.Header("Retry-After", "1")
+		ctx.JSON(http.StatusServiceUnavailable, gin.H{"error": "too many requests in progress - try again shortly"})
+		return
+	}
+	defer proxyBodyBudget.release(user.ID, reserve)
 
 	// Read fully (bounded) rather than streamed so the 401 retry can replay it.
 	body, err := io.ReadAll(http.MaxBytesReader(ctx.Writer, ctx.Request.Body, proxyMaxRequestBytes))
@@ -215,6 +253,32 @@ func (c *ProxyController) resolveAccess(userID uuid.UUID, siteID string) (proxyA
 		})
 	}
 	return access, nil
+}
+
+func (b *bodyBudget) acquire(userID uuid.UUID, size int64) bool {
+	if size <= 0 {
+		return true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.total+size > proxyBodyBudgetTotal || b.perUser[userID]+size > proxyBodyBudgetPerUser {
+		return false
+	}
+	b.total += size
+	b.perUser[userID] += size
+	return true
+}
+
+func (b *bodyBudget) release(userID uuid.UUID, size int64) {
+	if size <= 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.total -= size
+	if b.perUser[userID] -= size; b.perUser[userID] <= 0 {
+		delete(b.perUser, userID)
+	}
 }
 
 func resetHeaders(header, to http.Header) {

@@ -36,11 +36,15 @@ var (
 
 // PublicOnly refuses non-public addresses (IsPublic) unless allow covers
 // them, and anything deny covers - checked against an IPv4 address that
-// NAT64 or 6to4 embeds too.
+// NAT64 or 6to4 embeds too. Cloud metadata endpoints are refused even when
+// allow covers them.
 func PublicOnly(allow, deny []*net.IPNet) Policy {
 	return func(ip net.IP) error {
 		if v4 := ip.To4(); v4 != nil {
 			ip = v4
+		}
+		if isMetadata(ip) {
+			return fmt.Errorf("address %s is a metadata endpoint", ip)
 		}
 		for _, network := range deny {
 			if network.Contains(ip) {
@@ -77,6 +81,10 @@ func IsPublic(ip net.IP) bool {
 		if network.Contains(ip) {
 			return false
 		}
+	}
+	// Azure's WireServer sits in public address space.
+	if isMetadata(ip) {
+		return false
 	}
 	if len(ip) == net.IPv6len {
 		for _, network := range opaqueIPv4Networks {
@@ -188,6 +196,20 @@ func ReadLimited(body io.Reader, limit int64) ([]byte, error) {
 	data, err := io.ReadAll(io.LimitReader(body, limit))
 	_, _ = io.Copy(io.Discard, io.LimitReader(body, 1<<20))
 	return data, err
+}
+
+// isMetadata reports whether ip, or the IPv4 address it embeds, is a cloud
+// metadata or host-agent endpoint.
+func isMetadata(ip net.IP) bool {
+	for _, network := range metadataNetworks {
+		if network.Contains(ip) {
+			return true
+		}
+	}
+	if embedded := embeddedIPv4(ip); embedded != nil {
+		return isMetadata(embedded)
+	}
+	return false
 }
 
 // embeddedIPv4 is the IPv4 address a NAT64 (64:ff9b::/96) or 6to4

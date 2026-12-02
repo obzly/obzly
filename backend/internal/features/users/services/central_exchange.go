@@ -69,6 +69,7 @@ const (
 type centralIdentityRepositoryInterface interface {
 	GetUserByIdentity(issuer, subject string) (*users_models.User, error)
 	HasIdentityForIssuer(userID uuid.UUID, issuer string) (bool, error)
+	HasAnyIdentity(userID uuid.UUID) (bool, error)
 	LinkIdentity(userID uuid.UUID, issuer, subject string) error
 }
 
@@ -450,6 +451,24 @@ func (s *UserService) hasOwnSignIn(user *users_models.User) (bool, error) {
 		return false, fmt.Errorf("failed to check SSO identities: %w", err)
 	}
 	return linked, nil
+}
+
+// isLinkableByEmail: only an account with no sign-in of its own (no password,
+// GitHub/Google id, SSO identity or control-plane identity) may be joined by a
+// provider asserting its email; otherwise a second IdP could take it over.
+func (s *UserService) isLinkableByEmail(user *users_models.User) (bool, error) {
+	hasOwnSignIn, err := s.hasOwnSignIn(user)
+	if err != nil || hasOwnSignIn {
+		return false, err
+	}
+	if s.centralIdentityRepository == nil {
+		return true, nil
+	}
+	central, err := s.centralIdentityRepository.HasAnyIdentity(user.ID)
+	if err != nil {
+		return false, fmt.Errorf("failed to check central identity: %w", err)
+	}
+	return !central, nil
 }
 
 // reconcileCentralRole promotes per site_role and demotes only a centrally

@@ -14,8 +14,8 @@ import (
 	"github.com/prometheus/prometheus/prompb"
 )
 
-// maxRemoteWriteBodyBytes caps the compressed body, which is read before the
-// API key is checked. maxRemoteWriteDecodedBytes is checked before
+// maxRemoteWriteBodyBytes caps the compressed body, read once the API key
+// is resolved. maxRemoteWriteDecodedBytes is checked before
 // snappy.Decode, which allocates whatever length the body's header claims
 // (up to ~4 GiB): a few bytes could otherwise exhaust memory.
 const (
@@ -41,6 +41,13 @@ func (c *HTTPController) Write(ctx *gin.Context) {
 		ctx.JSON(http.StatusUnsupportedMediaType, gin.H{
 			"error": "Remote Write 2.0 is not supported yet; configure this agent for the 1.0 protobuf protocol",
 		})
+		return
+	}
+
+	// The key first: an unauthenticated body is never read or decoded.
+	projectID, err := c.service.Resolve(apiKeyFromRequest(ctx))
+	if err != nil {
+		c.writeError(ctx, err)
 		return
 	}
 
@@ -74,9 +81,7 @@ func (c *HTTPController) Write(ctx *gin.Context) {
 		return
 	}
 
-	apiKey := apiKeyFromRequest(ctx)
-
-	if _, _, err := c.service.Write(apiKey, &request); err != nil {
+	if _, _, err := c.service.WriteForProject(projectID, &request); err != nil {
 		c.writeError(ctx, err)
 		return
 	}
@@ -110,7 +115,7 @@ func (c *HTTPController) writeError(ctx *gin.Context, err error) {
 	case WriteErrorResourceExhausted, WriteErrorUnavailable:
 		// 503 even when full: Prometheus retries 429 only with
 		// retry_on_http_429, but always retries 5xx.
-		statusCode = otlp.WriteRetryableHTTPStatus(ctx, false, 0)
+		statusCode = otlp.WriteRetryableHTTPStatus(ctx, false, writeErr.RetryAfter)
 	}
 	ctx.JSON(statusCode, gin.H{"error": writeErr.Message})
 }

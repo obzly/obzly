@@ -81,8 +81,9 @@ kubectl apply -f secret.yaml
   restart just resets caches/limits. Point `VALKEY_HOST`/`VALKEY_PORT` in
   `common/configmap.yaml` at an external instance (e.g. ElastiCache) instead if you'd
   rather not self-host it. It does hold the API-key cache, token revocations
-  and Live Tail, so it starts with `--requirepass` from `VALKEY_PASSWORD` in
-  `secret.yaml` (required since v0.57.0), and `common/networkpolicy-valkey.yaml`
+  and Live Tail, so it requires the password `VALKEY_PASSWORD` from
+  `secret.yaml` (required since v0.57.0; read from a config file, not the command line, and the
+  pod runs as non-root with a read-only root filesystem), and `common/networkpolicy-valkey.yaml`
   admits only Obzly's pods (enforced only by a CNI with NetworkPolicy support).
 - **`nodeSelector: kubernetes.io/arch: arm64`** on both Deployments: pins
   scheduling to the Graviton nodepool these manifests target. Releases from

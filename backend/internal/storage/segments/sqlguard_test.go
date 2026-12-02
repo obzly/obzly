@@ -175,7 +175,7 @@ func Test_ParsesAsSingleSelect_UsesDuckDBParser(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = db.Close() }()
 
-	require.NoError(t, segments.ParsesAsSingleSelect(db, "SELECT level, count(*) FROM logs GROUP BY level"))
+	require.NoError(t, segments.ParsesAsSingleSelect(db, "SELECT level, count(*) FROM logs GROUP BY level", "logs"))
 	require.NoError(t, segments.ParsesAsSingleSelect(db, "WITH x AS (SELECT 1) SELECT * FROM x"))
 
 	for _, statement := range []string{
@@ -186,6 +186,61 @@ func Test_ParsesAsSingleSelect_UsesDuckDBParser(t *testing.T) {
 	} {
 		assert.Error(t, segments.ParsesAsSingleSelect(db, statement), "expected %q to be rejected", statement)
 	}
+}
+
+// Catalog views are table names, not calls: pg_settings read the sandbox's
+// settings (its spill path) past the function blocklist.
+func Test_ParsesAsSingleSelect_CatalogViewsAndOtherTables_AreRefused(t *testing.T) {
+	db, err := sql.Open("duckdb", "")
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	for _, statement := range []string{
+		"SELECT * FROM pg_settings",
+		"SELECT * FROM pg_catalog.pg_settings",
+		"SELECT name FROM logs WHERE level IN (SELECT name FROM pg_catalog.pg_settings)",
+		"SELECT * FROM information_schema.tables",
+		"SELECT * FROM duckdb_tables",
+		"SELECT * FROM main.sqlite_master",
+		"SELECT * FROM system.main.logs",
+		"SELECT * FROM other_table",
+		"WITH x AS (SELECT * FROM pg_settings) SELECT * FROM x",
+		"SELECT * FROM pg_settings, (WITH pg_settings AS (SELECT 1) SELECT * FROM pg_settings) AS shadow",
+	} {
+		assert.ErrorContains(t, segments.ParsesAsSingleSelect(db, statement, "logs"), "query reads", statement)
+	}
+	for _, statement := range []string{
+		"SELECT * FROM json_execute_serialized_sql('x')",
+		"SELECT * FROM logs, duckdb_settings() AS d",
+		"SELECT (SELECT current_setting('temp_directory')) FROM logs",
+	} {
+		assert.ErrorContains(t, segments.ParsesAsSingleSelect(db, statement, "logs"), "disallowed function",
+			statement)
+	}
+}
+
+func Test_ParsesAsSingleSelect_OrdinarySelects_AreAccepted(t *testing.T) {
+	db, err := sql.Open("duckdb", "")
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	for _, statement := range []string{
+		"SELECT * FROM LOGS",
+		"SELECT * FROM main.logs",
+		"SELECT l.level FROM logs l JOIN (SELECT level FROM logs) r ON l.level = r.level",
+		"WITH errors AS (SELECT * FROM logs WHERE level = 'error') SELECT count(*) FROM errors",
+		"WITH a AS (SELECT * FROM logs), b AS (SELECT * FROM a) SELECT * FROM b WHERE level IN (SELECT level FROM a)",
+		"SELECT * FROM range(10)",
+		"SELECT unnest([1, 2]) AS n",
+		"SELECT time_bucket(INTERVAL '5 minutes', timestamp) AS t, count(*) FROM logs GROUP BY t",
+	} {
+		assert.NoError(t, segments.ParsesAsSingleSelect(db, statement, "logs"), statement)
+	}
+}
+
+func Test_ValidateSingleStatementSelect_SerializedStatementFunction_Rejected(t *testing.T) {
+	_, err := segments.ValidateSingleStatementSelect("SELECT * FROM json_execute_serialized_sql('{}')")
+	assert.ErrorContains(t, err, "disallowed function")
 }
 
 func Test_ValidateSingleStatementSelect_BlockCommentMarkersInsideStringLiteral_NotRejected(t *testing.T) {

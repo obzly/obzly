@@ -22,6 +22,7 @@ import (
 	"obzly/internal/cache"
 	"obzly/internal/config"
 	users_models "obzly/internal/features/users/models"
+	users_repositories "obzly/internal/features/users/repositories"
 	"obzly/internal/storage"
 	"obzly/internal/synthetics/spec"
 )
@@ -786,30 +787,30 @@ func (s *Service) newExternalID() (string, error) {
 		return "", err
 	}
 	nonce := hex.EncodeToString(buffer)
-	mac, err := s.externalIDMAC(nonce)
+	key, err := s.secrets.MACKey(users_repositories.MACPurposeCloudExternalID)
 	if err != nil {
 		return "", err
 	}
-	return "obz-" + nonce + "-" + mac, nil
+	return "obz-" + nonce + "-" + externalIDMAC(key, nonce), nil
 }
 
+// issuedExternalID accepts every key in the ring: one issued just before a
+// rotation is still created.
 func (s *Service) issuedExternalID(value string) bool {
 	nonce, mac, ok := strings.Cut(strings.TrimPrefix(value, "obz-"), "-")
 	if !ok || !strings.HasPrefix(value, "obz-") || len(nonce) != 2*externalIDRandomBytes {
 		return false
 	}
-	expected, err := s.externalIDMAC(nonce)
-	return err == nil && hmac.Equal([]byte(mac), []byte(expected))
-}
-
-func (s *Service) externalIDMAC(nonce string) (string, error) {
-	key, err := s.secrets.DeriveKey()
+	keys, err := s.secrets.MACKeys(users_repositories.MACPurposeCloudExternalID)
 	if err != nil {
-		return "", err
+		return false
 	}
-	mac := hmac.New(sha256.New, key)
-	_, _ = mac.Write([]byte("cloud-external-id:" + nonce))
-	return hex.EncodeToString(mac.Sum(nil)[:externalIDMACBytes]), nil
+	for _, key := range keys {
+		if hmac.Equal([]byte(mac), []byte(externalIDMAC(key, nonce))) {
+			return true
+		}
+	}
+	return false
 }
 
 // cloudSummary is a connection as non-admins see it: what and where it
@@ -921,4 +922,10 @@ func duration(seconds int) string {
 		return fmt.Sprintf("%d h", seconds/3600)
 	}
 	return fmt.Sprintf("%d min", seconds/60)
+}
+
+func externalIDMAC(key []byte, nonce string) string {
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte("cloud-external-id:" + nonce))
+	return hex.EncodeToString(mac.Sum(nil)[:externalIDMACBytes])
 }

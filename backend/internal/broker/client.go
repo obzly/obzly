@@ -2,8 +2,12 @@ package broker
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
 	"fmt"
 	"time"
+
+	"obzly/internal/util/tlsutil"
 
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
@@ -15,6 +19,10 @@ import (
 // covers a collector's retry backoff (up to 5 min by default); later
 // copies carry the same row ids, which compaction keeps once.
 const duplicateWindow = 10 * time.Minute
+
+// insufficientResourcesErrCode: JetStream refused a stream because the
+// brokers' storage limit can't hold its MaxBytes.
+const insufficientResourcesErrCode jetstream.ErrorCode = 10047
 
 // Signal tokens of the ingest subjects.
 const (
@@ -49,6 +57,13 @@ type StreamSettings struct {
 	MaxBytes int64
 }
 
+// keptStream is an existing stream left at its current size.
+type keptStream struct {
+	name     string
+	maxBytes int64
+	err      error
+}
+
 // Client is a connection to the broker and its JetStream API.
 type Client struct {
 	Conn      *nats.Conn
@@ -70,18 +85,45 @@ func Default() *Client {
 	return defaultClient
 }
 
-// Connect dials a broker at url with the shared token.
-func Connect(url, token, name string) (*Client, error) {
-	conn, err := nats.Connect(url,
+// Connect dials a broker at url with the shared token, over TLS when
+// tlsConfig is set (ClientTLS).
+func Connect(url, token, name string, tlsConfig *tls.Config) (*Client, error) {
+	options := []nats.Option{
 		nats.Token(token),
 		nats.Name(name),
 		nats.MaxReconnects(-1),
 		nats.RetryOnFailedConnect(true),
-	)
+	}
+	if tlsConfig != nil {
+		options = append(options, nats.Secure(tlsConfig))
+	}
+	conn, err := nats.Connect(url, options...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to NATS at %s: %w", url, err)
 	}
 	return newClient(conn)
+}
+
+// ClientTLS is how replicas dial the brokers: nil (plaintext) when every
+// file is empty, else TLS trusting caFile (the system roots when empty) and
+// presenting certFile/keyFile when set. The certificate is re-read when
+// renewed.
+func ClientTLS(caFile, certFile, keyFile string) (*tls.Config, error) {
+	if caFile == "" && certFile == "" {
+		return nil, nil
+	}
+	config, err := tlsutil.ClientConfig(caFile, "")
+	if err != nil {
+		return nil, err
+	}
+	if certFile != "" {
+		cert, err := tlsutil.NewReloadingCertificate(certFile, keyFile)
+		if err != nil {
+			return nil, err
+		}
+		config.GetClientCertificate = cert.GetClientCertificate
+	}
+	return config, nil
 }
 
 // ConnectInProcess connects to a server started with InProcess, without a
@@ -104,6 +146,24 @@ func (c *Client) Close() {
 // EnsureIngestStreams creates or updates every ingest stream. Idempotent,
 // so every replica can run it at startup.
 func (c *Client) EnsureIngestStreams(ctx context.Context, settings StreamSettings) error {
+	_, err := c.ensureIngestStreams(ctx, settings)
+	return err
+}
+
+func newClient(conn *nats.Conn) (*Client, error) {
+	js, err := jetstream.New(conn)
+	if err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("failed to open JetStream: %w", err)
+	}
+	return &Client{Conn: conn, JetStream: js}, nil
+}
+
+// ensureIngestStreams returns the streams it kept as they were: an existing
+// stream whose update the brokers refused for storage (even an unchanged
+// one) keeps working as it is, rather than every api pod waiting for it.
+func (c *Client) ensureIngestStreams(ctx context.Context, settings StreamSettings) ([]keptStream, error) {
+	var kept []keptStream
 	for _, stream := range IngestStreams {
 		_, err := c.JetStream.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
 			Name:     stream.Name,
@@ -119,18 +179,20 @@ func (c *Client) EnsureIngestStreams(ctx context.Context, settings StreamSetting
 			// Queries read a project's pending batches (PendingIngest).
 			AllowDirect: true,
 		})
+		if err != nil && isInsufficientStorage(err) {
+			if existing, infoErr := c.JetStream.Stream(ctx, stream.Name); infoErr == nil {
+				kept = append(kept, keptStream{stream.Name, existing.CachedInfo().Config.MaxBytes, err})
+				continue
+			}
+		}
 		if err != nil {
-			return fmt.Errorf("failed to create or update stream %s: %w", stream.Name, err)
+			return kept, fmt.Errorf("failed to create or update stream %s: %w", stream.Name, err)
 		}
 	}
-	return nil
+	return kept, nil
 }
 
-func newClient(conn *nats.Conn) (*Client, error) {
-	js, err := jetstream.New(conn)
-	if err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("failed to open JetStream: %w", err)
-	}
-	return &Client{Conn: conn, JetStream: js}, nil
+func isInsufficientStorage(err error) bool {
+	var apiErr *jetstream.APIError
+	return errors.As(err, &apiErr) && apiErr.ErrorCode == insufficientResourcesErrCode
 }

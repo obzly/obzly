@@ -2,10 +2,12 @@ package logs_querier_test
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
 	logs_core "obzly/internal/features/logs/core"
+	logs_querier "obzly/internal/features/logs/querier"
 	"obzly/internal/query"
 
 	"github.com/stretchr/testify/assert"
@@ -147,6 +149,26 @@ func Test_ExecuteSQLQuery_ServerSettingOrFileFunction_IsRefused(t *testing.T) {
 	}
 }
 
+// pg_settings and friends are table names, not calls: they read the
+// sandbox's settings, its spill path among them.
+func Test_ExecuteSQLQuery_CatalogView_IsRefused(t *testing.T) {
+	projectID, querier := seedProject(t, []*logs_core.LogItem{
+		{Timestamp: time.Now().UTC(), Level: logs_core.LogLevelInfo, Message: "x"},
+	})
+
+	for _, statement := range []string{
+		"SELECT name, setting FROM pg_settings WHERE name = 'temp_directory'",
+		"SELECT * FROM information_schema.tables",
+		"SELECT * FROM duckdb_tables",
+	} {
+		_, err := querier.ExecuteSQLQuery(projectID, &logs_core.ExecuteSQLQueryRequestDTO{
+			SQL:       statement,
+			TimeRange: timeRangeCoveringLast24h(),
+		})
+		assert.ErrorContains(t, err, "only table logs can be queried", statement)
+	}
+}
+
 func Test_ExecuteSQLQuery_RangeOverScanBudget_RefusedBeforeReading(t *testing.T) {
 	projectID, querier := seedProject(t, []*logs_core.LogItem{
 		{Timestamp: time.Now().UTC(), Level: logs_core.LogLevelInfo, Message: "x"},
@@ -265,4 +287,114 @@ func Test_ExecuteSQLQuery_UnknownColumn_IsAnInvalidQuery(t *testing.T) {
 
 	require.ErrorContains(t, err, "invalid query")
 	require.ErrorContains(t, err, "no_such_column")
+}
+
+func Test_ExecuteSQLQuery_StatementTimeout_StopsASlowStatement(t *testing.T) {
+	projectID, querier := seedProject(t, []*logs_core.LogItem{
+		{Timestamp: time.Now().UTC(), Level: logs_core.LogLevelInfo, Message: "a"},
+	})
+
+	started := time.Now()
+	_, err := querier.ExecuteSQLQuery(projectID, &logs_core.ExecuteSQLQueryRequestDTO{
+		SQL:              slowSQL,
+		TimeRange:        timeRangeCoveringLast24h(),
+		StatementTimeout: 300 * time.Millisecond,
+	})
+
+	require.Error(t, err)
+	assert.True(t, query.IsTimeout(err), err)
+	assert.Less(t, time.Since(started), 10*time.Second)
+}
+
+func Test_ExecuteSQLQueryContext_RequestDeadline_CapsALongerStatementTimeout(t *testing.T) {
+	projectID, querier := seedProject(t, []*logs_core.LogItem{
+		{Timestamp: time.Now().UTC(), Level: logs_core.LogLevelInfo, Message: "a"},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	started := time.Now()
+	_, err := querier.ExecuteSQLQueryContext(ctx, projectID, &logs_core.ExecuteSQLQueryRequestDTO{
+		SQL:              slowSQL,
+		TimeRange:        timeRangeCoveringLast24h(),
+		StatementTimeout: logs_core.InteractiveSQLStatementTimeout,
+	})
+
+	require.Error(t, err)
+	assert.Less(t, time.Since(started), 15*time.Second)
+}
+
+// slowSQL runs for minutes on any machine: a cross join of the logs table with
+// a large generated range.
+const slowSQL = "SELECT count(*) FROM logs, range(100000000000) r(i) WHERE i % 7 = 3"
+
+func Test_ExecuteSQLQuery_DecimalAndUUID_ComeBackAsNumberAndText(t *testing.T) {
+	projectID, querier := seedProject(t, []*logs_core.LogItem{
+		{Timestamp: time.Now().UTC(), Level: logs_core.LogLevelInfo, Message: "a"},
+	})
+
+	response, err := querier.ExecuteSQLQuery(projectID, &logs_core.ExecuteSQLQueryRequestDTO{
+		SQL:       "SELECT 12.5::DECIMAL(6,2) AS amount, '6f1c2a3b-0000-4000-8000-000000000001'::UUID AS id FROM logs",
+		TimeRange: timeRangeCoveringLast24h(),
+	})
+
+	require.NoError(t, err)
+	require.Len(t, response.Rows, 1)
+	encoded, err := json.Marshal(response.Rows[0])
+	require.NoError(t, err)
+	assert.JSONEq(t, `[12.50, "6f1c2a3b-0000-4000-8000-000000000001"]`, string(encoded))
+	assert.Equal(t, []string{"DECIMAL(6,2)", "UUID"}, response.ColumnTypes)
+}
+
+// A few wide values per row once brought gigabytes into Go memory under a
+// 200 MB DuckDB limit: rows stop at the byte budget, values at 1 MB.
+func Test_ExecuteSQLQuery_WideValues_StopAtTheByteBudget(t *testing.T) {
+	projectID, querier := seedProject(t, []*logs_core.LogItem{
+		{Timestamp: time.Now().UTC(), Level: logs_core.LogLevelInfo, Message: "x"},
+	})
+
+	response, err := querier.ExecuteSQLQuery(projectID, &logs_core.ExecuteSQLQueryRequestDTO{
+		SQL:       "SELECT repeat('x', 900000) AS wide FROM range(200)",
+		TimeRange: timeRangeCoveringLast24h(),
+	})
+	require.NoError(t, err)
+
+	assert.True(t, response.Truncated)
+	assert.Less(t, len(response.Rows), 200)
+	assert.LessOrEqual(t, len(response.Rows)*900_000, logs_querier.MaxSQLResultBytes)
+	assert.NotEmpty(t, response.Rows)
+}
+
+func Test_ExecuteSQLQuery_ValueOverOneMB_IsCut(t *testing.T) {
+	projectID, querier := seedProject(t, []*logs_core.LogItem{
+		{Timestamp: time.Now().UTC(), Level: logs_core.LogLevelInfo, Message: "x"},
+	})
+
+	response, err := querier.ExecuteSQLQuery(projectID, &logs_core.ExecuteSQLQueryRequestDTO{
+		SQL:       "SELECT repeat('y', 3000000) AS wide, [repeat('z', 2000000)] AS list",
+		TimeRange: timeRangeCoveringLast24h(),
+	})
+	require.NoError(t, err)
+
+	require.Len(t, response.Rows, 1)
+	wide := response.Rows[0][0].(string)
+	assert.Less(t, len(wide), logs_querier.MaxSQLValueBytes+100)
+	assert.Contains(t, wide, "cut: value over 1 MB")
+	assert.Contains(t, response.Rows[0][1], "left out")
+}
+
+func Test_ExecuteSQLQuery_JobByteBudget_ReplacesTheDefault(t *testing.T) {
+	projectID, querier := seedProject(t, []*logs_core.LogItem{
+		{Timestamp: time.Now().UTC(), Level: logs_core.LogLevelInfo, Message: "x"},
+	})
+
+	response, err := querier.ExecuteSQLQuery(projectID, &logs_core.ExecuteSQLQueryRequestDTO{
+		SQL:       "SELECT repeat('x', 1000) AS v FROM range(100)",
+		TimeRange: timeRangeCoveringLast24h(),
+		MaxBytes:  10_000,
+	})
+	require.NoError(t, err)
+
+	assert.True(t, response.Truncated)
+	assert.Len(t, response.Rows, 9)
 }

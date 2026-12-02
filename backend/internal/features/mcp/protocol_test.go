@@ -23,7 +23,7 @@ import (
 // Tests of the protocol surface beyond plain tools: output schemas and
 // structured content, cursors, resources and prompts.
 
-func Test_ToolList_EveryToolHasATitleAndAnOutputSchemaWithTheTrimmingFields(t *testing.T) {
+func Test_ToolList_EveryToolHasATitleAndALenientOutputSchema(t *testing.T) {
 	session := connectInMemory(t, newServer(http.NotFoundHandler(), false, "test"))
 
 	tools, err := session.ListTools(context.Background(), nil)
@@ -38,14 +38,89 @@ func Test_ToolList_EveryToolHasATitleAndAnOutputSchemaWithTheTrimmingFields(t *t
 		require.True(t, ok, "%s has no outputSchema", tool.Name)
 		assert.Equal(t, "object", schema["type"], tool.Name)
 		assert.NotContains(t, schema, "required", "%s: trimmed results may lack any field", tool.Name)
+		assert.NotContains(t, schema, "additionalProperties", "%s: a newer Site may add fields", tool.Name)
 		properties, _ := schema["properties"].(map[string]any)
-		for _, field := range []string{"truncated", "note", "trimmedLists", "stringsCutTo", untrustedDataKey} {
-			assert.Contains(t, properties, field, tool.Name)
+		assert.Contains(t, properties, "truncated", tool.Name)
+		assert.Contains(t, properties, "note", tool.Name)
+		for name, property := range properties {
+			if _, typed := property.(map[string]any)["type"]; typed {
+				assert.Contains(t, ownTypedFields, name, "%s.%s: only fields this server builds are typed",
+					tool.Name, name)
+			}
 		}
 		if strings.Contains(tool.Description, "cursor=nextCursor") {
 			assert.Contains(t, properties, "nextCursor", "%s pages, so its schema has nextCursor", tool.Name)
 		}
 	}
+}
+
+// A Site on another version can send any field with another type: the call
+// must still succeed (the SDK turns a schema mismatch into a protocol error).
+func Test_OutputSchemas_AcceptSiteFieldsOfAnyType(t *testing.T) {
+	useLimiter(t, &allowAllLimiter{})
+	unexpected := []any{"text", 12.5, true, map[string]any{"nested": []any{1}}, []any{"a", 2}, nil}
+	server := mcp.NewServer(&mcp.Implementation{Name: "schemas", Version: "1"}, nil)
+	for name, meta := range toolMetas {
+		properties, _ := meta.output["properties"].(map[string]any)
+		for i, value := range unexpected {
+			result := map[string]any{"unknownField": value}
+			for property, schema := range properties {
+				if _, typed := schema.(map[string]any)["type"]; !typed {
+					result[property] = value
+				}
+			}
+			mcp.AddTool(server, withSchemaOf(name, fmt.Sprintf("%s_%d", name, i)),
+				wrap(name, func(context.Context, *users_models.User, struct{}) (any, error) { return result, nil }))
+		}
+	}
+	session := connectInMemory(t, server)
+
+	for name := range toolMetas {
+		for i := range unexpected {
+			result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: fmt.Sprintf("%s_%d", name, i)})
+			require.NoError(t, err, "%s with %T fields", name, unexpected[i])
+			assert.False(t, result.IsError, "%s with %T fields: %s", name, unexpected[i], resultText(result))
+		}
+	}
+}
+
+func Test_Initialize_AdvertisesOnlyWhatAStatelessServerDelivers(t *testing.T) {
+	session := connectInMemory(t, newServer(http.NotFoundHandler(), false, "test"))
+
+	initialized := session.InitializeResult()
+
+	capabilities := initialized.Capabilities
+	require.NotNil(t, capabilities.Tools)
+	require.NotNil(t, capabilities.Resources)
+	require.NotNil(t, capabilities.Prompts)
+	assert.False(t, capabilities.Tools.ListChanged)
+	assert.False(t, capabilities.Resources.ListChanged)
+	assert.False(t, capabilities.Resources.Subscribe)
+	assert.False(t, capabilities.Prompts.ListChanged)
+	assert.Nil(t, capabilities.Logging, "no log messages can reach a stateless JSON-only client")
+	for _, rule := range []string{"list_sites", "since", "cursor=nextCursor", "queryId", "untrustedData", "uiUrl"} {
+		assert.Contains(t, initialized.Instructions, rule)
+	}
+	assert.NotContains(t, initialized.Instructions, "log_health_map", "tools describe themselves")
+}
+
+// tools/list goes into every conversation that loads every tool: keep it small.
+func Test_ToolList_StaysUnderItsSizeBudget(t *testing.T) {
+	session := connectInMemory(t, newServer(http.NotFoundHandler(), false, "test"))
+
+	tools, err := session.ListTools(context.Background(), nil)
+	require.NoError(t, err)
+
+	encoded, err := json.Marshal(tools)
+	require.NoError(t, err)
+	outputs := 0
+	for _, tool := range tools.Tools {
+		schema, err := json.Marshal(tool.OutputSchema)
+		require.NoError(t, err)
+		outputs += len(schema)
+	}
+	assert.Less(t, len(encoded), 110_000, "tools/list was 149 KB before v1.2.5")
+	assert.Less(t, outputs, 30_000, "output schemas were 85 KB before v1.2.5")
 }
 
 // The SDK validates structuredContent against the output schema and fails the
@@ -136,7 +211,7 @@ func Test_SearchLogs_PageTooBigForOneResult_ContinuesAfterTheLastLogKept(t *test
 	tools := &toolSet{exec: &apiExecutor{engine: engine}}
 
 	out, err := tools.searchLogs(context.Background(), &users_models.User{ID: uuid.New()}, searchLogsArgs{
-		projectArgs: projectArgs{Project: uuid.NewString()}, Limit: 200,
+		projectArgs: projectArgs{Project: uuid.NewString()}, Limit: 200, CountTotal: true,
 	})
 
 	require.NoError(t, err)
@@ -352,6 +427,11 @@ func connectInMemory(t *testing.T, server *mcp.Server) *mcp.ClientSession {
 	t.Cleanup(func() { _ = session.Close() })
 	return session
 }
+
+// ownTypedFields are the result fields this server builds itself, the only
+// ones an output schema may type.
+var ownTypedFields = []string{"truncated", "note", "returned", "total", "offset", "nextCursor", "uiUrl", "queryId",
+	"status"}
 
 // withSchemaOf is a test tool named name with the output schema of tool.
 func withSchemaOf(tool, name string) *mcp.Tool {

@@ -8,7 +8,10 @@
 #       TrustedPrincipalArn=arn:aws:iam::111122223333:role/obzly-probe ExternalId=<from the wizard>
 #
 # For a whole AWS Organization, deploy the same template as a service-managed
-# StackSet from the management account. Every permission is read-only.
+# StackSet from the management account. Every permission is read-only, but
+# lambda:ListFunctions (inventory) and SecurityAudit (posture) can read
+# configuration that may hold secrets (e.g. Lambda environment variables):
+# see deploy/cloud/README.md.
 AWSTemplateFormatVersion: '2010-09-09'
 Description: Obzly read-only access (inventory, optionally cost and posture)
 
@@ -60,7 +63,7 @@ Parameters:
   ExportPrefix:
     Type: String
     Default: ''
-    Description: Cost - the export's S3 prefix, e.g. focus (read access is limited to it).
+    Description: Cost - the export's S3 prefix, e.g. focus (read access is limited to it; required with ExportBucket).
 
 Rules:
   AssumeRoleNeedsPrincipalAndExternalId:
@@ -77,6 +80,14 @@ Rules:
         AssertDescription: IssuerHost is the control plane's host
       - Assert: !Not [!Equals [!Ref ProbeSubject, '']]
         AssertDescription: ProbeSubject is probe:<probe group ID>
+  # An empty prefix would make the export statements cover the whole bucket.
+  CostExportNeedsPrefix:
+    RuleCondition: !And
+      - !Equals [!Ref Cost, 'true']
+      - !Not [!Equals [!Ref ExportBucket, '']]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref ExportPrefix, '']]
+        AssertDescription: ExportPrefix is the export's S3 prefix; read access is limited to it, so it can't be empty
 
 Conditions:
   IsAssumeRole: !Equals [!Ref TrustMode, AssumeRole]
@@ -106,31 +117,42 @@ Resources:
         - IsAssumeRole
         - !Sub '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"${TrustedPrincipalArn}"},"Action":"sts:AssumeRole","Condition":{"StringEquals":{"sts:ExternalId":"${ExternalId}"}}}]}'
         - !Sub '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Federated":"arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/${IssuerHost}"},"Action":"sts:AssumeRoleWithWebIdentity","Condition":{"StringEquals":{"${IssuerHost}:sub":"${ProbeSubject}","${IssuerHost}:aud":"sts.amazonaws.com"}}}]}'
+      # Inventory is granted call by call below; only posture's baseline takes a
+      # managed policy. An empty list detaches ViewOnlyAccess from older stacks.
       ManagedPolicyArns: !If
-        - WithInventory
-        - !If
-          - WithPosture
-          - - !Sub 'arn:${AWS::Partition}:iam::aws:policy/job-function/ViewOnlyAccess'
-            - !Sub 'arn:${AWS::Partition}:iam::aws:policy/SecurityAudit'
-          - - !Sub 'arn:${AWS::Partition}:iam::aws:policy/job-function/ViewOnlyAccess'
-        - !If
-          - WithPosture
-          - - !Sub 'arn:${AWS::Partition}:iam::aws:policy/SecurityAudit'
-          - !Ref AWS::NoValue
+        - WithPosture
+        - - !Sub 'arn:${AWS::Partition}:iam::aws:policy/SecurityAudit'
+        - []
       Policies:
         - PolicyName: obzly-readonly-extra
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
+              # Every use walks an Organization's accounts; only the management
+              # account can list them, elsewhere the call is simply refused.
+              - Sid: organization
+                Effect: Allow
+                Action: organizations:ListAccounts
+                Resource: '*'
+              # Exactly the calls inventory discovery and health scans make
+              # (backend/internal/cloud/discovery, checked by its tests).
               - !If
                 - WithInventory
                 - Sid: inventory
                   Effect: Allow
                   Action:
-                    - elasticloadbalancing:DescribeTargetHealth
-                    - tag:GetResources
-                    - eks:DescribeCluster
+                    - ec2:DescribeRegions
+                    - ec2:DescribeInstances
                     - ec2:DescribeInstanceStatus
+                    - elasticloadbalancing:DescribeLoadBalancers
+                    - elasticloadbalancing:DescribeTargetGroups
+                    - elasticloadbalancing:DescribeTargetHealth
+                    - eks:ListClusters
+                    - eks:DescribeCluster
+                    - rds:DescribeDBInstances
+                    - autoscaling:DescribeAutoScalingGroups
+                    - lambda:ListFunctions
+                    - s3:ListAllMyBuckets
                   Resource: '*'
                 - !Ref AWS::NoValue
               - !If

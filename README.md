@@ -73,7 +73,9 @@ One place for all three signals, correlated by the same project/API key:
 - **Traces**: OTLP trace ingestion, a trace explorer and a service map, plus a Jaeger-compatible
   query API so existing Jaeger clients work against Obzly unmodified
 - **Metrics**: OTLP + Prometheus remote-write ingestion, queryable via a PromQL-compatible API -
-  point an existing Grafana Prometheus datasource at it. 5-minute and 1-hour rollups keep long
+  point an existing Grafana Prometheus datasource at it with a personal access token, or with a
+  project API key that has the "Read metrics and traces" scope (required for a Site behind a control
+  plane; other keys only send data). 5-minute and 1-hour rollups keep long
   ranges fast and can outlive raw samples
 - **Dashboards**: build your own (a log SQL result can be saved as a panel), or import an existing
   Grafana or OpenObserve dashboard JSON
@@ -298,7 +300,12 @@ curl -fsSL https://github.com/obzly/obzly/releases/latest/download/install-obzly
 
 The installer attached to each release installs that release's image (`OBZLY_IMAGE_TAG` overrides
 it). If ufw is active it asks before opening the HTTP and OTLP ports; pass
-`| sudo bash -s -- --open-firewall` (or `--no-open-firewall`) to answer up front.
+`| sudo bash -s -- --open-firewall` (or `--no-open-firewall`) to answer up front. Docker's published
+ports bypass ufw, so when ufw stays closed the installer binds both ports to `127.0.0.1`.
+
+Releases from v1.2.5 are signed (cosign, keyless) and carry build provenance and SBOMs. To check
+the installer and the images before running them, see
+[Verifying a release](SECURITY.md#verifying-a-release).
 
 ### Option 2: Docker Compose Setup
 
@@ -467,6 +474,10 @@ address users reach Obzly at, so OAuth metadata and tokens use the right origin.
 
 Tokens work only on `/mcp`, never on the REST API. On a multi-site control plane one endpoint
 covers every Site you can access: the assistant calls `list_sites` and passes `site` to each tool.
+
+A token or connected app can be limited to some Sites, projects and toolsets (new ones get the
+core tools: logs, traces, metrics, alerts), every MCP call is listed per token, and the `whoami`
+tool tells the assistant what it may do - see [docs/MCP_ACCESS.md](docs/MCP_ACCESS.md).
 
 ### ✉️ Changing the Admin Account's Email
 

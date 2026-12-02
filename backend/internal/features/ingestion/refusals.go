@@ -111,6 +111,13 @@ func PublishRefusalReason(err error) string {
 // TooLargeReason is the refusal reason for a request over a receiver's limit.
 const TooLargeReason = logs_core.ErrorBatchTooLarge
 
+// RateLimitReason: a request over the project's ingest rate (retried).
+// InvalidTimestampReason: rows dated outside what a segment can store.
+const (
+	RateLimitReason        = logs_core.ErrorRateLimitExceeded
+	InvalidTimestampReason = logs_core.ErrorInvalidTimestamp
+)
+
 // writeRefusals adds a flush window's refusal counts; a project deleted
 // meanwhile writes nothing.
 func (r *repository) writeRefusals(ctx context.Context, refusals map[refusalKey]*refusalEntry) error {

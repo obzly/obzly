@@ -16,23 +16,54 @@ fullnameOverride: ""
 
 serviceAccount:
   create: true
+  # The account of the api, worker and querier tiers (and the single and
+  # control-plane pods), the ones that read object storage: an IRSA or Pod
+  # Identity trust policy names it. Defaults to <fullname>. Brokers get
+  # their own (<fullname>-broker) without annotations.
   name: ""
   # e.g. eks.amazonaws.com/role-arn for S3 access through IRSA.
   annotations: {}
+  # ha mode: an account per tier (<fullname>-api, -worker, -querier) instead
+  # of the shared one, each with annotations merged with tierAnnotations.
+  # Add those names to the role's trust policy before switching it on.
+  perTier: false
+  tierAnnotations:
+    api: {}
+    worker: {}
+    querier: {}
+  # Obzly never calls the Kubernetes API, so pods get no API token (IRSA,
+  # EKS Pod Identity and Azure workload identity mount their own). true only
+  # for a sidecar that needs one.
+  automountToken: false
 
-# Credentials. Either name a Secret you manage (keys DATABASE_DSN, and in
-# ha mode NATS_TOKEN and QUERIER_TOKEN; optionally VALKEY_PASSWORD for an
-# external Valkey, GITHUB_*/GOOGLE_* OAuth client ids and secrets), or set
-# the values below and the chart creates one. Tokens left empty are
-# generated once and kept across upgrades. The bundled Valkey's password
-# lives in its own Secret (valkey.auth), so it works with existingSecret.
+# Credentials. Either set the values below and the chart creates the
+# Secrets, or name Secrets you manage. Tokens left empty are generated once
+# and kept across upgrades. In ha mode each tier gets only the keys it reads
+# (README "Secrets per tier"); the bundled Valkey's password lives in its
+# own Secret (valkey.auth), so it works with existingSecret too.
 secrets:
+  # One Secret you manage (keys DATABASE_DSN, and in ha mode NATS_TOKEN and
+  # QUERIER_TOKEN; optionally VALKEY_PASSWORD for an external Valkey and
+  # GITHUB_*/GOOGLE_* OAuth settings). api, worker and querier pods read all
+  # of it, brokers only NATS_TOKEN and VALKEY_PASSWORD.
   existingSecret: ""
+  # ha mode: a Secret you manage per tier, each with only that tier's keys;
+  # a tier left empty reads existingSecret.
+  existingSecretPerTier:
+    api: ""
+    worker: ""
+    querier: ""
+    broker: ""
   databaseDsn: ""
   natsToken: ""
   querierToken: ""
   valkeyPassword: ""
+  # Other credentials as environment variables (OAuth client secrets,
+  # object storage keys, ...).
   extra: {}
+  # ha mode: the tiers (api, worker, querier) each extra key goes to, e.g.
+  # GITHUB_CLIENT_SECRET: [api]. Keys not listed go to all three.
+  extraTiers: {}
 
 # Non-secret settings shared by every pod (backend/.env.production.example).
 config:
@@ -70,6 +101,19 @@ tls:
   queryResults:
     secretName: ""
     serverName: ""
+  # The broker client (4222) and cluster (6222) ports (ha mode). The Secret
+  # needs tls.crt, tls.key and ca.crt; the certificate covers
+  # <fullname>-broker.<namespace>.svc and
+  # *.<fullname>-broker-headless.<namespace>.svc, with both server auth and
+  # client auth usages (brokers present it to each other). api, worker and
+  # querier pods mount only ca.crt and verify the brokers against it.
+  # Switching it on or off on a running release pauses ingest while the
+  # brokers restart (README "Broker TLS").
+  broker:
+    secretName: ""
+    # A Secret (tls.crt, tls.key) with a client certificate from the same
+    # CA, mounted by api, worker and querier pods: brokers then require it.
+    clientSecretName: ""
 
 # In-cluster Valkey (caches, rate limits, leases; no durable data). Set
 # enabled: false and external.host to use your own (e.g. ElastiCache).
@@ -78,10 +122,23 @@ tls:
 valkey:
   enabled: true
   image: valkey/valkey:9.2-alpine
-  # --requirepass with a password generated once (kept across upgrades) in
+  # requirepass with a password generated once (kept across upgrades) in
   # the <release>-valkey Secret; secrets.valkeyPassword sets it instead.
   auth:
     enabled: true
+  # The image's valkey user (uid 999, gid 1000), read-only root filesystem.
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 999
+    runAsGroup: 1000
+    fsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
   # Only this release's pods may reach 6379 (needs a CNI that enforces it).
   networkPolicy: true
   resources:

@@ -352,8 +352,10 @@ func (s *ConnectorService) buildPublicConnectorDTO(
 	}, nil
 }
 
+// discoverProvider fetches the issuer's configuration through ssoHTTPClient,
+// which the provider keeps for its JWKS.
 func discoverProvider(issuerURL string) (*oidc.Provider, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(oidc.ClientContext(context.Background(), ssoHTTPClient), 10*time.Second)
 	defer cancel()
 	return oidc.NewProvider(ctx, strings.TrimRight(issuerURL, "/"))
 }
@@ -363,9 +365,21 @@ func discoverProvider(issuerURL string) (*oidc.Provider, error) {
 func discoverAndCheckProvider(issuerURL string) error {
 	provider, err := discoverProvider(issuerURL)
 	if err != nil {
-		return fmt.Errorf("failed to discover OIDC configuration at %q: %w", issuerURL, err)
+		// go-oidc quotes the whole response body of a failed fetch.
+		return fmt.Errorf("failed to discover OIDC configuration at %q: %s", issuerURL, truncateError(err))
 	}
 	return checkAuthorizeURL(provider.Endpoint().AuthURL)
+}
+
+// maxErrorChars bounds how much of an issuer's answer an error repeats.
+const maxErrorChars = 200
+
+func truncateError(err error) string {
+	message := err.Error()
+	if runes := []rune(message); len(runes) > maxErrorChars {
+		return string(runes[:maxErrorChars]) + "..."
+	}
+	return message
 }
 
 // ErrInsecureAuthorizeURL: browsers are only sent to https (or loopback http for

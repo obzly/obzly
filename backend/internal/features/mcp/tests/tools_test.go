@@ -252,7 +252,7 @@ func Test_MCP_ClientCancelsTheCall_StopsTheUnderlyingQuery(t *testing.T) {
 		cancel()
 	}()
 	_, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name: "search_logs", Arguments: map[string]any{"project": uuid.NewString()},
+		Name: "search_logs", Arguments: map[string]any{"project": uuid.NewString(), "countTotal": true},
 	})
 
 	require.Error(t, err)

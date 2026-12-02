@@ -33,6 +33,8 @@ spec:
         prometheus.io/port: "9464"
         prometheus.io/path: /metrics
     spec:
+      # Never calls the Kubernetes API.
+      automountServiceAccountToken: false
       # Above SHUTDOWN_DRAIN_SECONDS + SHUTDOWN_REQUEST_GRACE_SECONDS (default
       # 180: proxied Site queries run up to 170s) + the HTTP shutdown.
       terminationGracePeriodSeconds: 240

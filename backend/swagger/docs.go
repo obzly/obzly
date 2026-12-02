@@ -128,7 +128,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "The full token is returned once. Requires the MFA code when MFA is enabled. write=true adds the mcp:write scope (MCP write tools) and needs a session that passed MFA.",
+                "description": "The full token is returned once. Requires the MFA code when MFA is enabled. write=true adds the mcp:write scope (MCP write tools) and needs a session that passed MFA. sites and projects limit the token (empty = all); toolsets are added to core.",
                 "consumes": [
                     "application/json"
                 ],
@@ -231,6 +231,138 @@ const docTemplate = `{
                     },
                     "404": {
                         "description": "Not Found",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            },
+            "patch": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Replaces the token's scope. Requires the MFA code when MFA is enabled. The write toolset needs a token created with write access.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "access-tokens"
+                ],
+                "summary": "Change the sites, projects and toolsets of one of the current user's access tokens",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Access token ID",
+                        "name": "tokenId",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "Sites, projects, toolsets and MFA code",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/access_tokens.UpdateAccessTokenRequestDTO"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/access_tokens.AccessTokenDTO"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "429": {
+                        "description": "Too Many Requests",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/access-tokens/{tokenId}/activity": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "The newest 50 calls (tool or resource, site, project, outcome, time) made with the token or connected app (by its id). Only the caller's own calls are returned.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "access-tokens"
+                ],
+                "summary": "The current user's recent MCP calls made with one of their access tokens or connected apps",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Access token or connected app ID",
+                        "name": "tokenId",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/access_tokens.TokenActivityResponseDTO"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
                         "schema": {
                             "type": "object",
                             "additionalProperties": {
@@ -919,6 +1051,18 @@ const docTemplate = `{
                         "description": "desc (default) or asc",
                         "name": "sortOrder",
                         "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Only entries of this category: mcp (MCP tool calls, resource reads and writes)",
+                        "name": "category",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Only MCP entries made with this access token or connected app (OAuth grant)",
+                        "name": "tokenId",
+                        "in": "query"
                     }
                 ],
                 "responses": {
@@ -926,6 +1070,15 @@ const docTemplate = `{
                         "description": "OK",
                         "schema": {
                             "$ref": "#/definitions/audit_logs.GetAuditLogsResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
                         }
                     },
                     "401": {
@@ -3048,7 +3201,12 @@ const docTemplate = `{
         },
         "/disk/usage": {
             "get": {
-                "description": "Returns information about disk space usage",
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Returns information about disk space usage (administrators only)",
                 "produces": [
                     "application/json"
                 ],
@@ -3061,6 +3219,15 @@ const docTemplate = `{
                         "description": "OK",
                         "schema": {
                             "$ref": "#/definitions/disk.DiskUsage"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
                         }
                     },
                     "500": {
@@ -4107,6 +4274,304 @@ const docTemplate = `{
                 }
             }
         },
+        "/logs/query/jobs/{projectId}": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Runs a search or a SQL query in the background (up to QUERY_JOB_TIMEOUT_SECONDS) and keeps up to 100,000 rows, at most QUERY_JOB_RESULT_MAX_MB, for QUERY_JOB_RESULT_TTL_MINUTES. The kinds patterns, pattern_trends, explain, volume, health_map, trace_summary, service_errors, service_map, promql and web_analytics run that route's query with request as its body (service_map: from, to; web_analytics: from, to, sources, host) and keep its answer as result (at most 16 MiB). Waits up to waitSeconds (at most 20) and returns the job: its rows' first page (limit) or its result when it finished, else its status and progress. The same request (same kind and dedupKey, or the same request without dedupKey) while the user's job for it is queued or running returns that job (reused), as does one done at most reuseSeconds ago. A job nobody read within QUERY_JOB_ORPHAN_SECONDS of its start is stopped. 429 when the user already has QUERY_JOBS_PER_USER queries queued or running, or their kept results reach QUERY_JOB_RESULTS_PER_USER_MB; 503 when this server's kept results reach QUERY_JOB_RESULTS_TOTAL_MB.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "logs-query"
+                ],
+                "summary": "Start a long-running log search, SQL query or insight",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Project ID",
+                        "name": "projectId",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "What to run",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/logs_queryjobs.StartJobRequestDTO"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/logs_queryjobs.JobDTO"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "429": {
+                        "description": "Too Many Requests",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/logs/query/jobs/{projectId}/{jobId}": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Waits up to waitSeconds (at most 20) for the job to finish, then returns its status and progress, or rows [offset, offset+limit) once it is done (limit at most 1,000), or a document kind's result. Only the user who started the job can read it.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "logs-query"
+                ],
+                "summary": "Get a query job's status, or a page of its rows",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Project ID",
+                        "name": "projectId",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Job ID",
+                        "name": "jobId",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "integer",
+                        "description": "Seconds to wait for the job to finish (at most 20)",
+                        "name": "waitSeconds",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "First row of the page",
+                        "name": "offset",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "Rows in the page (0: none)",
+                        "name": "limit",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/logs_queryjobs.JobDTO"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "410": {
+                        "description": "Gone",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            },
+            "delete": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "logs-query"
+                ],
+                "summary": "Cancel a query job and delete its rows",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Project ID",
+                        "name": "projectId",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Job ID",
+                        "name": "jobId",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/logs/query/jobs/{projectId}/{jobId}/sql": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Runs one read-only DuckDB SELECT over the job's rows as table \"result\" (60 s, at most 10,000 rows returned). Only the user who started the job can query it.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "logs-query"
+                ],
+                "summary": "Run a SQL SELECT over a finished query job's rows",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Project ID",
+                        "name": "projectId",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Job ID",
+                        "name": "jobId",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "The SELECT",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/logs_queryjobs.ResultSQLRequestDTO"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/logs_core.SQLQueryResponseDTO"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "409": {
+                        "description": "Conflict",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
         "/logs/query/pattern-trends/{projectId}": {
             "post": {
                 "security": [
@@ -4795,6 +5260,79 @@ const docTemplate = `{
                 }
             }
         },
+        "/metrics/query/label-names/{projectId}": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Lists the label names recorded within a project, optionally only on series matching the matchers (e.g. one metric's __name__)",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "metrics-query"
+                ],
+                "summary": "List metric label names",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Project ID",
+                        "name": "projectId",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "Matchers and time range",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/metrics_core.ListLabelNamesRequestDTO"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/metrics_core.ListLabelNamesResponseDTO"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
         "/metrics/query/label-values/{projectId}": {
             "post": {
                 "security": [
@@ -5092,7 +5630,7 @@ const docTemplate = `{
                 "summary": "Approve or deny an OAuth authorization request",
                 "parameters": [
                     {
-                        "description": "Authorization request parameters, decision and write toggle",
+                        "description": "Authorization request parameters, decision, write toggle, and the sites, projects and toolsets granted",
                         "name": "request",
                         "in": "body",
                         "required": true,
@@ -5268,6 +5806,12 @@ const docTemplate = `{
                     },
                     "400": {
                         "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/oauth.TokenError"
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
                         "schema": {
                             "$ref": "#/definitions/oauth.TokenError"
                         }
@@ -8178,7 +8722,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Update API key name or status",
+                "description": "Update API key name, status or scopes (scope changes are audited)",
                 "consumes": [
                     "application/json"
                 ],
@@ -11341,7 +11885,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Retrieve audit logs for a specific project (member access required)",
+                "description": "Retrieve audit logs for a specific project (project admin or owner)",
                 "consumes": [
                     "application/json"
                 ],
@@ -19185,6 +19729,15 @@ const docTemplate = `{
                         "schema": {
                             "$ref": "#/definitions/mfa_dto.SetupResponseDTO"
                         }
+                    },
+                    "403": {
+                        "description": "The session is older than 10 minutes: sign in again",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
                     }
                 }
             }
@@ -20035,7 +20588,7 @@ const docTemplate = `{
                 "parameters": [
                     {
                         "type": "string",
-                        "description": "The destination project's ingest key",
+                        "description": "An API key of the destination project with the cloud scope",
                         "name": "X-API-Key",
                         "in": "header",
                         "required": true
@@ -20060,6 +20613,24 @@ const docTemplate = `{
                     },
                     "401": {
                         "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "429": {
+                        "description": "Too Many Requests",
                         "schema": {
                             "type": "object",
                             "additionalProperties": {
@@ -20086,7 +20657,7 @@ const docTemplate = `{
                 "parameters": [
                     {
                         "type": "string",
-                        "description": "The destination project's ingest key",
+                        "description": "An API key of the destination project with the cloud scope",
                         "name": "X-API-Key",
                         "in": "header",
                         "required": true
@@ -20111,6 +20682,24 @@ const docTemplate = `{
                     },
                     "401": {
                         "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "429": {
+                        "description": "Too Many Requests",
                         "schema": {
                             "type": "object",
                             "additionalProperties": {
@@ -20137,7 +20726,7 @@ const docTemplate = `{
                 "parameters": [
                     {
                         "type": "string",
-                        "description": "The destination project's ingest key",
+                        "description": "An API key of the destination project with the cloud scope",
                         "name": "X-API-Key",
                         "in": "header",
                         "required": true
@@ -20168,6 +20757,24 @@ const docTemplate = `{
                                 "type": "string"
                             }
                         }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "429": {
+                        "description": "Too Many Requests",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
                     }
                 }
             }
@@ -20177,6 +20784,14 @@ const docTemplate = `{
         "access_tokens.AccessTokenDTO": {
             "type": "object",
             "properties": {
+                "activity": {
+                    "description": "Activity: MCP calls in the last ActivityDays days (list only).",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/access_tokens.TokenActivityDTO"
+                        }
+                    ]
+                },
                 "createdAt": {
                     "type": "string"
                 },
@@ -20191,6 +20806,9 @@ const docTemplate = `{
                 },
                 "name": {
                     "type": "string"
+                },
+                "scope": {
+                    "$ref": "#/definitions/access_tokens.TokenScope"
                 },
                 "scopes": {
                     "type": "array",
@@ -20226,6 +20844,25 @@ const docTemplate = `{
                     "maxLength": 100,
                     "minLength": 1
                 },
+                "projects": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "sites": {
+                    "description": "Sites and Projects limit the token (empty = all); Toolsets are added to\ncore (the write toolset comes with write).",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "toolsets": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
                 "write": {
                     "description": "Write adds the mcp:write scope (MCP write tools). Needs a session that passed MFA.",
                     "type": "boolean"
@@ -20253,9 +20890,108 @@ const docTemplate = `{
                         "$ref": "#/definitions/access_tokens.AccessTokenDTO"
                     }
                 },
+                "activityDays": {
+                    "type": "integer"
+                },
+                "toolsets": {
+                    "description": "Toolsets a token can be given; ActivityDays is the activity period.",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/access_tokens.ToolsetInfo"
+                    }
+                },
                 "writeAvailable": {
                     "description": "WriteAvailable: new tokens can ask for write access (MCP_WRITE_ENABLED).",
                     "type": "boolean"
+                }
+            }
+        },
+        "access_tokens.TokenActivityDTO": {
+            "type": "object",
+            "properties": {
+                "calls": {
+                    "type": "integer"
+                },
+                "failed": {
+                    "type": "integer"
+                },
+                "lastCallAt": {
+                    "type": "string"
+                }
+            }
+        },
+        "access_tokens.TokenActivityResponseDTO": {
+            "type": "object",
+            "properties": {
+                "calls": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/audit_logs.TokenCall"
+                    }
+                }
+            }
+        },
+        "access_tokens.TokenScope": {
+            "type": "object",
+            "properties": {
+                "projects": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "sites": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "toolsets": {
+                    "description": "Toolsets the token is served; ToolsetAll (tokens from before toolsets\nexisted) is every toolset, including ones added later.",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                }
+            }
+        },
+        "access_tokens.ToolsetInfo": {
+            "type": "object",
+            "properties": {
+                "description": {
+                    "type": "string"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "title": {
+                    "type": "string"
+                }
+            }
+        },
+        "access_tokens.UpdateAccessTokenRequestDTO": {
+            "type": "object",
+            "properties": {
+                "mfaCode": {
+                    "type": "string"
+                },
+                "projects": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "sites": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "toolsets": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
                 }
             }
         },
@@ -21896,6 +22632,12 @@ const docTemplate = `{
                 "projectId": {
                     "type": "string"
                 },
+                "scopes": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
                 "status": {
                     "$ref": "#/definitions/api_keys.ApiKeyStatus"
                 },
@@ -21957,6 +22699,13 @@ const docTemplate = `{
                     "type": "string",
                     "maxLength": 100,
                     "minLength": 1
+                },
+                "scopes": {
+                    "description": "Scopes beyond ingest, which every key has: \"cloud\", \"read\" or none.",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
                 }
             }
         },
@@ -21978,6 +22727,13 @@ const docTemplate = `{
                     "type": "string",
                     "maxLength": 100,
                     "minLength": 1
+                },
+                "scopes": {
+                    "description": "Scopes replaces the key's scopes when set; ingest always stays.",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
                 },
                 "status": {
                     "$ref": "#/definitions/api_keys.ApiKeyStatus"
@@ -22003,12 +22759,21 @@ const docTemplate = `{
                 },
                 "isValid": {
                     "type": "boolean"
+                },
+                "scopes": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
                 }
             }
         },
         "audit_logs.AuditLogDTO": {
             "type": "object",
             "properties": {
+                "category": {
+                    "type": "string"
+                },
                 "createdAt": {
                     "type": "string"
                 },
@@ -22022,6 +22787,9 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "projectName": {
+                    "type": "string"
+                },
+                "tokenId": {
                     "type": "string"
                 },
                 "userEmail": {
@@ -22051,6 +22819,37 @@ const docTemplate = `{
                     "type": "integer"
                 },
                 "total": {
+                    "type": "integer"
+                }
+            }
+        },
+        "audit_logs.TokenCall": {
+            "type": "object",
+            "properties": {
+                "bytes": {
+                    "type": "integer"
+                },
+                "createdAt": {
+                    "type": "string"
+                },
+                "kind": {
+                    "description": "tool, resource or write",
+                    "type": "string"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "outcome": {
+                    "description": "ok, failed or refused",
+                    "type": "string"
+                },
+                "project": {
+                    "type": "string"
+                },
+                "site": {
+                    "type": "string"
+                },
+                "status": {
                     "type": "integer"
                 }
             }
@@ -25535,6 +26334,13 @@ const docTemplate = `{
         "logs_core.SQLQueryResponseDTO": {
             "type": "object",
             "properties": {
+                "columnTypes": {
+                    "description": "ColumnTypes are DuckDB's type names, one per column.",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
                 "columns": {
                     "type": "array",
                     "items": {
@@ -25770,6 +26576,147 @@ const docTemplate = `{
                 }
             }
         },
+        "logs_queryjobs.JobDTO": {
+            "type": "object",
+            "properties": {
+                "continueCursor": {
+                    "type": "string"
+                },
+                "createdAt": {
+                    "type": "string"
+                },
+                "error": {
+                    "type": "string"
+                },
+                "errorStatus": {
+                    "type": "integer"
+                },
+                "expiresAt": {
+                    "type": "string"
+                },
+                "finishedAt": {
+                    "type": "string"
+                },
+                "id": {
+                    "type": "string"
+                },
+                "kind": {
+                    "type": "string"
+                },
+                "page": {
+                    "$ref": "#/definitions/logs_queryjobs.PageDTO"
+                },
+                "phase": {
+                    "type": "string"
+                },
+                "result": {
+                    "description": "Result is a done document job's result.",
+                    "type": "object"
+                },
+                "retryAfterSeconds": {
+                    "description": "RetryAfterSeconds: when to ask again, while the job runs.",
+                    "type": "integer"
+                },
+                "reused": {
+                    "description": "Reused: the start found the same query already running (or kept).",
+                    "type": "boolean"
+                },
+                "rows": {
+                    "type": "integer"
+                },
+                "searchedThrough": {
+                    "type": "string"
+                },
+                "status": {
+                    "type": "string"
+                },
+                "truncated": {
+                    "type": "boolean"
+                }
+            }
+        },
+        "logs_queryjobs.PageDTO": {
+            "type": "object",
+            "properties": {
+                "columnTypes": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "columns": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "nextOffset": {
+                    "description": "NextOffset is where the next page starts; absent after the last row.",
+                    "type": "integer"
+                },
+                "offset": {
+                    "type": "integer"
+                },
+                "rows": {
+                    "type": "array",
+                    "items": {
+                        "type": "array",
+                        "items": {}
+                    }
+                }
+            }
+        },
+        "logs_queryjobs.ResultSQLRequestDTO": {
+            "type": "object",
+            "required": [
+                "sql"
+            ],
+            "properties": {
+                "sql": {
+                    "type": "string"
+                }
+            }
+        },
+        "logs_queryjobs.StartJobRequestDTO": {
+            "type": "object",
+            "required": [
+                "kind"
+            ],
+            "properties": {
+                "dedupKey": {
+                    "description": "DedupKey names the request for de-duplication (default: the request\nitself): a start while the user's job with the same project, kind and\nkey is queued or running returns that job.",
+                    "type": "string"
+                },
+                "kind": {
+                    "type": "string"
+                },
+                "limit": {
+                    "description": "Limit is the first page's rows when the job is done in time (0: none).",
+                    "type": "integer"
+                },
+                "maxRows": {
+                    "description": "MaxRows is how many rows to keep: a search's default is 200, SQL's\nMaxRows; at most MaxRows.",
+                    "type": "integer"
+                },
+                "request": {
+                    "type": "object"
+                },
+                "reuseSeconds": {
+                    "description": "ReuseSeconds also returns such a job that finished at most this long\nago, while its result is kept (0: never).",
+                    "type": "integer"
+                },
+                "search": {
+                    "$ref": "#/definitions/logs_core.LogQueryRequestDTO"
+                },
+                "sql": {
+                    "$ref": "#/definitions/logs_core.ExecuteSQLQueryRequestDTO"
+                },
+                "waitSeconds": {
+                    "description": "WaitSeconds: answer once the job finished or this passed (at most 20).",
+                    "type": "integer"
+                }
+            }
+        },
         "logs_receiving.LogItemRequestDTO": {
             "type": "object",
             "required": [
@@ -25840,6 +26787,31 @@ const docTemplate = `{
                 },
                 "rejected": {
                     "type": "integer"
+                }
+            }
+        },
+        "metrics_core.ListLabelNamesRequestDTO": {
+            "type": "object",
+            "properties": {
+                "matchers": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/metrics_core.MatcherDTO"
+                    }
+                },
+                "timeRange": {
+                    "$ref": "#/definitions/metrics_core.TimeRangeDTO"
+                }
+            }
+        },
+        "metrics_core.ListLabelNamesResponseDTO": {
+            "type": "object",
+            "properties": {
+                "names": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
                 }
             }
         },
@@ -26187,6 +27159,13 @@ const docTemplate = `{
                 "scope": {
                     "type": "string"
                 },
+                "toolsets": {
+                    "description": "Toolsets the user can choose from; core is always granted.",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/access_tokens.ToolsetInfo"
+                    }
+                },
                 "verifiedIdentity": {
                     "type": "boolean"
                 },
@@ -26218,6 +27197,12 @@ const docTemplate = `{
                 "code_challenge_method": {
                     "type": "string"
                 },
+                "projects": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
                 "redirect_uri": {
                     "type": "string"
                 },
@@ -26230,8 +27215,20 @@ const docTemplate = `{
                 "scope": {
                     "type": "string"
                 },
+                "sites": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
                 "state": {
                     "type": "string"
+                },
+                "toolsets": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
                 }
             }
         },
@@ -28912,7 +29909,7 @@ const docTemplate = `{
                     "$ref": "#/definitions/spec.HTTPRequest"
                 },
                 "steps": {
-                    "description": "Multi-step only: the steps, starting values for {{name}}, and whether\ncookies carry from step to step (default on).",
+                    "description": "Multi-step only: the steps, starting values for their variables, and whether\ncookies carry from step to step (default on).",
                     "type": "array",
                     "items": {
                         "$ref": "#/definitions/spec.Step"

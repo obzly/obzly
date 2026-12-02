@@ -22,6 +22,7 @@ var (
 	ErrSiteNotFound     = errors.New("site not found")
 	ErrSiteIDExists     = errors.New("a site with this id already exists")
 	ErrSiteForbidden    = errors.New("only an administrator can manage sites")
+	ErrSiteURLRootOnly  = errors.New("only the root admin can change a Site's address")
 	ErrSiteInvalidID    = errors.New("site id must match ^[a-z0-9][a-z0-9-]{0,62}$")
 	ErrSiteInvalidAPURL = errors.New("api url is invalid")
 
@@ -162,6 +163,12 @@ func (s *SiteService) UpdateSite(
 	if err := validateSiteURL(apiURL, config.GetEnv().SiteAllowInsecureURLs); err != nil {
 		return nil, err
 	}
+	urlChanged := site.ApiURL != apiURL
+	// Assertions name the Site by id only, so whoever repoints it collects
+	// assertions that are valid at the real Site, root-granted admins' included.
+	if urlChanged && !user.IsRootAdmin {
+		return nil, ErrSiteURLRootOnly
+	}
 
 	if request.DisplayName != nil {
 		displayName, err := normalizeSiteDisplayName(*request.DisplayName)
@@ -178,7 +185,6 @@ func (s *SiteService) UpdateSite(
 		site.Environment = environment
 	}
 
-	urlChanged := site.ApiURL != apiURL
 	site.Name = strings.TrimSpace(request.Name)
 	site.ApiURL = apiURL
 	site.Enabled = request.Enabled

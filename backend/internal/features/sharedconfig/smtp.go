@@ -19,7 +19,9 @@ import (
 
 	"gorm.io/gorm"
 
+	"obzly/internal/config"
 	"obzly/internal/storage"
+	"obzly/internal/util/egress"
 )
 
 // Where SMTP settings come from: a control plane's own (and those it sends
@@ -32,6 +34,13 @@ const (
 const (
 	smtpCacheTTL = 30 * time.Second
 	smtpTimeout  = 15 * time.Second
+)
+
+// errSMTPAddressRefused: loopback, link-local and metadata addresses (unless
+// ALERT_EGRESS_ALLOWLIST covers them), and ALERT_EGRESS_DENYLIST.
+var errSMTPAddressRefused = errors.New(
+	"the mail relay's address isn't allowed (loopback, link-local and metadata addresses are refused " +
+		"unless ALERT_EGRESS_ALLOWLIST covers them)",
 )
 
 // ErrSMTPNotConfigured: nothing to send email with yet.
@@ -167,23 +176,33 @@ func (s *SMTP) Send(ctx context.Context, to []string, subjectLine, body string) 
 	defer cancel()
 	address := net.JoinHostPort(s.Host, strconv.Itoa(s.Port))
 	tlsConfig := &tls.Config{ServerName: s.Host, MinVersion: tls.VersionTLS12}
-	dialer := &net.Dialer{Timeout: smtpTimeout}
-	var conn net.Conn
-	if s.TLS == "tls" {
-		conn, err = (&tls.Dialer{NetDialer: dialer, Config: tlsConfig}).DialContext(ctx, "tcp", address)
-	} else {
-		conn, err = dialer.DialContext(ctx, "tcp", address)
+	env := config.GetEnv()
+	allow, _ := egress.ParseCIDRs(env.AlertEgressAllowlist)
+	deny, _ := egress.ParseCIDRs(env.AlertEgressDenylist)
+	conn, err := egress.DialContext(smtpPolicy(allow, deny), &net.Dialer{Timeout: smtpTimeout})(ctx, "tcp", address)
+	if errors.Is(err, errSMTPAddressRefused) {
+		return errSMTPAddressRefused
 	}
 	if err != nil {
-		return fmt.Errorf("failed to reach the mail relay: %w", err)
+		// No detail: "refused" against "timed out" would make the test button a port scanner.
+		return errors.New("failed to reach the mail relay")
 	}
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	}
+	if s.TLS == "tls" {
+		tlsConn := tls.Client(conn, tlsConfig)
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			_ = conn.Close()
+			return fmt.Errorf("mail relay TLS: %w", err)
+		}
+		conn = tlsConn
+	}
 	client, err := smtp.NewClient(conn, s.Host)
 	if err != nil {
 		_ = conn.Close()
-		return fmt.Errorf("mail relay: %w", err)
+		// Not the server's greeting: whatever answered may not be a mail relay.
+		return errors.New("the mail relay didn't answer as an SMTP server")
 	}
 	defer func() { _ = client.Close() }()
 	if s.TLS == "starttls" {
@@ -329,4 +348,23 @@ func joinAddresses(addresses []*mail.Address) string {
 		formatted[i] = address.String()
 	}
 	return strings.Join(formatted, ", ")
+}
+
+// smtpPolicy lets a relay sit on a private network but not on loopback,
+// link-local or a metadata endpoint, unless allow covers it; deny always wins.
+func smtpPolicy(allow, deny []*net.IPNet) egress.Policy {
+	return func(ip net.IP) error {
+		for _, network := range deny {
+			if network.Contains(ip) {
+				return errSMTPAddressRefused
+			}
+		}
+		if egress.PrivateNetworkFloor(ip) == nil {
+			return nil
+		}
+		if egress.PublicOnly(allow, nil)(ip) == nil {
+			return nil
+		}
+		return errSMTPAddressRefused
+	}
 }

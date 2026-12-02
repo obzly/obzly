@@ -130,14 +130,18 @@ func (t *toolSet) resourceHandler(name string, read resourceFunc) mcp.ResourceHa
 		logger.GetLogger().Info("mcp resource read",
 			"resource", name, "userId", user.ID, "tokenId", tokenID, "clientId", clientID,
 			"ms", time.Since(started).Milliseconds(), "ok", err == nil)
+		args := map[string]any{"uri": uri, "site": site}
 		if err != nil {
+			auditToolCall("resource", name, user.ID, request.Extra.TokenInfo, args, 0, err)
 			if apiErr := (*apiError)(nil); errors.As(err, &apiErr) && apiErr.status == http.StatusNotFound {
 				return nil, mcp.ResourceNotFoundError(uri)
 			}
 			return nil, err
 		}
+		text := encodeResult(output)
+		auditToolCall("resource", name, user.ID, request.Extra.TokenInfo, args, len(text), nil)
 		return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{
-			URI: uri, MIMEType: resourceMIME, Text: encodeResult(output),
+			URI: uri, MIMEType: resourceMIME, Text: text,
 		}}}, nil
 	}
 }
@@ -148,7 +152,9 @@ func (t *toolSet) readDashboards(
 	site string,
 	parts []string,
 ) (any, error) {
-	return untrusted(t.listDashboards)(ctx, user, fieldsArgs{projectArgs: projectArgs{siteArg{site}, parts[1]}})
+	return untrusted(t.listDashboards)(ctx, user, fieldsArgs{
+		projectArgs: projectArgs{siteArg: siteArg{site}, Project: parts[1]},
+	})
 }
 
 func (t *toolSet) readDashboard(
@@ -158,7 +164,7 @@ func (t *toolSet) readDashboard(
 	parts []string,
 ) (any, error) {
 	return untrusted(t.getDashboard)(ctx, user, dashboardArgs{
-		projectArgs: projectArgs{siteArg{site}, parts[1]}, DashboardID: parts[3],
+		projectArgs: projectArgs{siteArg: siteArg{site}, Project: parts[1]}, DashboardID: parts[3],
 	})
 }
 
@@ -169,7 +175,7 @@ func (t *toolSet) readDataSources(
 	parts []string,
 ) (any, error) {
 	return untrusted(t.ingestionStatus)(ctx, user, ingestionStatusArgs{
-		projectArgs: projectArgs{siteArg{site}, parts[1]}, Limit: maxRows,
+		projectArgs: projectArgs{siteArg: siteArg{site}, Project: parts[1]}, Limit: maxRows,
 	})
 }
 
@@ -180,7 +186,7 @@ func (t *toolSet) readAlertRules(
 	parts []string,
 ) (any, error) {
 	return untrusted(t.listAlertRules)(ctx, user, listAlertRulesArgs{
-		projectArgs: projectArgs{siteArg{site}, parts[1]}, Limit: maxRows,
+		projectArgs: projectArgs{siteArg: siteArg{site}, Project: parts[1]}, Limit: maxRows,
 	})
 }
 

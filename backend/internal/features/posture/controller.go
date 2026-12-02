@@ -10,6 +10,7 @@ import (
 
 	"obzly/internal/authz"
 	"obzly/internal/features/api_keys"
+	"obzly/internal/features/cloudstaging"
 	"obzly/internal/features/otlp"
 	users_middleware "obzly/internal/features/users/middleware"
 	users_models "obzly/internal/features/users/models"
@@ -41,7 +42,7 @@ func (c *Controller) RegisterRoutes(router *gin.RouterGroup) {
 	router.GET("/posture/actions", c.ListActions)
 	router.PATCH("/posture/actions", c.UpdateAction)
 	router.GET("/projects/:id/posture-alerts", authz.Require(authz.ProjectRead), c.GetAlertSettings)
-	router.PUT("/projects/:id/posture-alerts", authz.Require(authz.ProjectWrite), c.UpdateAlertSettings)
+	router.PUT("/projects/:id/posture-alerts", authz.Require(authz.ProjectManage), c.UpdateAlertSettings)
 }
 
 // Receive
@@ -50,10 +51,12 @@ func (c *Controller) RegisterRoutes(router *gin.RouterGroup) {
 // @Tags posture
 // @Accept json
 // @Produce json
-// @Param X-API-Key header string true "The destination project's ingest key"
+// @Param X-API-Key header string true "An API key of the destination project with the cloud scope"
 // @Success 200 {object} map[string]any
 // @Failure 400 {object} map[string]string
 // @Failure 401 {object} map[string]string
+// @Failure 403 {object} map[string]string
+// @Failure 429 {object} map[string]string
 // @Router /v1/cloud/posture [post]
 func (c *Controller) Receive(ctx *gin.Context) {
 	resolved, err := api_keys.GetApiKeyService().ResolveProjectFromApiKey(ctx.GetHeader("X-API-Key"))
@@ -63,6 +66,18 @@ func (c *Controller) Receive(ctx *gin.Context) {
 	}
 	if resolved == nil || !resolved.IsValid {
 		ctx.JSON(http.StatusUnauthorized, gin.H{"error": "invalid API key"})
+		return
+	}
+	if !resolved.HasScope(api_keys.ScopeCloud) {
+		ctx.JSON(http.StatusForbidden, gin.H{"error": api_keys.MissingCloudScopeMessage})
+		return
+	}
+	if retryAfter, err := cloudstaging.Admit(
+		ctx.Request.Context(),
+		cloudstaging.PostureTable,
+		resolved.ProjectID,
+	); err != nil {
+		cloudstaging.Refuse(ctx, retryAfter, err)
 		return
 	}
 	body, err := otlp.ReadBody(ctx.Request)

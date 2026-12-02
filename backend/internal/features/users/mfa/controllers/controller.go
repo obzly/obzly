@@ -63,6 +63,7 @@ func (c *MFAController) GetStatus(ctx *gin.Context) {
 // @Produce json
 // @Security BearerAuth
 // @Success 200 {object} mfa_dto.SetupResponseDTO
+// @Failure 403 {object} map[string]string "The session is older than 10 minutes: sign in again"
 // @Router /users/mfa/setup [post]
 func (c *MFAController) Setup(ctx *gin.Context) {
 	user, ok := user_middleware.GetUserFromContext(ctx)
@@ -71,7 +72,7 @@ func (c *MFAController) Setup(ctx *gin.Context) {
 		return
 	}
 
-	response, err := c.mfaService.Setup(user)
+	response, err := c.mfaService.SetupForSession(user, user_middleware.SessionIssuedAt(ctx))
 	if err != nil {
 		c.handleError(ctx, err)
 		return
@@ -231,6 +232,8 @@ func (c *MFAController) handleError(ctx *gin.Context, err error) {
 		errors.Is(err, mfa_services.ErrNotEnabled),
 		errors.Is(err, mfa_services.ErrRequired):
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+	case errors.Is(err, mfa_services.ErrReauthRequired):
+		ctx.JSON(http.StatusForbidden, gin.H{"error": err.Error(), "reauthRequired": true})
 	case errors.Is(err, mfa_services.ErrUserNotFound):
 		ctx.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
 	case errors.Is(err, mfa_services.ErrTooManyAttempts):

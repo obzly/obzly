@@ -63,7 +63,7 @@ func Test_UpdateSite_WhenTheURLChanges_PurgesCachedTokensAndRechecksTheKey(t *te
 	require.NoError(t, siteRepository.Update(site))
 	cached := siteTokenKeyPrefix + uuid.NewString() + ":" + site.ID
 	require.NoError(t, client.Do(ctx, client.B().Set().Key(cached).Value("x").Ex(time.Minute).Build()).Error())
-	admin := &users_models.User{ID: uuid.New(), Role: users_enums.UserRoleAdmin}
+	admin := &users_models.User{ID: uuid.New(), Role: users_enums.UserRoleAdmin, IsRootAdmin: true}
 
 	_, err := siteService.UpdateSite(admin, site.ID, control_plane_dto.UpdateSiteRequestDTO{
 		Name: site.Name, ApiURL: "https://site-b.example.com", Enabled: true,
@@ -77,6 +77,25 @@ func Test_UpdateSite_WhenTheURLChanges_PurgesCachedTokensAndRechecksTheKey(t *te
 	require.NoError(t, err)
 	assert.Equal(t, "pinned", stored.SharedConfigKey, "the new address must prove it holds the pinned key")
 	assert.Nil(t, stored.SharedConfigKeyCheckedAt)
+}
+
+// Repointing a Site would hand its assertions to the new address: root only.
+func Test_UpdateSite_WhenNonRootAdminChangesTheURL_ReturnsForbidden(t *testing.T) {
+	site := createTestSiteRow(t, "https://site-c.example.com")
+	admin := &users_models.User{ID: uuid.New(), Role: users_enums.UserRoleAdmin}
+
+	_, err := siteService.UpdateSite(admin, site.ID, control_plane_dto.UpdateSiteRequestDTO{
+		Name: site.Name, ApiURL: "https://site-d.example.com", Enabled: true,
+	})
+	require.ErrorIs(t, err, ErrSiteURLRootOnly)
+	stored, err := siteRepository.GetByID(site.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "https://site-c.example.com", stored.ApiURL)
+
+	_, err = siteService.UpdateSite(admin, site.ID, control_plane_dto.UpdateSiteRequestDTO{
+		Name: "Renamed", ApiURL: "https://site-c.example.com/", Enabled: true,
+	})
+	require.NoError(t, err, "other fields stay any admin's to change")
 }
 
 func Test_PurgeSite_DropsEveryUsersTokenAndRefusalForThatSiteOnly(t *testing.T) {

@@ -7,8 +7,11 @@ import (
 	"time"
 
 	"obzly/internal/storage"
+	"obzly/internal/telemetry"
+	"obzly/internal/util/logger"
 
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 )
 
 // labelIndexBatch bounds one upsert statement's rows.
@@ -16,6 +19,16 @@ const labelIndexBatch = 5000
 
 // nulByte: Postgres text can't hold it.
 const nulByte = "\x00"
+
+// Every distinct label value and metric name is a Postgres row, so a sender
+// inventing them could grow the shared database without bound. Past these
+// caps a project's index only refreshes the rows it has; new ones are left
+// out (counted), so label/name lookups may miss them. Far above real use;
+// variables only so tests can lower them.
+var (
+	maxLabelIndexRowsPerProject = 2_000_000
+	maxNameIndexRowsPerProject  = 100_000
+)
 
 type labelKey struct {
 	metricName, labelName, labelValue string
@@ -74,27 +87,56 @@ func widen(span seenSpan, ok bool, entry *seriesEntry) seenSpan {
 }
 
 func upsertLabels(projectID uuid.UUID, labels map[labelKey]seenSpan) error {
-	var metricNames, labelNames, labelValues []string
-	var firsts, lasts []time.Time
-	flush := func() error {
-		if len(metricNames) == 0 {
-			return nil
-		}
-		err := storage.GetDb().Exec(`
+	if len(labels) == 0 {
+		return nil
+	}
+	full, err := indexFull("metric_label_index", projectID, maxLabelIndexRowsPerProject)
+	if err != nil {
+		return err
+	}
+	statement := `
 			INSERT INTO metric_label_index (project_id, metric_name, label_name, label_value, first_seen, last_seen)
 			SELECT ?, * FROM unnest(?::text[], ?::text[], ?::text[], ?::timestamptz[], ?::timestamptz[])
 			ON CONFLICT (project_id, metric_name, label_name, label_value) DO UPDATE SET
 				first_seen = LEAST(metric_label_index.first_seen, EXCLUDED.first_seen),
-				last_seen = GREATEST(metric_label_index.last_seen, EXCLUDED.last_seen)`,
-			projectID, storage.TextArray(metricNames), storage.TextArray(labelNames), storage.TextArray(labelValues),
+				last_seen = GREATEST(metric_label_index.last_seen, EXCLUDED.last_seen)`
+	if full {
+		statement = `
+			UPDATE metric_label_index AS m SET
+				first_seen = LEAST(m.first_seen, u.first_seen),
+				last_seen = GREATEST(m.last_seen, u.last_seen)
+			FROM unnest(?::text[], ?::text[], ?::text[], ?::timestamptz[], ?::timestamptz[])
+				AS u(metric_name, label_name, label_value, first_seen, last_seen)
+			WHERE m.project_id = ? AND m.metric_name = u.metric_name AND m.label_name = u.label_name
+				AND m.label_value = u.label_value`
+	}
+	var metricNames, labelNames, labelValues []string
+	var firsts, lasts []time.Time
+	skipped := 0
+	flush := func() error {
+		if len(metricNames) == 0 {
+			return nil
+		}
+		arrays := []any{
+			storage.TextArray(metricNames), storage.TextArray(labelNames), storage.TextArray(labelValues),
 			storage.TimeArray(firsts), storage.TimeArray(lasts),
-		).Error
+		}
+		var result *gorm.DB
+		if full {
+			result = storage.GetDb().Exec(statement, append(arrays, projectID)...)
+		} else {
+			result = storage.GetDb().Exec(statement, append([]any{projectID}, arrays...)...)
+		}
+		if full && result.Error == nil {
+			skipped += len(metricNames) - int(result.RowsAffected)
+		}
 		metricNames, labelNames, labelValues, firsts, lasts = nil, nil, nil, nil, nil
-		if err != nil {
-			return fmt.Errorf("failed to update metric label index: %w", err)
+		if result.Error != nil {
+			return fmt.Errorf("failed to update metric label index: %w", result.Error)
 		}
 		return nil
 	}
+	defer func() { reportSkipped("metric_label_index", projectID, skipped) }()
 	for key, span := range labels {
 		metricNames = append(metricNames, key.metricName)
 		labelNames = append(labelNames, key.labelName)
@@ -114,6 +156,10 @@ func upsertNames(projectID uuid.UUID, names map[string]nameEntry) error {
 	if len(names) == 0 {
 		return nil
 	}
+	full, err := indexFull("metric_name_index", projectID, maxNameIndexRowsPerProject)
+	if err != nil {
+		return err
+	}
 	var metricNames, metricTypes []string
 	var firsts, lasts []time.Time
 	for name, entry := range names {
@@ -122,7 +168,25 @@ func upsertNames(projectID uuid.UUID, names map[string]nameEntry) error {
 		firsts = append(firsts, entry.first)
 		lasts = append(lasts, entry.last)
 	}
-	err := storage.GetDb().Exec(`
+	if full {
+		result := storage.GetDb().Exec(`
+			UPDATE metric_name_index AS m SET
+				metric_type = CASE WHEN u.last_seen >= m.last_seen THEN u.metric_type ELSE m.metric_type END,
+				first_seen = LEAST(m.first_seen, u.first_seen),
+				last_seen = GREATEST(m.last_seen, u.last_seen)
+			FROM unnest(?::text[], ?::text[], ?::timestamptz[], ?::timestamptz[])
+				AS u(metric_name, metric_type, first_seen, last_seen)
+			WHERE m.project_id = ? AND m.metric_name = u.metric_name`,
+			storage.TextArray(metricNames), storage.TextArray(metricTypes), storage.TimeArray(firsts),
+			storage.TimeArray(lasts), projectID,
+		)
+		if result.Error != nil {
+			return fmt.Errorf("failed to update metric name index: %w", result.Error)
+		}
+		reportSkipped("metric_name_index", projectID, len(metricNames)-int(result.RowsAffected))
+		return nil
+	}
+	err = storage.GetDb().Exec(`
 		INSERT INTO metric_name_index (project_id, metric_name, metric_type, first_seen, last_seen)
 		SELECT ?, * FROM unnest(?::text[], ?::text[], ?::timestamptz[], ?::timestamptz[])
 		ON CONFLICT (project_id, metric_name) DO UPDATE SET
@@ -137,4 +201,27 @@ func upsertNames(projectID uuid.UUID, names map[string]nameEntry) error {
 		return fmt.Errorf("failed to update metric name index: %w", err)
 	}
 	return nil
+}
+
+// indexFull reports whether the project has at least limit rows in table;
+// the count stops at limit.
+func indexFull(table string, projectID uuid.UUID, limit int) (bool, error) {
+	var rows int64
+	// table is one of this file's constants, never input.
+	err := storage.GetDb().Raw(fmt.Sprintf(
+		`SELECT count(*) FROM (SELECT 1 FROM %s WHERE project_id = ? LIMIT ?) AS capped`, table,
+	), projectID, limit).Scan(&rows).Error
+	if err != nil {
+		return false, fmt.Errorf("failed to count %s rows: %w", table, err)
+	}
+	return rows >= int64(limit), nil
+}
+
+func reportSkipped(table string, projectID uuid.UUID, skipped int) {
+	if skipped <= 0 {
+		return
+	}
+	telemetry.MetricLabelIndexSkipped.Add(float64(skipped))
+	logger.GetLogger().Warn("metric index is at its cap; new entries left out",
+		"table", table, "projectId", projectID, "skipped", skipped)
 }

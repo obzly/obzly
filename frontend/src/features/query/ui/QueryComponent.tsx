@@ -87,6 +87,8 @@ interface Props {
   onCreateAlert?: (draft: Partial<RuleRequest>) => void;
   /** Open the Infrastructure page (from the Health map). */
   onOpenInfrastructure?: () => void;
+  /** A search to open with (from a link) instead of the last one; from/to are ISO times. */
+  initialSearch?: { text: string; from?: string; to?: string };
 }
 
 type ResultsView = 'lines' | 'chart';
@@ -136,6 +138,7 @@ export const QueryComponentComponent = ({
   onOpenTrace,
   onCreateAlert,
   onOpenInfrastructure,
+  initialSearch,
 }: Props): React.JSX.Element => {
   const [isShowHowToSendLogsFromCode, setIsShowHowToSendLogsFromCode] = useState(false);
   const [queryableFields, setQueryableFields] = useState<QueryableField[]>([]);
@@ -228,6 +231,8 @@ export const QueryComponentComponent = ({
   // the text by a render.
   const builderQueryRef = useRef<QueryNode | null>(null);
   const timeRangeHelpersRef = useRef<TimeRangeHelpers | null>(null);
+  // A link's search opens once; switching projects back shows the last search.
+  const initialSearchApplied = useRef(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const queryBuilderRef = useRef<HTMLDivElement>(null);
   const howToSendLogsButtonRef = useRef<HTMLDivElement>(null);
@@ -1160,7 +1165,21 @@ export const QueryComponentComponent = ({
       setSavedSearches(getSavedSearches(projectId));
 
       const savedQuery = loadQueryFromStorage();
-      if (savedQuery) {
+      const linked = initialSearch && !initialSearchApplied.current ? initialSearch : undefined;
+      if (linked) {
+        initialSearchApplied.current = true;
+        setMode('simple');
+        setShowAdvancedBuilder(false);
+        setSearchText(linked.text);
+        setCurrentQuery(null);
+        setSortOrder('desc');
+        if (linked.from && linked.to) {
+          timeRangeHelpersRef.current?.applyCustomRange({
+            from: dayjs(linked.from),
+            to: dayjs(linked.to),
+          });
+        }
+      } else if (savedQuery) {
         setMode(savedQuery.mode ?? 'simple');
         setSimpleText(savedQuery.simpleText ?? '');
         builderQueryRef.current = savedQuery.simpleText ? null : (savedQuery.query ?? null);

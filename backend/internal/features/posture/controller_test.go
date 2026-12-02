@@ -20,6 +20,7 @@ import (
 	"obzly/internal/features/alerting"
 	"obzly/internal/features/api_keys"
 	projects_controllers "obzly/internal/features/projects/controllers"
+	projects_models "obzly/internal/features/projects/models"
 	projects_testing "obzly/internal/features/projects/testing"
 	users_dto "obzly/internal/features/users/dto"
 	users_enums "obzly/internal/features/users/enums"
@@ -127,7 +128,13 @@ func Test_PostureSummary_ExplainsEachStandardsSource_FromTheScopesReads(t *testi
 	f.send(t, f.batch(testNow.Add(-time.Hour), []spec.PostureRun{
 		run("eu-west-1", "aws-fsbp", spec.PostureSourceNative, spec.PostureRunOK, ""),
 		run("us-east-1", "aws-fsbp", spec.PostureSourceNative, spec.PostureRunOK, ""),
-		run("eu-central-1", "aws-fsbp", spec.PostureSourceNative, spec.PostureRunNotEnabled, "Security Hub not enabled"),
+		run(
+			"eu-central-1",
+			"aws-fsbp",
+			spec.PostureSourceNative,
+			spec.PostureRunNotEnabled,
+			"Security Hub not enabled",
+		),
 		run("eu-central-1", "aws-fsbp", spec.PostureSourceBaseline, spec.PostureRunOK, ""),
 		run("eu-west-1", "cis-aws", spec.PostureSourceNative, spec.PostureRunOK, ""),
 		run("eu-west-1", "obzly-baseline", spec.PostureSourceBaseline, spec.PostureRunOK, ""),
@@ -213,6 +220,18 @@ func Test_SuppressingAFinding_NeedsAReason_LeavesScoresAndAlerts_AndExpires(t *t
 	assert.Equal(t, spec.SeverityCritical, settings.MinSeverity)
 }
 
+// Posture alerts create an alert rule with channels, which needs
+// ProjectManage like any other alert rule.
+func Test_PostureAlerts_WhenProjectMember_ReturnForbidden(t *testing.T) {
+	f := newFixture(t, "Posture alerts tier")
+	member := users_testing.CreateTestUser(users_enums.UserRoleMember)
+	projects_testing.AddMemberToProject(&projects_models.Project{ID: f.project}, member,
+		users_enums.ProjectRoleMember, f.user.Token, f.router)
+
+	test_utils.MakePutRequest(t, f.router, fmt.Sprintf("/api/v1/projects/%s/posture-alerts", f.project),
+		"Bearer "+member.Token, AlertSettingsDTO{MinSeverity: spec.SeverityCritical}, http.StatusForbidden)
+}
+
 func Test_PostureFacets_FollowTheOtherFilters_AndBadBatchesAreRefused(t *testing.T) {
 	f := newFixture(t, "Posture facets")
 	azure := finding("azure-storage-min-tls", "/subscriptions/sub/resourcegroups/web/providers/microsoft.storage/x",
@@ -242,11 +261,12 @@ func newFixture(t *testing.T, name string) *fixture {
 	protected := router.Group("/api/v1").Use(users_middleware.AuthMiddleware(users_services.GetUserService()))
 	group := protected.(*gin.RouterGroup)
 	projects_controllers.GetProjectController().RegisterRoutes(group)
+	projects_controllers.GetMembershipController().RegisterRoutes(group)
 	api_keys.GetApiKeyController().RegisterRoutes(group)
 	controller.RegisterRoutes(group)
 	user := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	project := projects_testing.CreateTestProject(name, user, router)
-	key := api_keys.CreateTestApiKey("Cloud posture", project.ID, user.Token, router)
+	key := api_keys.CreateTestApiKeyWithScopes("Cloud posture", project.ID, user.Token, router, api_keys.ScopeCloud)
 	return &fixture{router: router, user: user, auth: "Bearer " + user.Token, project: project.ID, apiKey: key.Token,
 		service: service, connection: uuid.New()}
 }

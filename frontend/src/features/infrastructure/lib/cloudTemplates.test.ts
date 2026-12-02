@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 
-import { type TemplateInput, generateTemplate } from './cloudTemplates';
+import awsRoleTemplate from '../templates/obzly-readonly-role.yaml?raw';
+import {
+  AWS_INVENTORY_ACTIONS,
+  AWS_ORGANIZATION_ACTIONS,
+  type TemplateInput,
+  generateTemplate,
+} from './cloudTemplates';
 
 const input = (overrides: Partial<TemplateInput>): TemplateInput => ({
   provider: 'aws',
@@ -52,6 +58,37 @@ describe('generateTemplate', () => {
     const { files } = generateTemplate(input({ access: 'probe' }), 'template');
     expect(files[0].content).toContain('ec2:DescribeInstances');
     expect(files[0].content).not.toContain('ViewOnlyAccess');
+    expect(files[0].content).not.toContain('organizations:ListAccounts');
+    const organization = generateTemplate(
+      input({ access: 'probe', scope: 'organization' }),
+      'cli',
+    ).script;
+    expect(organization).toContain('organizations:ListAccounts');
+  });
+
+  it('grants inventory call by call, never ViewOnlyAccess', () => {
+    expect(awsRoleTemplate).not.toContain('policy/job-function/ViewOnlyAccess');
+    for (const action of [...AWS_INVENTORY_ACTIONS, ...AWS_ORGANIZATION_ACTIONS]) {
+      expect(awsRoleTemplate).toContain(action);
+    }
+
+    const cli = generateTemplate(input({ uses: ['inventory', 'posture'] }), 'cli').script;
+    expect(cli).not.toContain('ViewOnlyAccess');
+    expect(cli).toContain('arn:aws:iam::aws:policy/SecurityAudit');
+    const policy = JSON.parse(cli.match(/--policy-document '(.*)'/)![1]) as {
+      Statement: { Sid: string; Action: string[] }[];
+    };
+    expect(policy.Statement.find((statement) => statement.Sid === 'inventory')?.Action).toEqual(
+      AWS_INVENTORY_ACTIONS,
+    );
+    expect(policy.Statement.map((statement) => statement.Sid)).not.toContain('organization');
+
+    const organization = generateTemplate(
+      input({ scope: 'organization', scopeId: 'o-a1b2c3d4e5' }),
+      'cli',
+    ).script;
+    expect(organization).toContain('"Sid":"organization"');
+    expect(organization).toContain('organizations:ListAccounts');
   });
 
   it('assigns Azure roles to a federated identity with the Bicep files', () => {
@@ -110,6 +147,28 @@ describe('generateTemplate', () => {
     expect(bicep).toContain(
       'costExportStorageAccount=contosobilling costExportResourceGroup=billing',
     );
+  });
+});
+
+describe('cost export prefix', () => {
+  it('never grants the whole bucket when the prefix is empty', () => {
+    for (const prefix of [undefined, '', '  ', '/']) {
+      const exported = input({ uses: ['cost'], costExport: { bucket: 'contoso-billing', prefix } });
+      const stack = generateTemplate(exported, 'template').script;
+      expect(stack).toContain('ExportBucket=contoso-billing ExportPrefix=<the export prefix>');
+
+      const cli = generateTemplate(exported, 'cli').script;
+      expect(cli).toContain('arn:aws:s3:::contoso-billing/<the export prefix>*');
+      expect(cli).not.toContain('arn:aws:s3:::contoso-billing/*');
+      expect(cli).not.toContain('"s3:prefix":"*"');
+
+      for (const format of ['template', 'cli'] as const) {
+        const probe = generateTemplate({ ...exported, access: 'probe' }, format);
+        const text = probe.script + probe.files.map((file) => file.content).join('\n');
+        expect(text).toContain('<the export prefix>*');
+        expect(text).not.toContain('arn:aws:s3:::contoso-billing/*');
+      }
+    }
   });
 });
 

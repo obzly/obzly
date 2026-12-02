@@ -82,6 +82,13 @@ const (
 	DefaultIngestMaxLanes = 8
 )
 
+// Default per-project ingest rates: far above what a busy cluster sends, so
+// they only stop a runaway or abusive sender.
+const (
+	DefaultIngestMetricSamplesPerSecond = 200_000
+	DefaultIngestSpansPerSecond         = 50_000
+)
+
 // ServesHTTP reports whether this mode starts the Gin server. Whether it also owns
 // ingest and storage is RunsSignalStorage (false on a control plane).
 func (m ServiceMode) ServesHTTP() bool {
@@ -117,8 +124,15 @@ func (m ServiceMode) IsQuerier() bool {
 	return m == ServiceModeQuerier
 }
 
+// UsesPostgres: a broker never opens the database, so its pods don't get
+// DATABASE_DSN. A querier lists recent segments there to warm its cache.
+func (m ServiceMode) UsesPostgres() bool {
+	return m != ServiceModeBroker
+}
+
 type EnvVariables struct {
-	DatabaseDsn     string            `env:"DATABASE_DSN"      required:"true"`
+	// DatabaseDsn: every mode but the broker (ServiceMode.UsesPostgres).
+	DatabaseDsn     string            `env:"DATABASE_DSN"`
 	EnvMode         env_utils.EnvMode `env:"ENV_MODE"          required:"true"`
 	BackendRootPath string            `env:"BACKEND_ROOT_PATH" required:"true"`
 	// HTTPPort is the main Gin server's port (routes, frontend, OTLP/HTTP); defaults to
@@ -174,6 +188,10 @@ type EnvVariables struct {
 	IngestLanes string `env:"INGEST_LANES"`
 	// IngestMaxLanes caps a project's lanes per signal (1 to 64, default 8).
 	IngestMaxLanes int `env:"INGEST_MAX_LANES"`
+	// Per-project rate limits on metric samples and spans per second
+	// (bursts 5x); negative turns one off. Logs use each project's own limit.
+	IngestMetricSamplesPerSecond int `env:"INGEST_METRIC_SAMPLES_PER_SECOND"`
+	IngestSpansPerSecond         int `env:"INGEST_SPANS_PER_SECOND"`
 	// NatsURL: the broker cluster's client URL(s), comma-separated, for api
 	// and worker replicas. Unset in SERVICE_MODE=all, which runs the server
 	// in-process instead.
@@ -193,6 +211,16 @@ type EnvVariables struct {
 	NatsPort        int `env:"NATS_PORT"`
 	NatsClusterPort int `env:"NATS_CLUSTER_PORT"`
 	NatsMonitorPort int `env:"NATS_MONITOR_PORT"`
+	// Broker TLS, off while unset. A broker serves NatsTLSCertFile on the
+	// client and cluster ports and verifies peers (and, with
+	// NatsTLSVerifyClients, clients) against NatsTLSCAFile; clients verify
+	// the brokers against it and present the client pair when set.
+	NatsTLSCertFile       string `env:"NATS_TLS_CERT_FILE"`
+	NatsTLSKeyFile        string `env:"NATS_TLS_KEY_FILE"`
+	NatsTLSCAFile         string `env:"NATS_TLS_CA_FILE"`
+	NatsTLSVerifyClients  bool   `env:"NATS_TLS_VERIFY_CLIENTS"`
+	NatsTLSClientCertFile string `env:"NATS_TLS_CLIENT_CERT_FILE"`
+	NatsTLSClientKeyFile  string `env:"NATS_TLS_CLIENT_KEY_FILE"`
 	// JetStreamDir holds the broker's file store; defaults under LOGS_DATA_DIR.
 	JetStreamDir string `env:"JETSTREAM_DIR"`
 	// JetStreamReplicas: ingest stream replicas - 3 on a broker cluster, 1
@@ -318,6 +346,26 @@ type EnvVariables struct {
 	// them off after 10 s (502 through the control plane). Buffered rows are
 	// flushed first; set terminationGracePeriodSeconds above drain + this.
 	ShutdownRequestGraceSeconds int `env:"SHUTDOWN_REQUEST_GRACE_SECONDS"`
+	// SearchCountTimeoutSeconds bounds a search's total count (0: default 30).
+	// A count past it is skipped and the page returned without a total, instead
+	// of the whole search timing out.
+	SearchCountTimeoutSeconds int `env:"SEARCH_COUNT_TIMEOUT_SECONDS"`
+	// Query jobs (docs/MCP_ASYNC_QUERIES.md): long-running searches and SQL
+	// queries started through MCP. 0 means the default.
+	QueryJobTimeoutSeconds   int `env:"QUERY_JOB_TIMEOUT_SECONDS"`
+	QueryJobsPerUser         int `env:"QUERY_JOBS_PER_USER"`
+	QueryJobConcurrency      int `env:"QUERY_JOB_CONCURRENCY"`
+	QueryJobResultTTLMinutes int `env:"QUERY_JOB_RESULT_TTL_MINUTES"`
+	// Disk budgets for kept job rows: one job, one user's kept results (all
+	// replicas), and every kept result on one replica's data volume.
+	QueryJobResultMaxMB      int `env:"QUERY_JOB_RESULT_MAX_MB"`
+	QueryJobResultsPerUserMB int `env:"QUERY_JOB_RESULTS_PER_USER_MB"`
+	QueryJobResultsTotalMB   int `env:"QUERY_JOB_RESULTS_TOTAL_MB"`
+	// QueryJobOrphanSeconds stops a query job nobody read this long after its start.
+	QueryJobOrphanSeconds int `env:"QUERY_JOB_ORPHAN_SECONDS"`
+	// McpActivityRetentionDays: MCP activity entries (one per tool call) older
+	// than this are deleted from the audit log; other entries are kept.
+	McpActivityRetentionDays int `env:"MCP_ACTIVITY_RETENTION_DAYS"`
 	// SelfTracingSampleRateRaw is SELF_TRACING_SAMPLE_RATE as given: the fraction (0 to
 	// 1) of this replica's requests and background passes traced into the system
 	// project. Unset means DefaultSelfTracingSampleRate; "0" off. Read it through
@@ -390,6 +438,12 @@ type EnvVariables struct {
 	// write access (silences, dashboards). Off, every token and app connection is read-only,
 	// including ones granted write access earlier.
 	MCPWriteEnabled bool `env:"MCP_WRITE_ENABLED"`
+	// SSOTokenSignInMaxAgeDaysRaw is SSO_TOKEN_SIGN_IN_MAX_AGE_DAYS as given: the access
+	// tokens (personal and MCP app) of an account that signs in only through SSO stop
+	// working when its last SSO sign-in is older than this, so removal at the identity
+	// provider ends them. Unset means DefaultSSOTokenSignInMaxAgeDays; "0" turns it off.
+	SSOTokenSignInMaxAgeDaysRaw string `env:"SSO_TOKEN_SIGN_IN_MAX_AGE_DAYS"`
+	SSOTokenSignInMaxAge        time.Duration
 }
 
 const (
@@ -491,7 +545,7 @@ func loadEnvVariables() {
 		os.Exit(1)
 	}
 
-	if env.DatabaseDsn == "" {
+	if env.DatabaseDsn == "" && env.ServiceMode.UsesPostgres() {
 		log.Error("DATABASE_DSN is empty")
 		os.Exit(1)
 	}
@@ -609,6 +663,13 @@ func loadEnvVariables() {
 	}
 	env.QuerierWarmWait = time.Duration(warmWait) * time.Second
 
+	ssoSignInDays, err := ParseWholeNumber(env.SSOTokenSignInMaxAgeDaysRaw, DefaultSSOTokenSignInMaxAgeDays, 3650)
+	if err != nil {
+		log.Error("Invalid SSO_TOKEN_SIGN_IN_MAX_AGE_DAYS", "error", err)
+		os.Exit(1)
+	}
+	env.SSOTokenSignInMaxAge = time.Duration(ssoSignInDays) * 24 * time.Hour
+
 	cacheHours, err := ParseWholeNumber(env.QueryCacheTTLHoursRaw, DefaultQueryCacheTTLHours, 24*30)
 	if err != nil {
 		log.Error("Invalid QUERY_CACHE_TTL_HOURS", "error", err)
@@ -639,6 +700,30 @@ func loadEnvVariables() {
 	}
 	if env.ShutdownRequestGraceSeconds == 0 {
 		env.ShutdownRequestGraceSeconds = DefaultShutdownRequestGraceSeconds
+	}
+	for _, setting := range []struct {
+		name     string
+		value    *int
+		def, max int
+	}{
+		{"SEARCH_COUNT_TIMEOUT_SECONDS", &env.SearchCountTimeoutSeconds, DefaultSearchCountTimeoutSeconds, 170},
+		{"QUERY_JOB_TIMEOUT_SECONDS", &env.QueryJobTimeoutSeconds, DefaultQueryJobTimeoutSeconds, 3600},
+		{"QUERY_JOBS_PER_USER", &env.QueryJobsPerUser, DefaultQueryJobsPerUser, 100},
+		{"QUERY_JOB_CONCURRENCY", &env.QueryJobConcurrency, DefaultQueryJobConcurrency, 100},
+		{"QUERY_JOB_RESULT_TTL_MINUTES", &env.QueryJobResultTTLMinutes, DefaultQueryJobResultTTLMinutes, 1440},
+		{"QUERY_JOB_RESULT_MAX_MB", &env.QueryJobResultMaxMB, DefaultQueryJobResultMaxMB, 1024},
+		{"QUERY_JOB_RESULTS_PER_USER_MB", &env.QueryJobResultsPerUserMB, DefaultQueryJobResultsPerUserMB, 102400},
+		{"QUERY_JOB_RESULTS_TOTAL_MB", &env.QueryJobResultsTotalMB, DefaultQueryJobResultsTotalMB, 1048576},
+		{"QUERY_JOB_ORPHAN_SECONDS", &env.QueryJobOrphanSeconds, DefaultQueryJobOrphanSeconds, 3600},
+		{"MCP_ACTIVITY_RETENTION_DAYS", &env.McpActivityRetentionDays, DefaultMcpActivityRetentionDays, 3650},
+	} {
+		if *setting.value < 0 || *setting.value > setting.max {
+			log.Error(setting.name+" is out of range", "value", *setting.value, "max", setting.max)
+			os.Exit(1)
+		}
+		if *setting.value == 0 {
+			*setting.value = setting.def
+		}
 	}
 
 	// Service mode
@@ -731,6 +816,12 @@ func loadMultiSiteVariables() {
 	}
 	if env.InventoryMaxAssetsPerProject <= 0 {
 		env.InventoryMaxAssetsPerProject = 50000
+	}
+	if env.IngestMetricSamplesPerSecond == 0 {
+		env.IngestMetricSamplesPerSecond = DefaultIngestMetricSamplesPerSecond
+	}
+	if env.IngestSpansPerSecond == 0 {
+		env.IngestSpansPerSecond = DefaultIngestSpansPerSecond
 	}
 	if strings.TrimSpace(env.WebAnalyticsGeoIPDB) == "" {
 		env.WebAnalyticsGeoIPDB = DefaultWebAnalyticsGeoIPDB
@@ -860,6 +951,24 @@ const (
 	// stopped sooner (Docker's 10 s, a short terminationGracePeriodSeconds)
 	// only cuts the queries off.
 	DefaultShutdownRequestGraceSeconds = 180
+	// DefaultSearchCountTimeoutSeconds leaves a search most of its 170 s for
+	// the page when the count is slow.
+	DefaultSearchCountTimeoutSeconds = 30
+	DefaultQueryJobTimeoutSeconds    = 600
+	DefaultQueryJobsPerUser          = 5
+	DefaultQueryJobConcurrency       = 4
+	DefaultQueryJobResultTTLMinutes  = 30
+	// DefaultSSOTokenSignInMaxAgeDays matches a session's lifetime: someone
+	// removed at the identity provider loses access tokens no later than sessions.
+	DefaultSSOTokenSignInMaxAgeDays = 30
+	DefaultQueryJobResultMaxMB      = 64
+	DefaultQueryJobResultsPerUserMB = 512
+	DefaultQueryJobResultsTotalMB   = 4096
+	// DefaultQueryJobOrphanSeconds is well past a start's 20 s wait and an
+	// MCP client's retry.
+	DefaultQueryJobOrphanSeconds = 120
+	// DefaultMcpActivityRetentionDays keeps a quarter of MCP activity.
+	DefaultMcpActivityRetentionDays = 90
 	// DefaultSelfTracingSampleRate: 1% of requests.
 	DefaultSelfTracingSampleRate = 0.01
 	// DefaultQueryMemoryFraction: SQL-mode sandboxes and the long-lived
@@ -908,6 +1017,9 @@ func ValidateBrokerSettings(env EnvVariables) error {
 	if env.IngestMaxLanes < 0 || env.IngestMaxLanes > 64 {
 		return fmt.Errorf("INGEST_MAX_LANES must be between 1 and 64, got %d", env.IngestMaxLanes)
 	}
+	if err := validateNatsTLS(env); err != nil {
+		return err
+	}
 	if !env.UsesJetStream() {
 		return nil
 	}
@@ -927,6 +1039,11 @@ func ValidateBrokerSettings(env EnvVariables) error {
 		return fmt.Errorf("INGEST_BUFFER=jetstream in SERVICE_MODE=%s needs NATS_URL and NATS_TOKEN", env.ServiceMode)
 	}
 	return nil
+}
+
+// NatsClientTLS: replicas dial the brokers over TLS.
+func (e EnvVariables) NatsClientTLS() bool {
+	return e.NatsTLSCAFile != "" || e.NatsTLSClientCertFile != ""
 }
 
 // ValidateQuerierSettings: an executor needs the broker, the shared token
@@ -1174,6 +1291,32 @@ func applyBrokerDefaults(env *EnvVariables) {
 	if env.IngestL0MaxAge == 0 {
 		env.IngestL0MaxAge = DefaultIngestL0MaxAge
 	}
+}
+
+// validateNatsTLS: every certificate needs its key, and a TLS broker with
+// peers or client verification needs the CA to check them against.
+func validateNatsTLS(env EnvVariables) error {
+	if err := tlsutil.ValidatePair("NATS_TLS_CERT_FILE", env.NatsTLSCertFile,
+		"NATS_TLS_KEY_FILE", env.NatsTLSKeyFile); err != nil {
+		return err
+	}
+	if err := tlsutil.ValidatePair("NATS_TLS_CLIENT_CERT_FILE", env.NatsTLSClientCertFile,
+		"NATS_TLS_CLIENT_KEY_FILE", env.NatsTLSClientKeyFile); err != nil {
+		return err
+	}
+	if !env.ServiceMode.IsBroker() {
+		return nil
+	}
+	if env.NatsTLSCertFile == "" {
+		if env.NatsTLSVerifyClients {
+			return errors.New("NATS_TLS_VERIFY_CLIENTS needs NATS_TLS_CERT_FILE and NATS_TLS_KEY_FILE")
+		}
+		return nil
+	}
+	if env.NatsTLSCAFile == "" && (env.NatsTLSVerifyClients || len(env.NatsRouteList()) > 0) {
+		return errors.New("a TLS broker with NATS_ROUTES or NATS_TLS_VERIFY_CLIENTS needs NATS_TLS_CA_FILE")
+	}
+	return nil
 }
 
 // NatsRouteList splits NATS_ROUTES.

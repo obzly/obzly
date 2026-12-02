@@ -26,6 +26,18 @@ func MCPResource(r *http.Request) string {
 	return BaseURL(r) + "/mcp"
 }
 
+// AppLinkBase is the browser-facing address links into the app use: on a
+// Site enrolled in a control plane, the control plane's (users reach the Site
+// through it, CONTROL_PLANE_ISSUER) with the Site to select; otherwise
+// PUBLIC_URL and no Site. Empty when neither is set.
+func AppLinkBase() (base, siteID string) {
+	env := config.GetEnv()
+	if env.SiteExchangeEnabled() && !env.ServiceMode.IsControlPlane() {
+		return strings.TrimRight(env.ControlPlaneIssuer, "/"), env.SiteID
+	}
+	return strings.TrimRight(env.PublicURL, "/"), ""
+}
+
 // BaseURLIsFromConfig reports whether PUBLIC_URL overrides the request.
 func BaseURLIsFromConfig() bool {
 	return config.GetEnv().PublicURL != ""

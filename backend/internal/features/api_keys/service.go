@@ -80,6 +80,11 @@ func (s *ApiKeyService) CreateApiKey(
 		return nil, errors.New("insufficient permissions to create API keys")
 	}
 
+	scopes, err := NormalizeScopes(request.Scopes)
+	if err != nil {
+		return nil, err
+	}
+
 	fullToken, tokenPrefix, tokenHash, err := s.generateSecureToken()
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate token: %w", err)
@@ -92,6 +97,7 @@ func (s *ApiKeyService) CreateApiKey(
 		TokenPrefix: tokenPrefix,
 		TokenHash:   tokenHash,
 		Status:      ApiKeyStatusActive,
+		Scopes:      scopes,
 	}
 
 	if err := s.apiKeyRepository.CreateApiKey(apiKey); err != nil {
@@ -103,11 +109,12 @@ func (s *ApiKeyService) CreateApiKey(
 		ID:        apiKey.ID,
 		ProjectID: apiKey.ProjectID,
 		Status:    apiKey.Status,
+		Scopes:    apiKey.Scopes,
 	}
 	s.apiKeyCacheUtil.Set(tokenHash, cachedKey)
 
 	s.auditLogService.WriteAuditLog(
-		fmt.Sprintf("API key created: %s (%s)", request.Name, tokenPrefix),
+		fmt.Sprintf("API key created: %s (%s), scopes: %s", request.Name, tokenPrefix, scopes),
 		&creator.ID,
 		&projectID,
 	)
@@ -170,6 +177,15 @@ func (s *ApiKeyService) UpdateApiKey(
 		apiKey.Status = *request.Status
 	}
 
+	previousScopes := apiKey.Scopes
+	if request.Scopes != nil {
+		scopes, err := NormalizeScopes(*request.Scopes)
+		if err != nil {
+			return err
+		}
+		apiKey.Scopes = scopes
+	}
+
 	if err := s.apiKeyRepository.UpdateApiKey(apiKey); err != nil {
 		return fmt.Errorf("failed to update API key: %w", err)
 	}
@@ -182,6 +198,14 @@ func (s *ApiKeyService) UpdateApiKey(
 		&updater.ID,
 		&projectID,
 	)
+	if previousScopes.String() != apiKey.Scopes.String() {
+		s.auditLogService.WriteAuditLog(
+			fmt.Sprintf("API key scopes changed: %s (%s): %s -> %s",
+				apiKey.Name, apiKey.TokenPrefix, previousScopes, apiKey.Scopes),
+			&updater.ID,
+			&projectID,
+		)
+	}
 
 	return nil
 }
@@ -326,7 +350,7 @@ func (s *ApiKeyService) VerifyApiKeyValue(
 		return &VerifyApiKeyResponseDTO{IsValid: false}, nil
 	}
 
-	return &VerifyApiKeyResponseDTO{IsValid: true, ApiKeyID: apiKey.ID}, nil
+	return &VerifyApiKeyResponseDTO{IsValid: true, ApiKeyID: apiKey.ID, Scopes: apiKey.Scopes}, nil
 }
 
 func (s *ApiKeyService) ValidateApiKey(token string, projectID uuid.UUID) (*ValidateTokenResponse, error) {
@@ -356,6 +380,11 @@ func (s *ApiKeyService) ResolveProjectFromApiKey(token string) (*ValidateTokenRe
 			cachedKey = &local
 		}
 	}
+	// An active entry cached before scopes existed: look the key up again
+	// rather than refuse its cloud data until the entry expires.
+	if cachedKey != nil && cachedKey.Status == ApiKeyStatusActive && len(cachedKey.Scopes) == 0 {
+		cachedKey = nil
+	}
 	if cachedKey != nil {
 		if cachedKey.Status != ApiKeyStatusActive {
 			return &ValidateTokenResponse{IsValid: false}, nil
@@ -370,6 +399,7 @@ func (s *ApiKeyService) ResolveProjectFromApiKey(token string) (*ValidateTokenRe
 			IsValid:   true,
 			ApiKeyID:  cachedKey.ID,
 			ProjectID: cachedKey.ProjectID,
+			Scopes:    cachedKey.Scopes,
 		}, nil
 	}
 
@@ -409,6 +439,7 @@ func (s *ApiKeyService) ResolveProjectFromApiKey(token string) (*ValidateTokenRe
 		ID:        apiKey.ID,
 		ProjectID: apiKey.ProjectID,
 		Status:    apiKey.Status,
+		Scopes:    apiKey.Scopes,
 	}
 	s.apiKeyCacheUtil.Set(tokenHash, &resolved)
 	s.localKeys.Set(tokenHash, resolved)
@@ -419,6 +450,7 @@ func (s *ApiKeyService) ResolveProjectFromApiKey(token string) (*ValidateTokenRe
 		IsValid:   true,
 		ApiKeyID:  apiKey.ID,
 		ProjectID: apiKey.ProjectID,
+		Scopes:    apiKey.Scopes,
 	}, nil
 }
 

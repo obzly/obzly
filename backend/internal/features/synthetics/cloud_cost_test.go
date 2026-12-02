@@ -104,3 +104,28 @@ func Test_CloudConnection_CostUse_Validated_SentToTheProbeWithTrackedTags_AndVia
 	test_utils.MakeDeleteRequest(t, router, "/api/v1/cloud-connections/"+created.ID.String(), bearer(admin),
 		http.StatusOK)
 }
+
+func Test_CloudConnection_AWSExportBucketWithoutPrefix_ReturnsBadRequest(t *testing.T) {
+	router, admin, _ := setup(t)
+	destination := createDestination(t, router, admin, "cloud")
+	probe := createProbe(t, router, admin, "probe-apac-02", "aws-ap-south-1")
+	request := awsRequest(probe.Probe.ID, destination.ID)
+	request.Name, request.ScanTypes = "Contoso-Billing", []string{spec.UseInventory, spec.UseCost}
+
+	// An empty prefix would make the role's export statements cover the whole bucket.
+	for _, prefix := range []string{"", "  ", "/"} {
+		request.Cost = &spec.CostSettings{Source: spec.CostSourceAuto,
+			Export: &spec.CostExport{Bucket: "contoso-billing-exports", Prefix: prefix}}
+		response := test_utils.MakePostRequest(t, router, "/api/v1/cloud-connections", bearer(admin), request,
+			http.StatusBadRequest)
+		require.Contains(t, string(response.Body), "export prefix is required", "prefix %q", prefix)
+	}
+
+	request.Cost = &spec.CostSettings{Source: spec.CostSourceAuto, Export: &spec.CostExport{Prefix: ""}}
+	var created synthetics.CloudConnectionView
+	test_utils.MakePostRequestAndUnmarshal(t, router, "/api/v1/cloud-connections", bearer(admin), request,
+		http.StatusOK, &created)
+	require.Nil(t, created.Cost.Export, "no bucket, no export: the API needs no prefix")
+	test_utils.MakeDeleteRequest(t, router, "/api/v1/cloud-connections/"+created.ID.String(), bearer(admin),
+		http.StatusOK)
+}

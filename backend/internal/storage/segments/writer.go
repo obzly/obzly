@@ -16,6 +16,7 @@ import (
 
 	"obzly/internal/telemetry"
 	"obzly/internal/util/logger"
+	time_parser "obzly/internal/util/time"
 
 	"github.com/google/uuid"
 	duckdb "github.com/marcboeker/go-duckdb/v2"
@@ -69,6 +70,7 @@ type writerMetrics struct {
 	flushError    prometheus.Counter
 	flushedRows   prometheus.Counter
 	lostRows      prometheus.Counter
+	droppedRows   prometheus.Counter
 	flushDuration prometheus.Observer
 	flushSize     prometheus.Observer
 	flushLag      prometheus.Observer
@@ -142,6 +144,12 @@ func (w *Writer) Append(projectID uuid.UUID, row []any, rowBytes int64, ts time.
 		return nil, fmt.Errorf(
 			"row has %d values but schema %q has %d columns", len(row), w.schema.Stream, len(w.schema.Columns),
 		)
+	}
+	// One row the appender refuses would fail every flush of this project's
+	// buffer (redelivered for up to 24 h), so it's dropped here instead.
+	if !rowIsStorable(row, ts) {
+		w.metrics.droppedRows.Inc()
+		return nil, nil
 	}
 
 	buf := w.bufferFor(projectID)
@@ -361,6 +369,7 @@ func newWriterMetrics(stream string) writerMetrics {
 		flushError:    telemetry.SegmentFlushes.WithLabelValues(stream, telemetry.ResultError),
 		flushedRows:   telemetry.SegmentFlushedRows.WithLabelValues(stream, telemetry.ResultOK),
 		lostRows:      telemetry.SegmentFlushedRows.WithLabelValues(stream, telemetry.ResultError),
+		droppedRows:   telemetry.WriterDroppedRows.WithLabelValues(stream),
 		flushDuration: telemetry.SegmentFlushDuration.WithLabelValues(stream),
 		flushSize:     telemetry.SegmentFlushSize.WithLabelValues(stream),
 		flushLag:      telemetry.SegmentFlushLag.WithLabelValues(stream),
@@ -469,7 +478,8 @@ func (w *Writer) writeSegment(
 		_, _ = w.db.Exec("DROP TABLE IF EXISTS " + tempTable)
 	}()
 
-	if err := w.appendRows(tempTable, rows); err != nil {
+	appended, err := w.appendRows(tempTable, rows)
+	if err != nil {
 		return nil, err
 	}
 
@@ -511,7 +521,7 @@ func (w *Writer) writeSegment(
 		Path:         segmentPath,
 		ProjectID:    projectID,
 		Stream:       w.schema.Stream,
-		RowCount:     len(rows),
+		RowCount:     appended,
 		SizeBytes:    fileInfo.Size(),
 		RawSizeBytes: rawBytes,
 		MinTime:      minTime,
@@ -529,14 +539,18 @@ func (w *Writer) createTableDDL(tableName string) string {
 	return fmt.Sprintf("CREATE TABLE %s (%s)", tableName, strings.Join(columnDefs, ", "))
 }
 
-func (w *Writer) appendRows(tableName string, rows [][]any) error {
+// appendRows loads rows into tableName and returns how many it took. A row
+// the appender refuses is dropped and counted rather than failing the
+// segment; only when it refuses every row is that an error.
+func (w *Writer) appendRows(tableName string, rows [][]any) (int, error) {
 	conn, err := w.db.Conn(context.Background())
 	if err != nil {
-		return fmt.Errorf("failed to get connection for appender: %w", err)
+		return 0, fmt.Errorf("failed to get connection for appender: %w", err)
 	}
 	defer func() { _ = conn.Close() }()
 
-	return conn.Raw(func(driverConn any) error {
+	appended := 0
+	err = conn.Raw(func(driverConn any) error {
 		dconn, ok := driverConn.(driver.Conn)
 		if !ok {
 			return fmt.Errorf("unexpected driver connection type %T", driverConn)
@@ -547,6 +561,7 @@ func (w *Writer) appendRows(tableName string, rows [][]any) error {
 			return fmt.Errorf("failed to create appender: %w", err)
 		}
 
+		var firstErr error
 		for i, row := range rows {
 			// AppendRow takes ...driver.Value, a distinct named type from
 			// ...any, so each row needs an explicit element-wise conversion.
@@ -555,15 +570,44 @@ func (w *Writer) appendRows(tableName string, rows [][]any) error {
 				values[j] = v
 			}
 
+			// A refused row isn't counted by the appender, so the next row
+			// overwrites whatever it had set.
 			if err := appender.AppendRow(values...); err != nil {
-				_ = appender.Close()
-				return fmt.Errorf("failed to append row %d: %w", i, err)
+				if firstErr == nil {
+					firstErr = fmt.Errorf("failed to append row %d: %w", i, err)
+				}
+				continue
 			}
+			appended++
 		}
 
+		if appended == 0 && firstErr != nil {
+			_ = appender.Close()
+			return firstErr
+		}
 		if err := appender.Close(); err != nil {
 			return fmt.Errorf("failed to close appender: %w", err)
 		}
+		if firstErr != nil {
+			w.metrics.droppedRows.Add(float64(len(rows) - appended))
+			logger.GetLogger().Warn("segment writer dropped rows the appender refused",
+				"stream", w.schema.Stream, "dropped", len(rows)-appended, "error", firstErr)
+		}
 		return nil
 	})
+	return appended, err
+}
+
+// rowIsStorable reports whether every timestamp in row, and ts, fits a
+// segment's TIMESTAMP_NS column.
+func rowIsStorable(row []any, ts time.Time) bool {
+	if !time_parser.IsStorable(ts) {
+		return false
+	}
+	for _, value := range row {
+		if t, ok := value.(time.Time); ok && !time_parser.IsStorable(t) {
+			return false
+		}
+	}
+	return true
 }

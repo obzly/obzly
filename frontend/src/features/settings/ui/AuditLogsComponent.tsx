@@ -8,6 +8,7 @@ export function AuditLogsComponent() {
       <AuditLogTable
         title="Audit logs"
         exportName="obzly-audit-logs"
+        showMcpFilter
         load={(request) => auditLogApi.getGlobalAuditLogs(request)}
       />
     </Card>

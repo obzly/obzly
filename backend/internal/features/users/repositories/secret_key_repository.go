@@ -1,154 +1,63 @@
 package users_repositories
 
 import (
-	"crypto/aes"
-	"crypto/cipher"
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/base64"
-	"errors"
 	"fmt"
-	"io"
-	"sync"
 
-	user_models "obzly/internal/features/users/models"
-	"obzly/internal/storage"
-
-	"github.com/google/uuid"
-	"gorm.io/gorm"
+	"github.com/golang-jwt/jwt/v5"
 )
 
+// SecretKeyRepository encrypts stored secrets, signs sessions and MACs
+// states with the master key ring (master_keys.go).
 type SecretKeyRepository struct{}
-
-var errCiphertextTooShort = errors.New("ciphertext too short")
-
-// secretKeyLockID serializes first-time creation across processes.
-const secretKeyLockID = 7_302_114_551
-
-// The secret is created once and never rotated, so every authenticated
-// request reading it from Postgres was pure overhead.
-var (
-	cachedSecretMu sync.RWMutex
-	cachedSecret   string
-)
-
-func (r *SecretKeyRepository) GetSecretKey() (string, error) {
-	cachedSecretMu.RLock()
-	secret := cachedSecret
-	cachedSecretMu.RUnlock()
-	if secret != "" {
-		return secret, nil
-	}
-
-	secret, err := loadOrCreateSecretKey()
-	if err != nil {
-		return "", err
-	}
-	cachedSecretMu.Lock()
-	cachedSecret = secret
-	cachedSecretMu.Unlock()
-	return secret, nil
-}
-
-func loadOrCreateSecretKey() (string, error) {
-	var secretKey user_models.SecretKey
-	err := storage.GetDb().First(&secretKey).Error
-	if err == nil {
-		return secretKey.Secret, nil
-	}
-	if !errors.Is(err, gorm.ErrRecordNotFound) {
-		return "", err
-	}
-
-	// Concurrent first callers (parallel test packages, replicas starting
-	// together) must not each create a secret: data encrypted with the
-	// losing one could never be decrypted.
-	err = storage.GetDb().Transaction(func(tx *gorm.DB) error {
-		if err := tx.Exec("SELECT pg_advisory_xact_lock(?)", secretKeyLockID).Error; err != nil {
-			return err
-		}
-		err := tx.First(&secretKey).Error
-		if !errors.Is(err, gorm.ErrRecordNotFound) {
-			return err
-		}
-		secretKey = user_models.SecretKey{Secret: uuid.New().String() + uuid.New().String()}
-		return tx.Create(&secretKey).Error
-	})
-	if err != nil {
-		return "", fmt.Errorf("failed to create secret key: %w", err)
-	}
-	return secretKey.Secret, nil
-}
-
-// DeriveKey derives a 32-byte key from the DB secret via SHA-256; it's the AES
-// key for Encrypt/Decrypt and the HMAC key for SSO state tokens.
-func (r *SecretKeyRepository) DeriveKey() ([]byte, error) {
-	secret, err := r.GetSecretKey()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get secret key: %w", err)
-	}
-	key := sha256.Sum256([]byte(secret))
-	return key[:], nil
-}
 
 // Encrypt/Decrypt (AES-256-GCM) are for secrets that must be recovered in
 // plaintext, like OIDC client secrets and TOTP seeds, which can't be hashed.
 func (r *SecretKeyRepository) Encrypt(plaintext string) (string, error) {
-	key, err := r.DeriveKey()
-	if err != nil {
-		return "", err
-	}
-
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return "", fmt.Errorf("failed to create cipher: %w", err)
-	}
-
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return "", fmt.Errorf("failed to create GCM: %w", err)
-	}
-
-	nonce := make([]byte, gcm.NonceSize())
-	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-		return "", fmt.Errorf("failed to generate nonce: %w", err)
-	}
-
-	ciphertext := gcm.Seal(nonce, nonce, []byte(plaintext), nil)
-	return base64.StdEncoding.EncodeToString(ciphertext), nil
+	return defaultMasterKeys.encrypt(plaintext)
 }
 
 func (r *SecretKeyRepository) Decrypt(encoded string) (string, error) {
-	key, err := r.DeriveKey()
+	return defaultMasterKeys.decrypt(encoded)
+}
+
+// SignJWT signs claims (HS256) with the active key for purpose.
+func (r *SecretKeyRepository) SignJWT(purpose string, claims jwt.Claims) (string, error) {
+	kid, key, err := r.JWTSigningKey(purpose)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("failed to get the signing key: %w", err)
 	}
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+	if kid != "" {
+		token.Header["kid"] = kid
+	}
+	return token.SignedString(key)
+}
 
-	ciphertext, err := base64.StdEncoding.DecodeString(encoded)
+// JWTSigningKey is the active key for purpose and the kid that names it (""
+// for the legacy key). Tests use it to sign tokens SignJWT wouldn't.
+func (r *SecretKeyRepository) JWTSigningKey(purpose string) (string, []byte, error) {
+	return defaultMasterKeys.jwtSigningKey(purpose)
+}
+
+// JWTKeyFunc verifies tokens signed by any key still in the ring, so
+// sessions survive a rotation until that key is retired.
+func (r *SecretKeyRepository) JWTKeyFunc(purpose string) jwt.Keyfunc {
+	return func(token *jwt.Token) (any, error) {
+		return defaultMasterKeys.jwtVerifyingKey(purpose, token)
+	}
+}
+
+// MACKey is the active key's HMAC key for purpose.
+func (r *SecretKeyRepository) MACKey(purpose string) ([]byte, error) {
+	keys, err := defaultMasterKeys.macKeys(purpose)
 	if err != nil {
-		return "", fmt.Errorf("failed to decode ciphertext: %w", err)
+		return nil, err
 	}
+	return keys[0], nil
+}
 
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return "", fmt.Errorf("failed to create cipher: %w", err)
-	}
-
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return "", fmt.Errorf("failed to create GCM: %w", err)
-	}
-
-	nonceSize := gcm.NonceSize()
-	if len(ciphertext) < nonceSize {
-		return "", errCiphertextTooShort
-	}
-
-	nonce, sealed := ciphertext[:nonceSize], ciphertext[nonceSize:]
-	plaintext, err := gcm.Open(nil, nonce, sealed, nil)
-	if err != nil {
-		return "", fmt.Errorf("failed to decrypt: %w", err)
-	}
-
-	return string(plaintext), nil
+// MACKeys are every available key's HMAC key for purpose, active first, so
+// a MAC made before a rotation still verifies.
+func (r *SecretKeyRepository) MACKeys(purpose string) ([][]byte, error) {
+	return defaultMasterKeys.macKeys(purpose)
 }
