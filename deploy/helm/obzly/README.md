@@ -112,7 +112,11 @@ runs with none.
   topology constraints replace the scheduler's default node spreading, which is why the chart
   states it. Each broker requests a full CPU; on busy nodes give them
   Guaranteed QoS (`broker.resources` requests equal to limits, CPU included), since a starved
-  broker misses heartbeats and moves stream leaders while ingest stalls.
+  broker misses heartbeats and moves stream leaders while ingest stalls. Brokers default to a 4Gi
+  memory limit: a broker replays its streams' Raft logs into memory when it starts, and one that
+  runs out of memory before the replay ends crash-loops. Alert on `obzly_broker_raft_log_bytes`
+  well before it reaches a third of the limit; a stuck broker recovers with a higher limit (see
+  [the broker runbook](../../../docs/runbooks/broker-memory.md)).
 - Valkey: the bundled one is a single pod without persistence. Ingest rides out a Valkey outage
   (projects and API keys come from each replica's memory, rate limits from its own bucket, shard
   workers keep consuming), but sign-in, live tail, query caches and leader-locked tasks wait for

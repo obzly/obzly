@@ -26719,10 +26719,6 @@ const docTemplate = `{
         },
         "logs_receiving.LogItemRequestDTO": {
             "type": "object",
-            "required": [
-                "level",
-                "message"
-            ],
             "properties": {
                 "fields": {
                     "type": "object",
@@ -26732,8 +26728,7 @@ const docTemplate = `{
                     "$ref": "#/definitions/logs_core.LogLevel"
                 },
                 "message": {
-                    "type": "string",
-                    "maxLength": 10000
+                    "type": "string"
                 },
                 "spanId": {
                     "type": "string",
@@ -28864,6 +28859,13 @@ const docTemplate = `{
                             "$ref": "#/definitions/orgplan.Limits"
                         }
                     ]
+                },
+                "parseJsonMessages": {
+                    "description": "ParseJSONMessages / ParseKVMessages turn a log message's JSON object\nkeys / key=value pairs into fields at ingest (logs_receiving.formatMessage).",
+                    "type": "boolean"
+                },
+                "parseKvMessages": {
+                    "type": "boolean"
                 },
                 "plan": {
                     "$ref": "#/definitions/users_models.UserPlan"

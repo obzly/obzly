@@ -5,6 +5,7 @@ import { memo, useCallback, useMemo, useState } from 'react';
 import type { CheckView } from '../../../entity/synthetics';
 import { type Better, absoluteChange } from '../../../shared/lib/periodChange';
 import { Donut, KpiTile, RankedList } from '../../../shared/ui/v2';
+import { byAvailability } from '../lib/availabilityOrder';
 import { baseOption, timeAxis, valueAxis } from '../lib/chartOptions';
 import { formatMs, formatPercent } from '../lib/format';
 import { LATENCY_BANDS, groupByFolder, hexRadius, latencyBand } from '../lib/honeycomb';
@@ -134,6 +135,20 @@ const Overview = ({ checks, result, locations, onOpen }: Props) => {
         (a, b) => STATUS_ORDER[statusOf(a)] - STATUS_ORDER[statusOf(b)] || byText(a.name, b.name),
       ),
     [checks, statusOf],
+  );
+  // The timeline: problems now first, then the lowest uptime over the range.
+  const byUptime = useMemo(
+    () =>
+      byAvailability(
+        checks.map((check) => ({
+          item: check,
+          name: check.name,
+          status: statusOf(check),
+          uptime: data.get(check.id)?.uptime,
+        })),
+        byText,
+      ).map((row) => row.item),
+    [checks, statusOf, data],
   );
   const enabled = useMemo(() => checks.filter((check) => check.enabled), [checks]);
   const enabledWorstFirst = useMemo(
@@ -496,9 +511,11 @@ const Overview = ({ checks, result, locations, onOpen }: Props) => {
             ? colourBy === 'p95'
               ? 'Every monitor by p95 response time over the range. Hover for details, click to open one.'
               : 'Every monitor, failing ones first. Hover for recent runs, click to open one.'
-            : worstFirst.length > OVERVIEW_LIMIT && !showAllStrips
-              ? `The first ${OVERVIEW_LIMIT} of ${worstFirst.length} monitors, failing ones first. Click one to open it.`
-              : 'Every monitor, failing ones first. Click one to open it.'
+            : `${
+                byUptime.length > OVERVIEW_LIMIT && !showAllStrips
+                  ? `The first ${OVERVIEW_LIMIT} of ${byUptime.length} monitors`
+                  : 'Every monitor'
+              }: down, impacted or degraded now first, then lowest uptime. Click one to open it.`
         }
         extra={
           <div className="flex flex-wrap items-center justify-end gap-2">
@@ -538,7 +555,7 @@ const Overview = ({ checks, result, locations, onOpen }: Props) => {
             )}
             {view === 'timeline' && (
               <ShowAllToggle
-                total={worstFirst.length}
+                total={byUptime.length}
                 showAll={showAllStrips}
                 onChange={setShowAllStrips}
               />
@@ -605,7 +622,7 @@ const Overview = ({ checks, result, locations, onOpen }: Props) => {
         )}
         {checks.length > 0 && view === 'timeline' && (
           <div className={`flex flex-col gap-1.5 ${showAllStrips ? SHOW_ALL_SCROLL : ''}`}>
-            {(showAllStrips ? worstFirst : worstFirst.slice(0, OVERVIEW_LIMIT)).map((check) => (
+            {(showAllStrips ? byUptime : byUptime.slice(0, OVERVIEW_LIMIT)).map((check) => (
               <div
                 key={check.id}
                 className="grid cursor-pointer grid-cols-[minmax(140px,240px)_minmax(0,1fr)_64px] items-center gap-3 rounded-lg px-1.5 py-0.5 hover:bg-gray-50 dark:hover:bg-gray-700/50"
@@ -621,7 +638,10 @@ const Overview = ({ checks, result, locations, onOpen }: Props) => {
                   slotSeconds={stepSeconds}
                   from={from}
                 />
-                <span className="text-right text-xs text-gray-500 tabular-nums dark:text-gray-400">
+                <span
+                  className="text-right text-xs text-gray-500 tabular-nums dark:text-gray-400"
+                  title="Uptime over the range"
+                >
                   {formatPercent(data.get(check.id)?.uptime)}
                 </span>
               </div>

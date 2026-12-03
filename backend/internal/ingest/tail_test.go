@@ -2,11 +2,13 @@ package ingest
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,14 +20,22 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const testStream = "rows"
+const (
+	testStream  = "rows"
+	otherStream = "other_rows"
+)
 
 // fakeDeltas is a DeltaWriter recording each delta's payloads in its file
-// name (no file is written); a payload starting with "slow" blocks until
-// release is closed.
+// name (no file is written; a payload's name ends at its first "|", so a
+// test can pad it); a payload starting with "slow" blocks until release is
+// closed. largest is the most payload bytes one write got.
 type fakeDeltas struct {
 	dir     string
 	release chan struct{}
+	mu      sync.Mutex
+	largest int
+	// alsoOther: every delta has a file of otherStream too.
+	alsoOther bool
 }
 
 // A query on a tail that is still usable but older than TailRefreshAfter
@@ -113,6 +123,116 @@ func Test_TailFiles_RefreshRunningFromBeforeASegment_WaitsForTheNextOne(t *testi
 
 // A refresh splits a long pending window into one chunk per writer, in
 // order, none under the minimum.
+// A pending window bigger than a page is read and written a page at a time,
+// in chunks of at most maxChunk: a fresh API replica used to read all of it
+// and decode four quarters of it at once, which OOM-killed a 4 GiB pod.
+func Test_TailFiles_BacklogOfSeveralPages_ServesEveryBatchWithoutAnOversizedWrite(t *testing.T) {
+	client := startTailBroker(t)
+	deltas := &fakeDeltas{}
+	tail := newTestTail(t, deltas)
+	tail.maxChunk = 450_000
+	project := uuid.New()
+	var want []string
+	for i := range 10 {
+		name := fmt.Sprintf("p%02d", i)
+		publish(t, client, project, name+"|"+strings.Repeat("x", 400_000))
+		want = append(want, name)
+	}
+
+	require.Equal(t, want, tailPayloads(t, tail, project, time.Time{}))
+	require.LessOrEqual(t, deltas.largest, 450_000, "no write gets more than maxChunk of payload")
+}
+
+// The refresh stops at its byte budget, oldest batches first, as one read
+// up to tailMaxBytes did.
+func Test_TailFiles_BacklogOverTheBudget_ServesTheOldestBatchesThatFit(t *testing.T) {
+	client := startTailBroker(t)
+	tail := newTestTail(t, &fakeDeltas{})
+	tail.maxBytes = 3 * 400_010
+	project := uuid.New()
+	for i := range 6 {
+		publish(t, client, project, fmt.Sprintf("p%02d|%s", i, strings.Repeat("x", 400_000)))
+	}
+
+	require.Equal(t, []string{"p00", "p01", "p02"}, tailPayloads(t, tail, project, time.Time{}))
+}
+
+// A worker's segment is readable before JetStream confirms its batches'
+// acks, so the tail still has them: a query reading that segment used to
+// count its rows twice (a CI run of the spans tail test saw 6 spans of 3).
+// The query now gets every other batch, and none of the segment's.
+func Test_TailFiles_BatchInAReadableSegmentNotAckedYet_IsLeftOutAndTheRestServed(t *testing.T) {
+	client := startTailBroker(t)
+	tail := newTestTail(t, &fakeDeltas{})
+	project := uuid.New()
+	publish(t, client, project, "one")
+	inSegment := publish(t, client, project, "two")
+	publish(t, client, project, "three")
+	require.Equal(t, []string{"one", "two", "three"}, tailPayloads(t, tail, project, time.Time{}))
+
+	readable := time.Now().UTC()
+
+	require.ElementsMatch(t, []string{"one", "three"}, tailPayloads(t, tail, project, readable, inSegment))
+	require.ElementsMatch(t, []string{"one", "two", "three"}, tailPayloads(t, tail, project, time.Time{}),
+		"a query not reading that segment still gets the batch")
+}
+
+// With two streams, a batch whose segment of one is readable is still served
+// for the other until that one's segment is.
+func Test_TailFiles_BatchCoveredForOneStream_IsStillServedForTheOther(t *testing.T) {
+	client := startTailBroker(t)
+	tail := newTestTail(t, &fakeDeltas{alsoOther: true})
+	project := uuid.New()
+	publish(t, client, project, "one")
+	inSegment := publish(t, client, project, "two")
+	require.Equal(t, []string{"one", "two"}, tailPayloads(t, tail, project, time.Time{}))
+
+	readable := time.Now().UTC()
+
+	require.Equal(t, []string{"one"}, tailPayloads(t, tail, project, readable, inSegment))
+	require.ElementsMatch(t, []string{"one", "two"}, streamPayloads(t, tail, project, otherStream, readable))
+	require.Equal(t, []string{"one"}, streamPayloads(t, tail, project, otherStream, readable, inSegment))
+}
+
+// A worker can write and upload a batch before this replica's tail has read
+// it: it is left out when first read.
+func Test_TailFiles_CoveredBatchNotReadYet_IsLeftOutWhenRead(t *testing.T) {
+	client := startTailBroker(t)
+	tail := newTestTail(t, &fakeDeltas{})
+	project := uuid.New()
+	publish(t, client, project, "one")
+	require.Equal(t, []string{"one"}, tailPayloads(t, tail, project, time.Time{}))
+	inSegment := publish(t, client, project, "two")
+	publish(t, client, project, "three")
+
+	readable := time.Now().UTC()
+
+	require.ElementsMatch(t, []string{"one", "three"}, tailPayloads(t, tail, project, readable, inSegment))
+}
+
+func Test_Chunks_WriterShareOverTheMax_SplitsIntoMoreChunksThanWriters(t *testing.T) {
+	tail := &Tail{minChunk: 10, maxChunk: 25}
+	var batches []broker.PendingMessage
+	for seq := range uint64(20) {
+		batches = append(batches, broker.PendingMessage{Seq: seq + 1, Data: make([]byte, 10)})
+	}
+
+	chunks := tail.chunks(batches)
+
+	require.GreaterOrEqual(t, len(chunks), 8, "200 bytes in chunks of at most 25")
+	next := uint64(1)
+	for _, chunk := range chunks {
+		size := 0
+		for _, msg := range chunk {
+			require.Equal(t, next, msg.Seq, "in order")
+			next++
+			size += len(msg.Data)
+		}
+		require.LessOrEqual(t, size, 25)
+	}
+	require.Equal(t, uint64(21), next, "every batch once")
+}
+
 func Test_Chunks_SplitsByPayloadSizeInOrder(t *testing.T) {
 	tail := &Tail{minChunk: 10}
 	var batches []broker.PendingMessage
@@ -136,16 +256,26 @@ func Test_Chunks_SplitsByPayloadSizeInOrder(t *testing.T) {
 
 func (f *fakeDeltas) write(projectID uuid.UUID, payloads [][]byte) (map[string]*segments.Segment, error) {
 	names := make([]string, len(payloads))
+	size := 0
 	for i, payload := range payloads {
-		names[i] = string(payload)
+		size += len(payload)
+		names[i], _, _ = strings.Cut(string(payload), "|")
 		if strings.HasPrefix(names[i], "slow") {
 			<-f.release
 		}
 	}
+	f.mu.Lock()
+	f.largest = max(f.largest, size)
+	f.mu.Unlock()
 	now := time.Now().UTC()
-	return map[string]*segments.Segment{testStream: {
+	files := map[string]*segments.Segment{testStream: {
 		ProjectID: projectID, Path: filepath.Join(f.dir, strings.Join(names, ",")), MinTime: now, MaxTime: now,
-	}}, nil
+	}}
+	if f.alsoOther {
+		files[otherStream] = &segments.Segment{ProjectID: projectID,
+			Path: filepath.Join(f.dir, otherStream, strings.Join(names, ",")), MinTime: now, MaxTime: now}
+	}
+	return files, nil
 }
 
 func newTestTail(t *testing.T, deltas *fakeDeltas) *Tail {
@@ -170,11 +300,13 @@ func startTailBroker(t *testing.T) *broker.Client {
 	return client
 }
 
-func publish(t *testing.T, client *broker.Client, project uuid.UUID, payload string) {
+// publish returns the batch's stream sequence.
+func publish(t *testing.T, client *broker.Client, project uuid.UUID, payload string) uint64 {
 	t.Helper()
-	_, err := client.JetStream.Publish(context.Background(), broker.IngestSubject(broker.SignalLogs, project),
+	ack, err := client.JetStream.Publish(context.Background(), broker.IngestSubject(broker.SignalLogs, project),
 		[]byte(payload))
 	require.NoError(t, err)
+	return ack.Sequence
 }
 
 // ackOldest acks project's oldest batch as its shard's worker would.
@@ -194,10 +326,23 @@ func ackOldest(t *testing.T, client *broker.Client, project uuid.UUID) {
 }
 
 // tailPayloads is the payloads the query's tail files hold, in order.
-func tailPayloads(t *testing.T, tail *Tail, project uuid.UUID, newestReadable time.Time) []string {
+func tailPayloads(t *testing.T, tail *Tail, project uuid.UUID, newestReadable time.Time, covered ...uint64) []string {
+	t.Helper()
+	return streamPayloads(t, tail, project, testStream, newestReadable, covered...)
+}
+
+// streamPayloads is tailPayloads for stream.
+func streamPayloads(
+	t *testing.T,
+	tail *Tail,
+	project uuid.UUID,
+	stream string,
+	newestReadable time.Time,
+	covered ...uint64,
+) []string {
 	t.Helper()
 	var payloads []string
-	for _, file := range tail.TailFiles(context.Background(), project, testStream, newestReadable) {
+	for _, file := range tail.TailFiles(context.Background(), project, stream, newestReadable, covered) {
 		payloads = append(payloads, strings.Split(filepath.Base(file.Path), ",")...)
 	}
 	return payloads

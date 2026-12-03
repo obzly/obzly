@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -142,6 +144,29 @@ func Test_BrokerGoMemoryLimit_IsNinetyPercentOfTheContainerUnlessGOMEMLIMITIsSet
 	assert.Equal(t, int64(1932735283), brokerGoMemoryLimit(2<<30, false))
 	assert.Zero(t, brokerGoMemoryLimit(2<<30, true))
 	assert.Zero(t, brokerGoMemoryLimit(0, false))
+}
+
+// A broker whose stream Raft log may not fit its memory says so before the
+// replay, with a limit that fits: in the homelab a 2 GB log crash-looped a
+// 2 GiB broker with nothing in its log but the start of the replay.
+func Test_CheckBrokerRaftLogs_LogNearTheMemoryLimit_WarnsWithARecommendedLimit(t *testing.T) {
+	store := t.TempDir()
+	block := filepath.Join(store, "jetstream", "$SYS", "_js_", "S-R3F-logs", "msgs", "1.blk")
+	require.NoError(t, os.MkdirAll(filepath.Dir(block), 0o755))
+	require.NoError(t, os.WriteFile(block, make([]byte, 1<<20), 0o600))
+	var out bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&out, nil))
+
+	checkBrokerRaftLogs(log, store, 2<<20)
+
+	assert.Contains(t, out.String(), "level=WARN")
+	assert.Contains(t, out.String(), "group=S-R3F-logs")
+	assert.Contains(t, out.String(), "recommendedLimit=")
+
+	out.Reset()
+	checkBrokerRaftLogs(log, store, 64<<20)
+	assert.Contains(t, out.String(), "level=INFO")
+	assert.NotContains(t, out.String(), "recommendedLimit=")
 }
 
 // A querier's Go limit leaves room for its DuckDB executor's use, unless

@@ -218,3 +218,14 @@ func Test_AnyValueToGo_HandlesNestedKvlistAndArray(t *testing.T) {
 	assert.Equal(t, "value", asMap["nested"])
 	assert.Equal(t, []any{"a", "b"}, asMap["list"])
 }
+
+func Test_ConvertResourceLogs_WithKvlistBody_MessageIsJSON(t *testing.T) {
+	record := &logsv1.LogRecord{Body: &commonv1.AnyValue{Value: &commonv1.AnyValue_KvlistValue{
+		KvlistValue: &commonv1.KeyValueList{Values: []*commonv1.KeyValue{
+			{Key: "selectedMid", Value: stringValue("MID-204")},
+			{Key: "weight", Value: &commonv1.AnyValue{Value: &commonv1.AnyValue_IntValue{IntValue: 70}}},
+		}},
+	}}}
+
+	assert.Equal(t, `{"selectedMid":"MID-204","weight":70}`, messageFor(record))
+}

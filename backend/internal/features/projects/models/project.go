@@ -42,6 +42,11 @@ type Project struct {
 	MaxLogsLifeDays       int   `json:"maxLogsLifeDays"       gorm:"column:max_logs_life_days"`
 	MaxLogSizeKB          int   `json:"maxLogSizeKb"          gorm:"column:max_log_size_kb"`
 
+	// ParseJSONMessages / ParseKVMessages turn a log message's JSON object
+	// keys / key=value pairs into fields at ingest (logs_receiving.formatMessage).
+	ParseJSONMessages bool `json:"parseJsonMessages" gorm:"column:parse_json_messages"`
+	ParseKVMessages   bool `json:"parseKvMessages"   gorm:"column:parse_kv_messages"`
+
 	// IsSystem marks the reserved project holding Obzly's own request traces
 	// (EnsureSystemProject). It has no members and cannot be deleted.
 	IsSystem bool `json:"isSystem" gorm:"column:is_system"`
@@ -101,6 +106,8 @@ func (p *Project) UpdateFromDTO(updateDTO *Project) {
 	p.AllowedIPs = updateDTO.AllowedIPs
 	// Not plan-gated: plans set limit values, never whether enforcement is on.
 	p.IsRateLimitingEnabled = updateDTO.IsRateLimitingEnabled
+	p.ParseJSONMessages = updateDTO.ParseJSONMessages
+	p.ParseKVMessages = updateDTO.ParseKVMessages
 
 	if p.Plan == nil || p.Plan.LogsPerSecondLimit == 0 {
 		p.LogsPerSecondLimit = updateDTO.LogsPerSecondLimit

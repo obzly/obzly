@@ -109,6 +109,20 @@ describe('buildKubernetesOtelConfig', () => {
     );
   });
 
+  it('Test_KubernetesManifest_SeverityGuesses_OnlyTakeLevelNames', () => {
+    const levelPattern =
+      '"(?i)^(trace|debug|verbose|info|information|notice|warn|warning|error|err|crit|critical|alert|emerg|emergency|fatal|panic)$"';
+    for (const key of ['level', 'severity', 'lvl']) {
+      expect(manifest).toContain(
+        `set(log.severity_text, log.cache["${key}"]) where ${key === 'level' ? '' : 'log.severity_text == "" and '}IsString(log.cache["${key}"]) and IsMatch(log.cache["${key}"], ${levelPattern})`,
+      );
+    }
+    expect(manifest).toContain(
+      '(?i)\\\\blevel=\\"?(?P<logfmt>trace|debug|verbose|info|information|notice|warn|warning|error|err|crit|critical|alert|emerg|emergency|fatal|panic)\\\\b',
+    );
+    expect(manifest).not.toContain('(?P<logfmt>[a-z]+)');
+  });
+
   it('adds a read-only cluster agent unless turned off', () => {
     expect(manifest).toContain('kind: Deployment\nmetadata:\n  name: obzly-otel-cluster-agent');
     expect(manifest).toMatch(/k8s_cluster:\n {8}auth_type: serviceAccount/);

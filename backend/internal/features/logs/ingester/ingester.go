@@ -217,12 +217,16 @@ func (i *LogIngester) FlushAll() ([]segments.Segment, error) {
 
 // FlushProject flushes one project's rows and records the segment; nil if
 // nothing was buffered.
-func (i *LogIngester) FlushProject(projectID uuid.UUID) (*segments.SegmentRecord, error) {
+func (i *LogIngester) FlushProject(
+	projectID uuid.UUID,
+	ingestSeqs segments.IngestSeqs,
+) (*segments.SegmentRecord, error) {
 	segment, err := i.writer.FlushProject(projectID)
 	if err != nil || segment == nil {
 		return nil, err
 	}
 	record := segments.FromSegment(*segment)
+	record.IngestSeqs = ingestSeqs
 	if err := i.segmentRepo.Create(record); err != nil {
 		return nil, fmt.Errorf("failed to record segment metadata for %s: %w", segment.Path, err)
 	}

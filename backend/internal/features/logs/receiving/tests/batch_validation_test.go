@@ -108,7 +108,9 @@ func Test_SubmitLogs_BodyOverTwiceTheBatchLimit_ReturnsRequestEntityTooLarge(t *
 	)
 }
 
-func Test_SubmitLogs_WithMixedValidInvalidLogs_PartialAcceptance(t *testing.T) {
+// An unknown level is kept (a sender never retries one item of an accepted
+// batch); only the empty message is refused.
+func Test_SubmitLogs_WithOddItemsInTheBatch_OnlyTheEmptyMessageRejected(t *testing.T) {
 	users_testing.CleanupPlans()
 
 	testData := setupBatchTest("Mixed Valid Invalid Logs Test")
@@ -140,16 +142,12 @@ func Test_SubmitLogs_WithMixedValidInvalidLogs_PartialAcceptance(t *testing.T) {
 	mixedLogs := []logs_receiving.LogItemRequestDTO{validLog1, invalidLog, validLog2, emptyMessageLog}
 	response := submitLogsForBatch(t, testData.Router, testData.Project.ID, mixedLogs)
 
-	assert.Equal(t, 2, response.Accepted)
-	assert.Equal(t, 2, response.Rejected)
-	assert.Len(t, response.Errors, 2)
-
-	errorMessages := make([]string, len(response.Errors))
-	for i, err := range response.Errors {
-		errorMessages[i] = err.Message
+	assert.Equal(t, 3, response.Accepted)
+	assert.Equal(t, 1, response.Rejected)
+	if assert.Len(t, response.Errors, 1) {
+		assert.Equal(t, 3, response.Errors[0].Index)
+		assert.Equal(t, "MESSAGE_EMPTY", response.Errors[0].Message)
 	}
-	assert.Contains(t, strings.Join(errorMessages, " "), "INVALID_LOG_LEVEL")
-	assert.Contains(t, strings.Join(errorMessages, " "), "MESSAGE_EMPTY")
 }
 
 type BatchTestData struct {

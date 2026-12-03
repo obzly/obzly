@@ -28,6 +28,8 @@ const project = (overrides: Partial<Project> = {}): Project => ({
   maxLogsSizeMb: 0,
   maxLogsLifeDays: 30,
   maxLogSizeKb: 0,
+  parseJsonMessages: false,
+  parseKvMessages: false,
   ...overrides,
 });
 

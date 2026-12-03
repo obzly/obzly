@@ -190,7 +190,7 @@ spec:
               cpu: "1"
               memory: 512Mi
             limits:
-              memory: 2Gi
+              memory: 4Gi
   volumeClaimTemplates:
     - metadata:
         name: jetstream

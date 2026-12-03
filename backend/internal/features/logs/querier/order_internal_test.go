@@ -44,7 +44,7 @@ func Test_SearchInputs_NewestFirst_ListsTailThenSegmentsByNewestRow(t *testing.T
 	require.Equal(t, []string{"newest.parquet", "middle.parquet", "old-wide.parquet"}, names)
 }
 
-func (f fixedTail) TailFiles(context.Context, uuid.UUID, string, time.Time) []segments.TailFile {
+func (f fixedTail) TailFiles(context.Context, uuid.UUID, string, time.Time, []uint64) []segments.TailFile {
 	now := time.Now().UTC()
 	return []segments.TailFile{{Path: f.path, MinTime: now.Add(-time.Minute), MaxTime: now}}
 }

@@ -14,6 +14,9 @@
 - [`CLOUD_COST_POSTURE.md`](CLOUD_COST_POSTURE.md) - the cost and posture uses of cloud
   connections (since v1.1.0): FOCUS exports or billing APIs, native posture with the Obzly baseline
   as fallback, explorer and trends, recommendations and the commitment planner.
+- [`LOG_FIELDS.md`](LOG_FIELDS.md) - making IDs in application logs searchable: structured
+  logging (Java / Spring Boot example), JSON and key=value message parsing into fields, promoted
+  fields, and the logs Obzly now keeps instead of refusing.
 - [`MCP_ACCESS.md`](MCP_ACCESS.md) - MCP access tokens and connected apps: limiting them to
   sites, projects and toolsets, the MCP activity log, and the `whoami` tool.
 - [`runbooks/`](runbooks/) - operating Obzly:

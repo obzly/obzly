@@ -39,12 +39,14 @@ func Test_Balancer_WorkerJoins_SpreadsBusyAndIdleShardsWithoutLosingBatches(t *t
 	}
 
 	secondRunner := startBalancedWorker(t, client, leaseScope, balanceScope, second, loadOf)
+	// About half the 64 shards change hands one at a time, every other tick:
+	// 13 s locally, and CI runners overran a 20 s wait.
 	require.Eventually(t, func() bool {
 		a, b := firstRunner.OwnedShards(), secondRunner.OwnedShards()
 		busyA, busyB := ownedOf(firstRunner, busy), ownedOf(secondRunner, busy)
 		return a+b == IngestShards && a >= IngestShards/2-2 && b >= IngestShards/2-2 &&
 			busyA+busyB == 3 && busyA >= 1 && busyB >= 1
-	}, 20*time.Second, 100*time.Millisecond, "idle shards split by count, busy ones two and one")
+	}, 45*time.Second, 100*time.Millisecond, "idle shards split by count, busy ones two and one")
 
 	for _, projectID := range projects {
 		require.NoError(t, client.PublishIngest(context.Background(), SignalLogs, projectID, [][]byte{[]byte("y")}))

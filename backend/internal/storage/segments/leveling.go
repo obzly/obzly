@@ -78,6 +78,9 @@ func PlanCompaction(records []*SegmentRecord, now time.Time) CompactionPlan {
 	for _, record := range records {
 		switch EffectiveLevel(record) {
 		case LevelFlush:
+			if AwaitingAck(record, now) {
+				continue
+			}
 			l0 = append(l0, record)
 		case LevelCompacted:
 			l1 = append(l1, record)

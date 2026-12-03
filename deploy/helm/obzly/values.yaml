@@ -225,11 +225,14 @@ broker:
   zoneSpread: true
   hostSpread: true
   # A full CPU each: brokers on a busy node at 250m were starved, missed
-  # heartbeats and changed stream leaders while ingest stalled. For Guaranteed
-  # QoS set requests equal to limits (e.g. cpu "1", memory 2Gi in both).
+  # heartbeats and changed stream leaders while ingest stalled. 4Gi: a broker
+  # replays its streams' Raft logs into memory when it starts, and one that runs
+  # out first crash-loops (a 2 GB log needed 3.5 GiB; watch
+  # obzly_broker_raft_log_bytes). For Guaranteed QoS set requests equal to
+  # limits (e.g. cpu "1", memory 4Gi in both).
   resources:
     requests: {cpu: "1", memory: 512Mi}
-    limits: {memory: 2Gi}
+    limits: {memory: 4Gi}
 
 api:
   replicas: 2

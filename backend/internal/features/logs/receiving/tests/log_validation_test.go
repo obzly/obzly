@@ -21,7 +21,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 func Test_SubmitLogs_WithValidLogLevels_LogsAccepted(t *testing.T) {
@@ -48,7 +47,7 @@ func Test_SubmitLogs_WithValidLogLevels_LogsAccepted(t *testing.T) {
 	}
 }
 
-func Test_SubmitLogs_WithInvalidLogLevel_LogRejected(t *testing.T) {
+func Test_SubmitLogs_WithUnknownLogLevel_LogKept(t *testing.T) {
 	users_testing.CleanupPlans()
 	testData := setupValidationTest("Invalid Log Level Test")
 
@@ -67,12 +66,10 @@ func Test_SubmitLogs_WithInvalidLogLevel_LogRejected(t *testing.T) {
 		[]logs_receiving.LogItemRequestDTO{invalidLogItem},
 	)
 
-	assert.Equal(t, 0, response.Accepted)
-	assert.Equal(t, 1, response.Rejected)
-	assert.Len(t, response.Errors, 1)
-	assert.Contains(t, response.Errors[0].Message, "INVALID_LOG_LEVEL")
+	assertAllKept(t, response, 1)
 }
 
+// Empty messages are still refused: ingesting them crashed before.
 func Test_SubmitLogs_WithEmptyMessage_LogRejected(t *testing.T) {
 	users_testing.CleanupPlans()
 	testData := setupValidationTest("Empty Message Test")
@@ -92,10 +89,7 @@ func Test_SubmitLogs_WithEmptyMessage_LogRejected(t *testing.T) {
 		[]logs_receiving.LogItemRequestDTO{emptyMessageLogItem},
 	)
 
-	assert.Equal(t, 0, response.Accepted)
-	assert.Equal(t, 1, response.Rejected)
-	assert.Len(t, response.Errors, 1)
-	assert.Contains(t, response.Errors[0].Message, "MESSAGE_EMPTY")
+	assertEmptyMessageRejected(t, response)
 }
 
 func Test_SubmitLogs_WithWhitespaceMessage_LogRejected(t *testing.T) {
@@ -126,14 +120,11 @@ func Test_SubmitLogs_WithWhitespaceMessage_LogRejected(t *testing.T) {
 			[]logs_receiving.LogItemRequestDTO{whitespaceLogItem},
 		)
 
-		assert.Equal(t, 0, response.Accepted, "Whitespace message '%s' should be rejected", message)
-		assert.Equal(t, 1, response.Rejected, "Whitespace message '%s' should be rejected", message)
-		assert.Len(t, response.Errors, 1, "Whitespace message '%s' should have error", message)
-		assert.Contains(t, response.Errors[0].Message, "MESSAGE_EMPTY", "Error should indicate empty message")
+		assertEmptyMessageRejected(t, response)
 	}
 }
 
-func Test_SubmitLogs_WithLogExceedingMaxSize_LogRejected(t *testing.T) {
+func Test_SubmitLogs_WithLogExceedingMaxSize_LogKept(t *testing.T) {
 	users_testing.CleanupPlans()
 	testData := setupValidationTest("Log Exceeding Max Size Test")
 
@@ -153,14 +144,11 @@ func Test_SubmitLogs_WithLogExceedingMaxSize_LogRejected(t *testing.T) {
 		[]logs_receiving.LogItemRequestDTO{largeLogItem},
 	)
 
-	assert.Equal(t, 0, response.Accepted)
-	assert.Equal(t, 1, response.Rejected)
-	assert.Len(t, response.Errors, 1)
-	assert.Contains(t, response.Errors[0].Message, "LOG_TOO_LARGE")
+	assertAllKept(t, response, 1)
 }
 
 // The organization's plan caps a log's size even with the project's rate
-// limiting off.
+// limiting off: the message is cut to fit, never refused.
 func Test_SubmitLogs_OrgPlanMaxLogSize_AppliesWithRateLimitingOff(t *testing.T) {
 	users_testing.CleanupPlans()
 	t.Cleanup(func() { orgplan.Set(orgplan.Limits{}) })
@@ -181,9 +169,7 @@ func Test_SubmitLogs_OrgPlanMaxLogSize_AppliesWithRateLimitingOff(t *testing.T) 
 
 	orgplan.Set(orgplan.Limits{MaxLogSizeKB: 2})
 	response = submitLogsForValidation(t, router, project.ID, []logs_receiving.LogItemRequestDTO{item})
-	assert.Equal(t, 1, response.Rejected)
-	require.Len(t, response.Errors, 1)
-	assert.Contains(t, response.Errors[0].Message, "LOG_TOO_LARGE")
+	assertAllKept(t, response, 1)
 }
 
 func Test_SubmitLogs_WithCustomFields_LogsAccepted(t *testing.T) {
@@ -221,7 +207,7 @@ func Test_SubmitLogs_WithCustomFields_LogsAccepted(t *testing.T) {
 	assert.Empty(t, response.Errors)
 }
 
-func Test_SubmitLogs_WithFutureTimestamp_LogRejected(t *testing.T) {
+func Test_SubmitLogs_WithFutureTimestamp_LogKept(t *testing.T) {
 	users_testing.CleanupPlans()
 	testData := setupValidationTest("Future Timestamp Test")
 
@@ -242,13 +228,10 @@ func Test_SubmitLogs_WithFutureTimestamp_LogRejected(t *testing.T) {
 		[]logs_receiving.LogItemRequestDTO{futureTimestampLogItem},
 	)
 
-	assert.Equal(t, 0, response.Accepted)
-	assert.Equal(t, 1, response.Rejected)
-	assert.Len(t, response.Errors, 1)
-	assert.Contains(t, response.Errors[0].Message, "FUTURE_TIMESTAMP")
+	assertAllKept(t, response, 1)
 }
 
-func Test_SubmitLogs_WithTimestampOutsideStorableRange_OnlyThatLogRejected(t *testing.T) {
+func Test_SubmitLogs_WithTimestampOutsideStorableRange_LogKept(t *testing.T) {
 	users_testing.CleanupPlans()
 	testData := setupValidationTest("Ancient Timestamp Test")
 
@@ -267,11 +250,14 @@ func Test_SubmitLogs_WithTimestampOutsideStorableRange_OnlyThatLogRejected(t *te
 
 	response := submitLogsForValidation(t, testData.Router, testData.Project.ID, items)
 
-	assert.Equal(t, 1, response.Accepted)
-	assert.Equal(t, 1, response.Rejected)
-	require.Len(t, response.Errors, 1)
-	assert.Equal(t, 0, response.Errors[0].Index)
-	assert.Equal(t, "INVALID_TIMESTAMP", response.Errors[0].Message)
+	assertAllKept(t, response, 2)
+}
+
+func assertAllKept(t *testing.T, response *logs_receiving.SubmitLogsResponseDTO, sent int) {
+	t.Helper()
+	assert.Equal(t, sent, response.Accepted)
+	assert.Zero(t, response.Rejected)
+	assert.Empty(t, response.Errors)
 }
 
 type ValidationTestData struct {
@@ -339,4 +325,13 @@ func submitLogsForValidation(
 	}
 
 	return &response
+}
+
+func assertEmptyMessageRejected(t *testing.T, response *logs_receiving.SubmitLogsResponseDTO) {
+	t.Helper()
+	assert.Equal(t, 0, response.Accepted)
+	assert.Equal(t, 1, response.Rejected)
+	if assert.Len(t, response.Errors, 1) {
+		assert.Equal(t, "MESSAGE_EMPTY", response.Errors[0].Message)
+	}
 }

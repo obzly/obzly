@@ -120,6 +120,7 @@ import (
 	"github.com/gin-contrib/gzip"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/nats-io/nats-server/v2/server"
 	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/grpc"
 )
@@ -385,6 +386,7 @@ func runBroker(log *slog.Logger) {
 		debug.SetMemoryLimit(limit)
 		log.Info("Go memory limit set", "limit", segments.FormatBytes(limit))
 	}
+	checkBrokerRaftLogs(log, env.JetStreamDir, segments.ContainerMemoryLimit())
 	srv, err := broker.StartServer(broker.ServerConfig{
 		Name:        env.NatsServerName,
 		StoreDir:    env.JetStreamDir,
@@ -405,6 +407,7 @@ func runBroker(log *slog.Logger) {
 	}
 	log.Info("NATS broker running", "name", env.NatsServerName, "routes", len(env.NatsRouteList()),
 		"tls", env.NatsTLSCertFile != "")
+	go reportBrokerRaftLogs(srv, env.JetStreamDir, log)
 
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
@@ -511,6 +514,10 @@ func runQuerier(log *slog.Logger) {
 // queryExecutorMemoryFraction is the executor DuckDB's share of the pod's
 // memory limit; DuckDB's default 80% leaves Go, gRPC and the cache too little.
 const queryExecutorMemoryFraction = 0.6
+
+// brokerRaftLogInterval: how often a broker measures its Raft logs for
+// obzly_broker_raft_log_bytes.
+const brokerRaftLogInterval = time.Minute
 
 // openQueryExecutorDB opens the executor's DuckDB capped at limit ("" keeps
 // DuckDB's default), spilling to spillDir up to maxSpill.
@@ -1607,6 +1614,58 @@ func brokerGoMemoryLimit(containerBytes int64, gomemlimitSet bool) int64 {
 		return 0
 	}
 	return containerBytes * 9 / 10
+}
+
+// checkBrokerRaftLogs logs the largest stream Raft log before the server
+// replays it, and warns when it may not fit the container's memory: the
+// replay is queued in memory all at once, and a broker OOM-killed before it
+// finishes never compacts the log, so it crash-loops (see broker.RaftLogRisky).
+func checkBrokerRaftLogs(log *slog.Logger, storeDir string, containerBytes int64) {
+	sizes, err := broker.RaftLogSizes(storeDir)
+	if err != nil {
+		log.Warn("Could not measure the JetStream Raft logs", "error", err)
+		return
+	}
+	group, largest := broker.LargestStreamRaftLog(sizes)
+	if group == "" {
+		return
+	}
+	attrs := []any{"group", group, "size", segments.FormatBytes(largest)}
+	if containerBytes > 0 {
+		attrs = append(attrs, "containerLimit", segments.FormatBytes(containerBytes))
+	}
+	if broker.RaftLogRisky(largest, containerBytes) {
+		attrs = append(attrs, "recommendedLimit", segments.FormatBytes(broker.RecommendedBrokerMemory(largest)))
+		log.Warn("A stream's Raft log is large for this broker's memory: it is replayed into memory on start, "+
+			"and a broker OOM-killed before the replay ends crash-loops; if it is, raise the broker memory limit "+
+			"(broker.resources.limits.memory) to the recommended limit until it recovers", attrs...)
+		return
+	}
+	log.Info("Largest stream Raft log", attrs...)
+}
+
+// reportBrokerRaftLogs keeps obzly_broker_raft_log_bytes up to date: each
+// stream's Raft log on this broker, so an alert can fire before a restart
+// has to replay a log that doesn't fit.
+func reportBrokerRaftLogs(srv *server.Server, storeDir string, log *slog.Logger) {
+	telemetry.BrokerMemoryLimitBytes.Set(float64(max(segments.ContainerMemoryLimit(), 0)))
+	ticker := time.NewTicker(brokerRaftLogInterval)
+	defer ticker.Stop()
+	for {
+		sizes, err := broker.RaftLogSizes(storeDir)
+		if err != nil {
+			log.Warn("Could not measure the JetStream Raft logs", "error", err)
+		} else {
+			groups := broker.StreamRaftGroups(srv)
+			telemetry.BrokerRaftLogBytes.Reset()
+			for group, size := range sizes {
+				if stream, ok := groups[group]; ok {
+					telemetry.BrokerRaftLogBytes.WithLabelValues(stream).Set(float64(size))
+				}
+			}
+		}
+		<-ticker.C
+	}
 }
 
 // followDuckDBWithGoMemoryLimit keeps a querier's Go soft memory limit at

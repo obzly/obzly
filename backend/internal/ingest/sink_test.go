@@ -21,6 +21,9 @@ type countingWriter struct {
 	// release, when set, holds every Upload until it is closed.
 	release chan struct{}
 	uploads int
+	// seqs: what each Flush recorded; acked: the segments Acked.
+	seqs  []segments.IngestSeqs
+	acked []uuid.UUID
 }
 
 // A buffer only an extra lane carries, idle past laneIdleFlush, is flushed at
@@ -134,16 +137,36 @@ func Test_SinkRelease_WaitsForBackgroundUploads(t *testing.T) {
 	require.Empty(t, sink.buffers())
 }
 
+// A flushed segment records its batches' stream sequences, so a query can
+// leave them out of the tail while it is readable and not acked, and they
+// are cleared once JetStream confirms the acks.
+func Test_SinkRelease_FlushedBatches_RecordTheirSeqsUntilTheAcksAreConfirmed(t *testing.T) {
+	writer := &countingWriter{}
+	sink := newTestSink(writer)
+	projectID := uuid.New()
+	shard := broker.ShardFor(projectID)
+	require.NoError(t, sink.Handle(shard, projectID, []byte("rows"), broker.NewAck(nil, "", 7)))
+	require.NoError(t, sink.Handle(shard, projectID, []byte("rows"), broker.NewAck(nil, "", 9)))
+
+	sink.Release(context.Background(), shard)
+
+	writer.mu.Lock()
+	defer writer.mu.Unlock()
+	require.Equal(t, []segments.IngestSeqs{{7, 9}}, writer.seqs)
+	require.Len(t, writer.acked, 1, "the segment is marked acked")
+}
+
 func newTestSink(writer *countingWriter) *Sink {
 	return NewSink("logs", func(uuid.UUID, []byte) error { return nil },
 		map[string]Writer{"logs": writer}, 1<<30, time.Hour, slog.New(slog.NewTextHandler(io.Discard, nil)))
 }
 
-func (w *countingWriter) Flush(projectID uuid.UUID) (*segments.SegmentRecord, error) {
+func (w *countingWriter) Flush(projectID uuid.UUID, seqs segments.IngestSeqs) (*segments.SegmentRecord, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.flushes++
-	return &segments.SegmentRecord{ID: uuid.New(), ProjectID: projectID, Stream: "logs"}, nil
+	w.seqs = append(w.seqs, seqs)
+	return &segments.SegmentRecord{ID: uuid.New(), ProjectID: projectID, Stream: "logs", IngestSeqs: seqs}, nil
 }
 
 func (w *countingWriter) Upload(context.Context, *segments.SegmentRecord) error {
@@ -153,6 +176,13 @@ func (w *countingWriter) Upload(context.Context, *segments.SegmentRecord) error 
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.uploads++
+	return nil
+}
+
+func (w *countingWriter) Acked(ids []uuid.UUID) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.acked = append(w.acked, ids...)
 	return nil
 }
 

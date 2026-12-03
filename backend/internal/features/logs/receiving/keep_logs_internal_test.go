@@ -1,0 +1,141 @@
+package logs_receiving
+
+import (
+	"math"
+	"strings"
+	"testing"
+	"time"
+
+	logs_core "obzly/internal/features/logs/core"
+	projects_models "obzly/internal/features/projects/models"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func Test_ProcessLogItems_WithUnknownLevel_KeptAsInfoWithTheOriginal(t *testing.T) {
+	stored := processOne(t, &projects_models.Project{}, LogItemRequestDTO{Level: "gold", Message: "tier=GOLD"})
+
+	assert.Equal(t, logs_core.LogLevelInfo, stored.Level)
+	assert.Equal(t, "gold", stored.Fields[FieldOriginalLevel])
+}
+
+func Test_ProcessLogItems_WithoutLevel_KeptAsInfo(t *testing.T) {
+	stored := processOne(t, &projects_models.Project{}, LogItemRequestDTO{Message: "no level"})
+
+	assert.Equal(t, logs_core.LogLevelInfo, stored.Level)
+	assert.NotContains(t, stored.Fields, FieldOriginalLevel)
+}
+
+// Empty messages are still refused: ingesting them crashed before.
+func Test_ProcessLogItems_WithEmptyMessage_OnlyThatItemRefused(t *testing.T) {
+	service := &LogReceivingService{}
+	projectID := uuid.New()
+	request := &SubmitLogsRequestDTO{Logs: []LogItemRequestDTO{
+		{Level: logs_core.LogLevelInfo, Message: " \n\t"},
+		{Level: "gold", Message: "kept"},
+	}}
+
+	stored, errors, _, _ := service.processLogItems(
+		request.Logs, &projects_models.Project{}, projectID, "", requestRowIDs(projectID, request),
+	)
+
+	require.Len(t, stored, 1)
+	assert.Equal(t, "kept", stored[0].Message)
+	require.Len(t, errors, 1)
+	assert.Equal(t, LogSubmissionError{Index: 0, Message: logs_core.ErrorMessageEmpty}, errors[0])
+}
+
+func Test_ProcessLogItems_OverTheSizeLimit_MessageCutToFitAndKept(t *testing.T) {
+	project := &projects_models.Project{IsRateLimitingEnabled: true, MaxLogSizeKB: 4}
+	message := strings.Repeat("é", 4*1024) // 8 KB, two bytes a character
+
+	stored := processOne(t, project, LogItemRequestDTO{Level: logs_core.LogLevelInfo, Message: message})
+
+	assert.LessOrEqual(t, len(stored.Message), 4*1024)
+	assert.Greater(t, len(stored.Message), 3*1024)
+	assert.True(t, strings.HasPrefix(message, stored.Message), "cut on a character boundary")
+	assert.Equal(t, "8192", stored.Fields[FieldTruncatedBytes])
+}
+
+func Test_ProcessLogItems_WithFutureOrUnstorableTimestamp_StoredAtArrival(t *testing.T) {
+	for _, timestamp := range []string{
+		time.Now().UTC().Add(time.Hour).Format(time.RFC3339),
+		"1000-01-01T00:00:00Z",
+	} {
+		before := time.Now().UTC()
+		stored := processOne(t, &projects_models.Project{}, LogItemRequestDTO{
+			Level: logs_core.LogLevelInfo, Message: "clock skew", Timestamp: timestamp,
+		})
+
+		assert.False(t, stored.Timestamp.Before(before), timestamp)
+		assert.False(t, stored.Timestamp.After(time.Now().UTC()), timestamp)
+		assert.Equal(t, timestamp, stored.Fields[FieldOriginalTimestamp])
+	}
+}
+
+func Test_ProcessLogItems_WithNaNAttribute_Kept(t *testing.T) {
+	stored := processOne(t, &projects_models.Project{}, LogItemRequestDTO{
+		Level: logs_core.LogLevelInfo, Message: "ratio", Fields: map[string]any{"ratio": math.NaN()},
+	})
+
+	assert.Equal(t, "ratio", stored.Message)
+}
+
+func Test_ProcessLogItems_JSONMessage_FieldsOnlyWhenTheProjectParsesJSON(t *testing.T) {
+	item := LogItemRequestDTO{
+		Level:   logs_core.LogLevelInfo,
+		Message: `{"message":"route chosen","purchaseId":"5f2b9c0e8a1d4e7f9b3c2a10","selectedMid":"MID-204"}`,
+	}
+
+	plain := processOne(t, &projects_models.Project{}, item)
+	assert.NotContains(t, plain.Fields, "purchaseId")
+
+	parsed := processOne(t, &projects_models.Project{ParseJSONMessages: true}, item)
+	assert.Equal(t, "5f2b9c0e8a1d4e7f9b3c2a10", parsed.Fields["purchaseId"])
+	assert.Equal(t, "MID-204", parsed.Fields["selectedMid"])
+	assert.NotContains(t, parsed.Fields, "message", "the message column already has it")
+	assert.Contains(t, parsed.Message, "5f2b9c0e8a1d4e7f9b3c2a10", "the message is kept whole")
+}
+
+func Test_ProcessLogItems_KVMessage_FieldsOnlyWhenTheProjectParsesKV(t *testing.T) {
+	item := LogItemRequestDTO{
+		Level:   logs_core.LogLevelInfo,
+		Message: "Routing done purchaseId=5f2b9c0e8a1d4e7f9b3c2a10, rule=EU-cards mid=MID-204",
+	}
+
+	plain := processOne(t, &projects_models.Project{}, item)
+	assert.NotContains(t, plain.Fields, "purchaseId")
+
+	parsed := processOne(t, &projects_models.Project{ParseKVMessages: true}, item)
+	assert.Equal(t, "5f2b9c0e8a1d4e7f9b3c2a10", parsed.Fields["purchaseId"])
+	assert.Equal(t, "EU-cards", parsed.Fields["rule"])
+	assert.Equal(t, "MID-204", parsed.Fields["mid"])
+}
+
+func Test_ProcessLogItems_ParsedKeys_NeverReplaceTheLogsAttributes(t *testing.T) {
+	stored := processOne(t, &projects_models.Project{ParseJSONMessages: true}, LogItemRequestDTO{
+		Level:   logs_core.LogLevelInfo,
+		Message: `{"service_name":"from-message","purchaseId":"abc"}`,
+		Fields:  map[string]any{"service.name": "checkout"},
+	})
+
+	assert.Equal(t, "checkout", stored.Fields["service_name"])
+	assert.Equal(t, "abc", stored.Fields["purchaseId"])
+}
+
+func processOne(t *testing.T, project *projects_models.Project, item LogItemRequestDTO) *logs_core.LogItem {
+	t.Helper()
+	service := &LogReceivingService{}
+	projectID := uuid.New()
+	request := &SubmitLogsRequestDTO{Logs: []LogItemRequestDTO{item}}
+
+	stored, errors, _, _ := service.processLogItems(
+		request.Logs, project, projectID, "", requestRowIDs(projectID, request),
+	)
+
+	require.Empty(t, errors)
+	require.Len(t, stored, 1, "the item is kept")
+	return stored[0]
+}

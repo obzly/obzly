@@ -613,6 +613,28 @@ export function ProjectSettingsComponent({
     }
   };
 
+  // The parsing options save at once: each is one switch with nothing to review.
+  const saveParsing = async (key: 'parseJsonMessages' | 'parseKvMessages', checked: boolean) => {
+    if (!project || !canEdit) return;
+
+    setIsSaving(true);
+    try {
+      const updatedProject = await projectApi.updateProject(project.id, {
+        ...project,
+        [key]: checked,
+      });
+      setProject(updatedProject);
+      setFormProject((current) => ({ ...current, [key]: updatedProject[key] }));
+      message.success(
+        checked ? 'New logs will be parsed into fields' : 'New logs will no longer be parsed',
+      );
+    } catch (error: unknown) {
+      message.error(error instanceof Error ? error.message : 'Failed to update log parsing');
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
   const saveButtons = (onSave: () => void, onReset: () => void, resetLabel = 'Reset') => (
     <SaveBar>
       <Button size="small" onClick={onReset} disabled={isSaving}>
@@ -915,6 +937,55 @@ export function ProjectSettingsComponent({
                 </div>
 
                 {quotasChanges && canEdit && saveButtons(saveQuotas, resetQuotas)}
+              </div>
+            </Card>
+
+            <Card
+              title="Log parsing"
+              subtitle="Take fields from log messages at ingest, so they can be filtered and grouped"
+            >
+              <div className="flex flex-col gap-3">
+                <SwitchRow
+                  label="Parse JSON messages into fields"
+                  description={
+                    <>
+                      A message that is a JSON object adds its keys as fields (nested keys joined
+                      with <span className="font-mono">_</span>). Your log attributes win over a key
+                      with the same name.
+                    </>
+                  }
+                  control={
+                    <Switch
+                      aria-label="Parse JSON messages into fields"
+                      checked={project.parseJsonMessages ?? false}
+                      onChange={(checked) => saveParsing('parseJsonMessages', checked)}
+                      disabled={!canEdit || isSaving}
+                    />
+                  }
+                />
+                <SwitchRow
+                  label="Parse key=value messages into fields"
+                  description={
+                    <>
+                      A plain-text message adds its <span className="font-mono">key=value</span>{' '}
+                      pairs as fields, e.g. <span className="font-mono">orderId=A-1042</span>. URL
+                      query strings are left alone.
+                    </>
+                  }
+                  control={
+                    <Switch
+                      aria-label="Parse key=value messages into fields"
+                      checked={project.parseKvMessages ?? false}
+                      onChange={(checked) => saveParsing('parseKvMessages', checked)}
+                      disabled={!canEdit || isSaving}
+                    />
+                  }
+                />
+                <div className="text-xs text-gray-500 dark:text-gray-400">
+                  Applies to logs received from now on. Messages are stored whole either way; up to
+                  64 fields of 1 KB each are taken from one message. Promote the fields you filter
+                  on most below.
+                </div>
               </div>
             </Card>
 

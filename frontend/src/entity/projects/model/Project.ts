@@ -23,4 +23,9 @@ export interface Project {
   maxLogsSizeMb: number;
   maxLogsLifeDays: number;
   maxLogSizeKb: number;
+
+  // Fields taken from a log message at ingest: a JSON object's keys, or a
+  // plain-text message's key=value pairs. The message is stored whole either way.
+  parseJsonMessages: boolean;
+  parseKvMessages: boolean;
 }

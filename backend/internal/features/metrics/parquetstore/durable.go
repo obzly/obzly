@@ -40,8 +40,13 @@ func (w *DurableWriter) Append(entries map[uuid.UUID][]*metrics_core.MetricSampl
 }
 
 // Flush writes one project's rows to a catalogued segment; nil if none.
-func (w *DurableWriter) Flush(projectID uuid.UUID) (*segments.SegmentRecord, error) {
-	return w.ingester.FlushProject(projectID)
+func (w *DurableWriter) Flush(projectID uuid.UUID, ingestSeqs segments.IngestSeqs) (*segments.SegmentRecord, error) {
+	return w.ingester.FlushProject(projectID, ingestSeqs)
+}
+
+// Acked records that the batches of segments ids are acked.
+func (w *DurableWriter) Acked(ids []uuid.UUID) error {
+	return w.segmentRepo.ClearIngestSeqs(ids)
 }
 
 // Upload makes a flushed segment durable in object storage. A segment
@@ -73,8 +78,15 @@ type SeriesDurableWriter struct {
 	samples *DurableWriter
 }
 
-func (w *SeriesDurableWriter) Flush(projectID uuid.UUID) (*segments.SegmentRecord, error) {
-	return w.samples.ingester.FlushSeries(projectID)
+func (w *SeriesDurableWriter) Flush(
+	projectID uuid.UUID,
+	ingestSeqs segments.IngestSeqs,
+) (*segments.SegmentRecord, error) {
+	return w.samples.ingester.FlushSeries(projectID, ingestSeqs)
+}
+
+func (w *SeriesDurableWriter) Acked(ids []uuid.UUID) error {
+	return w.samples.Acked(ids)
 }
 
 func (w *SeriesDurableWriter) Upload(ctx context.Context, record *segments.SegmentRecord) error {

@@ -68,6 +68,7 @@ type ShardHandler interface {
 type Ack struct {
 	conn  *nats.Conn
 	reply string
+	seq   uint64
 }
 
 // ShardRunner consumes one signal's ingest stream on this worker: it keeps
@@ -141,9 +142,15 @@ func WithTick(tick time.Duration) ShardRunnerOption {
 	return func(r *ShardRunner) { r.tick = tick }
 }
 
-// NewAck builds an Ack for a message's reply subject.
-func NewAck(conn *nats.Conn, reply string) Ack {
-	return Ack{conn: conn, reply: reply}
+// NewAck builds an Ack for a message's reply subject and stream sequence
+// (0: unknown).
+func NewAck(conn *nats.Conn, reply string, seq uint64) Ack {
+	return Ack{conn: conn, reply: reply, seq: seq}
+}
+
+// Seq is the message's stream sequence, 0 if unknown.
+func (a Ack) Seq() uint64 {
+	return a.seq
 }
 
 // Ack removes the message from the work-queue stream.
@@ -650,14 +657,19 @@ func (r *ShardRunner) handle(shard int, msg jetstream.Msg) {
 	}
 	r.projectBytes[projectID] += int64(len(msg.Data()))
 	r.projectMu.Unlock()
-	if meta, err := msg.Metadata(); err == nil && poisoned(meta.NumDelivered, meta.Timestamp, time.Now().UTC()) {
+	var seq uint64
+	meta, err := msg.Metadata()
+	if err == nil {
+		seq = meta.Sequence.Stream
+	}
+	if err == nil && poisoned(meta.NumDelivered, meta.Timestamp, time.Now().UTC()) {
 		r.log.Error("Dropping an ingest batch that has failed to be written for too long",
 			"shard", shard, "project", projectID, "deliveries", meta.NumDelivered, "published", meta.Timestamp)
 		telemetry.IngestTerminatedMessages.WithLabelValues(r.signal).Inc()
 		_ = msg.Term()
 		return
 	}
-	if err := r.handler.Handle(shard, projectID, msg.Data(), NewAck(r.client.Conn, msg.Reply())); err != nil {
+	if err := r.handler.Handle(shard, projectID, msg.Data(), NewAck(r.client.Conn, msg.Reply(), seq)); err != nil {
 		r.log.Error("Failed to buffer ingest message", "shard", shard, "project", projectID, "error", err)
 		_ = msg.NakWithDelay(r.tick)
 	}

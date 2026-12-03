@@ -90,6 +90,17 @@ groups:
           summary: A replica of the {{ $labels.stream }} ingest buffer is offline or behind
           description: With R3, losing one more broker would stop the stream accepting batches.
 
+      - alert: ObzlyBrokerRaftLogLarge
+        expr: |
+          max by (instance, stream) (obzly_broker_raft_log_bytes)
+            / on (instance) group_left max by (instance) (obzly_broker_memory_limit_bytes > 0) > 0.3
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: The {{ $labels.stream }} Raft log on a broker is over 30% of its memory limit
+          description: A broker replays its Raft logs into memory when it starts; one that runs out of memory first crash-loops. Raise broker.resources.limits.memory (docs/runbooks/broker-memory.md).
+
       - alert: ObzlyQueryLatencyHigh
         expr: obzly:query_latency_seconds:p95_5m > 5
         for: 15m

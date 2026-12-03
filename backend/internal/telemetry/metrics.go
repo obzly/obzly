@@ -482,6 +482,19 @@ var (
 		Help:      "Ingest shards this worker consumes.",
 	}, []string{"signal"})
 
+	BrokerRaftLogBytes = factory.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: namespace,
+		Name:      "broker_raft_log_bytes",
+		Help: "Bytes in this broker's Raft log of each stream (and the JetStream meta layer). A broker " +
+			"replays the whole log into memory when it starts: keep it well under the memory limit.",
+	}, []string{"stream"})
+
+	BrokerMemoryLimitBytes = factory.NewGauge(prometheus.GaugeOpts{
+		Namespace: namespace,
+		Name:      "broker_memory_limit_bytes",
+		Help:      "This broker's container memory limit (0: none), to compare its Raft logs with.",
+	})
+
 	IngestShardLoad = factory.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: namespace,
 		Name:      "ingest_shard_load_bytes",

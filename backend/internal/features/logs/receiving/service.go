@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"strconv"
 	"strings"
 	"time"
 
@@ -45,6 +46,14 @@ const (
 	maxPrettyJSONDepth  = 32
 	maxPrettyJSONGrowth = 3
 	prettyJSONSlack     = 1024
+
+	// What keepLogItem changed to store a log it once refused.
+	FieldOriginalLevel     = "obzly_original_level"
+	FieldOriginalTimestamp = "obzly_original_timestamp"
+	FieldTruncatedBytes    = "obzly_truncated_bytes"
+	// A message cut to the size limit keeps at least this much even when its
+	// fields alone are over the limit.
+	minKeptMessageBytes = 1024
 )
 
 type LogReceivingService struct {
@@ -162,9 +171,11 @@ func (s *LogReceivingService) submitAuthorized(
 	}, nil
 }
 
-// processLogItems validates and converts each item. The project's rate limit
-// applies to the whole batch afterwards (takeRateLimit), never per item: an
-// item refused inside an accepted batch is dropped by the sender.
+// processLogItems converts each item. Only an item without a message is
+// refused (MESSAGE_EMPTY); every other one is kept (keepLogItem). The
+// project's rate limit applies to the whole batch afterwards (takeRateLimit),
+// never per item: an item refused inside an accepted batch is dropped by the
+// sender.
 func (s *LogReceivingService) processLogItems(
 	logItems []LogItemRequestDTO,
 	project *projects_models.Project,
@@ -172,7 +183,7 @@ func (s *LogReceivingService) processLogItems(
 	clientIP string,
 	ids *ingest.RowIDs,
 ) ([]*logs_core.LogItem, []LogSubmissionError, int, int64) {
-	var validLogs []*logs_core.LogItem
+	validLogs := make([]*logs_core.LogItem, 0, len(logItems))
 	var errors []LogSubmissionError
 	var totalBatchSize int
 	var acceptedBytes int64
@@ -180,32 +191,29 @@ func (s *LogReceivingService) processLogItems(
 	for i, logItem := range logItems {
 		// Every item takes its id, so ids follow the item's position.
 		id := ids.Next()
-		logSize, err := s.calculateLogSize(&logItem)
-		if err != nil {
-			errors = append(errors, s.createLogError(i, err))
-			continue
-		}
-
+		logSize := s.calculateLogSize(&logItem)
 		totalBatchSize += logSize
-		logItem.Level = s.normalizeLogLevel(logItem.Level)
-
-		if err := s.validateLogItemWithSize(&logItem, project, logSize); err != nil {
-			errors = append(errors, s.createLogError(i, err))
+		// Empty messages are still refused: ingesting them crashed before.
+		if strings.TrimSpace(logItem.Message) == "" {
+			errors = append(errors, LogSubmissionError{Index: i, Message: logs_core.ErrorMessageEmpty})
 			continue
 		}
+		notes := s.keepLogItem(&logItem, project, logSize)
 
 		for key, value := range logItem.Fields {
 			logItem.Fields[key] = s.convertFieldValueToString(value)
 		}
-		logItem.Fields = attrnames.NormalizeMap(logItem.Fields)
+		fields := attrnames.NormalizeMap(logItem.Fields)
+		message, parsed := s.formatMessage(logItem.Message, project)
+		fields = withParsedFields(fields, parsed, notes)
 
 		validLogs = append(validLogs, &logs_core.LogItem{
 			ID:        id,
 			ProjectID: projectID,
 			Timestamp: time_parser.ParseTimestamp(logItem.Timestamp),
 			Level:     logItem.Level,
-			Message:   s.prettyFormatIfMessageJSON(logItem.Message),
-			Fields:    logItem.Fields,
+			Message:   message,
+			Fields:    fields,
 			ClientIP:  clientIP,
 			TraceID:   logItem.TraceID,
 			SpanID:    logItem.SpanID,
@@ -215,14 +223,6 @@ func (s *LogReceivingService) processLogItems(
 	}
 
 	return validLogs, errors, totalBatchSize, acceptedBytes
-}
-
-func (s *LogReceivingService) createLogError(index int, err error) LogSubmissionError {
-	message := err.Error()
-	if validationErr, ok := err.(*logs_core.ValidationError); ok {
-		message = validationErr.Code
-	}
-	return LogSubmissionError{Index: index, Message: message}
 }
 
 // logRejectionsIfAny logs an aggregated count per validation code for
@@ -244,6 +244,26 @@ func rejectedByCode(errors []LogSubmissionError) map[string]int {
 		byCode[e.Message]++
 	}
 	return byCode
+}
+
+// withParsedFields adds fields taken from the message where the log's own
+// attributes don't already have the name, then keepLogItem's notes.
+func withParsedFields(fields map[string]any, parsed map[string]string, notes map[string]string) map[string]any {
+	if len(parsed) == 0 && len(notes) == 0 {
+		return fields
+	}
+	if fields == nil {
+		fields = make(map[string]any)
+	}
+	for name, value := range parsed {
+		if _, taken := fields[name]; !taken {
+			fields[name] = value
+		}
+	}
+	for name, value := range notes {
+		fields[name] = value
+	}
+	return fields
 }
 
 // requestRowIDs seeds the batch's row ids from the request as the sender
@@ -491,45 +511,42 @@ func (s *LogReceivingService) takeRateLimit(project *projects_models.Project, n 
 	}
 }
 
-func (s *LogReceivingService) validateLogItemWithSize(
+// keepLogItem makes an item with a message storable instead of refusing it:
+// a sender never retries one record of an accepted batch, so a refused record
+// is lost. An unknown level becomes info, a message over the project's size
+// limit is cut to fit, and a timestamp that can't be stored becomes the
+// arrival time. The returned notes (fields) say what
+// was changed.
+func (s *LogReceivingService) keepLogItem(
 	entry *LogItemRequestDTO,
 	project *projects_models.Project,
 	logSize int,
-) error {
-	if !entry.Level.IsValid() {
-		return &logs_core.ValidationError{
-			Code:    logs_core.ErrorInvalidLogLevel,
-			Message: "invalid log level",
-			Field:   "level",
-		}
-	}
+) map[string]string {
+	notes := make(map[string]string)
 
-	if strings.TrimSpace(entry.Message) == "" {
-		return &logs_core.ValidationError{
-			Code:    logs_core.ErrorMessageEmpty,
-			Message: "message cannot be empty",
-			Field:   "message",
+	level := s.normalizeLogLevel(entry.Level)
+	if !level.IsValid() {
+		if original := strings.TrimSpace(string(entry.Level)); original != "" {
+			notes[FieldOriginalLevel] = truncateUTF8(original, maxParsedValueBytes)
 		}
+		level = logs_core.LogLevelInfo
 	}
+	entry.Level = level
 
-	// MaxLogSizeKB <= 0 means unlimited, like the other per-project limits;
-	// otherwise 0 would reject every log.
+	// MaxLogSizeKB <= 0 means unlimited, like the other per-project limits.
 	if maxLogSizeKB := project.EffectiveMaxLogSizeKB(); maxLogSizeKB > 0 {
-		maxSizeBytes := maxLogSizeKB * MaxLogSizeFactor
-		if logSize > maxSizeBytes {
-			return &logs_core.ValidationError{
-				Code:    logs_core.ErrorLogTooLarge,
-				Message: fmt.Sprintf("log size %d bytes exceeds maximum %d bytes", logSize, maxSizeBytes),
-				Field:   "size",
-			}
+		if over := logSize - maxLogSizeKB*MaxLogSizeFactor; over > 0 {
+			notes[FieldTruncatedBytes] = strconv.Itoa(len(entry.Message))
+			entry.Message = truncateUTF8(entry.Message, max(len(entry.Message)-over, minKeptMessageBytes))
 		}
 	}
 
-	if err := s.validateTimestamp(entry.Timestamp); err != nil {
-		return err
+	if s.validateTimestamp(entry.Timestamp) != nil {
+		notes[FieldOriginalTimestamp] = truncateUTF8(fmt.Sprint(entry.Timestamp), maxParsedValueBytes)
+		entry.Timestamp = nil
 	}
 
-	return nil
+	return notes
 }
 
 func (s *LogReceivingService) validateTotalBatchSize(totalBatchSize int) error {
@@ -543,13 +560,15 @@ func (s *LogReceivingService) validateTotalBatchSize(totalBatchSize int) error {
 	return nil
 }
 
-func (s *LogReceivingService) calculateLogSize(entry *LogItemRequestDTO) (int, error) {
+// calculateLogSize is the item's JSON size. A value JSON can't hold (a NaN
+// attribute) falls back to the message's size rather than losing the log.
+func (s *LogReceivingService) calculateLogSize(entry *LogItemRequestDTO) int {
 	jsonData, err := json.Marshal(entry)
 	if err != nil {
-		return 0, err
+		return len(entry.Message)
 	}
 
-	return len(jsonData), nil
+	return len(jsonData)
 }
 
 func (s *LogReceivingService) matchesDomain(origin, allowedDomain string) bool {
@@ -578,19 +597,38 @@ func (s *LogReceivingService) matchesIPOrCIDR(ip net.IP, allowedIP string) bool 
 	return false
 }
 
-func (s *LogReceivingService) prettyFormatIfMessageJSON(message string) string {
+// formatMessage trims the message, indents a JSON object or array, and with
+// the project's parsing options on returns fields taken from it: a JSON
+// object's keys, or a plain-text message's key=value pairs.
+func (s *LogReceivingService) formatMessage(
+	message string,
+	project *projects_models.Project,
+) (string, map[string]string) {
+	return formatMessage(message, project.ParseJSONMessages, project.ParseKVMessages)
+}
+
+func formatMessage(message string, parseJSON, parseKV bool) (string, map[string]string) {
 	message = strings.TrimSpace(message)
-	if message == "" {
-		return message
+	value, isJSON := decodeJSONMessage(message)
+	if !isJSON {
+		if parseKV {
+			return message, kvMessageFields(message)
+		}
+		return message, nil
 	}
 
+	var fields map[string]string
+	if parseJSON {
+		fields = jsonMessageFields(value)
+	}
+	return prettyJSONMessage(message, value), fields
+}
+
+// prettyJSONMessage indents a decoded JSON message, or keeps it as sent when
+// indenting would grow it too much.
+func prettyJSONMessage(message string, jsonData any) string {
 	limit := len(message)*maxPrettyJSONGrowth + prettyJSONSlack
 	if !indentedSizeWithin(message, maxPrettyJSONDepth, limit) {
-		return message
-	}
-
-	var jsonData any
-	if err := json.Unmarshal([]byte(message), &jsonData); err != nil {
 		return message
 	}
 
@@ -655,7 +693,7 @@ func (s *LogReceivingService) normalizeLogLevel(level logs_core.LogLevel) logs_c
 		return logs_core.LogLevelFatal
 
 	default:
-		// Unknown levels are kept, lowercased like every stored level.
+		// Lowercased like every stored level; keepLogItem stores it as info.
 		return logs_core.LogLevel(strings.ToLower(normalizedLevel))
 	}
 }

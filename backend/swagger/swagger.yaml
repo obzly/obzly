@@ -4180,7 +4180,6 @@ definitions:
       level:
         $ref: '#/definitions/logs_core.LogLevel'
       message:
-        maxLength: 10000
         type: string
       spanId:
         maxLength: 16
@@ -4191,9 +4190,6 @@ definitions:
           with a trace.
         maxLength: 32
         type: string
-    required:
-    - level
-    - message
     type: object
   logs_receiving.LogSubmissionError:
     properties:
@@ -5623,6 +5619,13 @@ definitions:
         description: |-
           OrgPlan is the organization plan this Site enforces, when it limits anything
           (for the settings page; the Effective* methods read orgplan.Current).
+      parseJsonMessages:
+        description: |-
+          ParseJSONMessages / ParseKVMessages turn a log message's JSON object
+          keys / key=value pairs into fields at ingest (logs_receiving.formatMessage).
+        type: boolean
+      parseKvMessages:
+        type: boolean
       plan:
         $ref: '#/definitions/users_models.UserPlan'
       planId:
