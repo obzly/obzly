@@ -214,7 +214,7 @@ func (w *fakeWriter) Append(entries map[uuid.UUID][]*logs_core.LogItem) error {
 	return nil
 }
 
-func (w *fakeWriter) Flush(projectID uuid.UUID) (*segments.SegmentRecord, error) {
+func (w *fakeWriter) Flush(projectID uuid.UUID, _ segments.IngestSeqs) (*segments.SegmentRecord, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	rows := w.buffered[projectID]
@@ -240,6 +240,8 @@ func (w *fakeWriter) Upload(_ context.Context, _ *segments.SegmentRecord) error 
 	w.uploaded++
 	return nil
 }
+
+func (w *fakeWriter) Acked([]uuid.UUID) error { return nil }
 
 func (w *fakeWriter) setFailUploads(fail bool) {
 	w.mu.Lock()
@@ -303,7 +305,7 @@ func handleNext(
 	msg, err := consumer.Next(jetstream.FetchMaxWait(5 * time.Second))
 	require.NoError(t, err)
 	require.NoError(t, sink.Handle(broker.ShardFor(projectID), projectID, msg.Data(),
-		broker.NewAck(client.Conn, msg.Reply())))
+		broker.NewAck(client.Conn, msg.Reply(), 0)))
 	require.NoError(t, client.Conn.Flush())
 }
 
@@ -318,7 +320,7 @@ func handleNextOn(
 	t.Helper()
 	msg, err := consumer.Next(jetstream.FetchMaxWait(5 * time.Second))
 	require.NoError(t, err)
-	require.NoError(t, sink.Handle(shard, projectID, msg.Data(), broker.NewAck(client.Conn, msg.Reply())))
+	require.NoError(t, sink.Handle(shard, projectID, msg.Data(), broker.NewAck(client.Conn, msg.Reply(), 0)))
 	require.NoError(t, client.Conn.Flush())
 }
 

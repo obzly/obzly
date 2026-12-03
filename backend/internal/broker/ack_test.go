@@ -51,7 +51,7 @@ func fetchAcks(t *testing.T, client *Client, count int) []Ack {
 	require.NoError(t, err)
 	var acks []Ack
 	for msg := range batch.Messages() {
-		acks = append(acks, NewAck(client.Conn, msg.Reply()))
+		acks = append(acks, NewAck(client.Conn, msg.Reply(), 0))
 	}
 	require.Len(t, acks, count)
 	return acks

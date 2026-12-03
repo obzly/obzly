@@ -86,6 +86,12 @@ stream straight into the cache file.
   lab's k3s node did this at 8 GB).
 - **The AI usage pages and web analytics use the same sandbox,** admitted by the same gate (web
   analytics on the `worker`, against the worker's memory). Under contention they also answer `429`.
+- **The newest rows are decoded in Go.** A query reaching the last minutes also reads the batches
+  still in the brokers (the tail) and turns them into a file on the replica that serves it: 32 MB of
+  pending payload at a time, in chunks of at most 8 MB on four writers, so about 150 MB of Go heap
+  per signal at the peak, more on a replica that hasn't served a query since the project's last
+  upload. Before the next release after v1.2.5 it read up to 256 MB at once and could OOM-kill a
+  fresh `api` replica.
 
 ## Recommended pod sizes
 
@@ -98,7 +104,7 @@ when a pod is OOM-killed.
 | `api` | 2 GiB, 2 CPU | 4-8 GiB, 2-4 CPU, requests = limits | SQL mode runs on the `api` replica that receives the request; more memory buys bigger windows before spilling |
 | `querier` | 2 GiB, 2 CPU | 4 GiB, 2-4 CPU | Runs search fragments; scale out with `querier.autoscaling` |
 | `worker` | 3 GiB, 1 CPU | 4-6 GiB, 2+ CPU | Ingest, compaction, rollups and web analytics; at least 2 CPU for a busy project |
-| `broker` | 2 GiB, 1 CPU request | 2 GiB, 1-2 CPU, requests = limits | Memory follows the ingest buffer, not queries. A starved broker misses heartbeats and stream leaders move while ingest stalls: give brokers Guaranteed QoS on busy nodes |
+| `broker` | 4 GiB, 1 CPU request | 4 GiB or more, 1-2 CPU, requests = limits | Memory follows the ingest buffer and the streams' Raft logs, not queries: a broker replays its Raft logs into memory when it starts (keep `obzly_broker_raft_log_bytes` under a third of the limit, see [broker-memory.md](runbooks/broker-memory.md)). A starved broker misses heartbeats and stream leaders move while ingest stalls: give brokers Guaranteed QoS on busy nodes |
 
 A rough guide for SQL mode: about 350 bytes per line in the window before it spills. A one-hour
 window of a project ingesting 3,600 lines per second (13 million lines) needs about 4.5 GB to run

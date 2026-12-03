@@ -285,6 +285,9 @@ var toolMetas = map[string]toolMeta{
 		"sources":     listField("Sources with each signal's health, last seen and rate"),
 		"generatedAt": text(""), "quietAfterMinutes": number(""), "stoppedAfterHours": number(""),
 		"rateWindowMinutes": number(""), "moreSourcesNotReported": boolean(""),
+		"refused": listField("What receivers refused in the last refusedWindowHours, by signal and " +
+			"reason, most first; retried false means the sender dropped it"),
+		"refusedWindowHours": number(""),
 	})},
 	"inventory_summary": {"Inventory summary", output(jsonSchema{
 		"total": number(""), "kinds": anyValue("Assets by kind, then health"), "health": anyValue(""),

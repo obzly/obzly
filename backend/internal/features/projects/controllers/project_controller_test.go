@@ -1296,3 +1296,24 @@ type AuditLogWriterStub struct{}
 
 func (a *AuditLogWriterStub) WriteAuditLog(message string, userID *uuid.UUID, projectID *uuid.UUID) {
 }
+
+func Test_UpdateProject_MessageParsingOptions_AreSavedAndReadBack(t *testing.T) {
+	users_testing.CleanupPlans()
+	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
+	user := users_testing.CreateTestUser(users_enums.UserRoleMember)
+	project, _ := projects_testing.CreateTestProjectWithToken("Parsing options", user.Token, router)
+	assert.False(t, project.ParseJSONMessages)
+	assert.False(t, project.ParseKVMessages)
+
+	update := *project
+	update.ParseJSONMessages, update.ParseKVMessages = true, true
+	var updated projects_models.Project
+	test_utils.MakePutRequestAndUnmarshal(t, router, "/api/v1/projects/"+project.ID.String(), "Bearer "+user.Token,
+		update, http.StatusOK, &updated)
+
+	var read projects_models.Project
+	test_utils.MakeGetRequestAndUnmarshal(t, router, "/api/v1/projects/"+project.ID.String(), "Bearer "+user.Token,
+		http.StatusOK, &read)
+	assert.True(t, read.ParseJSONMessages)
+	assert.True(t, read.ParseKVMessages)
+}

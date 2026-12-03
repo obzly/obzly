@@ -10,6 +10,8 @@ import (
 	"time"
 
 	access_tokens "obzly/internal/features/access_tokens"
+	"obzly/internal/features/ingestion"
+	logs_core "obzly/internal/features/logs/core"
 	mcp_server "obzly/internal/features/mcp"
 	metrics_core "obzly/internal/features/metrics/core"
 	projects_testing "obzly/internal/features/projects/testing"
@@ -269,4 +271,37 @@ func callError(t *testing.T, session *mcp.ClientSession, name string, args map[s
 	require.NoError(t, err)
 	require.True(t, result.IsError, "%s should fail: %s", name, text(result))
 	return text(result)
+}
+
+func Test_MCP_IngestionStatus_ReportsRefusedRecords(t *testing.T) {
+	router := createRouter()
+	server := httptest.NewServer(router)
+	defer server.Close()
+	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
+	project := projects_testing.CreateTestProject("MCP refused "+uuid.NewString()[:8], owner, router)
+	ingestion.GetTracker().Refused(project.ID, ingestion.SignalLogs, logs_core.ErrorRateLimitExceeded, 7)
+	require.NoError(t, ingestion.GetTracker().Flush(context.Background()))
+	session := connect(t, server.URL, createToken(t, router, owner))
+
+	var status struct {
+		Refused []struct {
+			Signal  string `json:"signal"`
+			Reason  string `json:"reason"`
+			Count   int    `json:"count"`
+			Retried bool   `json:"retried"`
+		} `json:"refused"`
+		RefusedWindowHours int `json:"refusedWindowHours"`
+	}
+	text := callText(t, session, "ingestion_status", map[string]any{"project": project.ID.String()})
+	require.NoError(t, json.Unmarshal([]byte(text), &status), text)
+	require.Len(t, status.Refused, 1)
+	assert.Equal(t, "logs", status.Refused[0].Signal)
+	assert.Equal(t, logs_core.ErrorRateLimitExceeded, status.Refused[0].Reason)
+	assert.Equal(t, 7, status.Refused[0].Count)
+	assert.True(t, status.Refused[0].Retried)
+	assert.Equal(t, 24, status.RefusedWindowHours)
+
+	text = callText(t, session, "ingestion_status", map[string]any{"project": project.ID.String(), "signal": "traces"})
+	require.NoError(t, json.Unmarshal([]byte(text), &status), text)
+	assert.Empty(t, status.Refused, "the signal filter applies to refusals too")
 }

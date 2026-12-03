@@ -223,6 +223,9 @@ func (t *toolSet) ingestionStatus(ctx context.Context, user *users_models.User, 
 		QuietAfterMinutes int              `json:"quietAfterMinutes"`
 		StoppedAfterHours int              `json:"stoppedAfterHours"`
 		RateWindowMinutes int              `json:"rateWindowMinutes"`
+		// Refused: what receivers refused lately, by signal and reason.
+		Refused            []map[string]any `json:"refused"`
+		RefusedWindowHours int              `json:"refusedWindowHours"`
 	}
 	if err := t.exec.siteCall(ctx, user, args.Site, http.MethodGet,
 		"/projects/"+projectID+"/ingestion-status", nil, nil, &response); err != nil {
@@ -240,6 +243,12 @@ func (t *toolSet) ingestionStatus(ctx context.Context, user *users_models.User, 
 		}
 		sources = append(sources, source)
 	}
+	refused := make([]map[string]any, 0, len(response.Refused))
+	for _, entry := range response.Refused {
+		if signal == "" || entry["signal"] == signal {
+			refused = append(refused, entry)
+		}
+	}
 	filter := ingestionStatusArgs{projectArgs: args.projectArgs, Health: args.Health, Signal: args.Signal}
 	page, offset, err := pageOf("ingestion_status", filter, args.Cursor, sources, clampRows(args.Limit, defaultRows))
 	if err != nil {
@@ -249,6 +258,8 @@ func (t *toolSet) ingestionStatus(ctx context.Context, user *users_models.User, 
 		"generatedAt": response.GeneratedAt, "quietAfterMinutes": response.QuietAfterMinutes,
 		"stoppedAfterHours": response.StoppedAfterHours, "rateWindowMinutes": response.RateWindowMinutes,
 		"moreSourcesNotReported": response.Truncated,
+		"refused":                refused,
+		"refusedWindowHours":     response.RefusedWindowHours,
 	}), nil
 }
 

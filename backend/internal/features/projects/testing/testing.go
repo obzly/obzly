@@ -31,6 +31,8 @@ type ProjectConfigurationDTO struct {
 	MaxLogSizeKB       int      `json:"maxLogSizeKB"`
 	// Pointer so call sites that don't set it default to true (limits enforced).
 	IsRateLimitingEnabled *bool `json:"isRateLimitingEnabled"`
+	ParseJSONMessages     bool  `json:"parseJsonMessages"`
+	ParseKVMessages       bool  `json:"parseKvMessages"`
 }
 
 func CreateTestRouter(controllers ...ControllerInterface) *gin.Engine {
@@ -420,6 +422,8 @@ func CreateTestProjectWithConfiguration(
 		IsRateLimitingEnabled: rateLimitingEnabled,
 		LogsPerSecondLimit:    config.LogsPerSecondLimit,
 		MaxLogSizeKB:          config.MaxLogSizeKB,
+		ParseJSONMessages:     config.ParseJSONMessages,
+		ParseKVMessages:       config.ParseKVMessages,
 	}
 
 	return UpdateProject(project, updateData, owner.Token, router)

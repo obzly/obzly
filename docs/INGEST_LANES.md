@@ -98,6 +98,15 @@ left them in the tail, counted twice. Each delta now records its sequence range 
 refresh reads each subject's oldest pending sequence (`broker.FirstPendingSeqs`, exact subjects):
 a delta is kept, re-read for its pending batches only, or dropped per lane.
 
+A worker's segment is readable (on its disk, or uploaded) before JetStream confirms its batches'
+acks, so a query in that window got those rows from the segment and the tail. Each L0 segment now
+records its batches' stream sequences (`stream_segments.ingest_seqs`) until the acks are
+confirmed, then `acked_at`. A query passes the sequences of its readable segments to the tail,
+which writes such batches as deltas of their own and leaves them out of that query. Once cleared,
+the segment counts as readable from `acked_at`, so a tail refreshed before the acks is refreshed
+again. Compaction waits for the confirmation (at most `segments.IngestAckGrace`), since a merged
+file has no sequences.
+
 ### Deciding K
 
 A leader-locked task on the workers (`ingest-lanes`, every minute) sets each project's K per signal:

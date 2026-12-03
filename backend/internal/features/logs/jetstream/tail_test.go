@@ -108,11 +108,11 @@ func Test_Tail_SegmentNewerThanTheTail_QueryStillGetsThePendingRows(t *testing.T
 	projectID := uuid.New()
 	publishLogs(t, client, projectID, 3)
 	require.Eventually(t, func() bool {
-		return len(tail.TailFiles(ctx, projectID, logs_core.StreamLogs, time.Time{})) > 0
+		return len(tail.TailFiles(ctx, projectID, logs_core.StreamLogs, time.Time{}, nil)) > 0
 	}, 15*time.Second, 50*time.Millisecond)
 
 	uploadedJustNow := time.Now().UTC()
-	files := tail.TailFiles(ctx, projectID, logs_core.StreamLogs, uploadedJustNow)
+	files := tail.TailFiles(ctx, projectID, logs_core.StreamLogs, uploadedJustNow, nil)
 
 	require.NotEmpty(t, files)
 }

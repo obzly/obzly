@@ -5,6 +5,7 @@ package otlp_logs
 
 import (
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -175,6 +176,13 @@ func stringifyAnyValue(value any) string {
 		return strconv.FormatInt(typed, 10)
 	case float64:
 		return strconv.FormatFloat(typed, 'f', -1, 64)
+	case map[string]any, []any:
+		// JSON, not Go's map[...] syntax, so the message reads as the sender
+		// meant it and a project parsing JSON messages gets its fields.
+		if encoded, err := json.Marshal(typed); err == nil {
+			return string(encoded)
+		}
+		return fmt.Sprintf("%v", typed)
 	default:
 		return fmt.Sprintf("%v", typed)
 	}

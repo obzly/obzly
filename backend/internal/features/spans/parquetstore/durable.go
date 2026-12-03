@@ -40,8 +40,13 @@ func (w *DurableWriter) Append(entries map[uuid.UUID][]*spans_core.Span) error {
 }
 
 // Flush writes one project's rows to a catalogued segment; nil if none.
-func (w *DurableWriter) Flush(projectID uuid.UUID) (*segments.SegmentRecord, error) {
-	return w.ingester.FlushProject(projectID)
+func (w *DurableWriter) Flush(projectID uuid.UUID, ingestSeqs segments.IngestSeqs) (*segments.SegmentRecord, error) {
+	return w.ingester.FlushProject(projectID, ingestSeqs)
+}
+
+// Acked records that the batches of segments ids are acked.
+func (w *DurableWriter) Acked(ids []uuid.UUID) error {
+	return w.segmentRepo.ClearIngestSeqs(ids)
 }
 
 // Upload makes a flushed segment durable in object storage.

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -60,7 +61,15 @@ const (
 	// tailMinChunkBytes: a refresh splits its new batches into chunks of at
 	// least this much payload, one per writer.
 	tailMinChunkBytes = 4 << 20
-	// tailMaxBytes bounds one read; a worker flushes a project at
+	// tailMaxChunkBytes: no chunk has more payload than this. A writer
+	// decodes its whole chunk (JSON into log items, 2-3x the payload) before
+	// writing it: four 64 MB chunks of a 256 MB pending window OOM-killed a
+	// fresh 4 GiB API replica on its first query.
+	tailMaxChunkBytes = 8 << 20
+	// tailPageBytes: a refresh reads this much payload, writes it, then
+	// reads on, so it never holds the whole pending window at once.
+	tailPageBytes = 32 << 20
+	// tailMaxBytes bounds one refresh; a worker flushes a project at
 	// INGEST_L0_TARGET_BYTES, so pending batches rarely exceed it.
 	tailMaxBytes = 256 << 20
 	// tailFileGrace keeps a replaced file for queries already reading it.
@@ -78,10 +87,11 @@ type Tail struct {
 	log     *slog.Logger
 	writers chan DeltaWriter
 	merger  *sql.DB
-	// wait, maxWait, minChunk: TailWaitForRefresh, TailMaxWaitForRefresh and
-	// tailMinChunkBytes, shorter in tests.
-	wait, maxWait time.Duration
-	minChunk      int
+	// wait, maxWait, minChunk, maxChunk, page, maxBytes: TailWaitForRefresh,
+	// TailMaxWaitForRefresh, tailMinChunkBytes, tailMaxChunkBytes,
+	// tailPageBytes and tailMaxBytes, smaller in tests.
+	wait, maxWait                      time.Duration
+	minChunk, maxChunk, page, maxBytes int
 
 	mu      sync.Mutex
 	entries map[uuid.UUID]*tailEntry
@@ -104,16 +114,36 @@ type tailEntry struct {
 	refreshed chan struct{}
 	progress  chan struct{}
 	writing   int
+	// covered: per batch (stream sequence), the streams whose readable
+	// segments queries saw holding it before its ack was confirmed. A
+	// refresh writes such batches as deltas of their own (see tailDelta),
+	// so a query leaves out only those. readUpTo: the newest sequence a
+	// refresh has read; a covered batch at or before it in no delta is
+	// acked.
+	covered  map[uint64]map[string]bool
+	readUpTo uint64
 }
 
-// tailDelta holds the rows of batches firstSeq..lastSeq, one file per
-// stream that has any. subjects is the sequence range of its batches per
-// subject: with lanes a project's batches are on several shards, each acked
-// on its own, so whether a delta is still pending is decided per subject.
+// tailDelta holds the rows of batches seqs (firstSeq..lastSeq), one file
+// per stream that has any. subjects is the sequence range of its batches
+// per subject: with lanes a project's batches are on several shards, each
+// acked on its own, so whether a delta is still pending is decided per
+// subject. covers: the streams (coverKey) with a readable segment holding
+// every one of its batches, "" for none; a delta's batches all have the
+// same, so a query leaving out a delta for a segment it reads loses no
+// other batch.
 type tailDelta struct {
 	firstSeq, lastSeq uint64
+	seqs              map[uint64]bool
+	covers            string
 	subjects          map[string]seqRange
 	files             map[string]*segments.Segment
+}
+
+// tailJob is batches to write as one delta.
+type tailJob struct {
+	batches []broker.PendingMessage
+	covers  string
 }
 
 type seqRange struct {
@@ -155,6 +185,7 @@ func NewTail(signal, dir string, newWriter func() (DeltaWriter, error), log *slo
 	telemetry.RegisterDuckDB("tail_merger_"+signal, merger, segments.MemoryLimitBytes(segments.TailMergerMemoryLimit))
 	return &Tail{signal: signal, dir: dir, log: log.With("signal", signal), writers: writers, merger: merger,
 		wait: TailWaitForRefresh, maxWait: TailMaxWaitForRefresh, minChunk: tailMinChunkBytes,
+		maxChunk: tailMaxChunkBytes, page: tailPageBytes, maxBytes: tailMaxBytes,
 		entries: map[uuid.UUID]*tailEntry{}}, nil
 }
 
@@ -164,11 +195,17 @@ func NewTail(signal, dir string, newWriter func() (DeltaWriter, error), log *slo
 // refreshed first, waiting as long as TailWaitForRefresh and
 // TailMaxWaitForRefresh allow; the query then gets every delta checked
 // after newestReadable, all of them unless the refresh is still writing.
+//
+// covered: batches the query's readable segments hold, their acks maybe not
+// confirmed (segments.IngestSeqs). The query gets no delta holding one of
+// them; a delta that also holds other batches is rewritten first, so it
+// loses no rows.
 func (t *Tail) TailFiles(
 	ctx context.Context,
 	projectID uuid.UUID,
 	stream string,
 	newestReadable time.Time,
+	covered []uint64,
 ) []segments.TailFile {
 	if broker.Default() == nil {
 		return nil
@@ -176,15 +213,20 @@ func (t *Tail) TailFiles(
 	entry := t.entry(projectID)
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
+	skip := entry.cover(stream, covered)
 
 	fresh := !entry.refreshedAt.IsZero() && time.Since(entry.refreshedAt) <= TailRefreshAfter &&
-		newestReadable.Before(entry.refreshedAt)
+		newestReadable.Before(entry.refreshedAt) && !entry.mixed()
 	// A refresh that was already running may have checked its deltas before
-	// newestReadable: then the next one is waited for too.
+	// newestReadable, or written them before covered: then the next one is
+	// waited for too.
 	for attempt := 0; !fresh && attempt < 2; attempt++ {
 		t.startRefresh(projectID, entry)
 		t.waitForRefresh(ctx, entry, newestReadable)
-		if newestReadable.Before(entry.checkedAt) || entry.refreshed != nil || ctx.Err() != nil {
+		if ctx.Err() != nil {
+			break
+		}
+		if !entry.mixed() && (newestReadable.Before(entry.checkedAt) || entry.refreshed != nil) {
 			break
 		}
 	}
@@ -194,21 +236,24 @@ func (t *Tail) TailFiles(
 
 	var files []segments.TailFile
 	for _, delta := range entry.deltas {
-		if file := delta.files[stream]; file != nil {
-			files = append(files, segments.TailFile{Path: file.Path, MinTime: file.MinTime, MaxTime: file.MaxTime})
+		file := delta.files[stream]
+		if file == nil || delta.holdsAny(skip) {
+			continue
 		}
+		files = append(files, segments.TailFile{Path: file.Path, MinTime: file.MinTime, MaxTime: file.MaxTime})
 	}
 	return files
 }
 
 // waitForRefresh waits until the running refresh has checked its deltas
 // after newestReadable and written every chunk (a merge after that changes
-// no rows): up to t.wait, or t.maxWait once it is writing. Call with
-// entry.mu held; it is released while waiting.
+// no rows), and no delta mixes covered batches with others: up to t.wait,
+// or t.maxWait once it is writing. Call with entry.mu held; it is released
+// while waiting.
 func (t *Tail) waitForRefresh(ctx context.Context, entry *tailEntry, newestReadable time.Time) {
 	start := time.Now()
 	deadline := start.Add(t.wait)
-	for entry.refreshed != nil && (entry.writing != 0 || !newestReadable.Before(entry.checkedAt)) {
+	for entry.refreshed != nil && (entry.writing != 0 || !newestReadable.Before(entry.checkedAt) || entry.mixed()) {
 		refreshed, progress := entry.refreshed, entry.progress
 		entry.mu.Unlock()
 		timer := time.NewTimer(time.Until(deadline))
@@ -286,9 +331,14 @@ func (t *Tail) refresh(ctx context.Context, projectID uuid.UUID, entry *tailEntr
 
 	var kept, partial, dropped []tailDelta
 	from := uint64(1)
+	entry.mu.Lock()
 	for _, delta := range old {
 		from = max(from, delta.lastSeq+1)
-		switch deltaPending(delta, firsts) {
+		state := deltaPending(delta, firsts)
+		if state == allPending && entry.regroup(delta) {
+			state = somePending
+		}
+		switch state {
 		case allPending:
 			kept = append(kept, delta)
 		case somePending:
@@ -298,7 +348,6 @@ func (t *Tail) refresh(ctx context.Context, projectID uuid.UUID, entry *tailEntr
 			dropped = append(dropped, delta)
 		}
 	}
-	entry.mu.Lock()
 	entry.deltas = kept
 	entry.checkedAt = startedAt
 	entry.mu.Unlock()
@@ -316,33 +365,30 @@ func (t *Tail) refresh(ctx context.Context, projectID uuid.UUID, entry *tailEntr
 	}
 	entry.mu.Lock()
 	entry.refreshedAt = startedAt
+	entry.forgetAcked()
 	entry.mu.Unlock()
 	return nil
 }
 
-// extend re-reads the pending batches of partly acked deltas, adds the
-// batches from seq from on, and merges past TailMaxDeltas.
+// extend re-reads the pending batches of partly acked (or regrouped)
+// deltas, adds the batches from seq from on (at most t.maxBytes), and
+// merges past TailMaxDeltas.
 func (t *Tail) extend(ctx context.Context, projectID uuid.UUID, entry *tailEntry, partial []tailDelta,
 	from uint64,
 ) error {
 	// Acked batches are gone from the stream: re-reading a partly acked
-	// delta's range keeps only its pending ones.
-	var jobs [][]broker.PendingMessage
+	// delta's range keeps only its pending ones, and of those only its own
+	// (another delta's batches can be in the same range). A re-read isn't
+	// held to the budget: a batch left out would never be read again.
 	for _, delta := range partial {
-		pending, err := t.read(ctx, projectID, delta.firstSeq, delta.lastSeq)
-		if err != nil {
+		unlimited := math.MaxInt
+		if err := t.writeRange(ctx, projectID, entry, seqRange{delta.firstSeq, delta.lastSeq}, delta.seqs,
+			&unlimited, true); err != nil {
 			return err
 		}
-		if len(pending) > 0 {
-			jobs = append(jobs, pending)
-		}
 	}
-	newer, err := t.read(ctx, projectID, from, 0)
-	if err != nil {
-		return err
-	}
-	jobs = append(jobs, t.chunks(newer)...)
-	if err := t.writeAll(projectID, entry, jobs); err != nil {
+	budget := t.maxBytes
+	if err := t.writeRange(ctx, projectID, entry, seqRange{from, 0}, nil, &budget, false); err != nil {
 		return err
 	}
 
@@ -352,28 +398,115 @@ func (t *Tail) extend(ctx context.Context, projectID uuid.UUID, entry *tailEntry
 	if len(deltas) <= TailMaxDeltas {
 		return nil
 	}
-	merged, err := t.merge(projectID, deltas)
+	// Deltas of covered batches stay apart: they are few and acked soon.
+	var plain, apart []tailDelta
+	for _, delta := range deltas {
+		if delta.covers == "" {
+			plain = append(plain, delta)
+		} else {
+			apart = append(apart, delta)
+		}
+	}
+	if len(plain) < 2 {
+		return nil
+	}
+	merged, err := t.merge(projectID, plain)
 	if err != nil {
 		return err
 	}
 	entry.mu.Lock()
-	entry.deltas = []tailDelta{merged}
+	entry.deltas = append(apart, merged)
+	slices.SortFunc(entry.deltas, func(a, b tailDelta) int { return cmp.Compare(a.firstSeq, b.firstSeq) })
 	entry.mu.Unlock()
-	t.retire(deltas)
+	t.retire(plain)
 	return nil
 }
 
+// writeRange writes the pending batches r.first..r.last (last 0: to the end)
+// a page at a time, each page's chunks before the next page is read, so a
+// refresh holds one page and the chunks being decoded, whatever the backlog.
+// only: if set, the batches to keep. It stops when *budget (bytes of
+// payload left for this refresh) runs out. moreRanges: another range
+// follows, so the refresh isn't done after this one.
+func (t *Tail) writeRange(ctx context.Context, projectID uuid.UUID, entry *tailEntry, r seqRange,
+	only map[uint64]bool, budget *int, moreRanges bool,
+) error {
+	next := r.first
+	for *budget > 0 {
+		page, truncated, err := t.read(ctx, projectID, next, r.last, min(max(t.page, broker.MaxIngestPayload), *budget))
+		if err != nil {
+			return err
+		}
+		if len(page) == 0 {
+			return nil
+		}
+		for _, msg := range page {
+			*budget -= len(msg.Data)
+		}
+		next = page[len(page)-1].Seq + 1
+		if only != nil {
+			page = slices.DeleteFunc(page, func(msg broker.PendingMessage) bool { return !only[msg.Seq] })
+		}
+		more := (truncated && *budget > 0) || moreRanges
+		if err := t.writeAll(projectID, entry, t.jobs(entry, page), more); err != nil {
+			return err
+		}
+		entry.mu.Lock()
+		entry.readUpTo = max(entry.readUpTo, next-1)
+		entry.mu.Unlock()
+		if !truncated {
+			return nil
+		}
+	}
+	return nil
+}
+
+// jobs splits batches into deltas to write: by what covers them, then each
+// group in chunks.
+func (t *Tail) jobs(entry *tailEntry, batches []broker.PendingMessage) []tailJob {
+	entry.mu.Lock()
+	var order []string
+	groups := map[string][]broker.PendingMessage{}
+	for _, msg := range batches {
+		key := entry.coverKey(msg.Seq)
+		if _, ok := groups[key]; !ok {
+			order = append(order, key)
+		}
+		groups[key] = append(groups[key], msg)
+	}
+	entry.mu.Unlock()
+	var jobs []tailJob
+	for _, key := range order {
+		for _, chunk := range t.chunks(groups[key]) {
+			jobs = append(jobs, tailJob{batches: chunk, covers: key})
+		}
+	}
+	return jobs
+}
+
 // writeAll writes each job's batches as a delta on the writers, adding each
-// to entry as it is done.
-func (t *Tail) writeAll(projectID uuid.UUID, entry *tailEntry, jobs [][]broker.PendingMessage) error {
+// to entry as it is done. more: the refresh reads on after these, so the
+// last one done leaves entry writing at -1 (reading), not 0, and a waiting
+// query doesn't take the deltas so far as the whole tail.
+func (t *Tail) writeAll(projectID uuid.UUID, entry *tailEntry, jobs []tailJob, more bool) error {
 	var (
 		wg     sync.WaitGroup
 		mu     sync.Mutex
 		failed error
 	)
 	entry.mu.Lock()
-	entry.setWriting(len(jobs))
+	switch {
+	case len(jobs) > 0:
+		entry.setWriting(len(jobs))
+	case more:
+		entry.setWriting(-1)
+	default:
+		entry.setWriting(0)
+	}
 	entry.mu.Unlock()
+	if len(jobs) == 0 {
+		return nil
+	}
 	for _, job := range jobs {
 		wg.Go(func() {
 			write := <-t.writers
@@ -389,7 +522,11 @@ func (t *Tail) writeAll(projectID uuid.UUID, entry *tailEntry, jobs [][]broker.P
 				entry.deltas = append(entry.deltas, delta)
 				slices.SortFunc(entry.deltas, func(a, b tailDelta) int { return cmp.Compare(a.firstSeq, b.firstSeq) })
 			}
-			entry.setWriting(entry.writing - 1)
+			left := entry.writing - 1
+			if left == 0 && more {
+				left = -1
+			}
+			entry.setWriting(left)
 		})
 	}
 	wg.Wait()
@@ -397,7 +534,8 @@ func (t *Tail) writeAll(projectID uuid.UUID, entry *tailEntry, jobs [][]broker.P
 }
 
 // chunks splits batches, in order, into about equal parts by payload size:
-// one per writer, none under t.minChunk.
+// one per writer, none under t.minChunk, and more when a writer's share
+// would be over t.maxChunk.
 func (t *Tail) chunks(batches []broker.PendingMessage) [][]broker.PendingMessage {
 	if len(batches) == 0 {
 		return nil
@@ -406,7 +544,11 @@ func (t *Tail) chunks(batches []broker.PendingMessage) [][]broker.PendingMessage
 	for _, msg := range batches {
 		total += len(msg.Data)
 	}
-	parts := min(tailWriters, max(1, total/max(t.minChunk, 1)), len(batches))
+	parts := min(tailWriters, max(1, total/max(t.minChunk, 1)))
+	if t.maxChunk > 0 {
+		parts = max(parts, (total+t.maxChunk-1)/t.maxChunk)
+	}
+	parts = min(parts, len(batches))
 	var chunks [][]broker.PendingMessage
 	start, size := 0, 0
 	for i, msg := range batches {
@@ -420,20 +562,39 @@ func (t *Tail) chunks(batches []broker.PendingMessage) [][]broker.PendingMessage
 	if start < len(batches) {
 		chunks = append(chunks, batches[start:])
 	}
-	return chunks
+	if t.maxChunk <= 0 {
+		return chunks
+	}
+	// An even share can end one batch past maxChunk: split such a chunk.
+	capped := make([][]broker.PendingMessage, 0, len(chunks))
+	for _, chunk := range chunks {
+		begin, bytes := 0, 0
+		for i, msg := range chunk {
+			if bytes > 0 && bytes+len(msg.Data) > t.maxChunk {
+				capped = append(capped, chunk[begin:i])
+				begin, bytes = i, 0
+			}
+			bytes += len(msg.Data)
+		}
+		capped = append(capped, chunk[begin:])
+	}
+	return capped
 }
 
 // read returns the project's pending batches fromSeq..upToSeq (0: to the
-// end), up to tailMaxBytes.
-func (t *Tail) read(ctx context.Context, projectID uuid.UUID, fromSeq, upToSeq uint64) (
-	[]broker.PendingMessage, error,
+// end), up to maxBytes of payload; truncated: it stopped there with more left.
+func (t *Tail) read(ctx context.Context, projectID uuid.UUID, fromSeq, upToSeq uint64, maxBytes int) (
+	[]broker.PendingMessage, bool, error,
 ) {
 	pending, err := broker.Default().
-		PendingIngestRange(ctx, t.signal, projectID, fromSeq, upToSeq, tailMaxBytes)
-	if err != nil && !errors.Is(err, broker.ErrPendingTooLarge) {
-		return nil, err
+		PendingIngestRange(ctx, t.signal, projectID, fromSeq, upToSeq, maxBytes)
+	if errors.Is(err, broker.ErrPendingTooLarge) {
+		return pending, true, nil
 	}
-	return pending, nil
+	if err != nil {
+		return nil, false, err
+	}
+	return pending, false, nil
 }
 
 type pendingState int
@@ -469,31 +630,35 @@ func deltaPending(delta tailDelta, firsts map[string]uint64) pendingState {
 	}
 }
 
-// writeDelta writes pending (at least one batch) to files with write.
-func (t *Tail) writeDelta(write DeltaWriter, projectID uuid.UUID, pending []broker.PendingMessage) (
-	tailDelta, error,
-) {
+// writeDelta writes job's batches (at least one) to files with write.
+func (t *Tail) writeDelta(write DeltaWriter, projectID uuid.UUID, job tailJob) (tailDelta, error) {
+	pending := job.batches
 	payloads := make([][]byte, len(pending))
 	subjects := map[string]seqRange{}
+	seqs := make(map[uint64]bool, len(pending))
 	for i, msg := range pending {
 		payloads[i] = msg.Data
 		subjects[msg.Subject] = widen(subjects[msg.Subject], seqRange{msg.Seq, msg.Seq})
+		seqs[msg.Seq] = true
 	}
 	files, err := write(projectID, payloads)
 	if err != nil {
 		return tailDelta{}, err
 	}
-	return tailDelta{firstSeq: pending[0].Seq, lastSeq: pending[len(pending)-1].Seq, subjects: subjects,
-		files: files}, nil
+	return tailDelta{firstSeq: pending[0].Seq, lastSeq: pending[len(pending)-1].Seq, seqs: seqs,
+		covers: job.covers, subjects: subjects, files: files}, nil
 }
 
 // merge combines deltas into one per stream with a Parquet-to-Parquet copy,
 // so a query opens a handful of files at most.
 func (t *Tail) merge(projectID uuid.UUID, deltas []tailDelta) (tailDelta, error) {
 	merged := tailDelta{firstSeq: deltas[0].firstSeq, lastSeq: deltas[len(deltas)-1].lastSeq,
-		subjects: map[string]seqRange{}, files: map[string]*segments.Segment{}}
+		seqs: map[uint64]bool{}, subjects: map[string]seqRange{}, files: map[string]*segments.Segment{}}
 	streams := map[string]bool{}
 	for _, delta := range deltas {
+		merged.firstSeq = min(merged.firstSeq, delta.firstSeq)
+		merged.lastSeq = max(merged.lastSeq, delta.lastSeq)
+		maps.Copy(merged.seqs, delta.seqs)
 		for stream := range delta.files {
 			streams[stream] = true
 		}
@@ -538,6 +703,89 @@ func (e *tailEntry) setWriting(chunks int) {
 	e.writing = chunks
 	close(e.progress)
 	e.progress = make(chan struct{})
+}
+
+// cover records that readable segments of stream hold batches seqs, and
+// returns them as a set. Call with e.mu held.
+func (e *tailEntry) cover(stream string, seqs []uint64) map[uint64]bool {
+	if len(seqs) == 0 {
+		return nil
+	}
+	if e.covered == nil {
+		e.covered = map[uint64]map[string]bool{}
+	}
+	set := make(map[uint64]bool, len(seqs))
+	for _, seq := range seqs {
+		set[seq] = true
+		streams := e.covered[seq]
+		if streams == nil {
+			streams = map[string]bool{}
+			e.covered[seq] = streams
+		}
+		streams[stream] = true
+	}
+	return set
+}
+
+// coverKey names the streams covering batch seq ("" for none). Call with
+// e.mu held.
+func (e *tailEntry) coverKey(seq uint64) string {
+	streams := e.covered[seq]
+	if len(streams) == 0 {
+		return ""
+	}
+	return strings.Join(slices.Sorted(maps.Keys(streams)), ",")
+}
+
+// regroup: delta holds a batch covered differently from the delta, so it
+// must be rewritten. Call with e.mu held.
+func (e *tailEntry) regroup(delta tailDelta) bool {
+	for seq := range e.covered {
+		if delta.seqs[seq] && e.coverKey(seq) != delta.covers {
+			return true
+		}
+	}
+	return false
+}
+
+// mixed: some delta must be rewritten (regroup). Call with e.mu held.
+func (e *tailEntry) mixed() bool {
+	for _, delta := range e.deltas {
+		if e.regroup(delta) {
+			return true
+		}
+	}
+	return false
+}
+
+// forgetAcked drops covered batches a refresh has read past that are in no
+// delta: they are acked. Call with e.mu held.
+func (e *tailEntry) forgetAcked() {
+	for seq := range e.covered {
+		if seq > e.readUpTo {
+			continue
+		}
+		held := false
+		for _, delta := range e.deltas {
+			if delta.seqs[seq] {
+				held = true
+				break
+			}
+		}
+		if !held {
+			delete(e.covered, seq)
+		}
+	}
+}
+
+// holdsAny: one of delta's batches is in seqs.
+func (d tailDelta) holdsAny(seqs map[uint64]bool) bool {
+	for seq := range seqs {
+		if d.seqs[seq] {
+			return true
+		}
+	}
+	return false
 }
 
 func (t *Tail) entry(projectID uuid.UUID) *tailEntry {

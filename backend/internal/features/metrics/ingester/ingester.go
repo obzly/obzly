@@ -132,7 +132,7 @@ func (i *MetricIngester) StoreSamplesBatch(entries map[uuid.UUID][]*metrics_core
 					return err
 				}
 				// A size-triggered flush writes that project's series too.
-				if _, err := i.FlushSeries(projectID); err != nil {
+				if _, err := i.FlushSeries(projectID, nil); err != nil {
 					return err
 				}
 			}
@@ -163,7 +163,10 @@ func (i *MetricIngester) FlushAll() ([]segments.Segment, error) {
 // FlushSeries writes the series one project's samples used since its last
 // series flush to a metrics_series segment and records it; nil if none (or
 // a sample-only ingester).
-func (i *MetricIngester) FlushSeries(projectID uuid.UUID) (*segments.SegmentRecord, error) {
+func (i *MetricIngester) FlushSeries(
+	projectID uuid.UUID,
+	ingestSeqs segments.IngestSeqs,
+) (*segments.SegmentRecord, error) {
 	if i.seriesWriter == nil {
 		return nil, nil
 	}
@@ -203,6 +206,7 @@ func (i *MetricIngester) FlushSeries(projectID uuid.UUID) (*segments.SegmentReco
 		logger.GetLogger().Warn("failed to update the metric label index", "projectId", projectID, "error", err)
 	}
 	record := segments.FromSegment(*segment)
+	record.IngestSeqs = ingestSeqs
 	if err := i.segmentRepo.Create(record); err != nil {
 		return nil, fmt.Errorf("failed to record segment metadata for %s: %w", segment.Path, err)
 	}
@@ -211,12 +215,16 @@ func (i *MetricIngester) FlushSeries(projectID uuid.UUID) (*segments.SegmentReco
 
 // FlushProject flushes one project's rows and records the segment; nil if
 // nothing was buffered.
-func (i *MetricIngester) FlushProject(projectID uuid.UUID) (*segments.SegmentRecord, error) {
+func (i *MetricIngester) FlushProject(
+	projectID uuid.UUID,
+	ingestSeqs segments.IngestSeqs,
+) (*segments.SegmentRecord, error) {
 	segment, err := i.writer.FlushProject(projectID)
 	if err != nil || segment == nil {
 		return nil, err
 	}
 	record := segments.FromSegment(*segment)
+	record.IngestSeqs = ingestSeqs
 	if err := i.segmentRepo.Create(record); err != nil {
 		return nil, fmt.Errorf("failed to record segment metadata for %s: %w", segment.Path, err)
 	}
@@ -306,7 +314,7 @@ func (i *MetricIngester) flushAllSeries() error {
 	}
 	i.mu.Unlock()
 	for _, projectID := range projects {
-		if _, err := i.FlushSeries(projectID); err != nil {
+		if _, err := i.FlushSeries(projectID, nil); err != nil {
 			return err
 		}
 	}

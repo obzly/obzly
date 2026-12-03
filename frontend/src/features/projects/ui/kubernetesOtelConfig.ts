@@ -97,6 +97,12 @@ function globAlternation(patterns: string[]): string {
 
 const INIT_IMAGE = 'busybox:1.37.0';
 
+// Level names Obzly accepts (logs_receiving normalizeLogLevel), for the
+// severity guesses: any other value is the app's data, not a level.
+const LEVEL_NAMES =
+  'trace|debug|verbose|info|information|notice|warn|warning|error|err|crit|critical|alert|emerg|emergency|fatal|panic';
+const LEVEL_NAME_PATTERN = `(?i)^(${LEVEL_NAMES})$`;
+
 export function buildKubernetesOtelConfig({
   baseUrl,
   apiKey,
@@ -351,8 +357,10 @@ ${MEMORY_LIMITER_YAML}      # send_batch_max_size caps every export at 2500 reco
       # info. This fills it in, only when missing (SDK-pushed OTLP logs keep
       # theirs), from: JSON level/severity/lvl keys, klog (I/W/E/F prefix),
       # logfmt level=, [level] brackets (nginx), then a bare uppercase
-      # ERROR/WARN/... token. Obzly normalizes the aliases (notice, WARNING,
-      # crit, ...). Lines with no level stay info. Tested on
+      # ERROR/WARN/... token. Only level names count: "level=GOLD" or a JSON
+      # "severity": "HIGH" is the app's data, not a log level. Obzly normalizes
+      # the aliases (notice, WARNING, crit, ...). Lines with no level stay
+      # info. Tested on
       # otelcol-contrib 0.161.0 and 0.162.0.
       transform/severity:
         error_mode: ignore
@@ -362,15 +370,15 @@ ${MEMORY_LIMITER_YAML}      # send_batch_max_size caps every export at 2500 reco
               - log.severity_number == SEVERITY_NUMBER_UNSPECIFIED and log.severity_text == ""
             statements:
               - merge_maps(log.cache, ParseJSON(log.body), "upsert") where IsString(log.body) and IsMatch(log.body, "^\\\\s*\\\\{")
-              - set(log.severity_text, log.cache["level"]) where IsString(log.cache["level"])
-              - set(log.severity_text, log.cache["severity"]) where log.severity_text == "" and IsString(log.cache["severity"])
-              - set(log.severity_text, log.cache["lvl"]) where log.severity_text == "" and IsString(log.cache["lvl"])
+              - set(log.severity_text, log.cache["level"]) where IsString(log.cache["level"]) and IsMatch(log.cache["level"], "${LEVEL_NAME_PATTERN}")
+              - set(log.severity_text, log.cache["severity"]) where log.severity_text == "" and IsString(log.cache["severity"]) and IsMatch(log.cache["severity"], "${LEVEL_NAME_PATTERN}")
+              - set(log.severity_text, log.cache["lvl"]) where log.severity_text == "" and IsString(log.cache["lvl"]) and IsMatch(log.cache["lvl"], "${LEVEL_NAME_PATTERN}")
               - merge_maps(log.cache, ExtractPatterns(log.body, "^(?P<klog>[IWEF])\\\\d{4} \\\\d{2}:\\\\d{2}:\\\\d{2}"), "upsert") where log.severity_text == "" and IsString(log.body)
               - set(log.severity_text, "info") where log.cache["klog"] == "I"
               - set(log.severity_text, "warn") where log.cache["klog"] == "W"
               - set(log.severity_text, "error") where log.cache["klog"] == "E"
               - set(log.severity_text, "fatal") where log.cache["klog"] == "F"
-              - merge_maps(log.cache, ExtractPatterns(log.body, "(?i)\\\\blevel=\\"?(?P<logfmt>[a-z]+)"), "upsert") where log.severity_text == "" and IsString(log.body)
+              - merge_maps(log.cache, ExtractPatterns(log.body, "(?i)\\\\blevel=\\"?(?P<logfmt>${LEVEL_NAMES})\\\\b"), "upsert") where log.severity_text == "" and IsString(log.body)
               - set(log.severity_text, log.cache["logfmt"]) where log.severity_text == "" and IsString(log.cache["logfmt"])
               - merge_maps(log.cache, ExtractPatterns(log.body, "(?i)\\\\[(?P<bracket>trace|debug|info|notice|warn|warning|error|crit|critical|alert|emerg|fatal)\\\\]"), "upsert") where log.severity_text == "" and IsString(log.body)
               - set(log.severity_text, log.cache["bracket"]) where log.severity_text == "" and IsString(log.cache["bracket"])

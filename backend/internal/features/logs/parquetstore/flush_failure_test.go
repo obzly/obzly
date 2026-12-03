@@ -48,11 +48,11 @@ func Test_DurableWriterFlush_WhenSegmentWriteFails_DoesNotKeepTheRows(t *testing
 	require.NoError(t, durable.Append(map[uuid.UUID][]*logs_core.LogItem{projectID: testLogItems(projectID, 3)}))
 	unblock := blockSegmentDir(t, dataDir, projectID)
 
-	_, err = durable.Flush(projectID)
+	_, err = durable.Flush(projectID, nil)
 	require.Error(t, err)
 
 	unblock()
-	record, err := durable.Flush(projectID)
+	record, err := durable.Flush(projectID, nil)
 	require.NoError(t, err)
 	require.Nil(t, record, "the redelivered batch is the retry")
 }

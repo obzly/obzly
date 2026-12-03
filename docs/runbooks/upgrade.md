@@ -722,6 +722,48 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
   - **Organization admins on a standalone install** may give a team a role only on projects they
     manage themselves (project admin or owner), and no longer a site-wide team role (every local
     project); global admins keep full reach. Existing team grants stay.
+- **Next release after v1.2.5** (broker and API memory, newest rows counted once, no log refused,
+  fields from log messages) - two migrations, both quick: `20261204090000` adds the nullable columns
+  `stream_segments.ingest_seqs` and `acked_at`; `20261204120000` adds
+  `projects.parse_json_messages` and `parse_kv_messages` (`BOOLEAN NOT NULL DEFAULT FALSE`).
+  - **Brokers default to a 4Gi memory limit** (was 2Gi; `broker.resources.limits.memory`, and
+    `deploy/kubernetes/eks/ha/broker.yaml`). A broker replays its streams' Raft logs into memory when
+    it starts, and one that runs out of memory before the replay ends crash-loops; a 2 GB log needed
+    3.5 GiB. The upgrade restarts the brokers one at a time anyway; each node then needs room for a
+    4Gi broker. Keep your own value if you set one. New metrics `obzly_broker_raft_log_bytes` (per
+    stream) and `obzly_broker_memory_limit_bytes`, a startup warning when a log is large for the
+    limit, and the shipped alert `ObzlyBrokerRaftLogLarge` (30% of the limit); see
+    [broker-memory.md](broker-memory.md) for a broker stuck in an OOM loop.
+  - **API replicas read the newest rows in pages.** A query's tail (the batches still in the brokers)
+    is now read 32 MB at a time and decoded in chunks of at most 8 MB, instead of reading up to 256 MB
+    and decoding a quarter of it per writer at once, which OOM-killed a fresh 4 GiB API replica on its
+    first query (often a Web analytics report) when the pending backlog was large. Nothing to do.
+  - **The newest rows are no longer counted twice.** A worker's segment becomes readable before
+    the brokers confirm its batches' acks, and a query in between got those rows from both the
+    segment and its tail: for milliseconds normally, for minutes while acks failed. Segments now
+    record their batches until the acks are confirmed, and the tail leaves those out. Compaction
+    waits for that too (at most 15 minutes). Workers and API replicas still on the old version
+    during the roll behave as before. Nothing to do.
+  - **Logs are no longer refused for an odd level, size or timestamp.** A log with an unknown
+    level, a message over the project's size limit, or a timestamp more than 5 minutes ahead or
+    outside the storable range used to be refused on its own inside an accepted batch, and senders
+    never retry those, so it was lost. Now it is kept: the level becomes `info` (the original in
+    `obzly_original_level`), a long message is cut to the limit (its original size in
+    `obzly_truncated_bytes`), and a bad timestamp becomes the arrival time (the original in
+    `obzly_original_timestamp`). A log with an empty message is still refused (`MESSAGE_EMPTY`), as
+    before. A batch can still be refused as a whole (API key, domain or IP filter, batch size, rate
+    limit, full ingest buffer).
+  - **The Kubernetes agent config takes only level names as levels.** Its severity guess used any
+    `level=<word>` or JSON `level`/`severity` value, so `level=GOLD` or `"severity": "HIGH"` became
+    a level Obzly refused (see above). Regenerate the agent config from Data sources to pick it up;
+    the old one keeps working.
+  - **Fields from log messages, per project.** Project settings → Log parsing has two switches,
+    off by default: JSON messages and key=value messages into fields
+    ([LOG_FIELDS.md](../LOG_FIELDS.md)). JSON messages also keep long numbers exactly now (a 19-digit
+    id was rounded when the message was indented), and an OTLP body that is a map or list is
+    stored as JSON instead of Go's `map[...]` text.
+  - **MCP `ingestion_status` reports refused records** (`refused`, by signal and reason, and
+    `refusedWindowHours`), as the Ingestion status page already did.
 
 
 ## Order

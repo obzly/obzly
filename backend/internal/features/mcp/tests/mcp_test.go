@@ -13,6 +13,7 @@ import (
 	access_tokens "obzly/internal/features/access_tokens"
 	"obzly/internal/features/cloudcost"
 	dashboards_controllers "obzly/internal/features/dashboards/controllers"
+	"obzly/internal/features/ingestion"
 	logs_core "obzly/internal/features/logs/core"
 	logs_querying "obzly/internal/features/logs/querying"
 	logs_queryjobs "obzly/internal/features/logs/queryjobs"
@@ -207,6 +208,7 @@ func createRouter() *gin.Engine {
 	dashboards_controllers.GetDashboardController().RegisterRoutes(protected)
 	cloudcost.GetController().RegisterRoutes(protected)
 	posture.GetController().RegisterRoutes(protected)
+	ingestion.GetController().RegisterRoutes(protected)
 	users_controllers.GetUserController().RegisterProtectedRoutes(protected)
 
 	oauth.GetOAuthController().RegisterRoutes(protected)

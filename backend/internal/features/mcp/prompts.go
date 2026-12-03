@@ -108,7 +108,7 @@ var promptSpecs = []promptSpec{
 		render: func(args map[string]string) string {
 			return fmt.Sprintf(`Find out why there is no data from %q in project %q%s.
 
-1. ingestion_status (project): find the source (by obzly_source, Kubernetes workload, or service and host; page with cursor if needed). Note each signal's health (sending, quiet, stopped), lastSeen and rate. Sources unseen for 7 days are not listed.
+1. ingestion_status (project): find the source (by obzly_source, Kubernetes workload, or service and host; page with cursor if needed). Note each signal's health (sending, quiet, stopped), lastSeen and rate. Sources unseen for 7 days are not listed. Its refused list says what Obzly refused lately and why (retried false: the sender dropped it).
 2. If it is sending, the data is arriving and the search is the problem: check field names with log_fields (underscore names such as service_name), search_logs with since=24h, level case (stored lowercase), and list_services / list_metrics for traces and metrics.
 3. If it is quiet or stopped: lastSeen says when it stopped. list_assets (search=<source>) and get_asset show terminated pods or hosts not reporting, with reasons; asset_changes shows what changed then; list_alerts may already say so.
 4. If it isn't listed at all: check the project and site (list_projects, list_sites) and the spelling (ingestion_status without filters).

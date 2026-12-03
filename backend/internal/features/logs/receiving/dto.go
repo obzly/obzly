@@ -8,9 +8,12 @@ type SubmitLogsRequestDTO struct {
 	Logs []LogItemRequestDTO `json:"logs" binding:"required,min=1"`
 }
 
+// LogItemRequestDTO is one log. Only an item without a message is refused
+// (MESSAGE_EMPTY); otherwise LogReceivingService.keepLogItem keeps it, e.g. a
+// missing or unknown level is stored as info.
 type LogItemRequestDTO struct {
-	Level     logs_core.LogLevel `json:"level"               binding:"required"`
-	Message   string             `json:"message"             binding:"required,max=10000"`
+	Level     logs_core.LogLevel `json:"level"`
+	Message   string             `json:"message"`
 	Timestamp any                `json:"timestamp,omitempty"`
 	Fields    map[string]any     `json:"fields,omitempty"`
 	// TraceID/SpanID are optional hex W3C IDs that correlate this log with a trace.
@@ -18,6 +21,8 @@ type LogItemRequestDTO struct {
 	SpanID  string `json:"spanId,omitempty"  binding:"omitempty,max=16"`
 }
 
+// SubmitLogsResponseDTO: Rejected and Errors list the items refused for an
+// empty message; every other item of an accepted batch is kept.
 type SubmitLogsResponseDTO struct {
 	Accepted int                  `json:"accepted"`
 	Rejected int                  `json:"rejected"`
