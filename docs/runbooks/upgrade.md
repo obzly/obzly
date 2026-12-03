@@ -722,10 +722,14 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
   - **Organization admins on a standalone install** may give a team a role only on projects they
     manage themselves (project admin or owner), and no longer a site-wide team role (every local
     project); global admins keep full reach. Existing team grants stay.
-- **Next release after v1.2.5** (broker and API memory, newest rows counted once, no log refused,
-  fields from log messages) - two migrations, both quick: `20261204090000` adds the nullable columns
-  `stream_segments.ingest_seqs` and `acked_at`; `20261204120000` adds
-  `projects.parse_json_messages` and `parse_kv_messages` (`BOOLEAN NOT NULL DEFAULT FALSE`).
+- **v1.2.6** - broker and API memory, newest rows counted once, logs no longer refused for an odd
+  level, size or timestamp, fields from log messages, the Synthetics availability timeline by
+  uptime.
+  - **Migrations:** two, both quick: `20261204090000` adds the nullable columns
+    `stream_segments.ingest_seqs` and `acked_at`; `20261204120000` adds
+    `projects.parse_json_messages` and `parse_kv_messages` (`BOOLEAN NOT NULL DEFAULT FALSE`).
+  - **Order:** the Sites, then the control plane, as usual. Each node needs room for a 4Gi broker
+    (below).
   - **Brokers default to a 4Gi memory limit** (was 2Gi; `broker.resources.limits.memory`, and
     `deploy/kubernetes/eks/ha/broker.yaml`). A broker replays its streams' Raft logs into memory when
     it starts, and one that runs out of memory before the replay ends crash-loops; a 2 GB log needed
