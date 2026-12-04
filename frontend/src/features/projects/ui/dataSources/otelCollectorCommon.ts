@@ -78,6 +78,19 @@ export const MEMORY_LIMITER_PROCESSOR_YAML = `  memory_limiter:
     limit_mib: 512
     spike_limit_mib: 128`;
 
+// Tested on otelcol-contrib 0.161.0 and 0.162.0.
+export function blankLinesFilterYaml(indent = '  '): string {
+  return [
+    `${indent}# Blank lines (empty or whitespace only) carry nothing, and Obzly refuses`,
+    `${indent}# them (MESSAGE_EMPTY): dropped here rather than sent.`,
+    `${indent}filter/blank_lines:`,
+    `${indent}  error_mode: ignore`,
+    `${indent}  logs:`,
+    `${indent}    log_record:`,
+    `${indent}      - 'log.body == nil or (IsString(log.body) and IsMatch(log.body, "^\\\\s*$"))'`,
+  ].join('\n');
+}
+
 // Cloud/host resource attributes (cloud.*, host.id, host.name, os.type) that
 // Infrastructure uses. Detectors that don't apply are skipped; env first so
 // OTEL_RESOURCE_ATTRIBUTES wins, system last as the fallback.

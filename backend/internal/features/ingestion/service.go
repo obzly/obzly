@@ -84,6 +84,10 @@ func (s *Service) build(ctx context.Context, projectID uuid.UUID, now time.Time)
 	if err != nil {
 		return nil, err
 	}
+	refusalSources, err := s.repo.refusalSourceRows(ctx, projectID, now.Add(-refusedWindow), "", "")
+	if err != nil {
+		return nil, err
+	}
 	recent := make(map[[2]string]int64, len(counts))
 	for _, row := range counts {
 		recent[[2]string{row.SourceKey, row.Signal}] = row.Count
@@ -163,6 +167,8 @@ func (s *Service) build(ctx context.Context, projectID uuid.UUID, now time.Time)
 		sources = sources[:maxSources]
 		truncated = true
 	}
+	refused := refusedDTOs(refusals)
+	withRefusedSources(refused, refusalSources)
 	return &IngestionStatusDTO{
 		Sources:            sources,
 		Truncated:          truncated,
@@ -170,7 +176,7 @@ func (s *Service) build(ctx context.Context, projectID uuid.UUID, now time.Time)
 		QuietAfterMinutes:  int(quietAfter / time.Minute),
 		StoppedAfterHours:  int(stoppedAfter / time.Hour),
 		RateWindowMinutes:  int(rateWindow / time.Minute),
-		Refused:            refusedDTOs(refusals),
+		Refused:            refused,
 		RefusedWindowHours: int(refusedWindow / time.Hour),
 	}, nil
 }

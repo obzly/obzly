@@ -48,6 +48,54 @@ export interface IngestionRefusal {
   lastAt: string;
   /** The sender was told to retry (429/503): late, not lost. Otherwise dropped. */
   retried: boolean;
+  /**
+   * Who sent them, most first (at most 5). Only refusals of single records (such as
+   * MESSAGE_EMPTY) know their source; absent from older Sites.
+   */
+  sources?: RefusedSource[];
+}
+
+/** One source's share of a refusal; id and name match the source in IngestionStatus.sources. */
+export interface RefusedSource {
+  id: string;
+  name: string;
+  identifiedBy: SourceIdentifiedBy;
+  location: IngestionSourceLocation;
+  count: number;
+  lastAt: string;
+}
+
+/** Enough of a refused record to recognise it. */
+export interface RefusedSample {
+  receivedAt: string;
+  /** The record's own timestamp and level, as sent. */
+  timestamp?: string;
+  level?: string;
+  /** The first 200 characters of its message. */
+  message?: string;
+  /** What a message of only whitespace was made of: "empty", "3 spaces". */
+  blank?: string;
+  messageBytes: number;
+  /** Up to 20 of its fields (normalized names), values cut to 200 characters. */
+  fields?: Record<string, string>;
+}
+
+export interface RefusedSourceDetail extends RefusedSource {
+  /** Its newest refused records, at most 5. */
+  samples: RefusedSample[];
+}
+
+/** Who sent the records refused for one signal and reason, with samples. */
+export interface RefusalDetail {
+  signal: IngestionSignal;
+  reason: string;
+  windowHours: number;
+  count: number;
+  lastAt: string;
+  retried: boolean;
+  /** How many of count the sources account for (whole refused requests have no source). */
+  attributed: number;
+  sources: RefusedSourceDetail[];
 }
 
 export interface IngestionStatus {

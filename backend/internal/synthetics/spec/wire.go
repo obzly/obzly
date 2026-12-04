@@ -72,6 +72,12 @@ type RunResult struct {
 	StartedAt time.Time `json:"startedAt"`
 	Status    string    `json:"status"`
 	Error     string    `json:"error,omitempty"`
+	// Reason is why a run that wasn't green failed or warned (spec.Reason*).
+	Reason string `json:"reason,omitempty"`
+	// Attempts counts the tries this run took, when more than one; Retried
+	// holds the failed tries before the last, oldest first.
+	Attempts int             `json:"attempts,omitempty"`
+	Retried  []AttemptResult `json:"retried,omitempty"`
 	// Unsupported: the probe can't run this type here (ICMP without
 	// CAP_NET_RAW or ping sockets).
 	Unsupported bool `json:"unsupported,omitempty"`
@@ -151,7 +157,19 @@ type ICMPInfo struct {
 	JitterMs  float64 `json:"jitterMs"`
 }
 
+// AttemptResult is a failed try of a run that was tried again.
+type AttemptResult struct {
+	StartedAt  time.Time `json:"startedAt"`
+	Reason     string    `json:"reason,omitempty"`
+	Error      string    `json:"error,omitempty"`
+	HTTPStatus int       `json:"httpStatus,omitempty"`
+	DurationMs float64   `json:"durationMs"`
+}
+
 type AssertionResult struct {
+	// Kind is the assertion's (spec.Assert*), so a failed status check is told
+	// from the others.
+	Kind        string `json:"kind,omitempty"`
 	Description string `json:"description"`
 	Severity    string `json:"severity"`
 	Passed      bool   `json:"passed"`

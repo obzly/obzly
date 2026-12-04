@@ -140,6 +140,10 @@ func (r *repository) prune(ctx context.Context, now time.Time) error {
 		Error; err != nil {
 		return fmt.Errorf("failed to prune ingestion refusals: %w", err)
 	}
+	if err := db.Exec(`DELETE FROM ingestion_refusal_sources WHERE hour < ?`, now.Add(-refusalRetention)).
+		Error; err != nil {
+		return fmt.Errorf("failed to prune ingestion refusal sources: %w", err)
+	}
 	return nil
 }
 

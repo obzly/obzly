@@ -73,6 +73,8 @@ export interface Definition {
   dns?: DNSOptions;
   icmp?: ICMPOptions;
   timeoutSeconds: number;
+  /** Tries again after a failure; unset: 1 (0 for multi-step). */
+  retries?: number;
   /** Multi-step only. */
   steps?: Step[];
   variables?: Record<string, string>;
@@ -223,6 +225,8 @@ export interface TLSInfo {
 }
 
 export interface AssertionResult {
+  /** The assertion's kind (status, header, ...). */
+  kind?: string;
   description: string;
   severity: Severity;
   passed: boolean;
@@ -239,6 +243,12 @@ export interface RunResult {
   startedAt: string;
   status: RunStatus;
   error?: string;
+  /** Why a run that wasn't green failed or warned (dns, response_timeout, http_status, ...). */
+  reason?: string;
+  /** Tries this run took, when more than one. */
+  attempts?: number;
+  /** The failed tries before the last, oldest first. */
+  retried?: AttemptResult[];
   unsupported?: boolean;
   durationMs: number;
   phasesMs?: Record<string, number>;
@@ -255,6 +265,15 @@ export interface RunResult {
   fromControlPlane?: boolean;
   /** A multi-step run's steps in order, skipped ones too. */
   steps?: StepResult[];
+}
+
+/** A failed try of a run that was tried again. */
+export interface AttemptResult {
+  startedAt: string;
+  reason?: string;
+  error?: string;
+  httpStatus?: number;
+  durationMs: number;
 }
 
 export interface StepResult {

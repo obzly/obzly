@@ -28,6 +28,31 @@ const (
 	StatusSkipped = "skipped"
 )
 
+// Failure reasons: why a run wasn't green (RunResult.Reason), for filters and failure charts.
+// The timeouts name the phase that was still going when the time ran out.
+const (
+	ReasonDNS               = "dns"
+	ReasonDNSTimeout        = "dns_timeout"
+	ReasonConnectionRefused = "connection_refused"
+	ReasonConnectionReset   = "connection_reset"
+	ReasonUnreachable       = "unreachable"
+	ReasonConnectTimeout    = "connect_timeout"
+	ReasonTLS               = "tls"
+	ReasonTLSTimeout        = "tls_timeout"
+	ReasonCertificate       = "certificate"
+	ReasonResponseTimeout   = "response_timeout"
+	ReasonBodyTimeout       = "body_timeout"
+	ReasonTimeout           = "timeout"
+	ReasonHTTPStatus        = "http_status"
+	ReasonAssertion         = "assertion"
+	ReasonDNSAnswer         = "dns_answer"
+	ReasonPacketLoss        = "packet_loss"
+	ReasonBlocked           = "blocked"
+	ReasonConfig            = "config"
+	ReasonUnsupported       = "unsupported"
+	ReasonError             = "error"
+)
+
 // Assertion kinds and operators.
 const (
 	AssertStatus       = "status"
@@ -54,6 +79,12 @@ const (
 	MaxTimeoutSeconds      = 60
 	DefaultICMPCount       = 5
 	DefaultTLSWarnDays     = 21
+
+	// A failed run is tried again this many times (multi-step: never, by default, since its
+	// steps may change things), RetryDelaySeconds later, before it counts as failed.
+	DefaultRetries    = 1
+	MaxRetries        = 2
+	RetryDelaySeconds = 5
 
 	DefaultMultiTimeoutSeconds = 60
 	MaxMultiTimeoutSeconds     = 120
@@ -94,6 +125,8 @@ type Definition struct {
 	DNS            *DNSOptions  `json:"dns,omitempty"`
 	ICMP           *ICMPOptions `json:"icmp,omitempty"`
 	TimeoutSeconds int          `json:"timeoutSeconds"`
+	// Retries: nil is the default (RetryCount).
+	Retries *int `json:"retries,omitempty"`
 	// Multi-step only: the steps, starting values for their variables, and whether
 	// cookies carry from step to step (default on).
 	Steps     []Step            `json:"steps,omitempty"`
@@ -242,6 +275,18 @@ func (d Definition) VerifiesTLS() bool {
 // off.
 func (d Definition) KeepsCookies() bool {
 	return d.Cookies == nil || *d.Cookies
+}
+
+// RetryCount is how many times a failed run is tried again: Retries, else
+// DefaultRetries (none for multi-step).
+func (d Definition) RetryCount() int {
+	if d.Retries != nil {
+		return *d.Retries
+	}
+	if d.Type == TypeMulti {
+		return 0
+	}
+	return DefaultRetries
 }
 
 // FollowsRedirects defaults to true.

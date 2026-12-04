@@ -30,7 +30,9 @@ type Tracker struct {
 	mu       sync.Mutex
 	entries  map[entryKey]*trackedEntry
 	refusals map[refusalKey]*refusalEntry
-	full     bool
+	// refusalSources: refused records per source (RefusedLogs).
+	refusalSources map[refusalSourceKey]*refusalSourceEntry
+	full           bool
 }
 
 type entryKey struct {
@@ -92,11 +94,16 @@ func (t *Tracker) Flush(ctx context.Context) error {
 	t.entries = map[entryKey]*trackedEntry{}
 	refusals := t.refusals
 	t.refusals = map[refusalKey]*refusalEntry{}
+	refusalSources := t.refusalSources
+	t.refusalSources = map[refusalSourceKey]*refusalSourceEntry{}
 	t.full = false
 	t.mu.Unlock()
 	var firstErr error
 	if len(refusals) > 0 {
 		firstErr = t.repo.writeRefusals(ctx, refusals)
+	}
+	if err := t.repo.writeRefusalSources(ctx, refusalSources); err != nil && firstErr == nil {
+		firstErr = err
 	}
 	if len(entries) == 0 {
 		return firstErr

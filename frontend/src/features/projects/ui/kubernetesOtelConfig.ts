@@ -18,7 +18,7 @@
 // exposed/TLS-terminated depending on how this instance is deployed - see
 // ARCHITECTURE.md's Phase 3/5 notes on the two receivers sharing the same
 // x-api-key auth convention either way.
-import { COLLECTOR_IMAGE } from './dataSources/otelCollectorCommon';
+import { COLLECTOR_IMAGE, blankLinesFilterYaml } from './dataSources/otelCollectorCommon';
 
 export interface KubernetesOtelConfigOptions {
   baseUrl: string;
@@ -352,6 +352,7 @@ ${MEMORY_LIMITER_YAML}      # send_batch_max_size caps every export at 2500 reco
       batch:
         send_batch_size: 2500
         send_batch_max_size: 2500
+${blankLinesFilterYaml('      ')}
       # The file_log receiver's container operator unwraps the runtime's log
       # format but never sets severity, so every tailed line arrived as
       # info. This fills it in, only when missing (SDK-pushed OTLP logs keep
@@ -435,7 +436,7 @@ ${clusterNameProcessorYAML}${filterProcessorYAML}      # Enriches every record w
       pipelines:
         logs:
           receivers: [file_log, otlp]
-          processors: [memory_limiter, transform/severity, resource_detection${clusterNameProcessorRef}, k8s_attributes${filterProcessorRef}, batch]
+          processors: [memory_limiter, filter/blank_lines, transform/severity, resource_detection${clusterNameProcessorRef}, k8s_attributes${filterProcessorRef}, batch]
           exporters: [otlp_http]
         traces:
           # k8s_attributes isn't in this pipeline: it only reliably enriches

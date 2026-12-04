@@ -168,7 +168,8 @@ func (p *probe) loop(ctx context.Context, check spec.ProbeCheck, destination spe
 			return
 		case <-timer.C:
 		}
-		timer.Reset(time.Until(nextRun(time.Now(), check.ID, interval)))
+		next := nextRun(time.Now(), check.ID, interval)
+		timer.Reset(time.Until(next))
 		// In a probe group, one live member runs each monitor.
 		if ctx.Err() != nil || !p.owns(check.ID) {
 			continue
@@ -180,8 +181,9 @@ func (p *probe) loop(ctx context.Context, check spec.ProbeCheck, destination spe
 		}
 		p.running.Add(1)
 		// A restart or shutdown doesn't cut a started run short: its result would be a false
-		// failure, and the restarted loop only runs from the next slot.
-		result := runner.Run(context.WithoutCancel(ctx), check)
+		// failure, and the restarted loop only runs from the next slot. Retries end by the next
+		// slot, so runs never overlap.
+		result := runner.RunWithRetries(context.WithoutCancel(ctx), check, next)
 		<-p.slots
 		p.sender.add(destination, info, result)
 		p.running.Add(-1)

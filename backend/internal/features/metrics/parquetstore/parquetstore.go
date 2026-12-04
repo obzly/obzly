@@ -227,12 +227,21 @@ func (s *MetricParquetStore) DeleteOldMetrics(projectID uuid.UUID, rawBefore, ro
 	if err != nil {
 		return fmt.Errorf("failed to delete old metrics: %w", err)
 	}
-	// The label index forgets what no remaining sample or rollup has.
-	for _, table := range []string{"metric_label_index", "metric_name_index"} {
+	// The name index forgets what no remaining sample or rollup has; the
+	// label index also what it hasn't seen for LabelIndexKeep.
+	labelsBefore := maxTime(rollupsBefore, time.Now().UTC().Add(-metrics_core.LabelIndexKeep))
+	for table, before := range map[string]time.Time{
+		"metric_label_index": labelsBefore, "metric_name_index": rollupsBefore,
+	} {
 		if err := storage.GetDb().Exec("DELETE FROM "+table+" WHERE project_id = ? AND last_seen < ?",
-			projectID, rollupsBefore).Error; err != nil {
+			projectID, before).Error; err != nil {
 			return fmt.Errorf("failed to prune %s: %w", table, err)
 		}
+	}
+	if err := storage.GetDb().Exec(`UPDATE metric_series_coverage
+		SET label_index_gap_from = NULL, label_index_gap_to = NULL
+		WHERE project_id = ? AND label_index_gap_to < ?`, projectID, labelsBefore).Error; err != nil {
+		return fmt.Errorf("failed to clear the metric label index gap: %w", err)
 	}
 	return nil
 }
@@ -318,6 +327,13 @@ func (s *MetricParquetStore) MigrateLegacySegment(ctx context.Context, record *s
 
 func minTime(a, b time.Time) time.Time {
 	if a.Before(b) {
+		return a
+	}
+	return b
+}
+
+func maxTime(a, b time.Time) time.Time {
+	if a.After(b) {
 		return a
 	}
 	return b

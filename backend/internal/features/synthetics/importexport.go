@@ -367,6 +367,9 @@ func describeChanges(old, updated *Check, provided map[string]string) []string {
 	if before.TimeoutSeconds != after.TimeoutSeconds {
 		changes = append(changes, fmt.Sprintf("timeout %ds → %ds", before.TimeoutSeconds, after.TimeoutSeconds))
 	}
+	if before.RetryCount() != after.RetryCount() {
+		changes = append(changes, fmt.Sprintf("retries %d → %d", before.RetryCount(), after.RetryCount()))
+	}
 	if before.TargetLabel() != after.TargetLabel() {
 		changes = append(changes, fmt.Sprintf("target %s → %s", before.TargetLabel(), after.TargetLabel()))
 	}

@@ -142,10 +142,16 @@ own and notes what it changed:
 | Timestamp more than 5 minutes ahead, or outside years 1700–2199 | arrival time | `obzly_original_timestamp` |
 
 A log with an empty (or whitespace-only) message is still refused (`MESSAGE_EMPTY`), and listed in
-the response's `errors`.
+the response's `errors`. These are usually blank lines between the parts of multi-line output (stack
+traces, pretty-printed JSON), so nothing is lost. The Kubernetes and Docker collector configs from
+Data sources drop them before sending (`filter/blank_lines`); regenerate an older config to get it.
 
 A whole batch can still be refused: missing or wrong API key, domain or IP filter, too many logs or
 bytes in one request, the project's rate limit, or a full ingest buffer.
 - Rate limits and a full buffer answer 429 or 503, which senders retry.
 - **Data sources → Ingestion status**, and MCP's `ingestion_status`, list refusals of the last
-  24 hours by reason.
+  24 hours by reason, with the sources that sent records refused one by one (such as
+  `MESSAGE_EMPTY`). Click a reason for what it means and how to stop it, its sources, and samples
+  of the newest refused records (time, level, the start of the message or what a blank one was
+  made of, and up to 20 fields), each with a link to Logs one minute either side of it on the same
+  pod or service. Requests refused as a whole (size, rate limit) have no source or sample.

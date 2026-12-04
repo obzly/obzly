@@ -69,6 +69,7 @@ type yamlMonitor struct {
 	Enabled       *bool        `yaml:"enabled,omitempty"`
 	Interval      string       `yaml:"interval,omitempty"`
 	Timeout       string       `yaml:"timeout,omitempty"`
+	Retries       *int         `yaml:"retries,omitempty"`
 	Locations     []string     `yaml:"locations,omitempty"`
 	Destination   string       `yaml:"destination,omitempty"`
 	DownLocations *int         `yaml:"down_locations,omitempty"`
@@ -285,6 +286,10 @@ func (raw yamlMonitor) toMonitor(defaults resolvedDefaults) (*Monitor, error) {
 		}
 		monitor.Definition.TimeoutSeconds = seconds
 	}
+	if raw.Retries != nil {
+		retries := *raw.Retries
+		monitor.Definition.Retries = &retries
+	}
 	if raw.Locations != nil {
 		monitor.Locations = raw.Locations
 	}
@@ -477,6 +482,10 @@ func fromMonitor(monitor Monitor) (yamlMonitor, error) {
 	if monitor.DownLocations > 0 {
 		down := monitor.DownLocations
 		raw.DownLocations = &down
+	}
+	if d.Retries != nil {
+		retries := *d.Retries
+		raw.Retries = &retries
 	}
 	if d.Request != nil {
 		raw.Request = fromRequest(*d.Request)

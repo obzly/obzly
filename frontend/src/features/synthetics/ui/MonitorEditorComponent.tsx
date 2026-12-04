@@ -596,7 +596,7 @@ export const MonitorEditorComponent = ({
               </Field>
             )}
 
-            <div className="grid gap-3 sm:grid-cols-3">
+            <div className="grid gap-3 sm:grid-cols-4">
               <Field label="Interval">
                 <Select
                   value={draft.intervalSeconds}
@@ -624,6 +624,22 @@ export const MonitorEditorComponent = ({
                   onChange={(timeoutSeconds) =>
                     updateDefinition({ timeoutSeconds: timeoutSeconds ?? (multi ? 60 : 10) })
                   }
+                />
+              </Field>
+              <Field
+                label="Retries"
+                hint={
+                  multi
+                    ? 'Tries again 5 s after a failure; off by default, steps may change data'
+                    : 'Tries again 5 s after a failure before it counts'
+                }
+              >
+                <InputNumber
+                  className="w-full"
+                  min={0}
+                  max={2}
+                  value={definition.retries ?? (multi ? 0 : 1)}
+                  onChange={(retries) => updateDefinition({ retries: retries ?? undefined })}
                 />
               </Field>
               <Field label="Red when down from" hint="0: half the locations">

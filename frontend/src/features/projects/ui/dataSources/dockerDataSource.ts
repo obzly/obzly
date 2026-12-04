@@ -4,6 +4,7 @@ import {
   FILE_STORAGE_DIR,
   MEMORY_LIMITER_PROCESSOR_YAML,
   RESOURCEDETECTION_PROCESSOR_YAML,
+  blankLinesFilterYaml,
   extensionsYaml,
   otlpHttpExporterYaml,
   serviceExtensionsYaml,
@@ -95,6 +96,7 @@ processors:
 ${MEMORY_LIMITER_PROCESSOR_YAML}
 ${BATCH_PROCESSOR_YAML}
 ${RESOURCEDETECTION_PROCESSOR_YAML}
+${blankLinesFilterYaml()}
 
 ${extensionsYaml({ fileStorageDir: FILE_STORAGE_DIR, healthCheckEndpoint: '0.0.0.0:13133' })}
 
@@ -106,7 +108,7 @@ ${serviceExtensionsYaml(true)}
   pipelines:
     logs:
       receivers: [file_log, otlp]
-      processors: [memory_limiter, resource_detection, batch]
+      processors: [memory_limiter, filter/blank_lines, resource_detection, batch]
       exporters: [otlp_http]
     traces:
       receivers: [otlp]

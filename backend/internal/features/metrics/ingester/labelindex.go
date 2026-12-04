@@ -2,6 +2,7 @@ package metrics_ingester
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -23,8 +24,9 @@ const nulByte = "\x00"
 // Every distinct label value and metric name is a Postgres row, so a sender
 // inventing them could grow the shared database without bound. Past these
 // caps a project's index only refreshes the rows it has; new ones are left
-// out (counted), so label/name lookups may miss them. Far above real use;
-// variables only so tests can lower them.
+// out (counted). Label lookups over the samples whose values were left out
+// read the series stream instead (recordLabelIndexGap); name lookups may
+// miss them. Variables only so tests can lower them.
 var (
 	maxLabelIndexRowsPerProject = 2_000_000
 	maxNameIndexRowsPerProject  = 100_000
@@ -70,7 +72,11 @@ func updateLabelIndex(projectID uuid.UUID, series map[uint64]*seriesEntry) error
 		}
 	}
 
-	if err := upsertLabels(projectID, labels); err != nil {
+	skipped, err := upsertLabels(projectID, labels)
+	if err != nil || skipped > 0 {
+		err = errors.Join(err, recordLabelIndexGap(projectID, labels))
+	}
+	if err != nil {
 		return err
 	}
 	return upsertNames(projectID, names)
@@ -86,13 +92,14 @@ func widen(span seenSpan, ok bool, entry *seriesEntry) seenSpan {
 	return span
 }
 
-func upsertLabels(projectID uuid.UUID, labels map[labelKey]seenSpan) error {
+// upsertLabels returns how many entries it left out at the cap.
+func upsertLabels(projectID uuid.UUID, labels map[labelKey]seenSpan) (int, error) {
 	if len(labels) == 0 {
-		return nil
+		return 0, nil
 	}
 	full, err := indexFull("metric_label_index", projectID, maxLabelIndexRowsPerProject)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	statement := `
 			INSERT INTO metric_label_index (project_id, metric_name, label_name, label_value, first_seen, last_seen)
@@ -145,11 +152,37 @@ func upsertLabels(projectID uuid.UUID, labels map[labelKey]seenSpan) error {
 		lasts = append(lasts, span.last)
 		if len(metricNames) == labelIndexBatch {
 			if err := flush(); err != nil {
-				return err
+				return skipped, err
 			}
 		}
 	}
-	return flush()
+	err = flush()
+	return skipped, err
+}
+
+// recordLabelIndexGap widens the project's label index gap to the samples
+// behind labels, some of whose values the index lacks.
+func recordLabelIndexGap(projectID uuid.UUID, labels map[labelKey]seenSpan) error {
+	var span seenSpan
+	first := true
+	for _, seen := range labels {
+		if first || seen.first.Before(span.first) {
+			span.first = seen.first
+		}
+		if first || seen.last.After(span.last) {
+			span.last = seen.last
+		}
+		first = false
+	}
+	// LEAST and GREATEST skip NULL, so the first gap is the span itself.
+	err := storage.GetDb().Exec(`UPDATE metric_series_coverage SET
+			label_index_gap_from = LEAST(label_index_gap_from, ?),
+			label_index_gap_to = GREATEST(label_index_gap_to, ?)
+		WHERE project_id = ?`, span.first, span.last, projectID).Error
+	if err != nil {
+		return fmt.Errorf("failed to record the metric label index gap: %w", err)
+	}
+	return nil
 }
 
 func upsertNames(projectID uuid.UUID, names map[string]nameEntry) error {
