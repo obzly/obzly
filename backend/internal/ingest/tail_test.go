@@ -285,6 +285,10 @@ func newTestTail(t *testing.T, deltas *fakeDeltas) *Tail {
 	tail, err := NewTail(broker.SignalLogs, filepath.Join(t.TempDir(), "tail"),
 		func() (DeltaWriter, error) { return deltas.write, nil }, log)
 	require.NoError(t, err)
+	// A query waits 3 s for a refresh in production; a slow CI runner reading a
+	// multi-MB backlog overran that and got no rows. Tests about the wait set
+	// their own.
+	tail.wait, tail.maxWait = 20*time.Second, 20*time.Second
 	return tail
 }
 
