@@ -153,3 +153,24 @@ func Test_Resolve_FillsKnownPlaceholdersOnly(t *testing.T) {
 	require.Equal(t, []string{"PATH_PART"}, resolved.Placeholders())
 	require.Equal(t, "Bearer ${env:TOKEN}", definition.Request.Headers["Authorization"], "the original is unchanged")
 }
+
+func Test_ParseMonitorList_Retries_KeptAndChecked(t *testing.T) {
+	file := func(retries string) []byte {
+		return []byte(`apiVersion: obzly.com/synthetics/v1
+kind: MonitorList
+monitors:
+  - name: Database
+    type: tcp
+    target: db:5432
+    retries: ` + retries + "\n")
+	}
+
+	off, problems := ParseMonitorList(file("0"))
+	require.Empty(t, problems)
+	_, tooMany := ParseMonitorList(file("3"))
+
+	require.NotNil(t, off.Monitors[0].Definition.Retries)
+	require.Equal(t, 0, off.Monitors[0].Definition.RetryCount())
+	require.Len(t, tooMany, 1)
+	require.Contains(t, tooMany[0].Message, "retries must be between 0 and 2")
+}

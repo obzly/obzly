@@ -139,3 +139,23 @@ func processOne(t *testing.T, project *projects_models.Project, item LogItemRequ
 	require.Len(t, stored, 1, "the item is kept")
 	return stored[0]
 }
+
+// The refused items go to the ingestion status as sent, with normalized field names, so their
+// source can be identified.
+func Test_RefusedLogs_RefusedItemsAsSent_FieldsNormalized(t *testing.T) {
+	at := time.Date(2026, 12, 4, 5, 0, 0, 0, time.UTC)
+	items := []LogItemRequestDTO{
+		{Message: "kept"},
+		{Message: "  ", Level: "info", Timestamp: at, Fields: map[string]any{"k8s.pod.name": "web-1"}},
+	}
+
+	refused := refusedLogs(items, []LogSubmissionError{
+		{Index: 1, Message: logs_core.ErrorMessageEmpty}, {Index: 9, Message: logs_core.ErrorMessageEmpty},
+	})
+
+	require.Len(t, refused[logs_core.ErrorMessageEmpty], 1)
+	item := refused[logs_core.ErrorMessageEmpty][0]
+	assert.Equal(t, "  ", item.Message)
+	assert.Equal(t, "2026-12-04T05:00:00Z", item.Timestamp)
+	assert.Equal(t, "web-1", item.Fields["k8s_pod_name"])
+}

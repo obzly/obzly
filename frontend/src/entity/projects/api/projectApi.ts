@@ -4,7 +4,7 @@ import { apiHelper } from '../../../shared/api/apiHelper';
 import type { GetAuditLogsRequest } from '../../audit-logs/model/GetAuditLogsRequest';
 import type { GetAuditLogsResponse } from '../../audit-logs/model/GetAuditLogsResponse';
 import type { CreateProjectRequest } from '../model/CreateProjectRequest';
-import type { IngestionStatus } from '../model/IngestionStatus';
+import type { IngestionSignal, IngestionStatus, RefusalDetail } from '../model/IngestionStatus';
 import type { ListProjectsResponse } from '../model/ListProjectsResponse';
 import type { Project } from '../model/Project';
 import type { ProjectResponse } from '../model/ProjectResponse';
@@ -48,6 +48,20 @@ export const projectApi = {
     const requestOptions: RequestOptions = new RequestOptions();
     return apiHelper.fetchGetJson(
       `${getApiBase()}/projects/${projectId}/ingestion-status`,
+      requestOptions,
+    );
+  },
+
+  /** Who sent the records refused for signal and reason in the last day, with samples. */
+  async getRefusalDetail(
+    projectId: string,
+    signal: IngestionSignal,
+    reason: string,
+  ): Promise<RefusalDetail> {
+    const requestOptions: RequestOptions = new RequestOptions();
+    const query = new URLSearchParams({ signal, reason });
+    return apiHelper.fetchGetJson(
+      `${getApiBase()}/projects/${projectId}/ingestion-refusals?${query}`,
       requestOptions,
     );
   },

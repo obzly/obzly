@@ -76,6 +76,7 @@ func (r *Runner) Run(ctx context.Context, check spec.ProbeCheck) (result spec.Ru
 		Location: r.Location, Probe: r.Probe, StartedAt: time.Now().UTC(), FromControlPlane: r.FromControlPlane,
 	}
 	defer func() {
+		settleReason(&result)
 		redact(&result, secrets)
 		if r.FromControlPlane {
 			scrubInternalAddresses(&result)

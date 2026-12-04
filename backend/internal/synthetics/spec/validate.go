@@ -177,6 +177,9 @@ func (d *Definition) Normalize() error {
 	if d.TimeoutSeconds < 1 || d.TimeoutSeconds > maxTimeout {
 		return fmt.Errorf("timeout must be between 1s and %ds", maxTimeout)
 	}
+	if d.Retries != nil && (*d.Retries < 0 || *d.Retries > MaxRetries) {
+		return fmt.Errorf("retries must be between 0 and %d", MaxRetries)
+	}
 	if d.Type != TypeMulti && (len(d.Steps) > 0 || len(d.Variables) > 0 || d.Cookies != nil) {
 		return errors.New("steps, variables and cookies apply to multi-step checks only")
 	}

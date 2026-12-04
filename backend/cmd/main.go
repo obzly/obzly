@@ -1648,7 +1648,7 @@ func checkBrokerRaftLogs(log *slog.Logger, storeDir string, containerBytes int64
 // stream's Raft log on this broker, so an alert can fire before a restart
 // has to replay a log that doesn't fit.
 func reportBrokerRaftLogs(srv *server.Server, storeDir string, log *slog.Logger) {
-	telemetry.BrokerMemoryLimitBytes.Set(float64(max(segments.ContainerMemoryLimit(), 0)))
+	telemetry.SetBrokerMemoryLimit(segments.ContainerMemoryLimit())
 	ticker := time.NewTicker(brokerRaftLogInterval)
 	defer ticker.Stop()
 	for {

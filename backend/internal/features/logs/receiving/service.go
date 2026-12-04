@@ -143,6 +143,9 @@ func (s *LogReceivingService) submitAuthorized(
 	for code, count := range rejectedByCode(errors) {
 		ingestion.GetTracker().Refused(projectID, ingestion.SignalLogs, code, count)
 	}
+	for code, refused := range refusedLogs(request.Logs, errors) {
+		ingestion.GetTracker().RefusedLogs(projectID, code, refused)
+	}
 	// Sampled-out logs still count as accepted: dropping them is policy,
 	// not an error the sender should retry.
 	accepted := len(validLogs)
@@ -236,6 +239,31 @@ func (s *LogReceivingService) logRejectionsIfAny(projectID uuid.UUID, errors []L
 		slog.String("projectId", projectID.String()),
 		slog.Int("rejectedCount", len(errors)),
 		slog.Any("rejectedByCode", rejectedByCode(errors)))
+}
+
+// refusedLogs is each refused item as sent, by code: the ingestion status says
+// who sent them and keeps a few as samples.
+func refusedLogs(items []LogItemRequestDTO, errors []LogSubmissionError) map[string][]ingestion.RefusedLog {
+	byCode := map[string][]ingestion.RefusedLog{}
+	for _, e := range errors {
+		if e.Index < 0 || e.Index >= len(items) {
+			continue
+		}
+		item := items[e.Index]
+		timestamp := ""
+		switch value := item.Timestamp.(type) {
+		case nil:
+		case time.Time:
+			timestamp = value.UTC().Format(time.RFC3339Nano)
+		default:
+			timestamp = fmt.Sprint(value)
+		}
+		byCode[e.Message] = append(byCode[e.Message], ingestion.RefusedLog{
+			Timestamp: timestamp, Level: string(item.Level), Message: item.Message,
+			Fields: attrnames.NormalizeMap(item.Fields),
+		})
+	}
+	return byCode
 }
 
 func rejectedByCode(errors []LogSubmissionError) map[string]int {

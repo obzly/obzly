@@ -768,6 +768,48 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
     stored as JSON instead of Go's `map[...]` text.
   - **MCP `ingestion_status` reports refused records** (`refused`, by signal and reason, and
     `refusedWindowHours`), as the Ingestion status page already did.
+- **v1.2.7** - metric label lookups no longer miss values once a project's label index is full;
+  synthetics retry a failed run and record why runs fail.
+  - **Migrations:** two.
+    - `20261205090000` adds the nullable columns `metric_series_coverage.label_index_gap_from` and
+      `label_index_gap_to`, and an index on `metric_label_index (project_id, last_seen)`. Building
+      the index takes a few seconds on a label index at its 2,000,000-row cap and holds its writes
+      meanwhile; nothing else waits.
+    - `20261205100000` adds the table `ingestion_refusal_sources` (refused records per source,
+      with a few samples; kept a week). Quick.
+  - **Order:** the Sites, then the control plane, then the probes.
+  - **Label values past the label index cap show again.** A project whose label index reached
+    2,000,000 rows (short-lived pods such as CronJob runs add a row per metric and pod label every
+    run) left new values out, and label value lookups (dashboard filters, Explore, MCP
+    `metric_label_values`) answered from the index anyway, so new pods were missing. Lookups over
+    a time span with left-out values now read the series stream instead; the worker warning
+    "metric index is at its cap" and `obzly_metric_label_index_skipped_total` still count them.
+  - **The label index keeps a value 7 days after it was last seen** (was: as long as rollups).
+    Label lookups starting earlier read the series stream; a lookup without a start (a dashboard
+    filter) offers values seen in the last 7 days. The first retention pass after the upgrade
+    deletes the older rows.
+  - **Synthetics retry a failed run before it counts.** A monitor's failed run is tried again 5 s
+    later (`retries`, default 1, at most 2; multi-step monitors default to 0 since their steps may
+    change data), so one slow or dropped request no longer turns a location red or fires a Down
+    alert that clears on the next run. Set `retries: 0` (editor or YAML) to keep the old behaviour.
+    Upgrade the probes to get it (`obzly-probe` chart or image); older probes ignore the setting.
+  - **Synthetics runs record why they failed.** Each failed or degraded run has a reason (DNS,
+    connect timeout, TLS, response timeout, body timeout, status code, assertion, ...) in its log
+    line (`reason`), and a timeout names the phase it hit and how long the earlier phases took.
+    A monitor's Recent runs can be filtered by location, result (passed on retry included),
+    status code and reason, and sorted by time, code or duration. Runs from older probes show the
+    reason guessed from their error text.
+  - **Refused logs say who sent them.** Ingestion status lists the sources of records refused one
+    by one (`MESSAGE_EMPTY`), and a click on a reason opens what it means and how to stop it, its
+    sources, and samples of the newest refused records with a link to Logs around each. The same
+    sources are in MCP `ingestion_status` (`refused[].sources`). Samples keep up to 20 fields of
+    a refused record; anyone with access to the project can see them, as with its logs.
+  - **The Kubernetes and Docker collector configs drop blank log lines** (`filter/blank_lines`),
+    which Obzly refuses as `MESSAGE_EMPTY` (an empty or whitespace-only message, usually between
+    the parts of a stack trace). Regenerate the config from Data sources to get it; the old one
+    keeps working and its blank lines stay refused.
+  - **`obzly_broker_memory_limit_bytes` is exported by brokers only.** Every other pod exported it
+    as 0. Nothing to do.
 
 
 ## Order

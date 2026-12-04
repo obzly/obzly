@@ -40,6 +40,8 @@ monitors:
       - json: {path: $.checks.database, exists: true}
     tls:
       warn_days: 21           # amber when the certificate expires within 21 days
+    retries: 2                # a failed run is tried again 5 s later, up to twice, before it
+                              # counts (default 1; 0 for multi-step, whose steps may change data)
     locations: [aws-ap-south-1, aws-eu-west-1, office-blr]
 
   # Authenticated POST. Secrets are placeholders: the importer asks for the

@@ -286,7 +286,8 @@ var toolMetas = map[string]toolMeta{
 		"generatedAt": text(""), "quietAfterMinutes": number(""), "stoppedAfterHours": number(""),
 		"rateWindowMinutes": number(""), "moreSourcesNotReported": boolean(""),
 		"refused": listField("What receivers refused in the last refusedWindowHours, by signal and " +
-			"reason, most first; retried false means the sender dropped it"),
+			"reason, most first; retried false means the sender dropped it; sources names who sent " +
+			"records refused one by one (MESSAGE_EMPTY), at most 5"),
 		"refusedWindowHours": number(""),
 	})},
 	"inventory_summary": {"Inventory summary", output(jsonSchema{

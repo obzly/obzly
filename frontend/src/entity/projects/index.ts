@@ -12,6 +12,10 @@ export type {
   IngestionSource,
   IngestionSourceLocation,
   IngestionStatus,
+  RefusalDetail,
+  RefusedSample,
+  RefusedSource,
+  RefusedSourceDetail,
   SourceIdentifiedBy,
 } from './model/IngestionStatus';
 export type { ProjectMembership } from './model/ProjectMembership';

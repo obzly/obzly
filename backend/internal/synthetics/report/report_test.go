@@ -148,6 +148,31 @@ func Test_Metrics_DownRuns_SendNoTimings_LogsKeepThem(t *testing.T) {
 	require.Equal(t, 9997.0, decoded.PhasesMs["connect"])
 }
 
+// A run's reason and tries are log fields, and its message says a retry passed after what.
+func Test_Logs_RetriedRun_CarriesReasonAttemptsAndTheFailedTry(t *testing.T) {
+	started := time.Now().UTC()
+	retried := spec.RunResult{
+		Check: "Checkout", Location: "aws-us-east-1", Type: spec.TypeHTTP, StartedAt: started,
+		Status: spec.StatusUp, DurationMs: 120, HTTPStatus: 200, Attempts: 2,
+		Retried: []spec.AttemptResult{{
+			StartedAt: started.Add(-15 * time.Second), Reason: spec.ReasonResponseTimeout,
+			Error: "timed out after 10.0 s waiting for the response", DurationMs: 10000,
+		}},
+	}
+	failed := spec.RunResult{
+		Check: "Checkout", Location: "aws-us-east-1", Type: spec.TypeHTTP, StartedAt: started,
+		Status: spec.StatusDown, HTTPStatus: 503, Reason: spec.ReasonHTTPStatus,
+	}
+
+	records := Logs(nil, []spec.RunResult{retried, failed}).ResourceLogs[0].ScopeLogs[0].LogRecords
+
+	require.Equal(t, int64(2), attributeValue(records[0].Attributes, "attempts").GetIntValue())
+	require.Contains(t, records[0].Body.GetStringValue(),
+		"up in 120 ms (HTTP 200) (try 2 of 2; try 1 failed: timed out after 10.0 s waiting for the response)")
+	require.Equal(t, spec.ReasonHTTPStatus, attribute(records[1].Attributes, "reason"))
+	require.Nil(t, attributeValue(records[1].Attributes, "attempts"))
+}
+
 func Test_StatusError_4xxOtherThan408And429_IsNotRetryable(t *testing.T) {
 	for status, retryable := range map[int]bool{
 		400: false, 401: false, 403: false, 404: false, 413: false,

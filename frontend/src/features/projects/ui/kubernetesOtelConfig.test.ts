@@ -10,6 +10,15 @@ const manifest = buildKubernetesOtelConfig({
 });
 
 describe('buildKubernetesOtelConfig', () => {
+  it('drops blank log lines before sending, first in the logs pipeline', () => {
+    expect(manifest).toContain(
+      `      filter/blank_lines:\n        error_mode: ignore\n        logs:\n          log_record:\n            - 'log.body == nil or (IsString(log.body) and IsMatch(log.body, "^\\\\s*$"))'`,
+    );
+    expect(manifest).toContain(
+      'processors: [memory_limiter, filter/blank_lines, transform/severity,',
+    );
+  });
+
   it('checkpoints file_log offsets in file_storage on the node', () => {
     expect(manifest).toContain(
       '      file_storage:\n        directory: /var/lib/otelcol/file_storage',

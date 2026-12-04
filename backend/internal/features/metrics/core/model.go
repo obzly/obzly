@@ -8,6 +8,12 @@ import (
 	"github.com/google/uuid"
 )
 
+// LabelIndexKeep is how long metric_label_index keeps a label value after
+// it was last seen. Short-lived pods (CronJob runs) add a value per metric
+// and pod label every run, which filled a 2M-row cap within days while the
+// rows waited for rollup retention; lookups starting earlier read series.
+const LabelIndexKeep = 7 * 24 * time.Hour
+
 // MetricSample is one value at one instant for one series. As in
 // Prometheus, each distinct MetricName + Labels set is its own series.
 type MetricSample struct {

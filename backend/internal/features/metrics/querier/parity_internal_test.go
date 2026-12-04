@@ -507,6 +507,54 @@ func Test_LabelLookups_Index_MatchSamples(t *testing.T) {
 	require.Empty(t, emptied.metrics)
 }
 
+// A label index that left values out (its gap) or was pruned past
+// LabelIndexKeep doesn't answer lookups overlapping them: the series stream
+// does, so values the index lacks still show. Windows clear of both still
+// read the index.
+func Test_LabelLookups_IndexGapOrPastKeep_ReadTheSeriesStream(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	projectID, _ := seedParitySeries(t, now)
+	q := newParityQuerier(t, nil)
+	require.NoError(t, storage.GetDb().Exec(
+		"UPDATE metric_series_coverage SET since = ? WHERE project_id = ?", now.AddDate(0, 0, -30), projectID).Error)
+	// As if the index was at its cap when these values first came.
+	require.NoError(t, storage.GetDb().Exec(`DELETE FROM metric_label_index
+		WHERE project_id = ? AND (label_value = '/a.b' OR label_name = 'zone')`, projectID).Error)
+	values := func(window *metrics_core.TimeRangeDTO) []string {
+		response, err := q.ListLabelValues(context.Background(), projectID,
+			&metrics_core.ListLabelValuesRequestDTO{LabelName: "path", TimeRange: window})
+		require.NoError(t, err)
+		return response.Values
+	}
+	labelNames := func(window *metrics_core.TimeRangeDTO) []string {
+		response, err := q.ListLabelNames(context.Background(), projectID,
+			&metrics_core.ListLabelNamesRequestDTO{TimeRange: window})
+		require.NoError(t, err)
+		return response.Names
+	}
+	setGap := func(from, to time.Time) {
+		require.NoError(t, storage.GetDb().Exec(`UPDATE metric_series_coverage
+			SET label_index_gap_from = ?, label_index_gap_to = ? WHERE project_id = ?`, from, to, projectID).Error)
+	}
+	from, to := now.Add(-time.Hour), now.Add(time.Hour)
+	recent := &metrics_core.TimeRangeDTO{From: &from, To: &to}
+
+	require.NotContains(t, values(recent), "/a.b", "no gap: the index answers")
+	require.NotContains(t, labelNames(recent), "zone")
+
+	setGap(now.Add(-20*time.Minute), now.Add(-10*time.Minute))
+	require.Contains(t, values(recent), "/a.b", "the gap overlaps: the series stream answers")
+	require.Contains(t, labelNames(recent), "zone")
+	require.Contains(t, values(nil), "/a.b", "without a start too")
+
+	setGap(now.AddDate(0, 0, -3), now.AddDate(0, 0, -2))
+	require.NotContains(t, values(recent), "/a.b", "a gap before the window: the index answers")
+	require.Contains(t, values(nil), "/a.b", "without a start the window is the whole keep, gap included")
+	old := now.Add(-metrics_core.LabelIndexKeep - time.Hour)
+	require.Contains(t, values(&metrics_core.TimeRangeDTO{From: &old, To: &to}), "/a.b",
+		"a window older than the keep: the series stream answers")
+}
+
 // The ingester writes the label index: every label value per metric, and
 // each metric's type.
 func Test_Ingest_WritesTheLabelIndex(t *testing.T) {

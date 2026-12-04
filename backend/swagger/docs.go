@@ -12434,6 +12434,90 @@ const docTemplate = `{
                 }
             }
         },
+        "/projects/{id}/ingestion-refusals": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "The sources of the records refused for one signal and reason in the last 24 hours, most first, each with samples of its newest refused records (time, level, the start of the message or what a blank one was made of, and up to 20 fields). Refusals of a whole request don't know their source.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "ingestion"
+                ],
+                "summary": "Who sent a project's refused records",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Project ID (UUID format)",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "logs, traces or metrics",
+                        "name": "signal",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Refusal reason, e.g. MESSAGE_EMPTY",
+                        "name": "reason",
+                        "in": "query",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/ingestion.RefusalDetailDTO"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
         "/projects/{id}/ingestion-status": {
             "get": {
                 "security": [
@@ -24772,6 +24856,39 @@ const docTemplate = `{
                 }
             }
         },
+        "ingestion.RefusalDetailDTO": {
+            "type": "object",
+            "properties": {
+                "attributed": {
+                    "description": "Attributed: how many of Count the sources account for (refusals of a\nwhole request don't know their source).",
+                    "type": "integer"
+                },
+                "count": {
+                    "type": "integer"
+                },
+                "lastAt": {
+                    "type": "string"
+                },
+                "reason": {
+                    "type": "string"
+                },
+                "retried": {
+                    "type": "boolean"
+                },
+                "signal": {
+                    "type": "string"
+                },
+                "sources": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/ingestion.RefusedSourceDetailDTO"
+                    }
+                },
+                "windowHours": {
+                    "type": "integer"
+                }
+            }
+        },
         "ingestion.RefusedDTO": {
             "type": "object",
             "properties": {
@@ -24791,6 +24908,98 @@ const docTemplate = `{
                 },
                 "signal": {
                     "type": "string"
+                },
+                "sources": {
+                    "description": "Sources: who sent them, most first (at most 5; only refusals of single\nrecords, such as MESSAGE_EMPTY, know their source).",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/ingestion.RefusedSourceDTO"
+                    }
+                }
+            }
+        },
+        "ingestion.RefusedSampleDTO": {
+            "type": "object",
+            "properties": {
+                "blank": {
+                    "type": "string"
+                },
+                "fields": {
+                    "description": "Fields: up to 20 of its fields (normalized names), values cut to 200 characters.",
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "string"
+                    }
+                },
+                "level": {
+                    "type": "string"
+                },
+                "message": {
+                    "description": "Message: its first 200 characters; Blank says what a message of only\nwhitespace was made of (\"empty\", \"3 spaces\").",
+                    "type": "string"
+                },
+                "messageBytes": {
+                    "type": "integer"
+                },
+                "receivedAt": {
+                    "type": "string"
+                },
+                "timestamp": {
+                    "description": "Timestamp and Level as the record had them.",
+                    "type": "string"
+                }
+            }
+        },
+        "ingestion.RefusedSourceDTO": {
+            "type": "object",
+            "properties": {
+                "count": {
+                    "type": "integer"
+                },
+                "id": {
+                    "type": "string"
+                },
+                "identifiedBy": {
+                    "type": "string"
+                },
+                "lastAt": {
+                    "type": "string"
+                },
+                "location": {
+                    "$ref": "#/definitions/ingestion.SourceLocationDTO"
+                },
+                "name": {
+                    "type": "string"
+                }
+            }
+        },
+        "ingestion.RefusedSourceDetailDTO": {
+            "type": "object",
+            "properties": {
+                "count": {
+                    "type": "integer"
+                },
+                "id": {
+                    "type": "string"
+                },
+                "identifiedBy": {
+                    "type": "string"
+                },
+                "lastAt": {
+                    "type": "string"
+                },
+                "location": {
+                    "$ref": "#/definitions/ingestion.SourceLocationDTO"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "samples": {
+                    "description": "Samples: the newest few refused records, at most 5.",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/ingestion.RefusedSampleDTO"
+                    }
                 }
             }
         },
@@ -29613,10 +29822,34 @@ const docTemplate = `{
                 "description": {
                     "type": "string"
                 },
+                "kind": {
+                    "description": "Kind is the assertion's (spec.Assert*), so a failed status check is told\nfrom the others.",
+                    "type": "string"
+                },
                 "passed": {
                     "type": "boolean"
                 },
                 "severity": {
+                    "type": "string"
+                }
+            }
+        },
+        "spec.AttemptResult": {
+            "type": "object",
+            "properties": {
+                "durationMs": {
+                    "type": "number"
+                },
+                "error": {
+                    "type": "string"
+                },
+                "httpStatus": {
+                    "type": "integer"
+                },
+                "reason": {
+                    "type": "string"
+                },
+                "startedAt": {
                     "type": "string"
                 }
             }
@@ -29909,6 +30142,10 @@ const docTemplate = `{
                 },
                 "request": {
                     "$ref": "#/definitions/spec.HTTPRequest"
+                },
+                "retries": {
+                    "description": "Retries: nil is the default (RetryCount).",
+                    "type": "integer"
                 },
                 "steps": {
                     "description": "Multi-step only: the steps, starting values for their variables, and whether\ncookies carry from step to step (default on).",
@@ -30236,6 +30473,10 @@ const docTemplate = `{
                         "$ref": "#/definitions/spec.AssertionResult"
                     }
                 },
+                "attempts": {
+                    "description": "Attempts counts the tries this run took, when more than one; Retried\nholds the failed tries before the last, oldest first.",
+                    "type": "integer"
+                },
                 "bodySnippet": {
                     "type": "string"
                 },
@@ -30286,6 +30527,10 @@ const docTemplate = `{
                 "probe": {
                     "type": "string"
                 },
+                "reason": {
+                    "description": "Reason is why a run that wasn't green failed or warned (spec.Reason*).",
+                    "type": "string"
+                },
                 "redirects": {
                     "type": "integer"
                 },
@@ -30297,6 +30542,12 @@ const docTemplate = `{
                 },
                 "responseBytes": {
                     "type": "integer"
+                },
+                "retried": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/spec.AttemptResult"
+                    }
                 },
                 "startedAt": {
                     "type": "string"

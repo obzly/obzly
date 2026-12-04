@@ -106,7 +106,23 @@ There is also **one log line per run** (`service.name=obzly-probe`): level `info
 - the first 1 KB of the response;
 - the resolved IPs;
 - the certificate subject, SANs, issuer, expiry, protocol and cipher;
-- the error text.
+- the error text, and the failure reason as the field `reason` (below);
+- for a run that was tried again, the field `attempts` and each failed try (time, reason, error,
+  status code).
+
+**Failure reasons.** A run that isn't green records why, as one of: `dns`, `dns_timeout`,
+`connection_refused`, `connection_reset`, `unreachable`, `connect_timeout`, `tls`, `tls_timeout`,
+`certificate`, `response_timeout` (connected, sent the request, no response in time),
+`body_timeout` (the response started but its body didn't finish), `timeout`, `http_status` (a
+status assertion failed), `assertion` (another assertion), `dns_answer`, `packet_loss`, `blocked`
+(an address probes may not reach), `config` (a secret with no value) or `unsupported`. A timeout's
+error text names the phase it hit and how long the phases before it took, e.g. "timed out after
+10.0 s waiting for the response (DNS 4 ms, connect 85 ms, TLS 210 ms; request sent)".
+
+**Retries.** A failed run is tried again `retries` times (default 1; 0 for multi-step, whose steps
+may change data; at most 2), 5 s apart, before it counts as failed. The last try is the run's
+result, so one dropped request doesn't turn a location red or fire a Down alert. A retry that
+couldn't finish before the monitor's next run is skipped. Editor Test runs are never retried.
 
 That gives run history and run detail without new storage. Details that vary per run stay in the
 log line rather than in metric labels, to keep metric cardinality low.
@@ -223,14 +239,17 @@ it needs no extra storage.
   - **phase breakdown:** stacked area of DNS / connect / TLS / TTFB / transfer, showing where time
     goes;
   - **availability heatmap** (location × hour);
-  - **status codes and failure reasons:** assertion, timeout, DNS, connection refused, TLS;
+  - **status codes and failure reasons:** the reasons above (assertion, response timeout, DNS,
+    connection refused, TLS, ...);
   - **TLS panel:** issuer, subject/SANs, protocol, cipher, a days-to-expiry countdown with
     thresholds, and whether verification is on;
   - **response size and redirects** over time, and **resolved IPs** for DNS checks;
   - **ICMP:** round-trip time, jitter, loss;
   - **locations table:** uptime, p95, last result and last error per location;
-  - **recent runs:** each row opens the run detail (waterfall, assertions, response snippet,
-    error).
+  - **recent runs:** the newest runs plus earlier failures in the range. Filter by location,
+    result (up, passed on retry, degraded, down), status code (or no response) and reason; sort by
+    time, code or duration. Each row opens the run detail (reason and error, every try,
+    waterfall, assertions, response snippet).
 - **Probes:** location, last seen, version, monitors assigned, and install snippets (Linux/systemd,
   Docker, Helm) with the token.
 - **Alerts:** shortcuts that create Site alert rules on the destination project through the proxy:
@@ -285,7 +304,7 @@ it needs no extra storage.
   - the last good config is cached on disk, so a probe keeps running checks if the control plane
     is briefly unreachable.
 - **Safety:**
-  - minimum check interval 30 s, timeout ≤ interval;
+  - minimum check interval 30 s, timeout ≤ interval; retries end before the next run;
   - a per-probe concurrency cap, with jittered start times so a probe's checks don't all fire
     together;
   - response bodies are read up to 1 MB and only 1 KB is reported.

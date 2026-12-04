@@ -8,6 +8,8 @@
 package telemetry
 
 import (
+	"sync"
+
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promauto"
@@ -489,11 +491,14 @@ var (
 			"replays the whole log into memory when it starts: keep it well under the memory limit.",
 	}, []string{"stream"})
 
-	BrokerMemoryLimitBytes = factory.NewGauge(prometheus.GaugeOpts{
+	// Registered by SetBrokerMemoryLimit, so only brokers export it: a 0 from
+	// every other pod was picked up by min() and avg() over it.
+	brokerMemoryLimitBytes = prometheus.NewGauge(prometheus.GaugeOpts{
 		Namespace: namespace,
 		Name:      "broker_memory_limit_bytes",
 		Help:      "This broker's container memory limit (0: none), to compare its Raft logs with.",
 	})
+	brokerMemoryLimitOnce sync.Once
 
 	IngestShardLoad = factory.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: namespace,
@@ -585,6 +590,13 @@ var (
 )
 
 var latencyBuckets = []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60}
+
+// SetBrokerMemoryLimit exports this broker's container memory limit
+// (obzly_broker_memory_limit_bytes), registering the gauge on first use.
+func SetBrokerMemoryLimit(bytes int64) {
+	brokerMemoryLimitOnce.Do(func() { Registry.MustRegister(brokerMemoryLimitBytes) })
+	brokerMemoryLimitBytes.Set(float64(max(bytes, 0)))
+}
 
 func init() {
 	Registry.MustRegister(

@@ -37,6 +37,56 @@ type RefusedDTO struct {
 	// Retried: the sender was told to retry (429/503), so the data is late
 	// rather than lost. Otherwise the sender dropped it.
 	Retried bool `json:"retried"`
+	// Sources: who sent them, most first (at most 5; only refusals of single
+	// records, such as MESSAGE_EMPTY, know their source).
+	Sources []RefusedSourceDTO `json:"sources"`
+}
+
+// RefusedSourceDTO is one source's share of a refusal; ID and Name match the
+// source in IngestionStatusDTO.Sources.
+type RefusedSourceDTO struct {
+	ID           string            `json:"id"`
+	Name         string            `json:"name"`
+	IdentifiedBy string            `json:"identifiedBy"`
+	Location     SourceLocationDTO `json:"location"`
+	Count        int64             `json:"count"`
+	LastAt       time.Time         `json:"lastAt"`
+}
+
+// RefusalDetailDTO is who sent the records refused for one signal and reason
+// in the last WindowHours, with samples of what they looked like.
+type RefusalDetailDTO struct {
+	Signal      string    `json:"signal"`
+	Reason      string    `json:"reason"`
+	WindowHours int       `json:"windowHours"`
+	Count       int64     `json:"count"`
+	LastAt      time.Time `json:"lastAt"`
+	Retried     bool      `json:"retried"`
+	// Attributed: how many of Count the sources account for (refusals of a
+	// whole request don't know their source).
+	Attributed int64                    `json:"attributed"`
+	Sources    []RefusedSourceDetailDTO `json:"sources"`
+}
+
+type RefusedSourceDetailDTO struct {
+	RefusedSourceDTO
+	// Samples: the newest few refused records, at most 5.
+	Samples []RefusedSampleDTO `json:"samples"`
+}
+
+// RefusedSampleDTO is enough of a refused record to recognise it.
+type RefusedSampleDTO struct {
+	ReceivedAt time.Time `json:"receivedAt"`
+	// Timestamp and Level as the record had them.
+	Timestamp string `json:"timestamp,omitempty"`
+	Level     string `json:"level,omitempty"`
+	// Message: its first 200 characters; Blank says what a message of only
+	// whitespace was made of ("empty", "3 spaces").
+	Message      string `json:"message,omitempty"`
+	Blank        string `json:"blank,omitempty"`
+	MessageBytes int    `json:"messageBytes"`
+	// Fields: up to 20 of its fields (normalized names), values cut to 200 characters.
+	Fields map[string]string `json:"fields,omitempty"`
 }
 
 type SourceStatusDTO struct {

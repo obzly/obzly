@@ -24,7 +24,7 @@ import { formatInterval, formatMs, formatPercent, targetOf } from '../lib/format
 import { heatmapGrid, hourLabel, hourWindow } from '../lib/heatmap';
 import { heatmapTooltip } from '../lib/heatmapTooltip';
 import { durationText, intervalsFor, markMaintenance } from '../lib/maintenance';
-import { failedStep, failedStepNote } from '../lib/multiStep';
+import { failedStep } from '../lib/multiStep';
 import { PHASE_LABELS, phaseColor } from '../lib/phases';
 import {
   indexBy,
@@ -37,6 +37,16 @@ import {
   selector,
 } from '../lib/queries';
 import { rangeCache } from '../lib/rangeCache';
+import {
+  RESULT_FILTERS,
+  type ResultFilter,
+  codeKey,
+  failureReason,
+  matchesResult,
+  recentRunFilters,
+  recentRunRows,
+  runReason,
+} from '../lib/runReasons';
 import { type MonitorStatus, STATUS_COLOR, downThreshold } from '../lib/status';
 import { useLocationUptime } from '../lib/useLocationUptime';
 import {
@@ -342,6 +352,8 @@ export const MonitorDetailDrawer = ({
     () => (detail?.failures ?? NO_RUNS).filter((run) => !location || run.location === location),
     [detail, location],
   );
+  const recentRows = useMemo(() => recentRunRows(runs, failures), [runs, failures]);
+  const recentFilters = useMemo(() => recentRunFilters(recentRows), [recentRows]);
   // The run lists are capped: say what they cover rather than imply the whole range.
   const runsCapped = (detail?.runs.length ?? 0) >= RUN_LIMIT;
   const failuresCapped = (detail?.failures.length ?? 0) >= FAILURE_LIMIT;
@@ -951,7 +963,7 @@ export const MonitorDetailDrawer = ({
             )}
           </div>
 
-          <div className="grid gap-4 lg:grid-cols-2">
+          <div className="grid gap-4">
             <Panel title="Locations">
               <Table
                 size="small"
@@ -1001,17 +1013,26 @@ export const MonitorDetailDrawer = ({
                 ]}
               />
             </Panel>
-            <Panel title="Recent runs" subtitle="Click a run for its waterfall and assertions">
+            <Panel
+              title="Recent runs"
+              subtitle={`${
+                runsCapped
+                  ? `Newest ${runs.length} runs since ${since(detail.runs)}`
+                  : 'Runs in the range'
+              }, plus earlier failures · filter or sort by a column, click a run for its detail`}
+            >
               <Table<RunResult>
                 size="small"
                 rowKey={(run) => `${run.startedAt}-${run.location}`}
-                dataSource={runs}
-                pagination={{ pageSize: 10, size: 'small' }}
+                dataSource={recentRows}
+                pagination={{ pageSize: 10, size: 'small', showSizeChanger: false }}
                 onRow={(run) => ({ onClick: () => setOpenRun(run), className: 'cursor-pointer' })}
                 columns={[
                   {
                     title: 'Time',
                     key: 'time',
+                    sorter: (a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt),
+                    defaultSortOrder: 'descend',
                     render: (_, run) => (
                       <span className="tabular-nums">
                         {new Date(run.startedAt).toLocaleString()}
@@ -1021,25 +1042,55 @@ export const MonitorDetailDrawer = ({
                   {
                     title: 'Location',
                     dataIndex: 'location',
+                    filters: [...new Set(recentRows.map((run) => run.location))]
+                      .sort()
+                      .map((value) => ({ text: value, value })),
+                    onFilter: (value, run) => run.location === value,
                     render: (value: string) => <span className="font-mono text-xs">{value}</span>,
                   },
                   {
                     title: 'Result',
                     key: 'status',
-                    render: (_, run) => <StatusBadge status={run.status} />,
+                    filters: RESULT_FILTERS,
+                    onFilter: (value, run) => matchesResult(run, value as ResultFilter),
+                    render: (_, run) => (
+                      <span className="inline-flex items-center gap-1">
+                        <StatusBadge status={run.status} />
+                        {run.retried?.length ? (
+                          <Tag className="m-0" title={`Took ${run.attempts ?? 2} tries`}>
+                            try {run.attempts ?? 2}
+                          </Tag>
+                        ) : null}
+                      </span>
+                    ),
                   },
                   check.type === 'multi'
                     ? { title: 'Steps', key: 'steps', render: (_, run) => <RunSteps run={run} /> }
                     : {
                         title: 'Code',
-                        dataIndex: 'httpStatus',
+                        key: 'httpStatus',
                         align: 'right',
-                        render: (value?: number) => value ?? '—',
+                        filters: recentFilters.codes,
+                        onFilter: (value, run) => codeKey(run) === value,
+                        sorter: (a, b) => (a.httpStatus ?? 0) - (b.httpStatus ?? 0),
+                        render: (_, run) => run.httpStatus ?? '—',
                       },
+                  {
+                    title: 'Reason',
+                    key: 'reason',
+                    filters: recentFilters.reasons,
+                    onFilter: (value, run) => runReason(run) === value,
+                    render: (_, run) => (
+                      <span className="text-xs text-gray-500 dark:text-gray-400">
+                        {runReason(run) || '—'}
+                      </span>
+                    ),
+                  },
                   {
                     title: 'Total',
                     dataIndex: 'durationMs',
                     align: 'right',
+                    sorter: (a, b) => a.durationMs - b.durationMs,
                     render: (value: number) => formatMs(value),
                   },
                 ]}
@@ -1194,25 +1245,6 @@ const TLSPanel = ({
       </dl>
     </div>
   );
-};
-
-/** A short label for why a run wasn't green. */
-const failureReason = (run: RunResult): string => {
-  if (run.unsupported) return 'Unsupported on probe';
-  if (run.steps?.length) {
-    const note = failedStepNote(run);
-    if (note) return note.charAt(0).toUpperCase() + note.slice(1);
-  }
-  if (run.error) {
-    const error = run.error.toLowerCase();
-    if (error.includes('timed out') || error.includes('deadline')) return 'Timeout';
-    if (error.includes('resolve') || error.includes('no such host')) return 'DNS';
-    if (error.includes('refused')) return 'Connection refused';
-    if (error.includes('certificate') || error.includes('tls')) return 'TLS';
-    return run.error.length > 40 ? `${run.error.slice(0, 39)}…` : run.error;
-  }
-  const failed = run.assertions?.find((assertion) => !assertion.passed);
-  return failed ? failed.description : run.status === 'warn' ? 'Warning' : 'Failed';
 };
 
 interface Outage {

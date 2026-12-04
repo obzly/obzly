@@ -31,7 +31,9 @@ func evaluate(
 	}
 	results := make([]spec.AssertionResult, 0, len(assertions))
 	for _, assertion := range assertions {
-		result := spec.AssertionResult{Description: describe(assertion), Severity: assertion.Severity}
+		result := spec.AssertionResult{
+			Kind: assertion.Kind, Description: describe(assertion), Severity: assertion.Severity,
+		}
 		if result.Severity == "" {
 			result.Severity = spec.SeverityFail
 		}

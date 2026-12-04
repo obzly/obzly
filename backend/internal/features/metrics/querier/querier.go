@@ -442,7 +442,7 @@ func (q *MetricQuerier) labelNamesFromIndex(
 	if !ok {
 		return nil, false, nil
 	}
-	if covered, err := q.indexCovers(projectID, from, wholeIndex); err != nil || !covered {
+	if covered, err := q.labelIndexCovers(projectID, from, to, wholeIndex); err != nil || !covered {
 		return nil, false, err
 	}
 	where, args := indexWindow(projectID, from, to, metricName)
@@ -480,7 +480,7 @@ func (q *MetricQuerier) labelValuesFromIndex(
 	if !ok {
 		return nil, false, nil
 	}
-	if covered, err := q.indexCovers(projectID, from, wholeIndex); err != nil || !covered {
+	if covered, err := q.labelIndexCovers(projectID, from, to, wholeIndex); err != nil || !covered {
 		return nil, false, err
 	}
 	where, args := indexWindow(projectID, from, to, metricName)
@@ -729,7 +729,7 @@ func (q *MetricQuerier) ListLabelNames(
 	projectID uuid.UUID,
 	request *metrics_core.ListLabelNamesRequestDTO,
 ) (*metrics_core.ListLabelNamesResponseDTO, error) {
-	from, to, wholeIndex := labelLookupRange(request.TimeRange)
+	from, to, wholeIndex := labelValuesRange(request.TimeRange)
 	if names, ok, err := q.labelNamesFromIndex(ctx, projectID, from, to, wholeIndex, request.Matchers); err != nil ||
 		ok {
 		if err != nil {
@@ -761,7 +761,7 @@ func (q *MetricQuerier) ListLabelValues(
 	projectID uuid.UUID,
 	request *metrics_core.ListLabelValuesRequestDTO,
 ) (*metrics_core.ListLabelValuesResponseDTO, error) {
-	from, to, wholeIndex := labelLookupRange(request.TimeRange)
+	from, to, wholeIndex := labelValuesRange(request.TimeRange)
 	if values, ok, err := q.labelValuesFromIndex(ctx, projectID, from, to, wholeIndex, request.LabelName,
 		request.Matchers); err != nil || ok {
 		if err != nil {
@@ -960,6 +960,44 @@ func coverageSince(projectID uuid.UUID) (time.Time, bool, error) {
 func labelLookupRange(timeRange *metrics_core.TimeRangeDTO) (time.Time, time.Time, bool) {
 	from, to := resolveTimeRange(timeRange)
 	return from, to, timeRange == nil || timeRange.From == nil
+}
+
+// labelValuesRange is labelLookupRange for label names and values: without
+// a start it covers the last LabelIndexKeep, all the label index holds.
+func labelValuesRange(timeRange *metrics_core.TimeRangeDTO) (time.Time, time.Time, bool) {
+	from, to, wholeIndex := labelLookupRange(timeRange)
+	if wholeIndex {
+		from = time.Now().UTC().Add(-metrics_core.LabelIndexKeep)
+	}
+	return from, to, wholeIndex
+}
+
+// labelIndexCovers: the label index holds every label value of from..to.
+// As indexCovers, and the window must start within LabelIndexKeep (older
+// values are pruned) and miss the project's label index gap (values left
+// out at its cap).
+func (q *MetricQuerier) labelIndexCovers(projectID uuid.UUID, from, to time.Time, wholeIndex bool) (bool, error) {
+	var rows []struct {
+		Since             time.Time
+		LabelIndexGapFrom *time.Time
+		LabelIndexGapTo   *time.Time
+	}
+	err := storage.GetDb().Raw(`SELECT since, label_index_gap_from, label_index_gap_to
+		FROM metric_series_coverage WHERE project_id = ?`, projectID).Scan(&rows).Error
+	if err != nil {
+		return false, fmt.Errorf("failed to read metric series coverage: %w", err)
+	}
+	if len(rows) != 1 {
+		return false, nil
+	}
+	row := rows[0]
+	if !wholeIndex &&
+		(from.Before(row.Since) || from.Before(time.Now().UTC().Add(-metrics_core.LabelIndexKeep))) {
+		return false, nil
+	}
+	gapOverlaps := row.LabelIndexGapFrom != nil && row.LabelIndexGapTo != nil &&
+		!row.LabelIndexGapFrom.After(to) && !row.LabelIndexGapTo.Before(from)
+	return !gapOverlaps, nil
 }
 
 // indexCovers: wholeIndex as in labelLookupRange.

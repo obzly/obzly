@@ -216,6 +216,12 @@ func Logs(resource *resourcev1.Resource, results []spec.RunResult) *collectorlog
 		if result.Error != "" {
 			attributes = append(attributes, stringAttribute("error", result.Error))
 		}
+		if result.Reason != "" {
+			attributes = append(attributes, stringAttribute("reason", result.Reason))
+		}
+		if result.Attempts > 1 {
+			attributes = append(attributes, intAttribute("attempts", int64(result.Attempts)))
+		}
 		at := uint64(result.StartedAt.UnixNano())
 		records = append(records, &logsv1.LogRecord{
 			TimeUnixNano: at, ObservedTimeUnixNano: at, SeverityText: level, SeverityNumber: severity,
@@ -246,6 +252,17 @@ func Summary(result spec.RunResult) string {
 				break
 			}
 		}
+	}
+	if len(result.Retried) > 0 {
+		first := result.Retried[0]
+		fmt.Fprintf(&b, " (try %d of %d; try 1 failed", len(result.Retried)+1, len(result.Retried)+1)
+		switch {
+		case first.Error != "":
+			fmt.Fprintf(&b, ": %s", first.Error)
+		case first.HTTPStatus > 0:
+			fmt.Fprintf(&b, ": HTTP %d", first.HTTPStatus)
+		}
+		b.WriteString(")")
 	}
 	for _, step := range result.Steps {
 		b.WriteString("\n")

@@ -48,3 +48,56 @@ func Test_UpdateLabelIndex_WhenProjectAtCap_RefreshesKnownRowsOnly(t *testing.T)
 		projectID).Scan(&names).Error)
 	require.Equal(t, []string{"http_requests"}, names)
 }
+
+// Entries left out at the cap mark their samples' span as the project's
+// label index gap, widened by later skips; a flush that skips nothing
+// leaves it alone.
+func Test_UpdateLabelIndex_WhenEntriesLeftOut_RecordsTheGap(t *testing.T) {
+	previous := maxLabelIndexRowsPerProject
+	maxLabelIndexRowsPerProject = 1
+	t.Cleanup(func() { maxLabelIndexRowsPerProject = previous })
+	projectID := uuid.New()
+	require.NoError(t, storage.GetDb().Exec(
+		`INSERT INTO metric_series_coverage (project_id, since) VALUES (?, now())`, projectID).Error)
+	t.Cleanup(func() {
+		storage.GetDb().Exec(`DELETE FROM metric_label_index WHERE project_id = ?`, projectID)
+		storage.GetDb().Exec(`DELETE FROM metric_name_index WHERE project_id = ?`, projectID)
+		storage.GetDb().Exec(`DELETE FROM metric_series_coverage WHERE project_id = ?`, projectID)
+	})
+	start := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	entry := func(pod string, first, last time.Time) *seriesEntry {
+		return &seriesEntry{metricName: "cpu", labels: `{"pod":"` + pod + `"}`, metricType: "gauge",
+			firstSeen: first, lastSeen: last}
+	}
+	gap := func() (*time.Time, *time.Time) {
+		var row struct{ LabelIndexGapFrom, LabelIndexGapTo *time.Time }
+		require.NoError(t, storage.GetDb().Raw(`SELECT label_index_gap_from, label_index_gap_to
+			FROM metric_series_coverage WHERE project_id = ?`, projectID).Scan(&row).Error)
+		return row.LabelIndexGapFrom, row.LabelIndexGapTo
+	}
+
+	require.NoError(t, updateLabelIndex(projectID, map[uint64]*seriesEntry{1: entry("job-1", start, start)}))
+	from, to := gap()
+	require.Nil(t, from, "nothing left out yet")
+	require.Nil(t, to)
+
+	require.NoError(t, updateLabelIndex(projectID, map[uint64]*seriesEntry{
+		2: entry("job-2", start.Add(10*time.Minute), start.Add(12*time.Minute)),
+	}))
+	from, to = gap()
+	require.WithinDuration(t, start.Add(10*time.Minute), *from, time.Second)
+	require.WithinDuration(t, start.Add(12*time.Minute), *to, time.Second)
+
+	require.NoError(t, updateLabelIndex(projectID, map[uint64]*seriesEntry{
+		3: entry("job-3", start.Add(20*time.Minute), start.Add(25*time.Minute)),
+	}))
+	from, to = gap()
+	require.WithinDuration(t, start.Add(10*time.Minute), *from, time.Second)
+	require.WithinDuration(t, start.Add(25*time.Minute), *to, time.Second)
+
+	require.NoError(t, updateLabelIndex(projectID, map[uint64]*seriesEntry{
+		4: entry("job-1", start.Add(40*time.Minute), start.Add(40*time.Minute)),
+	}))
+	_, to = gap()
+	require.WithinDuration(t, start.Add(25*time.Minute), *to, time.Second, "a known value refreshed")
+}

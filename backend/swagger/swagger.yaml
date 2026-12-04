@@ -2747,6 +2747,30 @@ definitions:
           are left out.'
         type: boolean
     type: object
+  ingestion.RefusalDetailDTO:
+    properties:
+      attributed:
+        description: |-
+          Attributed: how many of Count the sources account for (refusals of a
+          whole request don't know their source).
+        type: integer
+      count:
+        type: integer
+      lastAt:
+        type: string
+      reason:
+        type: string
+      retried:
+        type: boolean
+      signal:
+        type: string
+      sources:
+        items:
+          $ref: '#/definitions/ingestion.RefusedSourceDetailDTO'
+        type: array
+      windowHours:
+        type: integer
+    type: object
   ingestion.RefusedDTO:
     properties:
       count:
@@ -2764,6 +2788,73 @@ definitions:
         type: boolean
       signal:
         type: string
+      sources:
+        description: |-
+          Sources: who sent them, most first (at most 5; only refusals of single
+          records, such as MESSAGE_EMPTY, know their source).
+        items:
+          $ref: '#/definitions/ingestion.RefusedSourceDTO'
+        type: array
+    type: object
+  ingestion.RefusedSampleDTO:
+    properties:
+      blank:
+        type: string
+      fields:
+        additionalProperties:
+          type: string
+        description: 'Fields: up to 20 of its fields (normalized names), values cut
+          to 200 characters.'
+        type: object
+      level:
+        type: string
+      message:
+        description: |-
+          Message: its first 200 characters; Blank says what a message of only
+          whitespace was made of ("empty", "3 spaces").
+        type: string
+      messageBytes:
+        type: integer
+      receivedAt:
+        type: string
+      timestamp:
+        description: Timestamp and Level as the record had them.
+        type: string
+    type: object
+  ingestion.RefusedSourceDTO:
+    properties:
+      count:
+        type: integer
+      id:
+        type: string
+      identifiedBy:
+        type: string
+      lastAt:
+        type: string
+      location:
+        $ref: '#/definitions/ingestion.SourceLocationDTO'
+      name:
+        type: string
+    type: object
+  ingestion.RefusedSourceDetailDTO:
+    properties:
+      count:
+        type: integer
+      id:
+        type: string
+      identifiedBy:
+        type: string
+      lastAt:
+        type: string
+      location:
+        $ref: '#/definitions/ingestion.SourceLocationDTO'
+      name:
+        type: string
+      samples:
+        description: 'Samples: the newest few refused records, at most 5.'
+        items:
+          $ref: '#/definitions/ingestion.RefusedSampleDTO'
+        type: array
     type: object
   ingestion.SignalStatusDTO:
     properties:
@@ -6144,9 +6235,27 @@ definitions:
         type: string
       description:
         type: string
+      kind:
+        description: |-
+          Kind is the assertion's (spec.Assert*), so a failed status check is told
+          from the others.
+        type: string
       passed:
         type: boolean
       severity:
+        type: string
+    type: object
+  spec.AttemptResult:
+    properties:
+      durationMs:
+        type: number
+      error:
+        type: string
+      httpStatus:
+        type: integer
+      reason:
+        type: string
+      startedAt:
         type: string
     type: object
   spec.CloudConnection:
@@ -6348,6 +6457,9 @@ definitions:
         $ref: '#/definitions/spec.ICMPOptions'
       request:
         $ref: '#/definitions/spec.HTTPRequest'
+      retries:
+        description: 'Retries: nil is the default (RetryCount).'
+        type: integer
       steps:
         description: |-
           Multi-step only: the steps, starting values for their variables, and whether
@@ -6573,6 +6685,11 @@ definitions:
         items:
           $ref: '#/definitions/spec.AssertionResult'
         type: array
+      attempts:
+        description: |-
+          Attempts counts the tries this run took, when more than one; Retried
+          holds the failed tries before the last, oldest first.
+        type: integer
       bodySnippet:
         type: string
       check:
@@ -6609,6 +6726,9 @@ definitions:
         type: object
       probe:
         type: string
+      reason:
+        description: Reason is why a run that wasn't green failed or warned (spec.Reason*).
+        type: string
       redirects:
         type: integer
       resolvedIps:
@@ -6617,6 +6737,10 @@ definitions:
         type: array
       responseBytes:
         type: integer
+      retried:
+        items:
+          $ref: '#/definitions/spec.AttemptResult'
+        type: array
       startedAt:
         type: string
       status:
@@ -15848,6 +15972,64 @@ paths:
       summary: Update incident notification settings
       tags:
       - alerting
+  /projects/{id}/ingestion-refusals:
+    get:
+      description: The sources of the records refused for one signal and reason in
+        the last 24 hours, most first, each with samples of its newest refused records
+        (time, level, the start of the message or what a blank one was made of, and
+        up to 20 fields). Refusals of a whole request don't know their source.
+      parameters:
+      - description: Project ID (UUID format)
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: logs, traces or metrics
+        in: query
+        name: signal
+        required: true
+        type: string
+      - description: Refusal reason, e.g. MESSAGE_EMPTY
+        in: query
+        name: reason
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/ingestion.RefusalDetailDTO'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "500":
+          description: Internal Server Error
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Who sent a project's refused records
+      tags:
+      - ingestion
   /projects/{id}/ingestion-status:
     get:
       description: Each source (identified by obzly_source, else Kubernetes workload,

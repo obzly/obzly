@@ -52,6 +52,8 @@ type exchange struct {
 	tls         *tls.ConnectionState
 	host        string
 	err         string
+	// reason classifies err (spec.Reason*).
+	reason string
 }
 
 // dialTimings collects one request's DNS and connect time; the dial runs
@@ -60,7 +62,19 @@ type dialTimings struct {
 	mu                    sync.Mutex
 	dns, connect, tlsTime time.Duration
 	ips                   []net.IP
+	// stage is the phase in progress, so a timeout can say where it hit.
+	stage string
 }
+
+// Request stages, in order (redirects go round again).
+const (
+	stageDNS     = "dns"
+	stageConnect = "connect"
+	stageTLS     = "tls"
+	stageSend    = "send"
+	stageWait    = "wait"
+	stageHeaders = "headers"
+)
 
 type dialTimingsKey struct{}
 
@@ -73,7 +87,7 @@ func runHTTP(ctx context.Context, policy egress.Policy, definition spec.Definiti
 		result.ResolvedIPs = outcome.resolvedIPs
 	}
 	if outcome.status == 0 {
-		result.Error = outcome.err
+		result.Error, result.Reason = outcome.err, outcome.reason
 		return
 	}
 	result.HTTPStatus = outcome.status
@@ -84,7 +98,7 @@ func runHTTP(ctx context.Context, policy egress.Policy, definition spec.Definiti
 		result.TLS = tlsInfo(*outcome.tls, outcome.host, definition.VerifiesTLS(), true)
 	}
 	if outcome.err != "" {
-		result.Error = outcome.err
+		result.Error, result.Reason = outcome.err, outcome.reason
 		return
 	}
 	result.Assertions = evaluate(definition.Assertions, outcome.status, result.DurationMs, outcome.header, outcome.body)
@@ -104,12 +118,16 @@ func newHTTPSession(policy egress.Policy, verifyTLS, keepAlive bool, jar http.Co
 			if err != nil {
 				return nil, err
 			}
+			timings.mu.Lock()
+			timings.stage = stageDNS
+			timings.mu.Unlock()
 			started := time.Now()
 			ips, err := resolve(ctx, policy, host)
 			timings.mu.Lock()
 			timings.dns += time.Since(started)
 			if err == nil {
 				timings.ips = ips
+				timings.stage = stageConnect
 			}
 			timings.mu.Unlock()
 			if err != nil {
@@ -156,11 +174,13 @@ func (s *httpSession) do(ctx context.Context, request spec.HTTPRequest) exchange
 		GotConn: func(httptrace.GotConnInfo) {
 			timings.mu.Lock()
 			gotConnAt = time.Now()
+			timings.stage = stageSend
 			timings.mu.Unlock()
 		},
 		TLSHandshakeStart: func() {
 			timings.mu.Lock()
 			tlsStarted = time.Now()
+			timings.stage = stageTLS
 			timings.mu.Unlock()
 		},
 		TLSHandshakeDone: func(tls.ConnectionState, error) {
@@ -173,11 +193,13 @@ func (s *httpSession) do(ctx context.Context, request spec.HTTPRequest) exchange
 		WroteRequest: func(httptrace.WroteRequestInfo) {
 			timings.mu.Lock()
 			wroteAt = time.Now()
+			timings.stage = stageWait
 			timings.mu.Unlock()
 		},
 		GotFirstResponseByte: func() {
 			timings.mu.Lock()
 			defer timings.mu.Unlock()
+			timings.stage = stageHeaders
 			from := wroteAt
 			if from.IsZero() {
 				from = gotConnAt
@@ -229,9 +251,13 @@ func (s *httpSession) do(ctx context.Context, request spec.HTTPRequest) exchange
 		}
 	}
 	if err != nil {
-		outcome.durationMs = millis(time.Since(started))
+		elapsed := time.Since(started)
+		outcome.durationMs = millis(elapsed)
 		snapshot(0)
-		outcome.err = describeHTTPError(err)
+		timings.mu.Lock()
+		stage := timings.stage
+		timings.mu.Unlock()
+		outcome.err, outcome.reason = describeHTTPError(err, stage, elapsed, outcome.phases)
 		return outcome
 	}
 	defer func() { _ = response.Body.Close() }()
@@ -246,7 +272,12 @@ func (s *httpSession) do(ctx context.Context, request spec.HTTPRequest) exchange
 	outcome.bytes = int64(len(data)) + rest
 	outcome.tls = response.TLS
 	if readErr != nil && !errors.Is(readErr, io.EOF) {
-		outcome.err = "failed to read the response: " + readErr.Error()
+		outcome.err, outcome.reason = "failed to read the response: "+readErr.Error(), spec.ReasonConnectionReset
+		if isTimeout(readErr) {
+			outcome.err = fmt.Sprintf("timed out after %s reading the response body (HTTP %d, headers after %s)",
+				seconds(time.Since(started)), response.StatusCode, seconds(bodyStarted.Sub(started)))
+			outcome.reason = spec.ReasonBodyTimeout
+		}
 	}
 	return outcome
 }
@@ -332,17 +363,61 @@ func snippet(data []byte) string {
 	return string(data)
 }
 
-func describeHTTPError(err error) string {
+// describeHTTPError says why a request got no response, and classifies it. A timeout names the
+// stage it hit and how long the stages before it took, e.g. "timed out after 10.0 s waiting for
+// the response (DNS 4 ms, connect 85 ms, TLS 210 ms; request sent)".
+func describeHTTPError(err error, stage string, elapsed time.Duration, phasesMs map[string]float64) (string, string) {
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
 		err = urlErr.Err
 	}
 	var certErr *tls.CertificateVerificationError
 	if errors.As(err, &certErr) {
-		return "TLS certificate verification failed: " + certErr.Err.Error()
+		return "TLS certificate verification failed: " + certErr.Err.Error(), spec.ReasonCertificate
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return "timed out"
+	if !isTimeout(err) {
+		return err.Error(), classifyNetError(err)
 	}
-	return err.Error()
+	took := func(names ...string) string {
+		var parts []string
+		for _, name := range names {
+			if ms, ok := phasesMs[name]; ok && ms > 0 {
+				parts = append(parts, fmt.Sprintf("%s %.0f ms", phaseLabel[name], ms))
+			}
+		}
+		return strings.Join(parts, ", ")
+	}
+	prefix := "timed out after " + seconds(elapsed)
+	with := func(text, details string) string {
+		if details == "" {
+			return text
+		}
+		return text + " (" + details + ")"
+	}
+	switch stage {
+	case stageDNS:
+		return prefix + " resolving the host name", spec.ReasonDNSTimeout
+	case stageConnect:
+		return with(prefix+" connecting", took("dns")), spec.ReasonConnectTimeout
+	case stageTLS:
+		return with(prefix+" in the TLS handshake", took("dns", "connect")), spec.ReasonTLSTimeout
+	case stageSend, stageWait, stageHeaders:
+		details := took("dns", "connect", "tls")
+		if stage != stageSend {
+			details = strings.TrimPrefix(details+"; request sent", "; ")
+		}
+		return with(prefix+" waiting for the response", details), spec.ReasonResponseTimeout
+	}
+	return prefix, spec.ReasonTimeout
+}
+
+var phaseLabel = map[string]string{"dns": "DNS", "connect": "connect", "tls": "TLS"}
+
+func isTimeout(err error) bool {
+	var netErr net.Error
+	return errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout())
+}
+
+func seconds(d time.Duration) string {
+	return fmt.Sprintf("%.1f s", d.Seconds())
 }

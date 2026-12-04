@@ -4,11 +4,13 @@ import { type JSX, type ReactNode, useEffect, useMemo, useRef, useState } from '
 
 import {
   type IngestionHealth,
+  type IngestionRefusal,
   type IngestionSource,
   type IngestionStatus,
   projectApi,
 } from '../../../../entity/projects';
 import { Card } from '../../../../shared/ui/v2';
+import { IngestionRefusalDrawer } from './IngestionRefusalDrawer';
 import { IngestionRefusals } from './IngestionRefusals';
 import { IngestionSourcesDrawer } from './IngestionSourcesDrawer';
 import { dataSourceCatalog } from './catalog';
@@ -102,6 +104,7 @@ export const IngestionStatusComponent = ({ projectId, onAddSource }: Props): JSX
   const [error, setError] = useState<string | undefined>(undefined);
   const [isLoading, setIsLoading] = useState(true);
   const [now, setNow] = useState(() => Date.now());
+  const [openRefusal, setOpenRefusal] = useState<IngestionRefusal>();
   const [drawer, setDrawer] = useState<HealthFilter>();
   const requestId = useRef(0);
 
@@ -261,6 +264,16 @@ export const IngestionStatusComponent = ({ projectId, onAddSource }: Props): JSX
           refused={status.refused ?? []}
           windowHours={status.refusedWindowHours ?? 24}
           now={now}
+          onOpen={setOpenRefusal}
+        />
+      )}
+
+      {openRefusal && (
+        <IngestionRefusalDrawer
+          projectId={projectId}
+          refusal={openRefusal}
+          now={now}
+          onClose={() => setOpenRefusal(undefined)}
         />
       )}
 

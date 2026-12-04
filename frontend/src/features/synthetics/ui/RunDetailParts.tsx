@@ -17,6 +17,7 @@ import {
 import { useTheme } from '../../../shared/theme';
 import { formatMs } from '../lib/format';
 import { PHASES, phaseColor } from '../lib/phases';
+import { REASON_LABEL, failureReason } from '../lib/runReasons';
 import { STATUS_COLOR } from '../lib/status';
 import { StatusBadge } from './parts';
 
@@ -231,14 +232,38 @@ export const RunDetail = ({ run }: { run: RunResult }) => (
         {new Date(run.startedAt).toLocaleString()} · {formatMs(run.durationMs)}
       </span>
     </div>
-    {run.error && (
+    {run.status !== 'up' && (run.reason || run.error) && (
       <div
         className="rounded-xl px-3 py-2 text-sm"
         style={{ background: `${STATUS_COLOR[run.status === 'warn' ? 'warn' : 'down']}1f` }}
       >
-        {run.error}
+        <b className="font-semibold">{failureReason(run)}</b>
+        {run.error ? <span>: {run.error}</span> : null}
       </div>
     )}
+    {run.retried?.length ? (
+      <Section title="Tries">
+        <ol className="m-0 flex list-decimal flex-col gap-1 pl-5 text-xs">
+          {run.retried.map((attempt) => (
+            <li key={attempt.startedAt}>
+              <span className="tabular-nums">
+                {new Date(attempt.startedAt).toLocaleTimeString()}
+              </span>
+              {' · failed · '}
+              {attempt.reason ? (REASON_LABEL[attempt.reason] ?? attempt.reason) : 'failed'}
+              {attempt.httpStatus ? ` · HTTP ${attempt.httpStatus}` : ''}
+              {attempt.error ? (
+                <span className="text-gray-500 dark:text-gray-400"> · {attempt.error}</span>
+              ) : null}
+            </li>
+          ))}
+          <li>
+            <span className="tabular-nums">{new Date(run.startedAt).toLocaleTimeString()}</span>
+            {` · ${run.status === 'up' ? 'passed' : run.status === 'warn' ? 'degraded' : 'failed'} · this run`}
+          </li>
+        </ol>
+      </Section>
+    ) : null}
     {run.steps?.length ? (
       <Section title="Steps">
         <StepResults run={run} />
