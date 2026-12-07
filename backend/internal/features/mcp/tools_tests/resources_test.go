@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 
 	"obzly/internal/features/alerting"
@@ -88,8 +89,11 @@ func Test_MCP_ToolResults_ComeAsStructuredContentToo(t *testing.T) {
 		result, err := e.session.CallTool(context.Background(), &mcp.CallToolParams{Name: name, Arguments: args})
 		require.NoError(t, err, name)
 		require.False(t, result.IsError, "%s: %s", name, text(result))
+		// Numbers as json.Number, as the SDK client decodes structuredContent.
+		decoder := json.NewDecoder(strings.NewReader(text(result)))
+		decoder.UseNumber()
 		var fromText map[string]any
-		require.NoError(t, json.Unmarshal([]byte(text(result)), &fromText), name)
+		require.NoError(t, decoder.Decode(&fromText), name)
 		assert.Equal(t, fromText, result.StructuredContent, name)
 	}
 }

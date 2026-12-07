@@ -6,6 +6,7 @@ import type { DataSourceDefinition } from './types';
 export const llmAppDataSource: DataSourceDefinition = {
   id: 'llm-app-otel',
   name: 'LLM app (OpenTelemetry)',
+  relayable: true,
   category: 'AI Tools',
   description:
     'Any app instrumented with the OpenTelemetry gen_ai conventions: OpenAI, Anthropic, Bedrock, Vertex AI, LangChain and others.',

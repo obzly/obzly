@@ -23,6 +23,9 @@ type Site struct {
 	// Environment is "", "production", "staging" or "development". Only the
 	// picker's colour and production warning read it; empty means neutral.
 	Environment string `json:"environment" gorm:"column:environment"`
+	// IngestRelay lets senders that can't reach the Site post OTLP to the control
+	// plane's /ingest/{siteId}/v1/... relay instead (keys with the relay scope only).
+	IngestRelay bool `json:"ingestRelay" gorm:"column:ingest_relay_enabled"`
 	// The shared-config document: the Site's pinned public key it is sealed
 	// to, and which version the Site last fetched, when.
 	SharedConfigKey       string     `json:"-" gorm:"column:shared_config_key"`

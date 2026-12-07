@@ -43,6 +43,11 @@ own attributes win over a parsed key with the same name.
 - Deeper objects and arrays are stored as compact JSON text.
 - `null` values are skipped.
 - Numbers keep every digit.
+- `message`, `msg`, `level` and `timestamp` aren't added, since every log has them as columns.
+- If the log arrived without a level (no OTLP severity, no REST `level`), the message's level is
+  used: the first of `level`, `severity`, `loglevel`, `log_level`, `levelname` or `log.level`
+  (also nested as `{"log":{"level":…}}`), case ignored. pino's numeric levels (10 to 60) count
+  too. A level the sender set always wins, and an unknown one leaves the log at info.
 
 **key=value messages.** A plain-text message adds its pairs:
 - A key starts with a letter or `_` (up to 64 characters of letters, digits, `_`, `.`, `-`) and

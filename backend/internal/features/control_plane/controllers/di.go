@@ -25,6 +25,11 @@ var jwksController = &JWKSController{
 	signingKeyService: control_plane_services.GetSigningKeyService(),
 }
 
+var ingestRelayController = &IngestRelayController{
+	siteService:  control_plane_services.GetSiteService(),
+	relayService: control_plane_services.GetIngestRelayService(),
+}
+
 var proxyController = &ProxyController{
 	siteService:      control_plane_services.GetSiteService(),
 	grantService:     control_plane_services.GetGrantService(),
@@ -42,3 +47,4 @@ func GetSSOSiteMappingController() *SSOSiteMappingController { return ssoSiteMap
 func GetSigningKeyController() *SigningKeyController         { return signingKeyController }
 func GetJWKSController() *JWKSController                     { return jwksController }
 func GetProxyController() *ProxyController                   { return proxyController }
+func GetIngestRelayController() *IngestRelayController       { return ingestRelayController }

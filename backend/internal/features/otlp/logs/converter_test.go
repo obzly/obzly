@@ -96,6 +96,20 @@ func Test_ConvertResourceLogs_WithSeverityText_OverridesSeverityNumber(t *testin
 	assert.Equal(t, logs_core.LogLevel("warning"), items[0].Level)
 }
 
+func Test_ConvertResourceLogs_WithoutSeverity_LeavesLevelEmpty(t *testing.T) {
+	record := func(severity logsv1.SeverityNumber) []*logsv1.ResourceLogs {
+		return []*logsv1.ResourceLogs{{ScopeLogs: []*logsv1.ScopeLogs{{LogRecords: []*logsv1.LogRecord{
+			{SeverityNumber: severity, Body: stringValue(`{"level":"DEBUG","message":"done"}`)},
+		}}}}}
+	}
+
+	// Empty means no level was sent: logs_receiving then reads the JSON
+	// message's level, or stores info.
+	assert.Equal(t, logs_core.LogLevel(""), ConvertResourceLogs(record(0))[0].Level)
+	assert.Equal(t, logs_core.LogLevelInfo,
+		ConvertResourceLogs(record(logsv1.SeverityNumber_SEVERITY_NUMBER_INFO))[0].Level)
+}
+
 func Test_ConvertResourceLogs_WithNoTimestamp_FallsBackToObservedTime(t *testing.T) {
 	observed := time.Date(2026, 5, 6, 7, 8, 9, 0, time.UTC)
 

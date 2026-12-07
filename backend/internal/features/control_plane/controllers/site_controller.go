@@ -59,7 +59,7 @@ func (c *SiteController) ListSites(ctx *gin.Context) {
 	for _, r := range reachable {
 		response = append(response, control_plane_dto.SiteResponseDTO{
 			ID: r.site.ID, Name: r.site.Name, Enabled: r.site.Enabled, SiteRole: r.siteRole,
-			DisplayName: r.site.DisplayName, Environment: r.site.Environment,
+			DisplayName: r.site.DisplayName, Environment: r.site.Environment, IngestRelay: r.site.IngestRelay,
 		})
 	}
 	ctx.JSON(http.StatusOK, response)
@@ -130,7 +130,7 @@ func toAdminDTO(site *control_plane_models.Site) control_plane_dto.SiteAdminResp
 	return control_plane_dto.SiteAdminResponseDTO{
 		ID: site.ID, Name: site.Name, ApiURL: site.ApiURL, Enabled: site.Enabled,
 		CreatedAt: site.CreatedAt, UpdatedAt: site.UpdatedAt,
-		DisplayName: site.DisplayName, Environment: site.Environment,
+		DisplayName: site.DisplayName, Environment: site.Environment, IngestRelay: site.IngestRelay,
 	}
 }
 

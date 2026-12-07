@@ -5,6 +5,7 @@ import type { DataSourceDefinition } from './types';
 export const claudeCodeDataSource: DataSourceDefinition = {
   id: 'claude-code',
   name: 'Claude Code',
+  relayable: true,
   category: 'AI Tools',
   description:
     "Claude Code's built-in telemetry: cost, tokens, sessions and tool usage per user and model.",

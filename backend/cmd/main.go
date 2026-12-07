@@ -302,14 +302,14 @@ func main() {
 
 	ginApp.Use(security_headers.Middleware())
 
-	// /sites/ (the control-plane proxy) is excluded: a Site's response may already
-	// be gzipped and would be corrupted by a second gzip.
+	// /sites/ (the control-plane proxy) and /ingest/ (its OTLP relay) are excluded:
+	// a Site's response may already be gzipped and would be corrupted by a second gzip.
 	ginApp.Use(gzip.Gzip(
 		gzip.DefaultCompression,
 		gzip.WithExcludedExtensions(
 			[]string{".png", ".gif", ".jpeg", ".jpg", ".ico", ".svg", ".pdf", ".mp4"},
 		),
-		gzip.WithExcludedPathsRegexs([]string{"^/sites/", "^/mcp$"}),
+		gzip.WithExcludedPathsRegexs([]string{"^/sites/", "^/ingest/", "^/mcp$"}),
 	))
 
 	enableCors(ginApp)
@@ -1098,6 +1098,9 @@ func setUpControlPlaneRoutes(r *gin.Engine, protected *gin.RouterGroup) {
 	authMiddleware := users_middleware.AuthMiddleware(users_services.GetUserService())
 	control_plane_controllers.GetProxyController().
 		RegisterRoutes(r, authMiddleware, users_middleware.RequireMFAIfEnforced())
+
+	// OTLP for Sites the senders can't reach, relayed to the Site's api_url.
+	control_plane_controllers.GetIngestRelayController().RegisterRoutes(r)
 }
 
 // setUpIdentityRoutes mounts the identity/admin surface and returns the
@@ -1150,9 +1153,12 @@ func setUpSiteRoutes(r *gin.Engine, v1 *gin.RouterGroup, protected *gin.RouterGr
 
 	// OTLP/HTTP receivers at the root (POST /v1/logs, /v1/traces), the default
 	// path of every OTLP exporter.
-	otlp_logs.GetHTTPController().RegisterRoutes(r)
-	otlp_traces.GetHTTPController().RegisterRoutes(r)
-	otlp_metrics.GetHTTPController().RegisterRoutes(r)
+	// Requests a control plane relays carry its signed token and need a key with
+	// the relay scope; direct ones pass through unchanged.
+	otlpRoutes := r.Group("/", otlp.RelayMiddleware())
+	otlp_logs.GetHTTPController().RegisterRoutes(otlpRoutes)
+	otlp_traces.GetHTTPController().RegisterRoutes(otlpRoutes)
+	otlp_metrics.GetHTTPController().RegisterRoutes(otlpRoutes)
 
 	// Prometheus remote write: root-mounted with API-key auth, like OTLP/HTTP.
 	prometheus_remotewrite.GetHTTPController().RegisterRoutes(r)

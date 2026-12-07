@@ -48,11 +48,14 @@ var siteTokenService = &SiteTokenService{
 	secretKeyRepository: secretKeyRepository,
 }
 
-func GetSiteService() *SiteService             { return siteService }
-func GetGrantService() *GrantService           { return grantService }
-func GetSigningKeyService() *SigningKeyService { return signingKeyService }
-func GetAssertionService() *AssertionService   { return assertionService }
-func GetSiteTokenService() *SiteTokenService   { return siteTokenService }
+var ingestRelayService = &IngestRelayService{signingKeyService: signingKeyService}
+
+func GetSiteService() *SiteService               { return siteService }
+func GetGrantService() *GrantService             { return grantService }
+func GetSigningKeyService() *SigningKeyService   { return signingKeyService }
+func GetAssertionService() *AssertionService     { return assertionService }
+func GetSiteTokenService() *SiteTokenService     { return siteTokenService }
+func GetIngestRelayService() *IngestRelayService { return ingestRelayService }
 
 // SetupDependencies wires audit logging (an interface parameter to avoid an import
 // cycle) and the session-revocation listener. It must not touch the database: it runs

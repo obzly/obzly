@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -42,6 +43,16 @@ var skippedParsedKeys = map[string]bool{
 	"_version":   true, // @version
 }
 
+// messageLevelKeys are the keys a JSON message may carry its level in, in the
+// order they're looked for (case ignored): logstash/logback, Serilog, Python,
+// ECS's log.level, flat or nested.
+var messageLevelKeys = []string{"level", "severity", "loglevel", "log_level", "levelname", "log.level"}
+
+// pinoLevels are pino's and bunyan's numeric levels.
+var pinoLevels = map[string]string{
+	"10": "trace", "20": "debug", "30": "info", "40": "warn", "50": "error", "60": "fatal",
+}
+
 // decodeJSONMessage decodes a message that is one JSON object or array.
 // Numbers stay json.Number, so a long numeric id is never rounded.
 func decodeJSONMessage(message string) (any, bool) {
@@ -71,6 +82,41 @@ func jsonMessageFields(value any) map[string]string {
 	fields := make(map[string]string)
 	flattenJSONObject(fields, "", object, 1)
 	return fields
+}
+
+// jsonMessageLevel is the level a JSON object message names, as sent (normalized
+// by the caller), or "" when it names none.
+func jsonMessageLevel(value any) string {
+	object, ok := value.(map[string]any)
+	if !ok {
+		return ""
+	}
+	best, level := len(messageLevelKeys), ""
+	for key, keyValue := range object {
+		rank := slices.IndexFunc(messageLevelKeys, func(name string) bool { return strings.EqualFold(key, name) })
+		if rank < 0 && strings.EqualFold(key, "log") {
+			if log, isObject := keyValue.(map[string]any); isObject {
+				rank, keyValue = len(messageLevelKeys)-1, log["level"]
+			}
+		}
+		if rank < 0 || rank >= best {
+			continue
+		}
+		if found := messageLevelValue(keyValue); found != "" {
+			best, level = rank, found
+		}
+	}
+	return level
+}
+
+func messageLevelValue(value any) string {
+	switch level := value.(type) {
+	case string:
+		return strings.TrimSpace(level)
+	case json.Number:
+		return pinoLevels[level.String()]
+	}
+	return ""
 }
 
 // kvMessageFields takes key=value pairs from a plain-text message.

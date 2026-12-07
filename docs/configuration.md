@@ -220,6 +220,8 @@ Control plane side:
 | --- | --- | --- |
 | `CONTROL_PLANE_EGRESS_ALLOWLIST` | any public address | CIDRs it may call Sites at |
 | `SITE_ALLOW_INSECURE_URLS` | `false` | Allow `http://` Site URLs (local Compose only) |
+| `INGEST_RELAY_MAX_MB` | `8` | Largest OTLP export the ingest relay (`/ingest/<siteId>/v1/...`) forwards; bigger ones get `413` |
+| `INGEST_RELAY_REQUESTS_PER_SECOND` | `200` | Relayed exports per second from one client address (burst twice that); over it, `429` with `Retry-After` |
 
 Site side:
 

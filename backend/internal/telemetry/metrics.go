@@ -81,6 +81,18 @@ var (
 		Buckets:   latencyBuckets,
 	}, []string{"method", "code"})
 
+	IngestRelayRequests = factory.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "ingest_relay_requests_total",
+		Help:      "OTLP requests through a control plane's /ingest relay, by Site and the status answered.",
+	}, []string{"site", "code"})
+
+	IngestRelayBytes = factory.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "ingest_relay_bytes_total",
+		Help:      "Request bytes a control plane's /ingest relay forwarded to each Site.",
+	}, []string{"site"})
+
 	IngestAcceptedRows = factory.NewCounterVec(prometheus.CounterOpts{
 		Namespace: namespace,
 		Name:      "ingest_accepted_rows_total",

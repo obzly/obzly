@@ -811,6 +811,20 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
   - **`obzly_broker_memory_limit_bytes` is exported by brokers only.** Every other pod exported it
     as 0. Nothing to do.
 
+- **v1.3.0** - telemetry for private Sites through the control plane. Upgrade Sites, then the
+  control plane; both run a new migration (`sites.ingest_relay_enabled`, off).
+  - **Ingest relay, opt-in per Site.** Settings → Sites → edit → *Accept telemetry through the
+    control plane*. Senders use `https://<control plane>/ingest/<siteId>` (OTLP over HTTP only),
+    and their key needs the new **Send via control plane** (`relay`) scope. Data Sources → Claude
+    Code and LLM app set both up. Existing keys and direct ingest are unchanged. See
+    [AI_OBSERVABILITY.md](../AI_OBSERVABILITY.md#private-sites-sending-through-the-control-plane).
+  - The control plane's ingress (and any WAF bot rule) must allow `POST /ingest/*` for Sites that
+    use it. Limits: `INGEST_RELAY_MAX_MB` (8), `INGEST_RELAY_REQUESTS_PER_SECOND` (200).
+  - A Site older than v1.3.0 ignores the relay signature and checks only the key, so upgrade
+    Sites before turning the relay on.
+  - **Logs sent without a level take the level in their JSON message** (`level`, `severity`,
+    `loglevel`, `log_level`, `levelname`, `log.level`; pino's 10-60 too) when the project parses JSON
+    messages. A level the sender set still wins. Nothing to do.
 
 ## Order
 

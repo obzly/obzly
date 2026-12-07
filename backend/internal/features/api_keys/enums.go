@@ -26,14 +26,21 @@ const (
 	// ScopeRead: the key's own project through the Prometheus and Jaeger read
 	// APIs, for readers that can't hold a user token (Sites behind a control plane).
 	ScopeRead = "read"
+	// ScopeRelay: OTLP sent through the control plane's relay, for a Site the
+	// senders can't reach (ingestrelay).
+	ScopeRelay = "relay"
 )
 
 // MissingCloudScopeMessage is the cloud receivers' 403.
 const MissingCloudScopeMessage = `this API key lacks the "cloud" scope that cloud cost, advice and posture ` +
 	`data need: turn on "Cloud data" for it under the project's API keys, or use a key that has it`
 
+// MissingRelayScopeMessage is the relayed OTLP receivers' 403.
+const MissingRelayScopeMessage = `this API key lacks the "relay" scope that sending through the control plane ` +
+	`needs: turn on "Send via control plane" for it under the project's API keys, or use a key that has it`
+
 // knownScopes in display order.
-var knownScopes = []string{ScopeIngest, ScopeCloud, ScopeRead}
+var knownScopes = []string{ScopeIngest, ScopeCloud, ScopeRead, ScopeRelay}
 
 func (s Scopes) Has(scope string) bool {
 	return slices.Contains(s, scope)

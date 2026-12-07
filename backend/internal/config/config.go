@@ -404,6 +404,11 @@ type EnvVariables struct {
 	// plane may connect to for Sites. Empty = anything allowed by the SSRF floor; set it
 	// to the Sites' ranges for defense in depth against a mis-registered api_url.
 	ControlPlaneEgressAllowlist string `env:"CONTROL_PLANE_EGRESS_ALLOWLIST"`
+	// IngestRelayMaxMB (control plane, default 8) caps an OTLP body sent through the
+	// /ingest/{siteId}/v1/... relay; IngestRelayRequestsPerSecond (default 200) is what
+	// one sender address may send through it, twice that in a burst.
+	IngestRelayMaxMB             int `env:"INGEST_RELAY_MAX_MB"`
+	IngestRelayRequestsPerSecond int `env:"INGEST_RELAY_REQUESTS_PER_SECOND"`
 
 	// SiteID (Site) is the slug this backend is registered under, and the `aud` every
 	// assertion for it carries, so assertions for other Sites are rejected. Required
@@ -575,6 +580,13 @@ func loadEnvVariables() {
 		env.LogsDataDir = "/obzly-data/segments"
 	}
 	log.Info("LOGS_DATA_DIR loaded", "path", env.LogsDataDir)
+
+	if env.IngestRelayMaxMB <= 0 {
+		env.IngestRelayMaxMB = 8
+	}
+	if env.IngestRelayRequestsPerSecond <= 0 {
+		env.IngestRelayRequestsPerSecond = 200
+	}
 
 	if env.ColdCacheMaxSizeMB <= 0 {
 		env.ColdCacheMaxSizeMB = 20_000 // 20 GB

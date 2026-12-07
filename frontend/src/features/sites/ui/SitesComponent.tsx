@@ -53,6 +53,7 @@ interface SiteFormValues {
   enabled: boolean;
   displayName: string;
   environment: SiteEnvironment;
+  ingestRelay: boolean;
 }
 
 const MAX_DISPLAY_NAME_LENGTH = 64;
@@ -143,7 +144,7 @@ export function SitesComponent({ focusSiteId }: Props) {
   };
 
   const openEdit = (site: SiteAdmin) => {
-    form.setFieldsValue(site);
+    form.setFieldsValue({ ...site, ingestRelay: site.ingestRelay ?? false });
     setEditingSite(site);
   };
 
@@ -167,6 +168,7 @@ export function SitesComponent({ focusSiteId }: Props) {
           enabled: values.enabled,
           displayName,
           environment,
+          ingestRelay: values.ingestRelay,
         });
       }
       // The environment belongs to the Site name, so keep its other Site IDs in step.
@@ -452,6 +454,18 @@ export function SitesComponent({ focusSiteId }: Props) {
           </Form.Item>
           {editingSite !== 'new' && (
             <Form.Item name="enabled" label="Enabled" valuePropName="checked">
+              <Switch />
+            </Form.Item>
+          )}
+          {editingSite !== 'new' && (
+            <Form.Item
+              name="ingestRelay"
+              label="Accept telemetry through the control plane"
+              valuePropName="checked"
+              extra={
+                'For a Site that senders such as Claude Code can\'t reach: they send OTLP to this control plane, which forwards it to the Site. Only API keys with "Send via control plane" are accepted.'
+              }
+            >
               <Switch />
             </Form.Item>
           )}

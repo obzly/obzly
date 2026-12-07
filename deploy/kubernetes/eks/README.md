@@ -130,6 +130,13 @@ projects, plans, API keys and root admin exactly as it always has.
    and the OTLP gRPC port (`:4317`) open regardless - ingest stays regional
    and reachable by collectors and probes directly, by design
    (ARCHITECTURE.md's non-goals).
+   For senders that can only reach the internet (Claude Code, LLM apps, an AI
+   provider's export), keep those paths private instead and turn on the ingest
+   relay: Obzly settings → Sites → edit → *Accept telemetry through the control
+   plane*. Senders then use `https://<control plane>/ingest/<SITE_ID>` with a key
+   that has the *Send via control plane* scope. The control plane's ingress must
+   allow `POST /ingest/*`, and a WAF bot or AI-crawler rule in front of it must
+   exclude that path.
 4. This Site's own root admin/local accounts/local MFA keep working
    unchanged (break-glass path) - the exchange endpoint is additive, not a
    replacement for the existing sign-in flow.

@@ -156,7 +156,7 @@ func Test_OutputSchemas_AcceptTrimmedAndUnshortenableResults(t *testing.T) {
 			require.False(t, result.IsError, "%s %s: %s", name, kind, resultText(result))
 			require.NotNil(t, result.StructuredContent, "%s %s", name, kind)
 			var fromText map[string]any
-			require.NoError(t, json.Unmarshal([]byte(resultText(result)), &fromText))
+			require.NoError(t, decodeLikeTheClient(resultText(result), &fromText))
 			assert.Equal(t, fromText, result.StructuredContent, "%s %s: text and structuredContent match", name, kind)
 			if kind != "array" {
 				assert.Equal(t, true, fromText["truncated"], "%s %s", name, kind)
@@ -187,7 +187,7 @@ func Test_ToolCall_TrimmedResult_ReturnsTheSameJSONAsStructuredContent(t *testin
 	assert.Equal(t, "Overview", structured["title"])
 	assert.Equal(t, untrustedDataNotice, structured[untrustedDataKey])
 	var fromText map[string]any
-	require.NoError(t, json.Unmarshal([]byte(resultText(result)), &fromText))
+	require.NoError(t, decodeLikeTheClient(resultText(result), &fromText))
 	assert.Equal(t, fromText, structured)
 	assert.LessOrEqual(t, len(resultText(result)), maxResultBytes)
 }
@@ -448,4 +448,12 @@ func resultText(result *mcp.CallToolResult) string {
 		}
 	}
 	return strings.Join(parts, "\n")
+}
+
+// decodeLikeTheClient decodes as the SDK client decodes structuredContent (numbers
+// as json.Number since go-sdk v1.9.0), so the two compare equal.
+func decodeLikeTheClient(text string, into any) error {
+	decoder := json.NewDecoder(strings.NewReader(text))
+	decoder.UseNumber()
+	return decoder.Decode(into)
 }
