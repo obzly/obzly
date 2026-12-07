@@ -65,5 +65,10 @@ export interface DataSourceDefinition {
   description: string;
   /** Extra fields beyond the always-present API key name + Obzly endpoint. */
   fields: DataSourceField[];
+  /**
+   * Sends OTLP/HTTP from places a private Site can't be reached from (Claude Code, LLM
+   * apps), so on a control plane it may go through its /ingest relay instead.
+   */
+  relayable?: boolean;
   build: (ctx: DataSourceBuildContext) => DataSourceConfigResult;
 }

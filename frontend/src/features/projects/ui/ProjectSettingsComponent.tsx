@@ -951,7 +951,8 @@ export function ProjectSettingsComponent({
                     <>
                       A message that is a JSON object adds its keys as fields (nested keys joined
                       with <span className="font-mono">_</span>). Your log attributes win over a key
-                      with the same name.
+                      with the same name. A log sent without a level takes the message&apos;s{' '}
+                      <span className="font-mono">level</span>.
                     </>
                   }
                   control={

@@ -75,10 +75,14 @@ func convertLogRecord(logRecord *logsv1.LogRecord, inheritedFields map[string]an
 }
 
 // logLevelFor prefers SeverityText (normalized later, like a REST "level") and
-// falls back to SeverityNumber.
+// falls back to SeverityNumber. Neither set is "" (no level sent), so a JSON
+// message's own level can be used; otherwise it's stored as info.
 func logLevelFor(logRecord *logsv1.LogRecord) logs_core.LogLevel {
 	if text := strings.TrimSpace(logRecord.GetSeverityText()); text != "" {
 		return logs_core.LogLevel(strings.ToLower(text))
+	}
+	if logRecord.GetSeverityNumber() == logsv1.SeverityNumber_SEVERITY_NUMBER_UNSPECIFIED {
+		return ""
 	}
 	return severityNumberToLogLevel(logRecord.GetSeverityNumber())
 }

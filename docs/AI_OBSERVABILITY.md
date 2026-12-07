@@ -164,6 +164,28 @@ OpenAI, Anthropic, Bedrock and Vertex AI, LangChain, LlamaIndex, and others.
 - **Data Sources → LLM app (OpenTelemetry):** an env file plus Python
   (`opentelemetry-instrumentation-openai-v2`) and Node.js snippets, with content capture off.
 
+## Private Sites: sending through the control plane
+
+Claude Code, LLM apps and an AI provider's own OTLP export (for example, Claude's) send from
+wherever they run, usually the internet. A Site that isn't public can still take their telemetry
+through the control plane's relay:
+
+1. **Settings → Sites → edit the Site → Accept telemetry through the control plane** (root admin).
+2. **Data Sources → Claude Code or LLM app → Send through the control plane.** The endpoint becomes
+   `https://<control plane>/ingest/<siteId>`. A new key is created with the **Send via control
+   plane** (`relay`) scope, and an existing key gets the scope added.
+3. Senders use OTLP over HTTP (`OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`, which the snippets
+   already set). gRPC isn't relayed.
+
+The Site accepts a relayed export only with a valid control plane signature, and only for a key
+with the relay scope. A key without it gets `403`, and the same key still works sent directly. A
+project's allowed IPs are checked against the sender's address, which the control plane signs. The
+control plane doesn't store anything it relays. Its limits (`INGEST_RELAY_MAX_MB`,
+`INGEST_RELAY_REQUESTS_PER_SECOND`) are in [configuration.md](configuration.md#multi-site).
+
+If a WAF in front of the control plane blocks bots or AI crawlers, exclude `/ingest/*` from those
+rules: an AI provider's export comes from its own network. Probes still send to the Site directly.
+
 ## Release
 
 All four ship in v0.57.0, a FEATURE release, together with Synthetics' multi-step checks and

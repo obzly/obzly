@@ -57,3 +57,37 @@ func Test_ExecuteQuery_ProjectParsingMessages_FiltersOnFieldsFromJSONAndKVMessag
 	require.Len(t, kept.Logs, 1, "the log with an unknown level is kept")
 	assert.Equal(t, string(logs_core.LogLevelInfo), kept.Logs[0].Level)
 }
+
+func Test_ExecuteQuery_ProjectParsingJSON_LogWithoutLevelTakesTheMessagesLevel(t *testing.T) {
+	router := CreateLogQueryTestRouter()
+	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
+	uniqueID := uuid.NewString()
+	off := false
+	project := projects_testing.CreateTestProjectWithConfiguration("JSON level "+uniqueID[:8], owner, router,
+		&projects_testing.ProjectConfigurationDTO{IsRateLimitingEnabled: &off, ParseJSONMessages: true})
+	SubmitLogsAndProcess(t, router, project.ID, []logs_receiving.LogItemRequestDTO{
+		{
+			Message: `{"level":"DEBUG","logger":"web.Dispatcher","message":"Completed 401 UNAUTHORIZED"}`,
+			Fields:  map[string]any{"test_id": uniqueID},
+		},
+		{
+			Level:   logs_core.LogLevelWarn,
+			Message: `{"level":"DEBUG","message":"the sender's level wins"}`,
+			Fields:  map[string]any{"test_id": uniqueID},
+		},
+	})
+	WaitForLogsToBeIndexed(t, router, project.ID, 2, uniqueID, "Bearer "+owner.Token)
+
+	byLogger := ExecuteTestQuery(t, router, project.ID,
+		BuildSimpleConditionQuery("logger", "equals", "web.Dispatcher"), owner.Token, http.StatusOK)
+	require.Len(t, byLogger.Logs, 1)
+	assert.Equal(t, string(logs_core.LogLevelDebug), byLogger.Logs[0].Level)
+
+	byTest := ExecuteTestQuery(t, router, project.ID,
+		BuildSimpleConditionQuery("test_id", "equals", uniqueID), owner.Token, http.StatusOK)
+	levels := []string{}
+	for _, log := range byTest.Logs {
+		levels = append(levels, log.Level)
+	}
+	assert.ElementsMatch(t, []string{"debug", "warn"}, levels)
+}

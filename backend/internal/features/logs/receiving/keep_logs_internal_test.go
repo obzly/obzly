@@ -125,6 +125,37 @@ func Test_ProcessLogItems_ParsedKeys_NeverReplaceTheLogsAttributes(t *testing.T)
 	assert.Equal(t, "abc", stored.Fields["purchaseId"])
 }
 
+func Test_ProcessLogItems_WithoutLevel_TakesTheJSONMessagesLevelWhenParsingJSON(t *testing.T) {
+	item := LogItemRequestDTO{
+		Message: `{"applicationName":"checkout","level":"DEBUG","message":"Completed 401 UNAUTHORIZED"}`,
+	}
+
+	parsed := processOne(t, &projects_models.Project{ParseJSONMessages: true}, item)
+	assert.Equal(t, logs_core.LogLevelDebug, parsed.Level)
+	assert.NotContains(t, parsed.Fields, "level", "the level column has it")
+
+	plain := processOne(t, &projects_models.Project{}, item)
+	assert.Equal(t, logs_core.LogLevelInfo, plain.Level)
+}
+
+func Test_ProcessLogItems_WithSentLevel_KeepsItOverTheJSONMessagesLevel(t *testing.T) {
+	stored := processOne(t, &projects_models.Project{ParseJSONMessages: true}, LogItemRequestDTO{
+		Level:   logs_core.LogLevelWarn,
+		Message: `{"level":"DEBUG","message":"done"}`,
+	})
+
+	assert.Equal(t, logs_core.LogLevelWarn, stored.Level)
+}
+
+func Test_ProcessLogItems_WithoutLevel_UnknownJSONLevelKeptAsInfo(t *testing.T) {
+	stored := processOne(t, &projects_models.Project{ParseJSONMessages: true}, LogItemRequestDTO{
+		Message: `{"level":"gold","message":"tier"}`,
+	})
+
+	assert.Equal(t, logs_core.LogLevelInfo, stored.Level)
+	assert.NotContains(t, stored.Fields, FieldOriginalLevel, "the sender sent no level")
+}
+
 func processOne(t *testing.T, project *projects_models.Project, item LogItemRequestDTO) *logs_core.LogItem {
 	t.Helper()
 	service := &LogReceivingService{}

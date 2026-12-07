@@ -2154,6 +2154,8 @@ definitions:
         type: boolean
       environment:
         type: string
+      ingestRelay:
+        type: boolean
       name:
         type: string
     required:

@@ -10,6 +10,8 @@ export interface Site {
   /** Friendly name for the Site ID; '' means show the ID. */
   displayName: string;
   environment: SiteEnvironment;
+  /** The Site takes OTLP through the control plane's /ingest relay. */
+  ingestRelay?: boolean;
 }
 
 // Central admins only.
@@ -22,6 +24,7 @@ export interface SiteAdmin {
   updatedAt: string;
   displayName: string;
   environment: SiteEnvironment;
+  ingestRelay?: boolean;
 }
 
 export interface CreateSiteRequest {
@@ -32,13 +35,14 @@ export interface CreateSiteRequest {
   environment?: SiteEnvironment;
 }
 
-/** displayName/environment left out keep the stored values. */
+/** displayName/environment/ingestRelay left out keep the stored values. */
 export interface UpdateSiteRequest {
   name: string;
   apiUrl: string;
   enabled: boolean;
   displayName?: string;
   environment?: SiteEnvironment;
+  ingestRelay?: boolean;
 }
 
 export interface SiteCheckResult {

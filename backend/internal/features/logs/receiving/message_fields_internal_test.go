@@ -12,7 +12,7 @@ import (
 func Test_FormatMessage_WithLongNumericID_KeepsEveryDigit(t *testing.T) {
 	message := `{"transactionId":1234567890123456789,"amount":10.50}`
 
-	formatted, fields := formatMessage(message, true, false)
+	formatted, fields, _ := formatMessage(message, true, false)
 
 	assert.Contains(t, formatted, "1234567890123456789")
 	assert.Contains(t, formatted, "10.50")
@@ -22,7 +22,7 @@ func Test_FormatMessage_WithLongNumericID_KeepsEveryDigit(t *testing.T) {
 
 func Test_FormatMessage_WithScalarJSON_KeepsMessageAsSent(t *testing.T) {
 	for _, message := range []string{"1e3", "1.0", `"quoted"`, "true"} {
-		formatted, fields := formatMessage(message, true, true)
+		formatted, fields, _ := formatMessage(message, true, true)
 
 		assert.Equal(t, message, formatted)
 		assert.Empty(t, fields)
@@ -85,7 +85,38 @@ func Test_KVMessageFields_FirstValueWinsAndNamesAreNormalized(t *testing.T) {
 }
 
 func Test_FormatMessage_JSONMessage_IsNotReadForKVPairs(t *testing.T) {
-	_, fields := formatMessage(`{"note":"a=b"}`, false, true)
+	_, fields, _ := formatMessage(`{"note":"a=b"}`, false, true)
 
 	assert.Empty(t, fields)
+}
+
+func Test_JSONMessageLevel_FindsTheLevelKeyTheLoggerUses(t *testing.T) {
+	cases := map[string]string{
+		`{"level":"DEBUG","message":"Completed 401 UNAUTHORIZED"}`: "DEBUG",
+		`{"Level":"Warning","MessageTemplate":"slow"}`:             "Warning",
+		`{"severity":"ERROR"}`:                                     "ERROR",
+		`{"levelname":"INFO","name":"worker"}`:                     "INFO",
+		`{"log.level":"warn"}`:                                     "warn",
+		`{"log":{"level":"error","logger":"app"}}`:                 "error",
+		`{"level":20,"msg":"pino"}`:                                "debug",
+		`{"level":35}`:                                             "",
+		`{"level":"","severity":"WARN"}`:                           "WARN",
+		`{"message":"no level"}`:                                   "",
+		`[{"level":"DEBUG"}]`:                                      "",
+	}
+	for message, expected := range cases {
+		value, ok := decodeJSONMessage(message)
+		require.True(t, ok, message)
+		assert.Equal(t, expected, jsonMessageLevel(value), message)
+	}
+}
+
+func Test_FormatMessage_JSONLevel_OnlyWhenTheProjectParsesJSON(t *testing.T) {
+	message := `{"level":"DEBUG","message":"done"}`
+
+	_, _, level := formatMessage(message, true, false)
+	assert.Equal(t, "DEBUG", level)
+
+	_, _, level = formatMessage(message, false, true)
+	assert.Empty(t, level)
 }

@@ -201,14 +201,22 @@ func (s *LogReceivingService) processLogItems(
 			errors = append(errors, LogSubmissionError{Index: i, Message: logs_core.ErrorMessageEmpty})
 			continue
 		}
+		levelSent := strings.TrimSpace(string(logItem.Level)) != ""
 		notes := s.keepLogItem(&logItem, project, logSize)
 
 		for key, value := range logItem.Fields {
 			logItem.Fields[key] = s.convertFieldValueToString(value)
 		}
 		fields := attrnames.NormalizeMap(logItem.Fields)
-		message, parsed := s.formatMessage(logItem.Message, project)
+		message, parsed, messageLevel := s.formatMessage(logItem.Message, project)
 		fields = withParsedFields(fields, parsed, notes)
+		// A level the sender set always wins; without one, a parsed JSON
+		// message's own level does (a raw JSON line shipped from a file).
+		if !levelSent {
+			if level := s.normalizeLogLevel(logs_core.LogLevel(messageLevel)); level.IsValid() {
+				logItem.Level = level
+			}
+		}
 
 		validLogs = append(validLogs, &logs_core.LogItem{
 			ID:        id,
@@ -626,30 +634,33 @@ func (s *LogReceivingService) matchesIPOrCIDR(ip net.IP, allowedIP string) bool 
 }
 
 // formatMessage trims the message, indents a JSON object or array, and with
-// the project's parsing options on returns fields taken from it: a JSON
-// object's keys, or a plain-text message's key=value pairs.
+// the project's parsing options on returns fields taken from it (a JSON
+// object's keys, or a plain-text message's key=value pairs) and the level a
+// JSON object names.
 func (s *LogReceivingService) formatMessage(
 	message string,
 	project *projects_models.Project,
-) (string, map[string]string) {
+) (string, map[string]string, string) {
 	return formatMessage(message, project.ParseJSONMessages, project.ParseKVMessages)
 }
 
-func formatMessage(message string, parseJSON, parseKV bool) (string, map[string]string) {
+func formatMessage(message string, parseJSON, parseKV bool) (string, map[string]string, string) {
 	message = strings.TrimSpace(message)
 	value, isJSON := decodeJSONMessage(message)
 	if !isJSON {
 		if parseKV {
-			return message, kvMessageFields(message)
+			return message, kvMessageFields(message), ""
 		}
-		return message, nil
+		return message, nil, ""
 	}
 
 	var fields map[string]string
+	var level string
 	if parseJSON {
 		fields = jsonMessageFields(value)
+		level = jsonMessageLevel(value)
 	}
-	return prettyJSONMessage(message, value), fields
+	return prettyJSONMessage(message, value), fields, level
 }
 
 // prettyJSONMessage indents a decoded JSON message, or keeps it as sent when

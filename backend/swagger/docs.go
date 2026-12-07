@@ -24028,6 +24028,9 @@ const docTemplate = `{
                 "environment": {
                     "type": "string"
                 },
+                "ingestRelay": {
+                    "type": "boolean"
+                },
                 "name": {
                     "type": "string"
                 }

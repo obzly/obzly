@@ -131,9 +131,13 @@ func Test_TailFiles_BacklogOfSeveralPages_ServesEveryBatchWithoutAnOversizedWrit
 	deltas := &fakeDeltas{}
 	tail := newTestTail(t, deltas)
 	tail.maxChunk = 450_000
+	// The smallest page (broker.MaxIngestPayload) holds two batches. No more
+	// than TailMaxDeltas batches: past that the refresh merges the fake files,
+	// which fails, and the query only got them if it read before the merge.
+	tail.page = 1
 	project := uuid.New()
 	var want []string
-	for i := range 10 {
+	for i := range TailMaxDeltas {
 		name := fmt.Sprintf("p%02d", i)
 		publish(t, client, project, name+"|"+strings.Repeat("x", 400_000))
 		want = append(want, name)

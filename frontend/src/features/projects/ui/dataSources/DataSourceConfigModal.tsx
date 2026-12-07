@@ -6,14 +6,20 @@ import { tomorrow } from 'react-syntax-highlighter/dist/esm/styles/prism';
 
 import { IS_CONTROL_PLANE, getCurrentSiteId } from '../../../../constants';
 import { type ApiKey, apiKeyApi } from '../../../../entity/api-keys';
+import { ApiKeyScope } from '../../../../entity/api-keys/model/ApiKeyScope';
 import { ApiKeyStatus } from '../../../../entity/api-keys/model/ApiKeyStatus';
+import { sitesApi } from '../../../../entity/sites';
 import { copyToClipboard } from '../../../../shared/lib';
+import { requestScopes, withScope } from '../../lib/apiKeyScopes';
 import { DataSourceIcon } from './DataSourceIcon';
 import type { DataSourceBuildContext, DataSourceDefinition } from './types';
 
 // On a control plane, telemetry must go to the Site's own public URL, never
 // window.origin; remember what was used per Site instead.
 const siteEndpointKey = () => `obzly_ingest_endpoint:site:${getCurrentSiteId()}`;
+
+// The control plane's relay for this Site; senders append /v1/logs etc.
+const relayEndpoint = () => `${window.origin}/ingest/${getCurrentSiteId()}`;
 
 function initialEndpoint(): string {
   if (!IS_CONTROL_PLANE) return window.origin;
@@ -55,6 +61,29 @@ export const DataSourceConfigModal = ({
   const [selectedKeyId, setSelectedKeyId] = useState<string | undefined>(undefined);
   const [pastedToken, setPastedToken] = useState('');
   const [existingKeyToken, setExistingKeyToken] = useState<string | null>(null);
+  const [relayAvailable, setRelayAvailable] = useState(false);
+  const [useRelay, setUseRelay] = useState(false);
+  const [relayScopeAdded, setRelayScopeAdded] = useState(false);
+
+  useEffect(() => {
+    if (!IS_CONTROL_PLANE || !definition.relayable) return;
+    let cancelled = false;
+    sitesApi
+      .listSites()
+      .then((sites) => {
+        if (cancelled) return;
+        const available = sites.some((site) => site.id === getCurrentSiteId() && site.ingestRelay);
+        setRelayAvailable(available);
+        // A Site that takes relayed telemetry is usually one senders can't reach.
+        setUseRelay(available);
+      })
+      .catch(() => {
+        // Without the Site list the modal offers the direct endpoint only.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [definition.relayable]);
 
   useEffect(() => {
     let cancelled = false;
@@ -73,6 +102,9 @@ export const DataSourceConfigModal = ({
   }, [projectId]);
 
   const selectedKey = existingKeys.find((key) => key.id === selectedKeyId);
+  const endpoint = useRelay ? relayEndpoint() : baseUrl.trim().replace(/\/$/, '');
+  const selectedKeyNeedsRelay =
+    useRelay && !!selectedKey && !(selectedKey.scopes ?? []).includes(ApiKeyScope.RELAY);
 
   const updateField = (key: string, value: string) => {
     setFieldValues((prev) => ({ ...prev, [key]: value }));
@@ -83,17 +115,19 @@ export const DataSourceConfigModal = ({
       setError('Name is required');
       return;
     }
-    if (!baseUrl.trim()) {
+    if (!useRelay && !baseUrl.trim()) {
       setError('Obzly endpoint is required');
       return;
     }
-    if (IS_CONTROL_PLANE && baseUrl.trim().replace(/\/$/, '') === window.origin) {
+    if (!useRelay && IS_CONTROL_PLANE && baseUrl.trim().replace(/\/$/, '') === window.origin) {
       setError(
-        "That's the control plane's address - it doesn't accept telemetry. Use the Site's public URL.",
+        relayAvailable
+          ? "That's the control plane's own address. Use the Site's public URL, or send through the control plane."
+          : "That's the control plane's address - it doesn't accept telemetry. Use the Site's public URL.",
       );
       return;
     }
-    if (IS_CONTROL_PLANE) {
+    if (IS_CONTROL_PLANE && !useRelay) {
       try {
         localStorage.setItem(siteEndpointKey(), baseUrl.trim());
       } catch {
@@ -115,11 +149,20 @@ export const DataSourceConfigModal = ({
           setError(`That value is not the key "${selectedKey.name}" - check it and try again.`);
           return;
         }
+        if (useRelay && !(validation.scopes ?? []).includes(ApiKeyScope.RELAY)) {
+          await apiKeyApi.updateApiKey(projectId, selectedKey.id, {
+            scopes: requestScopes(withScope(validation.scopes, ApiKeyScope.RELAY, true)),
+          });
+          setRelayScopeAdded(true);
+        }
         setExistingKeyToken(token);
         return;
       }
 
-      const newApiKey = await apiKeyApi.createApiKey(projectId, { name: keyName.trim() });
+      const newApiKey = await apiKeyApi.createApiKey(projectId, {
+        name: keyName.trim(),
+        ...(useRelay ? { scopes: [ApiKeyScope.RELAY] } : {}),
+      });
       setCreatedApiKey(newApiKey);
       onApiKeyCreated(newApiKey);
     } catch (e) {
@@ -133,7 +176,7 @@ export const DataSourceConfigModal = ({
   const result = apiKeyValue
     ? (() => {
         const ctx: DataSourceBuildContext = {
-          baseUrl: baseUrl.trim().replace(/\/$/, ''),
+          baseUrl: endpoint,
           apiKey: apiKeyValue,
           fieldValues,
         };
@@ -239,19 +282,42 @@ export const DataSourceConfigModal = ({
             </div>
           )}
 
+          {selectedKeyNeedsRelay && (
+            <Alert
+              type="info"
+              showIcon
+              message={`"Send via control plane" will be turned on for "${selectedKey?.name}", so the control plane's relay accepts it.`}
+            />
+          )}
+
+          {relayAvailable && (
+            <Checkbox checked={useRelay} onChange={(e) => setUseRelay(e.target.checked)}>
+              <span className="text-sm font-medium text-gray-700 dark:text-gray-200">
+                Send through the control plane
+              </span>
+              <div className="text-xs text-gray-500 dark:text-gray-400">
+                For senders that can&apos;t reach this Site, such as developers&apos; machines or an
+                AI provider&apos;s network. The control plane forwards the data to the Site.
+              </div>
+            </Checkbox>
+          )}
+
           <div>
             <label className="mb-1 block text-sm font-medium text-gray-700 dark:text-gray-200">
               Obzly endpoint
             </label>
             <Input
-              value={baseUrl}
+              value={useRelay ? relayEndpoint() : baseUrl}
+              disabled={useRelay}
               onChange={(e) => setBaseUrl(e.target.value)}
               placeholder={IS_CONTROL_PLANE ? 'https://your-site.example.com' : undefined}
             />
             <div className="mt-1 text-xs text-gray-500 dark:text-gray-400">
-              {IS_CONTROL_PLANE
-                ? "The Site's public URL, reachable from wherever this collector runs. Telemetry goes straight to the Site; the control plane doesn't accept it."
-                : "Must be reachable from wherever this collector runs - defaults to the URL you're using right now; change it if that source needs a different address."}
+              {useRelay
+                ? 'The control plane\'s relay for this Site. It only accepts API keys with "Send via control plane" turned on.'
+                : IS_CONTROL_PLANE
+                  ? "The Site's public URL, reachable from wherever this collector runs. Telemetry goes straight to the Site."
+                  : "Must be reachable from wherever this collector runs - defaults to the URL you're using right now; change it if that source needs a different address."}
             </div>
           </div>
 
@@ -307,6 +373,13 @@ export const DataSourceConfigModal = ({
                 : `The existing API key "${selectedKey?.name}" is embedded in this config - treat the file as a secret.`
             }
           />
+          {relayScopeAdded && (
+            <Alert
+              type="success"
+              showIcon
+              message={`"Send via control plane" is now on for "${selectedKey?.name}".`}
+            />
+          )}
 
           {files.map((file) => (
             <div key={file.filename} className="space-y-1">

@@ -1,0 +1,300 @@
+package control_plane_services
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"regexp"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"obzly/internal/config"
+	control_plane_models "obzly/internal/features/control_plane/models"
+	"obzly/internal/features/ingestrelay"
+	"obzly/internal/telemetry"
+
+	"golang.org/x/time/rate"
+)
+
+const (
+	// relaySiteTimeout bounds one forwarded export; OTLP senders retry a timeout.
+	relaySiteTimeout = 30 * time.Second
+	// relayRejectedKeyTTL is how long a key the Site refused is refused here
+	// without asking it again, so junk keys cost the Site nothing.
+	relayRejectedKeyTTL = 5 * time.Minute
+	// relayMaxInFlightPerSite caps concurrent exports forwarded to one Site.
+	relayMaxInFlightPerSite = 64
+	relayLimiterIdle        = 10 * time.Minute
+)
+
+// rejectedKeySecret keys the digests of refused API keys, so they never equal
+// the hash a Site stores for a key.
+var rejectedKeySecret = func() []byte {
+	secret := make([]byte, 32)
+	_, _ = rand.Read(secret)
+	return secret
+}()
+
+// relayKeyPattern is a project API key's shape (api_keys: "lb_" + 32 hex).
+var relayKeyPattern = regexp.MustCompile(`^lb_[0-9a-f]{32}$`)
+
+// relayHeaders are the only request headers forwarded to the Site.
+var relayHeaders = []string{"Content-Type", "Content-Encoding", "X-Api-Key"}
+
+// relayResponseHeaders are the only Site response headers passed back.
+var relayResponseHeaders = map[string]bool{
+	"Content-Type": true, "Content-Length": true, "Content-Encoding": true, "Retry-After": true,
+}
+
+var relayTransport = func() *http.Transport {
+	t := newHardenedTransport()
+	t.ResponseHeaderTimeout = relaySiteTimeout
+	return t
+}()
+
+// RelayRejection is an answer the relay gives without asking the Site.
+type RelayRejection struct {
+	Status     int
+	Message    string
+	RetryAfter int
+}
+
+func (e *RelayRejection) Error() string { return e.Message }
+
+type relayLimiter struct {
+	limiter  *rate.Limiter
+	lastSeen atomic.Int64
+}
+
+// IngestRelayService forwards OTLP/HTTP exports from senders that can't reach a Site
+// to its api_url, signed so the Site knows they came through this control plane. It
+// never reads or stores the payload; the Site checks the key and its relay scope.
+type IngestRelayService struct {
+	signingKeyService *SigningKeyService
+
+	rejectedKeys sync.Map // site|HMAC(key) -> expiry time.Time
+	limiters     sync.Map // client IP -> *relayLimiter
+	inFlight     sync.Map // site -> *atomic.Int64
+	sweeps       atomic.Uint64
+}
+
+// MaxBodyBytes is the largest body the relay forwards.
+func (s *IngestRelayService) MaxBodyBytes() int64 {
+	return int64(config.GetEnv().IngestRelayMaxMB) << 20
+}
+
+// Admit checks what the relay can on its own: the Site takes relayed OTLP, the key
+// has a key's shape and wasn't just refused, and the sender is within its rate.
+func (s *IngestRelayService) Admit(
+	site *control_plane_models.Site, apiKey, clientIP string, contentLength int64,
+) error {
+	if site == nil || !site.Enabled || !site.IngestRelay {
+		return &RelayRejection{
+			Status: http.StatusNotFound, Message: "this Site doesn't take telemetry through the control plane",
+		}
+	}
+	if !relayKeyPattern.MatchString(apiKey) {
+		return &RelayRejection{Status: http.StatusUnauthorized, Message: "a project API key is required in X-API-Key"}
+	}
+	if s.recentlyRejected(site.ID, apiKey) {
+		return &RelayRejection{Status: http.StatusUnauthorized, Message: "the Site refused this API key"}
+	}
+	if contentLength > s.MaxBodyBytes() {
+		return &RelayRejection{Status: http.StatusRequestEntityTooLarge, Message: "request body too large"}
+	}
+	if !s.limiterFor(clientIP).Allow() {
+		return &RelayRejection{
+			Status: http.StatusTooManyRequests, Message: "too many requests from this address", RetryAfter: 1,
+		}
+	}
+	return nil
+}
+
+// Forward sends an admitted request (body already capped) to the Site's /v1/{signal}
+// and writes the Site's answer back.
+func (s *IngestRelayService) Forward(
+	w http.ResponseWriter, r *http.Request, site *control_plane_models.Site, signal, clientIP string,
+) error {
+	counter := s.inFlightFor(site.ID)
+	if counter.Add(1) > relayMaxInFlightPerSite {
+		counter.Add(-1)
+		return &RelayRejection{
+			Status: http.StatusServiceUnavailable, Message: "the Site is busy, retry shortly", RetryAfter: 1,
+		}
+	}
+	defer counter.Add(-1)
+
+	target, err := url.Parse(site.ApiURL)
+	if err != nil {
+		return fmt.Errorf("invalid site api url: %w", err)
+	}
+	token, err := s.signingKeyService.SignSiteDocument(site.ID, ingestrelay.TokenUse, ingestrelay.Lifetime,
+		map[string]any{"ip": clientIP})
+	if err != nil {
+		return fmt.Errorf("failed to sign the relay token: %w", err)
+	}
+	apiKey := r.Header.Get("X-Api-Key")
+	body := &countingReader{reader: r.Body}
+
+	proxy := &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			// Only what an OTLP export needs: never the sender's cookies,
+			// credentials or forwarding headers.
+			kept := http.Header{}
+			for _, name := range relayHeaders {
+				if value := pr.In.Header.Get(name); value != "" {
+					kept.Set(name, value)
+				}
+			}
+			kept.Set(ingestrelay.Header, token)
+			pr.Out.Header = kept
+			pr.Out.Body = body
+			pr.Out.URL.Scheme = target.Scheme
+			pr.Out.URL.Host = target.Host
+			pr.Out.URL.Path = "/v1/" + signal
+			pr.Out.URL.RawPath = ""
+			pr.Out.URL.RawQuery = ""
+			pr.Out.Host = target.Host
+		},
+		ModifyResponse: func(resp *http.Response) error {
+			if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+				return errors.New("site answered with a redirect")
+			}
+			for name := range resp.Header {
+				if !relayResponseHeaders[name] {
+					resp.Header.Del(name)
+				}
+			}
+			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+				s.rememberRejected(site.ID, apiKey)
+			}
+			telemetry.IngestRelayRequests.WithLabelValues(site.ID, strconv.Itoa(resp.StatusCode)).Inc()
+			return nil
+		},
+		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				writeRelayError(w, http.StatusRequestEntityTooLarge, "request body too large", 0)
+				telemetry.IngestRelayRequests.WithLabelValues(site.ID, "413").Inc()
+				return
+			}
+			slog.Default().Warn("ingest relay request failed", "site", site.ID, "error", err)
+			writeRelayError(w, http.StatusServiceUnavailable, "the Site is unreachable, retry later", 5)
+			telemetry.IngestRelayRequests.WithLabelValues(site.ID, "503").Inc()
+		},
+		Transport: relayTransport,
+	}
+	proxy.ServeHTTP(w, r)
+	telemetry.IngestRelayBytes.WithLabelValues(site.ID).Add(float64(body.read.Load()))
+	return nil
+}
+
+// WriteRelayError answers a RelayRejection, or any other error as a retryable 503.
+func WriteRelayError(w http.ResponseWriter, siteID string, err error) {
+	var rejected *RelayRejection
+	if !errors.As(err, &rejected) {
+		slog.Default().Warn("ingest relay failed", "site", siteID, "error", err)
+		rejected = &RelayRejection{
+			Status: http.StatusServiceUnavailable, Message: "relay unavailable, retry later", RetryAfter: 5,
+		}
+	}
+	// Unknown Sites aren't labelled: the id is the sender's input.
+	if rejected.Status != http.StatusNotFound {
+		telemetry.IngestRelayRequests.WithLabelValues(siteID, strconv.Itoa(rejected.Status)).Inc()
+	}
+	writeRelayError(w, rejected.Status, rejected.Message, rejected.RetryAfter)
+}
+
+func writeRelayError(w http.ResponseWriter, status int, message string, retryAfter int) {
+	if retryAfter > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = fmt.Fprintf(w, `{"error":%s}`, strconv.Quote(message))
+}
+
+func (s *IngestRelayService) recentlyRejected(siteID, apiKey string) bool {
+	key := rejectedKeyID(siteID, apiKey)
+	expiry, ok := s.rejectedKeys.Load(key)
+	if !ok {
+		return false
+	}
+	if until, _ := expiry.(time.Time); time.Now().Before(until) {
+		return true
+	}
+	s.rejectedKeys.Delete(key)
+	return false
+}
+
+func (s *IngestRelayService) rememberRejected(siteID, apiKey string) {
+	s.rejectedKeys.Store(rejectedKeyID(siteID, apiKey), time.Now().Add(relayRejectedKeyTTL))
+	s.sweep()
+}
+
+func (s *IngestRelayService) limiterFor(clientIP string) *rate.Limiter {
+	perSecond := config.GetEnv().IngestRelayRequestsPerSecond
+	entry, _ := s.limiters.LoadOrStore(clientIP, &relayLimiter{
+		limiter: rate.NewLimiter(rate.Limit(perSecond), 2*perSecond),
+	})
+	limiter, _ := entry.(*relayLimiter)
+	limiter.lastSeen.Store(time.Now().Unix())
+	s.sweep()
+	return limiter.limiter
+}
+
+func (s *IngestRelayService) inFlightFor(siteID string) *atomic.Int64 {
+	entry, _ := s.inFlight.LoadOrStore(siteID, &atomic.Int64{})
+	counter, _ := entry.(*atomic.Int64)
+	return counter
+}
+
+// sweep drops idle limiters and expired refused keys now and then.
+func (s *IngestRelayService) sweep() {
+	if s.sweeps.Add(1)%1024 != 0 {
+		return
+	}
+	now := time.Now()
+	s.limiters.Range(func(key, value any) bool {
+		if entry, ok := value.(*relayLimiter); ok && now.Sub(time.Unix(entry.lastSeen.Load(), 0)) > relayLimiterIdle {
+			s.limiters.Delete(key)
+		}
+		return true
+	})
+	s.rejectedKeys.Range(func(key, value any) bool {
+		if until, ok := value.(time.Time); ok && now.After(until) {
+			s.rejectedKeys.Delete(key)
+		}
+		return true
+	})
+}
+
+// rejectedKeyID never keeps the key itself.
+func rejectedKeyID(siteID, apiKey string) string {
+	mac := hmac.New(sha256.New, rejectedKeySecret)
+	mac.Write([]byte(apiKey))
+	return siteID + "|" + hex.EncodeToString(mac.Sum(nil))
+}
+
+type countingReader struct {
+	reader io.ReadCloser
+	read   atomic.Int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.reader.Read(p)
+	c.read.Add(int64(n))
+	return n, err
+}
+
+func (c *countingReader) Close() error { return c.reader.Close() }

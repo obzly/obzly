@@ -79,6 +79,27 @@ func Test_UpdateSite_WhenTheURLChanges_PurgesCachedTokensAndRechecksTheKey(t *te
 	assert.Nil(t, stored.SharedConfigKeyCheckedAt)
 }
 
+func Test_UpdateSite_IngestRelay_SetWhenSentAndKeptWhenOmitted(t *testing.T) {
+	site := createTestSiteRow(t, "https://site-relay.example.com")
+	admin := &users_models.User{ID: uuid.New(), Role: users_enums.UserRoleAdmin}
+	on := true
+
+	_, err := siteService.UpdateSite(admin, site.ID, control_plane_dto.UpdateSiteRequestDTO{
+		Name: site.Name, ApiURL: site.ApiURL, Enabled: true, IngestRelay: &on,
+	})
+	require.NoError(t, err)
+	// The enable/disable toggle sends no ingestRelay.
+	_, err = siteService.UpdateSite(admin, site.ID, control_plane_dto.UpdateSiteRequestDTO{
+		Name: site.Name, ApiURL: site.ApiURL, Enabled: false,
+	})
+	require.NoError(t, err)
+
+	stored, err := siteRepository.GetByID(site.ID)
+	require.NoError(t, err)
+	assert.True(t, stored.IngestRelay)
+	assert.False(t, stored.Enabled)
+}
+
 // Repointing a Site would hand its assertions to the new address: root only.
 func Test_UpdateSite_WhenNonRootAdminChangesTheURL_ReturnsForbidden(t *testing.T) {
 	site := createTestSiteRow(t, "https://site-c.example.com")

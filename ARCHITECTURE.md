@@ -2502,11 +2502,46 @@ below its own `/api/v1/...` (`frontend/src/constants.ts`'s `getApiBase()`).
    an already-gzipped body corrupts it for the browser.
 
 Ingest (`/v1/logs`, `/v1/traces`, OTLP gRPC, Prometheus remote-write, the Jaeger/
-promapi query APIs' own API-key auth) is **never** proxied - it stays root-mounted
-on each Site directly, reachable by collectors regardless of the control plane's
-own availability (ARCHITECTURE.md's usual non-goal: a Site can never be *fully*
-hidden; what the proxy hides is the query/admin surface, which is what matters for
-keeping a Site's identity/admin plane off the public path).
+promapi query APIs' own API-key auth) is never sent through this proxy - it stays
+root-mounted on each Site, reachable by collectors regardless of the control plane's
+availability. What the proxy hides is the query/admin surface.
+
+**Ingest relay (opt-in, OTLP/HTTP only).** Some senders can only reach the internet:
+Claude Code on laptops, LLM apps, an AI provider's own OTLP export. For a Site that
+isn't public, an admin turns on *Accept telemetry through the control plane*
+(`sites.ingest_relay_enabled`). Senders then set
+`OTEL_EXPORTER_OTLP_ENDPOINT=https://<control plane>/ingest/<siteId>`, and the SDK
+appends `/v1/{logs,metrics,traces}`.
+
+- **Control plane** (`IngestRelayController`, `IngestRelayService`):
+  - Answers `404` unless the Site exists, is enabled and has the relay on.
+  - Answers `401` for an `X-API-Key` that isn't shaped like a project key, or that
+    the Site refused (`401`/`403`) in the last 5 minutes. The cache is keyed by
+    an HMAC of the key with a per-process secret, never the key itself.
+  - Rate-limits per client IP (`INGEST_RELAY_REQUESTS_PER_SECOND`, burst 2×; `429`
+    with `Retry-After`), allows at most 64 exports in flight per Site (`503`), and
+    caps the body at `INGEST_RELAY_MAX_MB` (`413`).
+  - Streams the body to the Site's `api_url` over the hardened egress transport,
+    forwarding only `Content-Type`, `Content-Encoding` and `X-API-Key`.
+  - Adds `X-Obzly-Relay`: a 60 s Site document (`SignSiteDocument`,
+    `token_use=ingest_relay`, `aud`=Site, the client IP as `ip`).
+  - Passes the Site's status and body back, with only `Content-Type`,
+    `Content-Length`, `Content-Encoding` and `Retry-After`. If the Site can't be
+    reached, it answers `503` with `Retry-After`.
+  - It never reads or keeps the payload.
+- **Site** (`otlp.RelayMiddleware` on the root OTLP/HTTP routes):
+  - A request without the header is unchanged.
+  - With the header, the token is verified against the control plane's JWKS, for
+    this `SITE_ID`, with `token_use=ingest_relay` and fresh times; anything else gets
+    `401`. A standalone Site refuses every relay token.
+  - The key must carry the `relay` scope (*Send via control plane*), so a key made
+    for a private collector can't be used from the internet just because the relay
+    is on. Without the scope, the answer is `403`.
+  - `X-Forwarded-For`/`X-Real-IP` are dropped and the signed IP becomes the client
+    address, so a project's allowed IPs judge the real sender.
+- gzip is excluded for `^/ingest/`, as for `^/sites/`.
+- gRPC and Prometheus remote-write aren't relayed. Probes still send to the Site
+  directly.
 
 ### Identity model
 
@@ -2647,7 +2682,8 @@ Ingest, API keys, projects, plans, root admin, local MFA/break-glass login, audi
 logs - all stay exactly where they are today, per-Site, never centrally managed.
 Explicitly out of scope: cross-site aggregation (the UI addresses one Site at a
 time), central management of a Site's own projects/plans/API keys, moving ingest
-through the control plane, and persisting or caching proxied signal data
+through the control plane (the opt-in OTLP/HTTP relay above is the one exception,
+for senders that can't reach a private Site), and persisting or caching proxied signal data
 centrally - the control plane never stores a log/trace/metric row itself.
 
 ### Trade-offs
@@ -2656,8 +2692,9 @@ Every Site-scoped query byte (including Live Tail) now transits the control
 plane's memory - never disk, since it's a pure streaming reverse proxy - making it
 a bandwidth/latency/availability chokepoint for **query** traffic specifically:
 a control-plane outage blocks queries against every Site it fronts, though ingest
-and each Site's own break-glass local login keep working regardless (ingest was
-never proxied to begin with). Mitigated the same way any other stateless tier in
+and each Site's own break-glass local login keep working regardless (ingest goes to
+the Site directly; only senders using the opt-in ingest relay depend on the control
+plane, and their OTLP SDKs retry the `503`). Mitigated the same way any other stateless tier in
 this codebase is: run ≥ 2 control-plane replicas behind a load balancer (see
 `deploy/kubernetes/eks/control-plane/`'s default `replicas: 2`) - safe to do
 freely, since a control plane holds no per-pod local state and migrations are

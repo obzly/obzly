@@ -16,7 +16,7 @@ const ENV_SNIPPET = [
   'export OTEL_METRICS_EXPORTER="otlp"',
   'export OTEL_LOGS_EXPORTER="otlp"',
   'export OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"',
-  'export OTEL_EXPORTER_OTLP_ENDPOINT="<your Obzly Site URL>"',
+  'export OTEL_EXPORTER_OTLP_ENDPOINT="<your Obzly Site URL, or the control plane relay>"',
   'export OTEL_EXPORTER_OTLP_HEADERS="X-API-Key=<project API key>"',
   '# Optional from Obzly v0.57.0 (delta temporality is supported)',
   'export OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE="cumulative"',
@@ -59,7 +59,9 @@ export const AiOnboardingPanel = ({ isSiteOutdated, onOpenDataSources }: Props):
         <Step n={1} title="Get the settings for this project">
           Open <b>Data sources</b>, pick <b>Claude Code</b> under AI Tools, and enter the Site URL
           and an API key for this project. It generates a ready-to-use env file and a
-          managed-settings.json.
+          managed-settings.json. If developers&apos; machines can&apos;t reach the Site, an admin
+          can turn on <b>Accept telemetry through the control plane</b> for it under Sites, and the
+          setup then points Claude Code at the control plane instead.
           <div className="mt-2">
             <Button type="primary" size="small" onClick={onOpenDataSources}>
               Open Claude Code setup

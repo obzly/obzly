@@ -4,6 +4,7 @@ import (
 	"time"
 
 	api_keys "obzly/internal/features/api_keys"
+	"obzly/internal/features/otlp"
 	otlp_logs "obzly/internal/features/otlp/logs"
 	projects_controllers "obzly/internal/features/projects/controllers"
 	projects_testing "obzly/internal/features/projects/testing"
@@ -26,7 +27,8 @@ func CreateOtlpTestRouter() *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 
-	otlp_logs.GetHTTPController().RegisterRoutes(router)
+	// As in main: relayed requests pass the control plane relay check first.
+	otlp_logs.GetHTTPController().RegisterRoutes(router.Group("/", otlp.RelayMiddleware()))
 
 	v1 := router.Group("/api/v1")
 	protected := v1.Group("").Use(users_middleware.AuthMiddleware(users_services.GetUserService()))

@@ -185,6 +185,10 @@ func (s *SiteService) UpdateSite(
 		site.Environment = environment
 	}
 
+	if request.IngestRelay != nil {
+		site.IngestRelay = *request.IngestRelay
+	}
+
 	site.Name = strings.TrimSpace(request.Name)
 	site.ApiURL = apiURL
 	site.Enabled = request.Enabled
