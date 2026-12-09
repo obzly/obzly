@@ -298,7 +298,7 @@ func uploadOneSegment(t *testing.T, dataDir string, projectID uuid.UUID, store *
 	return records[0].ObjectKey
 }
 
-func Test_EnforceRetention_WithObjectStore_DeletesObjectStorageCopyToo(t *testing.T) {
+func Test_EnforceRetention_WithObjectStore_DeletesObjectStorageCopyAfterGrace(t *testing.T) {
 	dataDir := t.TempDir()
 	projectID := uuid.New()
 
@@ -319,12 +319,10 @@ func Test_EnforceRetention_WithObjectStore_DeletesObjectStorageCopyToo(t *testin
 	require.NoError(t, err)
 	require.Equal(t, 1, deleted)
 
-	exists, err = store.Exists(context.Background(), objectKey)
-	require.NoError(t, err)
-	require.False(t, exists, "retention cleanup should also remove the object storage copy")
+	requireDeletedAfterGrace(t, store, objectKey)
 }
 
-func Test_DeleteAllForProject_WithObjectStore_DeletesObjectStorageCopyToo(t *testing.T) {
+func Test_DeleteAllForProject_WithObjectStore_DeletesObjectStorageCopyAfterGrace(t *testing.T) {
 	dataDir := t.TempDir()
 	projectID := uuid.New()
 
@@ -342,9 +340,29 @@ func Test_DeleteAllForProject_WithObjectStore_DeletesObjectStorageCopyToo(t *tes
 	require.NoError(t, err)
 	require.Equal(t, 1, deleted)
 
-	exists, err := store.Exists(context.Background(), objectKey)
+	requireDeletedAfterGrace(t, store, objectKey)
+}
+
+// requireDeletedAfterGrace: an object whose row is gone stays readable for
+// queries planned before, and the first sweep past the grace deletes it.
+func requireDeletedAfterGrace(t *testing.T, store *segments.ObjectStore, objectKey string) {
+	t.Helper()
+	ctx := context.Background()
+	exists, err := store.Exists(ctx, objectKey)
 	require.NoError(t, err)
-	require.False(t, exists, "project deletion should also remove the object storage copy")
+	require.True(t, exists, "the object should outlive its row for queries already planned")
+
+	_, err = segments.SweepDeletions(ctx, store, []string{"logs"}, time.Now().UTC())
+	require.NoError(t, err)
+	exists, err = store.Exists(ctx, objectKey)
+	require.NoError(t, err)
+	require.True(t, exists, "a sweep inside the grace should keep the object")
+
+	_, err = segments.SweepDeletions(ctx, store, []string{"logs"}, time.Now().UTC().Add(segments.DeleteGrace))
+	require.NoError(t, err)
+	exists, err = store.Exists(ctx, objectKey)
+	require.NoError(t, err)
+	require.False(t, exists, "the sweep after the grace should delete the object")
 }
 
 func Test_DeleteAllForProject_WithObjectStore_SegmentNeverUploaded_IsUnaffected(t *testing.T) {

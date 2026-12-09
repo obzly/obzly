@@ -40,7 +40,7 @@ func Test_SelectSeries_SQLMatchers_MatchTheGoOracle(t *testing.T) {
 		for attempt := 0; len(query.Assign(records, executors)) < 2; attempt++ {
 			executors = nil
 			for i := range 3 {
-				executors = append(executors, query.NewLocalExecutor(fmt.Sprintf("e%d-%d", i, attempt), q.db, nil, ""))
+				executors = append(executors, query.NewLocalExecutor(fmt.Sprintf("e%d-%d", i, attempt), q.db, nil, "", nil))
 			}
 		}
 		return executors
@@ -70,7 +70,7 @@ func Test_SelectSeries_RawRowCap_LimitsFragmentsAndRefusesPastIt(t *testing.T) {
 	inProcess := newParityQuerier(t, nil)
 	spread := newParityQuerier(t, func(q *MetricQuerier) []query.Executor {
 		return []query.Executor{
-			query.NewLocalExecutor("e0", q.db, nil, ""), query.NewLocalExecutor("e1", q.db, nil, ""),
+			query.NewLocalExecutor("e0", q.db, nil, "", nil), query.NewLocalExecutor("e1", q.db, nil, "", nil),
 		}
 	})
 	original := maxSeriesRows
@@ -113,7 +113,7 @@ func Test_SelectSeries_ByID_MatchesTheGoOracle(t *testing.T) {
 		for attempt := 0; len(query.Assign(records, executors)) < 2; attempt++ {
 			executors = nil
 			for i := range 3 {
-				executors = append(executors, query.NewLocalExecutor(fmt.Sprintf("e%d-%d", i, attempt), q.db, nil, ""))
+				executors = append(executors, query.NewLocalExecutor(fmt.Sprintf("e%d-%d", i, attempt), q.db, nil, "", nil))
 			}
 		}
 		return executors
@@ -213,7 +213,7 @@ func newParityQuerier(t *testing.T, executors func(*MetricQuerier) []query.Execu
 	if executors != nil {
 		remote := executors(q)
 		q.coordinator, err = query.NewCoordinator(filepath.Join(t.TempDir(), "spread"), q.db,
-			query.NewLocalExecutor("local", q.db, nil, ""), func() []query.Executor { return remote },
+			query.NewLocalExecutor("local", q.db, nil, "", nil), func() []query.Executor { return remote },
 			slog.New(slog.NewTextHandler(io.Discard, nil)))
 		require.NoError(t, err)
 	}

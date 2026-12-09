@@ -145,6 +145,8 @@ func Test_RollupSegments_DeletesOrphans_AndProjectDeletionDeletesAll(t *testing.
 	require.NoError(t, (&segments.SegmentRepository{}).DeleteByIDs([]uuid.UUID{f.source.ID}))
 	require.NoError(t, f.compactor.RollupSegments(f.projectID))
 	assert.Empty(t, f.rollups(t), "orphan deleted")
+	assert.FileExists(t, rollups[0].Path, "kept for queries already planned")
+	sweepPastGrace(t, logs_core.LogRollupStreams...)
 	assert.NoFileExists(t, rollups[0].Path)
 
 	g := seedRollupFixture(t)
@@ -153,6 +155,15 @@ func Test_RollupSegments_DeletesOrphans_AndProjectDeletionDeletesAll(t *testing.
 	_, err := g.compactor.DeleteAllForProject(g.projectID)
 	require.NoError(t, err)
 	assert.Empty(t, g.rollups(t))
+}
+
+// sweepPastGrace deletes the queued files of streams as the first
+// compaction pass after segments.DeleteGrace would.
+func sweepPastGrace(t *testing.T, streams ...string) {
+	t.Helper()
+	_, err := segments.SweepDeletions(context.Background(), nil, streams,
+		time.Now().UTC().Add(segments.DeleteGrace))
+	require.NoError(t, err)
 }
 
 // A segment written before pattern_hash was stored gets its counts' hashes

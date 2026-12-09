@@ -11,11 +11,26 @@ import (
 
 	"obzly/internal/telemetry"
 	"obzly/internal/util/logger"
+
+	"github.com/google/uuid"
 )
 
 // ErrNotUploadedYet: the segment is on the disk of the replica that wrote it
 // and hasn't reached object storage yet.
 var ErrNotUploadedYet = errors.New("not uploaded yet by the replica that wrote it")
+
+// ErrStaleSegments: a segment a query was planned with has since left the
+// catalog (merged away, retired) and its data is gone, so the answer would
+// silently miss its rows. Planning again finds what replaced it.
+var ErrStaleSegments = errors.New("segments were replaced after the query was planned")
+
+// errFileMissing: neither a local file nor an object holds the segment.
+var errFileMissing = errors.New("segment file is missing")
+
+// SegmentCatalog tells which segments the catalog still lists.
+type SegmentCatalog interface {
+	Listed(ids []uuid.UUID) (map[uuid.UUID]bool, error)
+}
 
 // resolveConcurrency: cold segments are fetched this many at a time. One by
 // one, a week of them on a freshly started pod outlasted a 30 s query.
@@ -52,6 +67,75 @@ func ResolveFiles(ctx context.Context, store *ObjectStore, cacheDir string, reco
 func ResolveFilesReading(
 	ctx context.Context, store *ObjectStore, cacheDir string, records []*SegmentRecord, columns []string,
 ) []ResolvedFile {
+	files, failed := resolveFiles(ctx, store, cacheDir, records, columns)
+	for _, failure := range failed {
+		logSkipped(failure)
+	}
+	return files
+}
+
+// ResolveFilesChecked is ResolveFilesReading for a query fragment, which
+// must not lose rows without saying so: a segment the catalog no longer
+// lists returns ErrStaleSegments, and any other fetch failure an error, so
+// the fragment is retried. Only a segment the catalog still lists whose
+// file is gone everywhere (lost; reconcile retires it) is skipped, as is
+// one not uploaded yet. A nil catalog counts every segment as listed.
+func ResolveFilesChecked(
+	ctx context.Context, store *ObjectStore, cacheDir string, records []*SegmentRecord, columns []string,
+	catalog SegmentCatalog,
+) ([]ResolvedFile, error) {
+	files, failed := resolveFiles(ctx, store, cacheDir, records, columns)
+	var missing []uuid.UUID
+	for _, failure := range failed {
+		switch {
+		case errors.Is(failure.err, ErrNotUploadedYet):
+			logSkipped(failure)
+		case errors.Is(failure.err, errFileMissing):
+			missing = append(missing, failure.record.ID)
+		default:
+			return nil, fmt.Errorf("segment %s: %w", failure.record.ID, failure.err)
+		}
+	}
+	listed := map[uuid.UUID]bool{}
+	if len(missing) > 0 && catalog == nil {
+		for _, id := range missing {
+			listed[id] = true
+		}
+	} else if len(missing) > 0 {
+		var err error
+		if listed, err = catalog.Listed(missing); err != nil {
+			return nil, fmt.Errorf("failed to check the catalog for missing segments: %w", err)
+		}
+	}
+	stale := 0
+	for _, failure := range failed {
+		if !errors.Is(failure.err, errFileMissing) {
+			continue
+		}
+		if listed[failure.record.ID] {
+			logSkipped(failure)
+		} else {
+			stale++
+		}
+	}
+	if stale > 0 {
+		return nil, fmt.Errorf("%d of %d: %w", stale, len(records), ErrStaleSegments)
+	}
+	return files, nil
+}
+
+// resolveFailure is a record that couldn't be made readable.
+type resolveFailure struct {
+	record *SegmentRecord
+	err    error
+}
+
+// resolveFiles resolves records concurrently: the readable files, in
+// record order, and the records that failed. Nothing fails once ctx has
+// ended (the caller checks it).
+func resolveFiles(
+	ctx context.Context, store *ObjectStore, cacheDir string, records []*SegmentRecord, columns []string,
+) ([]ResolvedFile, []resolveFailure) {
 	if len(records) > 0 {
 		telemetry.QuerySegmentsPerRequest.WithLabelValues(records[0].Stream).Observe(float64(len(records)))
 	}
@@ -82,6 +166,7 @@ func ResolveFilesReading(
 	wg.Wait()
 
 	files := make([]ResolvedFile, 0, len(records))
+	var failed []resolveFailure
 	for i, record := range records {
 		path, source, err := results[i].path, results[i].source, results[i].err
 		if err != nil && ctx.Err() != nil {
@@ -89,24 +174,29 @@ func ResolveFilesReading(
 			continue
 		}
 		telemetry.QuerySegmentReads.WithLabelValues(record.Stream, source).Inc()
-		if errors.Is(err, ErrNotUploadedYet) {
-			// Expected for a few seconds after another replica writes a
-			// segment; AppendTail serves its rows from JetStream meanwhile.
-			logger.GetLogger().Debug("skipping a segment not uploaded yet",
-				"stream", record.Stream, "segmentId", record.ID, "projectId", record.ProjectID)
-			continue
-		}
 		if err != nil {
-			logger.GetLogger().Error(
-				"skipping unreadable segment",
-				"stream", record.Stream, "segmentId", record.ID, "projectId", record.ProjectID, "error", err,
-			)
+			failed = append(failed, resolveFailure{record, err})
 			continue
 		}
 		telemetry.QueryScannedBytes.WithLabelValues(record.Stream).Add(float64(record.SizeBytes))
 		files = append(files, ResolvedFile{Path: path, Legacy: record.IsLegacy()})
 	}
-	return files
+	return files, failed
+}
+
+func logSkipped(failure resolveFailure) {
+	record := failure.record
+	if errors.Is(failure.err, ErrNotUploadedYet) {
+		// Expected for a few seconds after another replica writes a
+		// segment; AppendTail serves its rows from JetStream meanwhile.
+		logger.GetLogger().Debug("skipping a segment not uploaded yet",
+			"stream", record.Stream, "segmentId", record.ID, "projectId", record.ProjectID)
+		return
+	}
+	logger.GetLogger().Error(
+		"skipping unreadable segment",
+		"stream", record.Stream, "segmentId", record.ID, "projectId", record.ProjectID, "error", failure.err,
+	)
 }
 
 // EnsureLocalFiles puts every record's file at its catalog path (the same on
@@ -170,8 +260,8 @@ func resolveFile(
 
 	if store == nil {
 		return "", telemetry.SourceMissing, fmt.Errorf(
-			"segment %s is not on local disk and no object storage is configured to fetch it from",
-			record.ID,
+			"segment %s is not on local disk and no object storage is configured to fetch it from: %w",
+			record.ID, errFileMissing,
 		)
 	}
 	if record.ObjectKey == "" {
@@ -198,6 +288,9 @@ func resolveFile(
 	}
 
 	if err := store.Download(ctx, record.ObjectKey, cachePath); err != nil {
+		if IsNotFound(err) {
+			err = fmt.Errorf("%w: %w", errFileMissing, err)
+		}
 		return "", telemetry.SourceMissing, fmt.Errorf(
 			"failed to download segment %s from object storage: %w", record.ID, err,
 		)

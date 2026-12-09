@@ -192,6 +192,22 @@ func (r *SegmentRepository) Exists(id uuid.UUID) (bool, error) {
 	return count > 0, err
 }
 
+// Listed is which of ids the catalog still has.
+func (r *SegmentRepository) Listed(ids []uuid.UUID) (map[uuid.UUID]bool, error) {
+	listed := make(map[uuid.UUID]bool, len(ids))
+	if len(ids) == 0 {
+		return listed, nil
+	}
+	var found []uuid.UUID
+	if err := storage.GetDb().Model(&SegmentRecord{}).Where("id IN ?", ids).Pluck("id", &found).Error; err != nil {
+		return nil, err
+	}
+	for _, id := range found {
+		listed[id] = true
+	}
+	return listed, nil
+}
+
 // DeleteByIDs removes segment catalog rows only; callers delete the Parquet
 // files and uploaded objects themselves.
 func (r *SegmentRepository) DeleteByIDs(ids []uuid.UUID) error {

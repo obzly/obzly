@@ -55,6 +55,9 @@ const (
 	// without a valid proof. Copying a real executor's proof gains nothing:
 	// it only names the real executor's address.
 	proofKey = "proof"
+	// staleSegmentsCode is the error code of a fragment whose segments left
+	// the catalog after it was planned (segments.ErrStaleSegments).
+	staleSegmentsCode = "409"
 	// maxRefusedLogged bounds the ids remembered for refuse's log-once.
 	maxRefusedLogged = 1000
 )
@@ -349,6 +352,9 @@ func (e *remoteExecutor) Execute(ctx context.Context, fragment Fragment, resultP
 		return fmt.Errorf("executor %s: %w", e.id, err)
 	}
 	if description := reply.Header.Get(micro.ErrorHeader); description != "" {
+		if reply.Header.Get(micro.ErrorCodeHeader) == staleSegmentsCode {
+			return fmt.Errorf("executor %s: %s: %w", e.id, description, segments.ErrStaleSegments)
+		}
 		return fmt.Errorf("executor %s: %s", e.id, description)
 	}
 	var answer wireReply
@@ -399,6 +405,9 @@ func runFragment(fragmentCtx context.Context, config ServeConfig, request micro.
 	case errors.Is(err, ErrNoFiles):
 		telemetry.QueryExecutorFragments.WithLabelValues(telemetry.ResultEmpty).Inc()
 		_ = request.RespondJSON(wireReply{Empty: true})
+	case errors.Is(err, segments.ErrStaleSegments):
+		telemetry.QueryExecutorFragments.WithLabelValues(telemetry.ResultError).Inc()
+		_ = request.Error(staleSegmentsCode, err.Error(), nil)
 	case err != nil:
 		telemetry.QueryExecutorFragments.WithLabelValues(telemetry.ResultError).Inc()
 		config.Log.Warn("query fragment failed", "fragment", fragment.ID, "error", err)

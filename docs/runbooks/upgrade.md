@@ -825,6 +825,15 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
   - **Logs sent without a level take the level in their JSON message** (`level`, `severity`,
     `loglevel`, `log_level`, `levelname`, `log.level`; pino's 10-60 too) when the project parses JSON
     messages. A level the sender set still wins. Nothing to do.
+- **v1.3.1** - queries no longer lose rows to compaction running under them. Upgrade Sites (they
+  run a new migration, `segment_deletions`); nothing to configure.
+  - Compaction and retention delete merged-away and expired segment objects 15 minutes after their
+    catalog rows, so queries already reading them finish. Expect object storage to hold up to about
+    15 minutes of retired segments at any time.
+  - A query fragment that can't fetch a segment now fails and is retried on another executor,
+    instead of answering without that segment's rows. Watch `obzly_query_stale_fragments_total` and
+    `obzly_promql_replans_total`; both should stay near zero.
+  - During the rollout, executors still on v1.3.0 behave as before until they are replaced.
 
 ## Order
 

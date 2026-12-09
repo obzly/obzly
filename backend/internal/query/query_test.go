@@ -146,7 +146,7 @@ func Test_ServePrefetch_FetchesUploadedSegmentsThisExecutorOwns(t *testing.T) {
 	go func() {
 		served <- query.Serve(ctx, query.ServeConfig{
 			Conn: client.Conn, ResultsDir: t.TempDir(), ListenAddr: "127.0.0.1:0", Token: "secret",
-			Concurrency: 1, Log: discard(), Executor: query.NewLocalExecutor("served", duckDB(t), nil, ""),
+			Concurrency: 1, Log: discard(), Executor: query.NewLocalExecutor("served", duckDB(t), nil, "", nil),
 			Affinity: "disk-a",
 		})
 	}()
@@ -268,7 +268,7 @@ func Test_Registry_ExecutorAffinity_ComesFromServeConfig(t *testing.T) {
 	go func() {
 		done <- query.Serve(ctx, query.ServeConfig{
 			Conn: client.Conn, ResultsDir: t.TempDir(), ListenAddr: "127.0.0.1:0", Token: "secret",
-			Concurrency: 1, Log: discard(), Executor: query.NewLocalExecutor("served", duckDB(t), nil, ""),
+			Concurrency: 1, Log: discard(), Executor: query.NewLocalExecutor("served", duckDB(t), nil, "", nil),
 			Affinity: "disk-a",
 		})
 	}()
@@ -301,7 +301,7 @@ func Test_Coordinator_InProcess_MatchesASingleQuery(t *testing.T) {
 	tail := []segments.ResolvedFile{{Path: records[5].Path}}
 	db := duckDB(t)
 	coordinator, err := query.NewCoordinator(filepath.Join(dir, "results"), db,
-		query.NewLocalExecutor("local", db, nil, ""), nil, discard())
+		query.NewLocalExecutor("local", db, nil, "", nil), nil, discard())
 	require.NoError(t, err)
 
 	total, page := countAndPage(t, coordinator, records[:5], tail)
@@ -347,8 +347,8 @@ func Test_Coordinator_ExecutorFails_RetriesItsSegmentsElsewhere(t *testing.T) {
 	for attempt := 0; ; attempt++ {
 		remote = []query.Executor{
 			failingExecutor{id: fmt.Sprintf("broken-%d", attempt)},
-			query.NewLocalExecutor("e1", db, nil, ""),
-			query.NewLocalExecutor("e2", db, nil, ""),
+			query.NewLocalExecutor("e1", db, nil, "", nil),
+			query.NewLocalExecutor("e2", db, nil, "", nil),
 		}
 		if slices.Contains(ownerSet(query.Assign(records, remote)), remote[0].ID()) {
 			break
@@ -372,8 +372,8 @@ func Test_Coordinator_Slices_RunWholeAndRetryWhole(t *testing.T) {
 	records := writeSegments(t, dir, 6, 100)
 	db := duckDB(t)
 	healthy := []*sliceRecorder{
-		{LocalExecutor: query.NewLocalExecutor("e1", db, nil, "")},
-		{LocalExecutor: query.NewLocalExecutor("e2", db, nil, "")},
+		{LocalExecutor: query.NewLocalExecutor("e1", db, nil, "", nil)},
+		{LocalExecutor: query.NewLocalExecutor("e2", db, nil, "", nil)},
 	}
 	remote := []query.Executor{failingExecutor{id: "broken"}, healthy[0], healthy[1]}
 	coordinator, err := query.NewCoordinator(filepath.Join(dir, "results"), db,
@@ -422,9 +422,9 @@ func Test_Coordinator_Sources_MergeWithTheMainFragments(t *testing.T) {
 	records := writeSegments(t, dir, 6, 300)
 	db := duckDB(t)
 	inProcess, err := query.NewCoordinator(filepath.Join(dir, "results"), db,
-		query.NewLocalExecutor("local", db, nil, ""), nil, discard())
+		query.NewLocalExecutor("local", db, nil, "", nil), nil, discard())
 	require.NoError(t, err)
-	remote := []query.Executor{query.NewLocalExecutor("e1", db, nil, ""), query.NewLocalExecutor("e2", db, nil, "")}
+	remote := []query.Executor{query.NewLocalExecutor("e1", db, nil, "", nil), query.NewLocalExecutor("e2", db, nil, "", nil)}
 	spread, err := query.NewCoordinator(filepath.Join(dir, "spread"), db,
 		failingExecutor{id: "local"}, func() []query.Executor { return remote }, discard())
 	require.NoError(t, err)
@@ -470,7 +470,7 @@ func Test_Coordinator_EveryExecutorFails_RunsInProcess(t *testing.T) {
 	db := duckDB(t)
 	remote := []query.Executor{failingExecutor{id: "a"}, failingExecutor{id: "b"}, failingExecutor{id: "c"}}
 	coordinator, err := query.NewCoordinator(filepath.Join(dir, "results"), db,
-		query.NewLocalExecutor("local", db, nil, ""), func() []query.Executor { return remote }, discard())
+		query.NewLocalExecutor("local", db, nil, "", nil), func() []query.Executor { return remote }, discard())
 	require.NoError(t, err)
 
 	total, page := countAndPage(t, coordinator, records, nil)
@@ -487,7 +487,7 @@ func Test_Coordinator_OneInProcessFragment_RunsSingleSQL(t *testing.T) {
 	dir := t.TempDir()
 	records := writeSegments(t, dir, 3, 100)
 	db := duckDB(t)
-	recorder := &recordingExecutor{LocalExecutor: query.NewLocalExecutor("local", db, nil, "")}
+	recorder := &recordingExecutor{LocalExecutor: query.NewLocalExecutor("local", db, nil, "", nil)}
 	coordinator, err := query.NewCoordinator(filepath.Join(dir, "results"), db, recorder, nil, discard())
 	require.NoError(t, err)
 	single := "SELECT id FROM " + query.SourcePlaceholder + " ORDER BY timestamp DESC LIMIT ? OFFSET ?"
@@ -519,7 +519,7 @@ func Test_Coordinator_NoReadableFiles_ReturnsErrNoData(t *testing.T) {
 	dir := t.TempDir()
 	db := duckDB(t)
 	coordinator, err := query.NewCoordinator(filepath.Join(dir, "results"), db,
-		query.NewLocalExecutor("local", db, nil, ""), nil, discard())
+		query.NewLocalExecutor("local", db, nil, "", nil), nil, discard())
 	require.NoError(t, err)
 
 	err = coordinator.Query(context.Background(), query.Request{
@@ -540,7 +540,7 @@ func Test_LocalExecutor_PastItsDeadline_FailsRatherThanSkippingSegments(t *testi
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	err := query.NewLocalExecutor("local", duckDB(t), nil, "").Execute(ctx, query.Fragment{
+	err := query.NewLocalExecutor("local", duckDB(t), nil, "", nil).Execute(ctx, query.Fragment{
 		ID: "late", Stream: "logs",
 		Segments: []*segments.SegmentRecord{
 			{ID: uuid.New(), Stream: "logs", Path: filepath.Join(dir, "cold.parquet")},
@@ -600,7 +600,7 @@ func Test_Registry_FakeExecutorWithoutTheToken_IsNeverContacted(t *testing.T) {
 	records := writeSegments(t, dir, 4, 100)
 	db := duckDB(t)
 	coordinator, err := query.NewCoordinator(filepath.Join(dir, "results"), db,
-		query.NewLocalExecutor("local", db, nil, ""), registry.Executors, discard())
+		query.NewLocalExecutor("local", db, nil, "", nil), registry.Executors, discard())
 	require.NoError(t, err)
 
 	total, page := countAndPage(t, coordinator, records, nil)
@@ -658,7 +658,7 @@ func Test_Render_ParameterBeforeTheSource_BindsFirst(t *testing.T) {
 func Test_Coordinator_OverScanBudget_RefusesBeforeReading(t *testing.T) {
 	dir := t.TempDir()
 	db := duckDB(t)
-	recorder := &recordingExecutor{LocalExecutor: query.NewLocalExecutor("local", db, nil, "")}
+	recorder := &recordingExecutor{LocalExecutor: query.NewLocalExecutor("local", db, nil, "", nil)}
 	coordinator, err := query.NewCoordinator(filepath.Join(dir, "results"), db, recorder, nil, discard())
 	require.NoError(t, err)
 	records := []*segments.SegmentRecord{
@@ -862,7 +862,7 @@ func serveExecutorTLS(
 ) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	local := query.NewLocalExecutor("served", duckDB(t), nil, "")
+	local := query.NewLocalExecutor("served", duckDB(t), nil, "", nil)
 	config := query.ServeConfig{
 		Conn: client.Conn, ResultsDir: dir, ListenAddr: "127.0.0.1:0", AdvertiseAddr: "",
 		Token: token, Concurrency: 2, Log: discard(), Executor: local, TLS: serverTLS,

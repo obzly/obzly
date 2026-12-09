@@ -1471,6 +1471,13 @@ embedded in `api` replicas in HA.
   `ObjectStore.DeleteBatch` deletes up to 1,000 keys per S3 `DeleteObjects` request on `s3://`
   buckets (AWS, MinIO - via the s3blob client, as gocloud blob has no batch delete) and runs 8
   parallel single deletes elsewhere; compaction and retention use it.
+- **Deferred deletes (2026-12-09).** A query lists its segments when it starts and reads them over
+  the next minutes, so compaction and retention no longer delete a segment's data with its row:
+  `segments.DeleteLater` queues it in `segment_deletions` for `segments.DeleteGrace` (15 min) -
+  the objects, with local files removed at once (readers fetch the object), or, without object
+  storage, the local files - and each compaction pass sweeps what is due (`segments.SweepDue`,
+  idempotent, any replica). A merge discarded before it replaced its sources is deleted at once.
+  `reconcile` never reports or adopts a queued key as an orphan.
 - **Built (14-B, item 1): leveled, shard-owned compaction.** `segments.PlanCompaction` replaces the
   three copies of "merge every small segment every pass": L0 runs (a writer's flushes) merge into L1
   once they reach 128 MB or 256 MB raw or 16 files, or once their oldest file is a day old (a lone
@@ -1641,23 +1648,30 @@ the audit columns with their consumers (items 6, 10c).
   service `obzly-query` (subject `obzly.query.exec.<id>`, result address in its metadata);
   coordinators ping it every 5 s and drop an executor after 3 missed pings. Only segments with an
   object key are sent out; the query-time tail and not-yet-uploaded segments run in-process. A
-  failed fragment's segments go to their next-ranked executor (2 tries), then in-process. Results
-  are fetched over `QUERIER_GRPC_ADDR` (default `:4319`, `/obzly.query.v1.Results/Fetch`, a stream
-  of 1 MB chunks) with `QUERIER_TOKEN` as a bearer token, and removed once fetched (unfetched
-  ones after 5 min). One fragment in-process runs the final SQL itself, so a single replica pays
-  no merge. Settings: `SERVICE_MODE=querier` needs `NATS_URL`, `NATS_TOKEN`, `QUERIER_TOKEN` and
-  `OBJECT_STORAGE_URL`; `QUERIER_ADVERTISE_ADDR` (default hostname and port; the pod IP on
-  Kubernetes), `QUERIER_CONCURRENCY` (default CPU count). `api` replicas use executors when
-  `QUERIER_TOKEN` is set with `INGEST_BUFFER=jetstream`. Coordinators sign each fragment with an
-  HMAC-SHA256 keyed by `QUERIER_TOKEN` (header `Obzly-Fragment-Signature`) and executors refuse an
-  unsigned or wrongly signed one, so holding `NATS_TOKEN` alone no longer lets a client send an
-  executor SQL; the broker still stays inside the Site like the result listener. The executor's one
-  DuckDB handle, shared by every concurrent fragment, is capped at 60% of the pod's memory limit
-  and spills under `LOGS_DATA_DIR/query-results/spill`; DuckDB's default of 80% left the Go side
-  (result streaming, the cold cache) little room before an OOM kill. Every DuckDB handle (queriers,
-  SQL-mode sandboxes, compactors, token filters) spills to a directory of its own (`h-*` under the
-  spill root, removed on close, leftovers removed at start): handles sharing one directory wrote
-  spill files with the same names and crashed the process. Query handles cap their spill files at
+  failed fragment's segments go to their next-ranked executor (2 tries), then in-process. A fragment
+  fails rather than answering without a segment it couldn't fetch, so it is retried; only a segment
+  not uploaded yet, or one the catalog still lists whose file is gone everywhere (lost, for
+  `reconcile`), is left out. One whose catalog row has gone since planning (merged away, retired)
+  fails the query with `segments.ErrStaleSegments` (wire code 409, never retried: no executor can
+  read it), and PromQL queries plan once more. Before 2026-12-09 such a fragment answered "empty"
+  and its steps silently vanished: a week-long chart missed four hours. Results are fetched over
+  `QUERIER_GRPC_ADDR` (default `:4319`, `/obzly.query.v1.Results/Fetch`, a stream of 1 MB chunks)
+  with `QUERIER_TOKEN` as a bearer token, and removed once fetched (unfetched ones after 5 min). One
+  fragment in-process runs the final SQL itself, so a single replica pays no merge. Settings:
+  `SERVICE_MODE=querier` needs `NATS_URL`, `NATS_TOKEN`, `QUERIER_TOKEN`, `OBJECT_STORAGE_URL` and
+  `DATABASE_DSN` (to tell replaced segments from lost ones); `QUERIER_ADVERTISE_ADDR` (default
+  hostname and port; the pod IP on Kubernetes), `QUERIER_CONCURRENCY` (default CPU count). `api`
+  replicas use executors when `QUERIER_TOKEN` is set with `INGEST_BUFFER=jetstream`. Coordinators
+  sign each fragment with an HMAC-SHA256 keyed by `QUERIER_TOKEN` (header
+  `Obzly-Fragment-Signature`) and executors refuse an unsigned or wrongly signed one, so holding
+  `NATS_TOKEN` alone no longer lets a client send an executor SQL; the broker still stays inside the
+  Site like the result listener. The executor's one DuckDB handle, shared by every concurrent
+  fragment, is capped at 60% of the pod's memory limit and spills under
+  `LOGS_DATA_DIR/query-results/spill`; DuckDB's default of 80% left the Go side (result streaming,
+  the cold cache) little room before an OOM kill. Every DuckDB handle (queriers, SQL-mode sandboxes,
+  compactors, token filters) spills to a directory of its own (`h-*` under the spill root, removed
+  on close, leftovers removed at start): handles sharing one directory wrote spill files with the
+  same names and crashed the process. Query handles cap their spill files at
   `QUERIER_SPILL_MAX_SIZE`.
 - **What runs where (4d).** Through fragments: logs search, count, histogram/aggregations,
   patterns, field discovery; trace search (per-trace partials, filters applied to the merged

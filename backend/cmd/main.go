@@ -487,9 +487,18 @@ func runQuerier(log *slog.Logger) {
 			waitForWarmCache(ctx, log, warmed, env.QuerierWarmWait)
 		}
 	}
+	// The catalog tells a segment replaced since a fragment was planned from
+	// a lost one; without it, both are left out as before.
+	var catalog segments.SegmentCatalog
+	if env.DatabaseDsn != "" {
+		catalog = &segments.SegmentRepository{}
+	} else {
+		log.Warn("DATABASE_DSN is not set: fragments planned on replaced segments answer without them")
+	}
+	executor := query.NewLocalExecutor(env.NatsServerName, db, store, filepath.Join(env.LogsDataDir, "cache"), catalog)
 	err = query.Serve(ctx, query.ServeConfig{
 		Conn:          client.Conn,
-		Executor:      query.NewLocalExecutor(env.NatsServerName, db, store, filepath.Join(env.LogsDataDir, "cache")),
+		Executor:      executor,
 		ResultsDir:    resultsDir,
 		ListenAddr:    env.QuerierGRPCAddr,
 		AdvertiseAddr: env.QuerierAdvertiseAddr,

@@ -352,6 +352,22 @@ var (
 		Help:      "PromQL queries by whether a range function was evaluated where the samples are.",
 	}, []string{"result"})
 
+	// PromQL queries planned again because storage replaced segments their
+	// first plan read (compaction or retention under a running query).
+	PromQLReplans = factory.NewCounter(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "promql_replans_total",
+		Help:      "PromQL queries planned again after storage replaced segments under them.",
+	})
+
+	// Query fragments that failed because a segment they were planned with
+	// left the catalog and its data is gone.
+	QueryStaleFragments = factory.NewCounter(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "query_stale_fragments_total",
+		Help:      "Query fragments whose segments were replaced after the query was planned.",
+	})
+
 	QueryFragments = factory.NewCounterVec(prometheus.CounterOpts{
 		Namespace: namespace,
 		Name:      "query_fragments_total",

@@ -38,11 +38,11 @@ func Test_Searches_SpreadOverExecutors_MatchInProcess(t *testing.T) {
 	for attempt := 0; len(query.Assign(records, executors)) < 2; attempt++ {
 		executors = nil
 		for i := range 3 {
-			executors = append(executors, query.NewLocalExecutor(fmt.Sprintf("e%d-%d", i, attempt), spread.db, nil, ""))
+			executors = append(executors, query.NewLocalExecutor(fmt.Sprintf("e%d-%d", i, attempt), spread.db, nil, "", nil))
 		}
 	}
 	spread.coordinator, err = query.NewCoordinator(filepath.Join(t.TempDir(), "spread"), spread.db,
-		query.NewLocalExecutor("local", spread.db, nil, ""), func() []query.Executor { return executors },
+		query.NewLocalExecutor("local", spread.db, nil, "", nil), func() []query.Executor { return executors },
 		slog.New(slog.NewTextHandler(io.Discard, nil)))
 	require.NoError(t, err)
 	from, to := now.Add(-time.Hour), now.Add(time.Hour)
