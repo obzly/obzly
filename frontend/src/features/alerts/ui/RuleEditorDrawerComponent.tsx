@@ -66,6 +66,7 @@ const emptyRule: RuleRequest = {
   channelIds: [],
   severity: 'medium',
   description: '',
+  groupAlerts: true,
 };
 
 const fieldLabel = (text: string, help?: string) => (
@@ -488,6 +489,16 @@ export const RuleEditorDrawerComponent = ({
               placeholder={channels.length === 0 ? 'Add a channel in the Channels tab' : 'Channels'}
               options={channels.map((c) => ({ value: c.id, label: `${c.name} (${c.kind})` }))}
             />
+            <Checkbox
+              className="!mt-2"
+              checked={draft.groupAlerts ?? true}
+              onChange={(e) => set({ groupAlerts: e.target.checked })}
+            >
+              Send alerts that fire together as one message
+            </Checkbox>
+            <div className="text-xs text-gray-500 dark:text-gray-400">
+              Email and Slack. PagerDuty and webhooks without a custom body always get one per alert
+            </div>
           </div>
           <div>
             {fieldLabel('Summary', 'Included in every notification')}

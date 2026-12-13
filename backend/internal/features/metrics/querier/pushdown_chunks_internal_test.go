@@ -622,7 +622,7 @@ func executorsN(n int) func(*MetricQuerier) []query.Executor {
 	return func(q *MetricQuerier) []query.Executor {
 		var executors []query.Executor
 		for i := range n {
-			executors = append(executors, query.NewLocalExecutor(fmt.Sprintf("e%d", i), q.db, nil, ""))
+			executors = append(executors, query.NewLocalExecutor(fmt.Sprintf("e%d", i), q.db, nil, "", nil))
 		}
 		return executors
 	}

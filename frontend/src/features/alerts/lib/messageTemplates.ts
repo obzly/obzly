@@ -115,6 +115,20 @@ export const TEMPLATE_VARIABLES: TemplateVariable[] = [
     description: 'One label (empty when absent)',
   },
   {
+    group: 'Alert',
+    snippet:
+      '{{range .Alerts}}{{range .SortedLabels}}{{.Name}}={{.Value}} {{end}}{{.Value}}\n{{end}}',
+    label: 'range .Alerts',
+    description:
+      'Every alert in the message, up to 20. Without .Alerts or .AlertCount, each alert gets its own message',
+  },
+  {
+    group: 'Alert',
+    snippet: '{{if gt .AlertCount 1}}{{.AlertCount}} alerts{{end}}',
+    label: '.AlertCount',
+    description: 'How many alerts the message is about (.MoreAlerts: those past the 20 listed)',
+  },
+  {
     group: 'Rule',
     snippet: '{{.Rule.Name}}',
     label: '.Rule.Name',

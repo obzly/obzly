@@ -27,6 +27,9 @@ type CheckView struct {
 	Version         int             `json:"version"`
 	CreatedAt       time.Time       `json:"createdAt"`
 	UpdatedAt       time.Time       `json:"updatedAt"`
+	// NoBrowserAt: a browser monitor's locations without a live probe that has a browser, where it
+	// doesn't run. A monitor that runs at every location lists them only when none has one.
+	NoBrowserAt []string `json:"noBrowserAt,omitempty"`
 }
 
 // DestinationRef is enough for the UI to query a monitor's results through
@@ -74,7 +77,9 @@ type EnabledRequest struct {
 // ProbeView is a probe group (one location) and its instances.
 type ProbeView struct {
 	*Probe
-	Online  bool         `json:"online"`
+	Online bool `json:"online"`
+	// Browser: a live instance has a browser, so the location runs browser checks.
+	Browser bool         `json:"browser"`
 	Checks  int          `json:"checks"`
 	Members []MemberView `json:"members"`
 }
@@ -154,9 +159,11 @@ type TestTask struct {
 
 // Test task states.
 const (
-	TaskQueued   = "queued"
-	TaskDone     = "done"
-	TaskNoProbe  = "no_probe"
-	TaskExpired  = "expired"
-	TaskNotFound = "not_found"
+	TaskQueued  = "queued"
+	TaskDone    = "done"
+	TaskNoProbe = "no_probe"
+	// TaskNoBrowser: the location's probes are online, but none has a browser.
+	TaskNoBrowser = "no_browser"
+	TaskExpired   = "expired"
+	TaskNotFound  = "not_found"
 )

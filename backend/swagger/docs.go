@@ -13511,6 +13511,65 @@ const docTemplate = `{
                 }
             }
         },
+        "/projects/{id}/synthetics/screenshots/{screenshotId}": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "The JPEG a run's log line names; deleted after SYNTHETICS_SCREENSHOT_RETENTION_DAYS",
+                "produces": [
+                    "image/jpeg"
+                ],
+                "tags": [
+                    "synthetics"
+                ],
+                "summary": "A browser monitor's failure screenshot",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Project ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Screenshot ID",
+                        "name": "screenshotId",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "file"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
         "/projects/{id}/web-analytics/report": {
             "get": {
                 "security": [
@@ -17747,6 +17806,18 @@ const docTemplate = `{
                         "description": "obzly-probe version",
                         "name": "X-Probe-Version",
                         "in": "header"
+                    },
+                    {
+                        "type": "string",
+                        "description": "What the instance can run beyond the basic checks: browser. Browser checks are left out without it",
+                        "name": "X-Obzly-Probe-Capabilities",
+                        "in": "header"
+                    },
+                    {
+                        "type": "string",
+                        "description": "The instance's browsers, comma-separated, each with its version or why it doesn't work: chromium;version=Chrome/160.0, chromium;problem=sandbox",
+                        "name": "X-Obzly-Probe-Browsers",
+                        "in": "header"
                     }
                 ],
                 "responses": {
@@ -18491,6 +18562,97 @@ const docTemplate = `{
                         "description": "Service Unavailable",
                         "schema": {
                             "$ref": "#/definitions/system_healthcheck.HealthcheckResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/system/site-health": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Checks on this deployment (replicas, database, Valkey and, on a Site, ingest, queries, the ingest buffer, uploads, object storage, stored data, disk, memory, compaction, the metric label index and alert delivery), each ok, warning or critical, with every replica's last report. On a Site also where the Site health alert goes. At most 15 seconds old.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "system"
+                ],
+                "summary": "Obzly's own health checks (admin)",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/system_health.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/system/site-health/alerts": {
+            "put": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "mode \"all\" (the default) sends to every channel available to all projects, ones added later included; \"custom\" to channelIds; \"none\" keeps the alert in Alerts only. Sites only.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "system"
+                ],
+                "summary": "Choose the channels the Site health alert goes to (admin)",
+                "parameters": [
+                    {
+                        "description": "Where the alert goes",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/system_health.AlertSettingsRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/system_health.AlertSettings"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
                         }
                     }
                 }
@@ -20862,6 +21024,77 @@ const docTemplate = `{
                     }
                 }
             }
+        },
+        "/v1/synthetics/screenshots": {
+            "post": {
+                "description": "obzly-probe sends the JPEG (at most 300 KB) with the X-API-Key of the destination project, then names the returned ID in the run's log line",
+                "consumes": [
+                    "image/jpeg"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "synthetics"
+                ],
+                "summary": "Receive a browser monitor's failure screenshot from a probe",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "An API key of the destination project",
+                        "name": "X-API-Key",
+                        "in": "header",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "429": {
+                        "description": "Too Many Requests",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
         }
     },
     "definitions": {
@@ -21932,6 +22165,10 @@ const docTemplate = `{
                 "forSeconds": {
                     "type": "integer"
                 },
+                "groupAlerts": {
+                    "description": "GroupAlerts: alerts that fire or resolve together go out as one message.",
+                    "type": "boolean"
+                },
                 "id": {
                     "type": "string"
                 },
@@ -22036,6 +22273,20 @@ const docTemplate = `{
                 },
                 "silences": {
                     "type": "integer"
+                }
+            }
+        },
+        "alerting.ChannelChoice": {
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "string"
+                },
+                "kind": {
+                    "type": "string"
+                },
+                "name": {
+                    "type": "string"
                 }
             }
         },
@@ -22410,6 +22661,10 @@ const docTemplate = `{
                 },
                 "forSeconds": {
                     "type": "integer"
+                },
+                "groupAlerts": {
+                    "description": "GroupAlerts: alerts that fire or resolve together go out as one message. Nil keeps\nthe rule's setting (on for a new rule).",
+                    "type": "boolean"
                 },
                 "intervalSeconds": {
                     "type": "integer"
@@ -29857,6 +30112,115 @@ const docTemplate = `{
                 }
             }
         },
+        "spec.BrowserOptions": {
+            "type": "object",
+            "properties": {
+                "screenshot": {
+                    "description": "Screenshot false keeps no picture of a failed run (pages can show personal data).",
+                    "type": "boolean"
+                },
+                "selector": {
+                    "type": "string"
+                },
+                "viewport": {
+                    "description": "Viewport is ViewportDesktop or ViewportMobile.",
+                    "type": "string"
+                },
+                "waitFor": {
+                    "description": "WaitFor is WaitLoad, WaitNetworkIdle or WaitSelector (Selector, after the load event).",
+                    "type": "string"
+                }
+            }
+        },
+        "spec.BrowserResult": {
+            "type": "object",
+            "properties": {
+                "cls": {
+                    "type": "number"
+                },
+                "consoleErrorCount": {
+                    "type": "integer"
+                },
+                "consoleErrors": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "failedRequestCount": {
+                    "type": "integer"
+                },
+                "failedRequests": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/spec.FailedRequest"
+                    }
+                },
+                "fcpMs": {
+                    "type": "number"
+                },
+                "finalUrl": {
+                    "type": "string"
+                },
+                "lcpMs": {
+                    "description": "Web Vitals, nil when the page never reported one.",
+                    "type": "number"
+                },
+                "loadMs": {
+                    "description": "LoadMs is when the load event ended; the run's durationMs also covers what it waited for.",
+                    "type": "number"
+                },
+                "pageErrorCount": {
+                    "description": "The counts cover the whole run; the lists hold the first few.",
+                    "type": "integer"
+                },
+                "pageErrors": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "requests": {
+                    "type": "integer"
+                },
+                "screenshot": {
+                    "type": "array",
+                    "items": {
+                        "type": "integer"
+                    }
+                },
+                "screenshotId": {
+                    "description": "ScreenshotID is a stored failure screenshot on the Site the results go to. Screenshot holds\nthe picture itself for an editor Test only, which stores nothing. ScreenshotNote says why\nthere is none.",
+                    "type": "string"
+                },
+                "screenshotNote": {
+                    "type": "string"
+                },
+                "title": {
+                    "type": "string"
+                },
+                "ttfbMs": {
+                    "type": "number"
+                },
+                "viewport": {
+                    "type": "string"
+                }
+            }
+        },
+        "spec.BrowserStatus": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string"
+                },
+                "problem": {
+                    "type": "string"
+                },
+                "version": {
+                    "type": "string"
+                }
+            }
+        },
         "spec.CloudConnection": {
             "type": "object",
             "properties": {
@@ -30134,6 +30498,14 @@ const docTemplate = `{
                         "$ref": "#/definitions/spec.Assertion"
                     }
                 },
+                "browser": {
+                    "description": "Browser: how a browser check loads Request's URL. Its request headers go to the page's own\norigin only.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/spec.BrowserOptions"
+                        }
+                    ]
+                },
                 "cookies": {
                     "type": "boolean"
                 },
@@ -30218,6 +30590,27 @@ const docTemplate = `{
                     "type": "boolean"
                 },
                 "value": {
+                    "type": "string"
+                }
+            }
+        },
+        "spec.FailedRequest": {
+            "type": "object",
+            "properties": {
+                "blocked": {
+                    "description": "Blocked: the probe's egress rules refused the address.",
+                    "type": "boolean"
+                },
+                "error": {
+                    "type": "string"
+                },
+                "status": {
+                    "type": "integer"
+                },
+                "type": {
+                    "type": "string"
+                },
+                "url": {
                     "type": "string"
                 }
             }
@@ -30482,6 +30875,14 @@ const docTemplate = `{
                 },
                 "bodySnippet": {
                     "type": "string"
+                },
+                "browser": {
+                    "description": "Browser: what a browser run measured and saw.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/spec.BrowserResult"
+                        }
+                    ]
                 },
                 "check": {
                     "type": "string"
@@ -31236,6 +31637,13 @@ const docTemplate = `{
                 "name": {
                     "type": "string"
                 },
+                "noBrowserAt": {
+                    "description": "NoBrowserAt: a browser monitor's locations without a live probe that has a browser, where it\ndoesn't run. A monitor that runs at every location lists them only when none has one.",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
                 "parentIds": {
                     "type": "array",
                     "items": {
@@ -31828,6 +32236,17 @@ const docTemplate = `{
         "synthetics.MemberView": {
             "type": "object",
             "properties": {
+                "browser": {
+                    "description": "Browser: one of Browsers works, so the instance runs browser checks.",
+                    "type": "boolean"
+                },
+                "browsers": {
+                    "description": "Browsers the instance was given, with the version of each or why it doesn't work.",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/spec.BrowserStatus"
+                    }
+                },
                 "checks": {
                     "type": "integer"
                 },
@@ -31920,6 +32339,10 @@ const docTemplate = `{
         "synthetics.ProbeView": {
             "type": "object",
             "properties": {
+                "browser": {
+                    "description": "Browser: a live instance has a browser, so the location runs browser checks.",
+                    "type": "boolean"
+                },
                 "checks": {
                     "type": "integer"
                 },
@@ -32043,6 +32466,223 @@ const docTemplate = `{
                     "$ref": "#/definitions/spec.RunResult"
                 },
                 "status": {
+                    "type": "string"
+                }
+            }
+        },
+        "system_health.AlertSettings": {
+            "type": "object",
+            "properties": {
+                "channelIds": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "channels": {
+                    "description": "Channels are those the alert can use.",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/alerting.ChannelChoice"
+                    }
+                },
+                "mode": {
+                    "type": "string"
+                }
+            }
+        },
+        "system_health.AlertSettingsRequest": {
+            "type": "object",
+            "properties": {
+                "channelIds": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "mode": {
+                    "type": "string"
+                }
+            }
+        },
+        "system_health.BufferStats": {
+            "type": "object",
+            "properties": {
+                "bytes": {
+                    "type": "number"
+                },
+                "laggingReplicas": {
+                    "type": "number"
+                },
+                "maxBytes": {
+                    "type": "number"
+                },
+                "messages": {
+                    "type": "number"
+                }
+            }
+        },
+        "system_health.Check": {
+            "type": "object",
+            "properties": {
+                "detail": {
+                    "description": "Detail says what was found, with the numbers.",
+                    "type": "string"
+                },
+                "hint": {
+                    "description": "Hint is what to do about it; empty when ok.",
+                    "type": "string"
+                },
+                "id": {
+                    "type": "string"
+                },
+                "status": {
+                    "type": "string"
+                },
+                "title": {
+                    "type": "string"
+                }
+            }
+        },
+        "system_health.Counters": {
+            "type": "object",
+            "properties": {
+                "ingestErrors": {
+                    "type": "number"
+                },
+                "ingestRequests": {
+                    "type": "number"
+                },
+                "objectStoreErrors": {
+                    "type": "number"
+                },
+                "objectStoreRequests": {
+                    "type": "number"
+                },
+                "queries": {
+                    "type": "number"
+                },
+                "queryErrors": {
+                    "type": "number"
+                },
+                "rowsLost": {
+                    "type": "number"
+                },
+                "valkeyUnreachable": {
+                    "type": "number"
+                }
+            }
+        },
+        "system_health.Replica": {
+            "type": "object",
+            "properties": {
+                "crashes": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "instance": {
+                    "type": "string"
+                },
+                "reportedAt": {
+                    "type": "string"
+                },
+                "serviceMode": {
+                    "type": "string"
+                },
+                "startedAt": {
+                    "type": "string"
+                },
+                "stats": {
+                    "$ref": "#/definitions/system_health.ReplicaStats"
+                },
+                "version": {
+                    "type": "string"
+                }
+            }
+        },
+        "system_health.ReplicaStats": {
+            "type": "object",
+            "properties": {
+                "buffer": {
+                    "description": "Buffer is the ingest buffer by stream, from the replica that samples the broker.",
+                    "type": "object",
+                    "additionalProperties": {
+                        "$ref": "#/definitions/system_health.BufferStats"
+                    }
+                },
+                "compaction": {
+                    "description": "Compaction is when this process last finished each compaction pass; zero when it ran\none and none finished.",
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "string"
+                    }
+                },
+                "dbConnections": {
+                    "description": "Postgres connections in use, of at most DBConnectionsMax.",
+                    "type": "integer"
+                },
+                "dbConnectionsMax": {
+                    "type": "integer"
+                },
+                "diskTotalBytes": {
+                    "type": "integer"
+                },
+                "diskUsedBytes": {
+                    "description": "The volume holding LOGS_DATA_DIR.",
+                    "type": "integer"
+                },
+                "memoryLimitBytes": {
+                    "type": "integer"
+                },
+                "memoryUsedBytes": {
+                    "description": "Resident memory against the container's limit (0: none).",
+                    "type": "integer"
+                },
+                "recent": {
+                    "description": "Recent counts events over the last counterWindow.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/system_health.Counters"
+                        }
+                    ]
+                }
+            }
+        },
+        "system_health.Response": {
+            "type": "object",
+            "properties": {
+                "alerts": {
+                    "description": "Alerts is absent on a control plane, which evaluates no alert rules.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/system_health.AlertSettings"
+                        }
+                    ]
+                },
+                "checkedAt": {
+                    "type": "string"
+                },
+                "checks": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/system_health.Check"
+                    }
+                },
+                "replicas": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/system_health.Replica"
+                    }
+                },
+                "serviceMode": {
+                    "type": "string"
+                },
+                "status": {
+                    "type": "string"
+                },
+                "version": {
                     "type": "string"
                 }
             }

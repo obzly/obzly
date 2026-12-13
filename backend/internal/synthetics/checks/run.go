@@ -27,7 +27,14 @@ type Runner struct {
 	Env *EnvPolicy
 	// FromControlPlane marks results of control-plane Test runs.
 	FromControlPlane bool
+	// Browser loads browser checks' pages; nil reports them unsupported.
+	Browser BrowserRunner
+	// AlwaysScreenshot keeps a browser run's picture whatever its outcome (editor Tests).
+	AlwaysScreenshot bool
 }
+
+// refusedPrefix starts the error of an address the egress policy refused.
+const refusedPrefix = "refusing "
 
 var (
 	// Cloud metadata and host services outside 169.254/16: AWS IMDS over
@@ -78,6 +85,7 @@ func (r *Runner) Run(ctx context.Context, check spec.ProbeCheck) (result spec.Ru
 	defer func() {
 		settleReason(&result)
 		redact(&result, secrets)
+		trimPageText(result.Browser)
 		if r.FromControlPlane {
 			scrubInternalAddresses(&result)
 		}
@@ -98,18 +106,17 @@ func (r *Runner) Run(ctx context.Context, check spec.ProbeCheck) (result spec.Ru
 
 	timeout := time.Duration(definition.TimeoutSeconds) * time.Second
 	if timeout <= 0 {
-		timeout = spec.DefaultTimeoutSeconds * time.Second
-		if definition.Type == spec.TypeMulti {
-			timeout = spec.DefaultMultiTimeoutSeconds * time.Second
-		}
+		timeout = time.Duration(spec.DefaultTimeoutFor(definition.Type)) * time.Second
+	}
+	if definition.Type == spec.TypeBrowser {
+		r.runBrowser(ctx, r.egressPolicy(), definition, timeout, &result)
+		finish(definition, &result)
+		return result
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	policy := r.Policy
-	if policy == nil {
-		policy = ProbePolicy(nil)
-	}
+	policy := r.egressPolicy()
 	switch definition.Type {
 	case spec.TypeHTTP:
 		runHTTP(ctx, policy, definition, &result)
@@ -135,6 +142,13 @@ func (r *Runner) Run(ctx context.Context, check spec.ProbeCheck) (result spec.Ru
 	}
 	finish(definition, &result)
 	return result
+}
+
+func (r *Runner) egressPolicy() egress.Policy {
+	if r.Policy == nil {
+		return ProbePolicy(nil)
+	}
+	return r.Policy
 }
 
 // finish settles the colour: red on an error or a failed fail-severity assertion; amber on a
@@ -229,7 +243,7 @@ func resolve(ctx context.Context, policy egress.Policy, host string) ([]net.IP, 
 	}
 	for _, ip := range ips {
 		if err := policy(ip); err != nil {
-			return nil, fmt.Errorf("refusing %s: %w", host, err)
+			return nil, fmt.Errorf(refusedPrefix+"%s: %w", host, err)
 		}
 	}
 	return ips, nil

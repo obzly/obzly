@@ -7,6 +7,7 @@ import {
   FolderOutlined,
   PauseCircleOutlined,
   PlayCircleOutlined,
+  WarningOutlined,
 } from '@ant-design/icons';
 import { Input, Popconfirm, Segmented, Select, Table, Tooltip } from 'antd';
 import type { ColumnsType, SorterResult } from 'antd/es/table/interface';
@@ -217,6 +218,17 @@ const MonitorsTable = ({
           <span className="inline-flex items-center gap-1.5">
             <span className="font-medium">{row.check.name}</span>
             <MaintenanceMarker maintenance={data.get(row.check.id)?.maintenance} />
+            {(row.check.noBrowserAt ?? []).length > 0 && (
+              <Tooltip
+                title={`Doesn't run at ${row.check.noBrowserAt!.join(', ')}: no probe with a browser there`}
+              >
+                <WarningOutlined
+                  className="text-xs"
+                  style={{ color: STATUS_COLOR.warn }}
+                  aria-label="Not running everywhere: no probe with a browser"
+                />
+              </Tooltip>
+            )}
             {(row.check.parentIds ?? []).length > 0 && (
               <Tooltip
                 title={`Depends on ${row.check.parentIds

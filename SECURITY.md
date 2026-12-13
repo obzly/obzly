@@ -29,7 +29,7 @@ publishes:
   SPDX SBOM and a SLSA provenance (`mode=max`) for each platform.
 - **Release files**: `checksums.txt` (SHA-256 of every other file) with its signature bundle
   `checksums.txt.sigstore.json`; build provenance attestations for the probe binaries, the
-  installers, the systemd unit and `checksums.txt`; SPDX SBOMs of the probe binaries
+  installers, the systemd unit, the browser's Compose file and seccomp profile, and `checksums.txt`; SPDX SBOMs of the probe binaries
   (`obzly-probe_linux_*.spdx.json`), also attested.
 
 The commands use [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) v3 or

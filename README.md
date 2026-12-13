@@ -90,7 +90,8 @@ Rules over metrics (PromQL), logs (counts of a search, optionally per field, or 
 one series per row) or traces (count, errors, latency percentiles of a service or operation), with `for` durations, repeat intervals,
 labels and a live preview. Notifications go to webhooks, Slack, PagerDuty or email, through an
 outbox with retries and silences. Outgoing requests only reach public addresses unless you allow
-more. Rule to notification takes about 15 seconds. Channels and the email relay are defined once
+more. Alerts of a rule that fire together arrive as one message. Rule to notification takes about
+15 seconds. Channels and the email relay are defined once
 in Obzly settings and shared across projects - on a multi-site install, centrally on the control
 plane, with each Site keeping a copy so alerts still go out if the control plane is down.
 
@@ -98,7 +99,8 @@ plane, with each Site keeping a copy so alerts still go out if the control plane
 
 Check APIs and endpoints from your own locations with `obzly-probe` (a small binary, container or
 Helm chart): HTTP with assertions on status, latency, headers and JSON, multi-step API flows
-(variables carried between up to 10 requests, secrets masked), TLS certificates (expiry, chain,
+(variables carried between up to 10 requests, secrets masked), page loads in a real browser (Web
+Vitals, a screenshot when one fails), TLS certificates (expiry, chain,
 protocol; self-signed allowed per monitor), TCP, DNS and ICMP. Maintenance windows (one-off or
 recurring) keep monitors running but mute their alerts and leave the time out of uptime. Monitors live on the control
 plane - edit, clone, enable/disable, or import and export them as YAML - and probes send results
@@ -183,7 +185,8 @@ on its own (`SERVICE_MODE`), so each part scales and fails independently:
   (RPO under a minute), `obzly reconcile` to square the catalog with object storage after a
   restore, a weekly integrity audit, and an Upgrade status page that says when it's safe to
   deploy.
-- **Monitoring Obzly itself**: every role serves Prometheus metrics on an internal port, with a
+- **Monitoring Obzly itself**: Settings → Health checks every Site (replicas, ingest, queries,
+  uploads, disk, memory, compaction) and alerts through your channels when something fails; every role serves Prometheus metrics on an internal port, with a
   ready Grafana dashboard and SLO alert rules in
   [`deploy/observability`](deploy/observability/README.md), and samples its own requests and
   background work as traces in a system project.

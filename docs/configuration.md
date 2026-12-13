@@ -126,6 +126,7 @@ its memory, the rate limit from its own bucket, and shard workers keep the shard
 | --- | --- | --- |
 | `ALERT_EVAL_SHARDS` | `1` | Rule evaluation split this many ways, each under its own leader lock |
 | `INVENTORY_RETENTION_DAYS` | `30` | Infrastructure inventory: an asset not seen for this many days is dropped (terminated pods and containers after 24 hours, deleted workloads after 7 days; a Job or CronJob run's pod once it succeeds, or a day after it failed) |
+| `SYNTHETICS_SCREENSHOT_RETENTION_DAYS` | `14` | Browser monitors' failure screenshots older than this are deleted, hourly; a project also keeps at most its newest 2000 (1 to 365) |
 | `INVENTORY_MAX_ASSETS_PER_PROJECT` | `50000` | Infrastructure inventory: past this many assets in a project the least recently seen are dropped, with a warning in the worker log |
 | `WEB_ANALYTICS_GEOIP_DB` | `/app/geoip/dbip-country-lite.mmdb` | Web analytics: the country database visitor IPs are looked up in. The image bundles DB-IP Lite (CC BY 4.0; the report shows "IP geolocation by DB-IP"); any GeoIP2-Country compatible `.mmdb` (e.g. your own MaxMind GeoLite2-Country) works. A missing or unreadable file only leaves the Countries panel empty |
 | `ALERT_EGRESS_ALLOWLIST` | empty | CIDRs webhooks, and Synthetics Tests run from the control plane, may reach although not public (in-network receivers) |
@@ -265,6 +266,10 @@ The probe is a separate binary and image ([SYNTHETICS.md](SYNTHETICS.md)); it re
 | `OBZLY_PROBE_DENY_CIDRS` | empty | CIDRs checks may never reach; loopback, link-local and the cloud metadata addresses (`169.254.169.254`, `fd00:ec2::254`, `168.63.129.16`, `100.100.100.200`, `192.0.0.192`) are always refused, also inside NAT64, 6to4 or IPv4-compatible IPv6. Cloud connection scans don't go through this policy: they call the AWS and Azure APIs, and Azure's instance metadata for a managed identity |
 | `OBZLY_PROBE_ENV_ALLOW` | empty | Comma-separated environment variable names (a trailing `*` is a prefix, e.g. `TEAM_A_*`) that monitors' `${env:NAME}` placeholders may read, besides names starting with `OBZLY_SECRET_`. `OBZLY_PROBE_*`, `AWS_*`, `AZURE_*` and `GOOGLE_*` are never read, even when listed; a placeholder naming anything else fails the run |
 | `OBZLY_PROBE_HEALTH_ADDR` | off | e.g. `:8080` serves `/healthz`: 200 once the probe has a config and the control plane answered recently |
+| `OBZLY_PROBE_CHROMIUM_URL` | unset | The DevTools address of a browser beside the probe, for [browser monitors](SYNTHETICS.md#browser-checks-v131), e.g. `http://127.0.0.1:9223`. Loopback only; the Helm chart and Compose file set it |
+| `OBZLY_PROBE_CHROMIUM_PATH` | unset | Instead of a URL: a Chromium, Chrome or Edge installed on the probe's host, which it starts for each run. With neither, the probe has no browser and isn't given any browser monitors |
+| `OBZLY_PROBE_BROWSER_CONCURRENCY` | `1` | Pages open at once (1 to 16), up to about 1 GiB of memory each |
+| `OBZLY_PROBE_BROWSER_SANDBOX` | `on` | Chromium's own sandbox. It needs unprivileged user namespaces ([the sandbox](SYNTHETICS.md#the-sandbox)); without it the probe reports that its browser doesn't work. `off` runs pages without it, or accepts a browser at `OBZLY_PROBE_CHROMIUM_URL` that was started without it: only for pages you trust |
 
 Values for a monitor's `${env:NAME}` placeholders that aren't stored on the monitor are read from
 the probe's own environment.

@@ -4,9 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -34,6 +35,7 @@ const (
 	// pagerDutySummaryLimit is the Events API's limit on payload.summary.
 	pagerDutySummaryLimit = 1024
 	emailSubjectLimit     = 300
+	templateTime          = "2006-01-02 15:04:05 UTC"
 )
 
 // Template fields.
@@ -128,6 +130,23 @@ type templateData struct {
 	Source       string
 	Link         string
 	Incident     *templateIncident
+	// Alerts are a group's alerts (the first maxListedAlerts; empty for a single alert),
+	// AlertCount all of them and MoreAlerts those not listed.
+	Alerts     []templateAlert
+	AlertCount int
+	MoreAlerts int
+}
+
+// templateAlert is one alert of a group; its SortedLabels leave out those the whole
+// group shares (the notification's own).
+type templateAlert struct {
+	Severity     string
+	Value        string
+	Labels       map[string]string
+	SortedLabels []templateLabel
+	StartsAt     string
+	EndsAt       string
+	Duration     string
 }
 
 type templateRule struct {
@@ -356,7 +375,6 @@ func buildData(n Notification, rc renderContext, esc func(string) string) templa
 		Value:       formatValue(n.Measured),
 		Threshold:   formatValue(n.Threshold),
 		Comparison:  esc(n.Comparison),
-		Labels:      map[string]string{},
 		Project:     templateNamed{ID: n.ProjectID.String(), Name: esc(rc.ProjectName)},
 		Site:        templateNamed{ID: esc(rc.SiteID), Name: esc(rc.SiteName)},
 		Source:      esc(n.Source),
@@ -373,22 +391,20 @@ func buildData(n Notification, rc renderContext, esc func(string) string) templa
 		data.Rule.ID = n.RuleID.String()
 	}
 	if !n.StartsAt.IsZero() {
-		data.StartsAt = n.StartsAt.UTC().Format("2006-01-02 15:04:05 UTC")
+		data.StartsAt = n.StartsAt.UTC().Format(templateTime)
 		data.StartsAtISO = n.StartsAt.UTC().Format(time.RFC3339)
 	}
 	if n.EndsAt != nil {
-		data.EndsAt = n.EndsAt.UTC().Format("2006-01-02 15:04:05 UTC")
+		data.EndsAt = n.EndsAt.UTC().Format(templateTime)
 		data.EndsAtISO = n.EndsAt.UTC().Format(time.RFC3339)
 	}
-	keys := make([]string, 0, len(n.Labels))
-	for key := range n.Labels {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	for _, key := range keys {
-		name, value := esc(key), esc(n.Labels[key])
-		data.Labels[name] = value
-		data.SortedLabels = append(data.SortedLabels, templateLabel{Name: name, Value: value})
+	data.Labels, data.SortedLabels = templateLabels(n.Labels, nil, esc)
+	data.AlertCount = max(len(n.Alerts), 1)
+	if len(n.Alerts) > 1 {
+		for _, alert := range n.Alerts[:min(len(n.Alerts), maxListedAlerts)] {
+			data.Alerts = append(data.Alerts, templateAlertOf(n, alert, rc.Now, esc))
+		}
+		data.MoreAlerts = len(n.Alerts) - len(data.Alerts)
 	}
 	if n.Incident != nil {
 		incident := &templateIncident{
@@ -407,6 +423,35 @@ func buildData(n Notification, rc renderContext, esc func(string) string) templa
 		data.Incident = incident
 	}
 	return data
+}
+
+func templateAlertOf(n Notification, alert GroupedAlert, now time.Time, esc func(string) string) templateAlert {
+	single := Notification{Status: n.Status, StartsAt: alert.StartsAt, EndsAt: alert.EndsAt}
+	out := templateAlert{
+		Severity: severityTitle(alert.Severity), Value: formatValue(alert.Value),
+		StartsAt: alert.StartsAt.UTC().Format(templateTime), Duration: humanDuration(notificationDuration(single, now)),
+	}
+	if alert.EndsAt != nil {
+		out.EndsAt = alert.EndsAt.UTC().Format(templateTime)
+	}
+	out.Labels, _ = templateLabels(alert.Labels, nil, esc)
+	_, out.SortedLabels = templateLabels(alert.Labels, n.Labels, esc)
+	return out
+}
+
+// templateLabels are labels escaped, as a map and by name, without those in skip.
+func templateLabels(labels, skip Labels, esc func(string) string) (map[string]string, []templateLabel) {
+	byName := make(map[string]string, len(labels))
+	var sorted []templateLabel
+	for _, key := range slices.Sorted(maps.Keys(labels)) {
+		if _, skipped := skip[key]; skipped {
+			continue
+		}
+		name, value := esc(key), esc(labels[key])
+		byName[name] = value
+		sorted = append(sorted, templateLabel{Name: name, Value: value})
+	}
+	return byName, sorted
 }
 
 func notificationDuration(n Notification, now time.Time) time.Duration {

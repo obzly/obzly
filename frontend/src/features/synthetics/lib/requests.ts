@@ -9,3 +9,14 @@ export const HTTP_ASSERTIONS: AssertionKind[] = [
   'json',
   'body',
 ];
+
+export const BROWSER_ASSERTIONS: AssertionKind[] = [
+  'status',
+  'element',
+  'text',
+  'title',
+  'load_time_ms',
+  'lcp_ms',
+  'cls',
+  'page_errors',
+];

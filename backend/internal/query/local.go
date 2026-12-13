@@ -21,12 +21,16 @@ type LocalExecutor struct {
 	db       *sql.DB
 	store    *segments.ObjectStore
 	cacheDir string
+	catalog  segments.SegmentCatalog
 }
 
 // NewLocalExecutor runs fragments on db, which must have the segments
-// normalization functions registered.
-func NewLocalExecutor(id string, db *sql.DB, store *segments.ObjectStore, cacheDir string) *LocalExecutor {
-	return &LocalExecutor{id: id, db: db, store: store, cacheDir: cacheDir}
+// normalization functions registered; catalog tells a segment replaced
+// since the fragment was planned from a lost one.
+func NewLocalExecutor(
+	id string, db *sql.DB, store *segments.ObjectStore, cacheDir string, catalog segments.SegmentCatalog,
+) *LocalExecutor {
+	return &LocalExecutor{id: id, db: db, store: store, cacheDir: cacheDir, catalog: catalog}
 }
 
 func (e *LocalExecutor) ID() string {
@@ -39,7 +43,8 @@ func (e *LocalExecutor) ShipsLocalFiles() bool {
 }
 
 // Execute writes the fragment's rows to resultPath, or returns ErrNoFiles
-// when none of its files can be read (ResolveFiles skips a missing one).
+// when it has no file to read (a lost or not yet uploaded segment is left
+// out; any other unreadable one fails it).
 func (e *LocalExecutor) Execute(ctx context.Context, fragment Fragment, resultPath string) error {
 	started := time.Now()
 	files := append([]segments.ResolvedFile{}, fragment.LocalFiles...)
@@ -48,13 +53,17 @@ func (e *LocalExecutor) Execute(ctx context.Context, fragment Fragment, resultPa
 	telemetry.TokenFilterSkips.Add(float64(len(fragment.Segments) - len(candidates)))
 	fragment.Segments = candidates
 	// A large cold segment is fetched only for the columns the SQL reads.
-	files = append(files, segments.ResolveFilesReading(ctx, e.store, e.cacheDir, fragment.Segments,
-		segments.ReferencedColumns(fragment.Stream, fragment.SQL))...)
-	// ResolveFiles skips a segment it couldn't fetch: past the deadline that
+	resolvedFiles, resolveErr := segments.ResolveFilesChecked(ctx, e.store, e.cacheDir, fragment.Segments,
+		segments.ReferencedColumns(fragment.Stream, fragment.SQL), e.catalog)
+	// Resolving leaves out what it couldn't fetch before the deadline: that
 	// would silently be most of the range.
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("fragment %s: %w", fragment.ID, err)
 	}
+	if resolveErr != nil {
+		return fmt.Errorf("fragment %s: %w", fragment.ID, resolveErr)
+	}
+	files = append(files, resolvedFiles...)
 	if len(files) == 0 {
 		return ErrNoFiles
 	}

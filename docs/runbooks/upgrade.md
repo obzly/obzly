@@ -825,6 +825,36 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
   - **Logs sent without a level take the level in their JSON message** (`level`, `severity`,
     `loglevel`, `log_level`, `levelname`, `log.level`; pino's 10-60 too) when the project parses JSON
     messages. A level the sender set still wins. Nothing to do.
+- **v1.3.1** - queries no longer lose rows to compaction running under them. Upgrade Sites (they
+  run new migrations); nothing to configure, but see the two alerting changes below.
+  - Compaction and retention delete merged-away and expired segment objects 15 minutes after their
+    catalog rows, so queries already reading them finish. Expect object storage to hold up to about
+    15 minutes of retired segments at any time.
+  - A query fragment that can't fetch a segment now fails and is retried on another executor,
+    instead of answering without that segment's rows. Watch `obzly_query_stale_fragments_total` and
+    `obzly_promql_replans_total`; both should stay near zero.
+  - During the rollout, executors still on v1.3.0 behave as before until they are replaced.
+  - **Obzly alerts on its own health, on by default.** Each Site checks itself (replicas killed or
+    gone, lost rows, stuck uploads, full disks, failing queries and more) and notifies **every
+    channel open to all projects** when a check fails for 5 minutes. To choose other channels or
+    none: Settings → Health → *Show everything*. Open it once after the upgrade: a check that is
+    already failing will notify.
+  - **Alerts that fire together arrive as one message** by email, Slack and webhooks whose
+    template uses `.Alerts` or `.AlertCount`. PagerDuty, webhooks without a custom body and other
+    custom templates still get one message per alert; add `{{range .Alerts}}` to a custom template
+    to group it. To turn grouping off for a rule, clear *Send alerts that fire together as one
+    message* in its editor.
+  - `UPDATE_CHECK`, `QUERY_PARTIAL_DOWNLOADS` and `CONTROL_PLANE_LINK_BY_EMAIL` can be set again:
+    any value stopped Obzly from starting.
+  - Queriers use `DATABASE_DSN` (the Helm chart already sets it) to tell a replaced segment from
+    a lost one; without it they warn at startup and answer as before.
+  - **Browser monitors** (opt-in): upgrade Sites, the control plane, then probes; each Site and the
+    control plane run a migration (`synthetic_screenshots`, `synthetic_probe_members`). They run
+    only on probes with a browser (chart: `browsers.chromium.enabled=true`): a container from
+    `docker.io/chromedp/headless-shell`, which the cluster must be able to pull, and whose sandbox
+    needs a seccomp setting; see [SYNTHETICS.md](../SYNTHETICS.md#browser-checks-v131). For
+    failure screenshots the Site's ingress must admit `POST /v1/synthetics/screenshots` from probes,
+    beside `/v1/metrics`.
 
 ## Order
 

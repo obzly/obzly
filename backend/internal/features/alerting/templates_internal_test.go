@@ -104,9 +104,12 @@ func Test_SeverityMigration_MapsExistingRulesFromTheirLabel(t *testing.T) {
 			if label != "" {
 				ruleLabels = `{"severity": "` + label + `"}`
 			}
-			require.NoError(t, tx.Exec(`INSERT INTO alert_rules (id, project_id, name, source, query, comparison, threshold,
+			require.NoError(
+				t,
+				tx.Exec(`INSERT INTO alert_rules (id, project_id, name, source, query, comparison, threshold,
 				labels, severity) VALUES (?, ?, ?, 'metrics', '{}', '>', 0, ?::jsonb, 'low')`,
-				id, projectID, "r "+label, ruleLabels).Error)
+					id, projectID, "r "+label, ruleLabels).Error,
+			)
 			ids[id] = want
 		}
 		budget := uuid.New()
@@ -163,7 +166,12 @@ func Test_Render_UseEmojiOff_EmojiIsEmpty(t *testing.T) {
 	out, err := renderWith(ChannelEmail, DefaultTemplate(ChannelEmail), sample.Notification, sample.context(false))
 	require.NoError(t, err)
 	require.Equal(t, "[FIRING] Critical: High error rate on checkout", out.Subject)
-	out, err = renderWith(ChannelSlack, MessageTemplate{Body: "[{{.Emoji}}]"}, sample.Notification, sample.context(false))
+	out, err = renderWith(
+		ChannelSlack,
+		MessageTemplate{Body: "[{{.Emoji}}]"},
+		sample.Notification,
+		sample.context(false),
+	)
 	require.NoError(t, err)
 	require.Equal(t, "[]", out.Text)
 }
@@ -202,8 +210,12 @@ func Test_Render_EscapesEveryVariablePerChannel(t *testing.T) {
 	require.NotContains(t, slack.Text, ">")
 	require.Contains(t, slack.Text, "&lt;!channel&gt;")
 
-	webhook, err := renderWith(ChannelWebhook, MessageTemplate{Body: `{"text": "` + all + `", "sev": "{{.SeverityKey}}"}`},
-		n, rc)
+	webhook, err := renderWith(
+		ChannelWebhook,
+		MessageTemplate{Body: `{"text": "` + all + `", "sev": "{{.SeverityKey}}"}`},
+		n,
+		rc,
+	)
 	require.NoError(t, err)
 	var parsed map[string]any
 	require.NoError(t, json.Unmarshal(webhook.JSON, &parsed))
@@ -249,7 +261,10 @@ func Test_ValidateTemplate_ReportsProblemsWithLines(t *testing.T) {
 	errs = ValidateTemplate(ChannelSlack, MessageTemplate{Body: strings.Repeat("x", maxTemplateBytes+1)})
 	require.Contains(t, errs[0].Message, "longer than")
 
-	errs = ValidateTemplate(ChannelSlack, MessageTemplate{Body: `{{define "a"}}{{template "a"}}{{end}}{{template "a"}}`})
+	errs = ValidateTemplate(
+		ChannelSlack,
+		MessageTemplate{Body: `{{define "a"}}{{template "a"}}{{end}}{{template "a"}}`},
+	)
 	require.NotEmpty(t, errs)
 	errs = ValidateTemplate(ChannelSlack, MessageTemplate{Body: `{{template "a"}}`})
 	require.Contains(t, errs[0].Message, "template calls")
@@ -258,7 +273,10 @@ func Test_ValidateTemplate_ReportsProblemsWithLines(t *testing.T) {
 	errs = ValidateTemplate(ChannelSlack, MessageTemplate{Body: `{{$n := 1000000000}}{{range $n}}x{{end}}`})
 	require.Contains(t, errs[0].Message, "number literals")
 
-	errs = ValidateTemplate(ChannelSlack, MessageTemplate{Body: `{{range .SortedLabels}}{{printf "%999999s" "x"}}{{end}}`})
+	errs = ValidateTemplate(
+		ChannelSlack,
+		MessageTemplate{Body: `{{range .SortedLabels}}{{printf "%999999s" "x"}}{{end}}`},
+	)
 	require.NotEmpty(t, errs)
 	require.Contains(t, errs[0].Message, "larger than")
 }
@@ -281,9 +299,12 @@ func Test_Execute_NestedRangesWithoutOutput_StopRunning(t *testing.T) {
 	n.Incident.SignalCount = 1_000_000
 	before := runtime.NumGoroutine()
 	start := time.Now()
-	_, err := executeWithin(2*time.Second, FieldBody,
+	_, err := executeWithin(
+		2*time.Second,
+		FieldBody,
 		`{{range .Incident.SignalCount}}{{range $.Incident.SignalCount}}{{range $.Incident.SignalCount}}{{end}}{{end}}{{end}}`,
-		buildData(n, renderContext{}, escapePlain))
+		buildData(n, renderContext{}, escapePlain),
+	)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "too long")
 	require.Less(t, time.Since(start), time.Second)

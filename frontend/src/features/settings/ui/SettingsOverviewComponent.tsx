@@ -20,6 +20,7 @@ import type { AuditLog } from '../../../entity/audit-logs/model/AuditLog';
 import type { SystemDashboard } from '../../../entity/query/model/SystemDashboard';
 import { type SiteAdmin, type SiteStatus, sitesApi } from '../../../entity/sites';
 import {
+  type SiteHealth,
   type SystemUsage,
   type UpgradeStatusScope,
   type UsageSignal,
@@ -31,6 +32,7 @@ import { UserRole } from '../../../entity/users/model/UserRole';
 import { copyToClipboard, useVisibleInterval } from '../../../shared/lib';
 import { Card, KpiTile } from '../../../shared/ui/v2';
 import { type ChartColors, EChart } from '../../synthetics';
+import { failingChecks } from '../lib/health';
 import { type SettingsTab, TAB_LABEL } from '../lib/tabs';
 
 // Release builds are numbered; a local build says dev.
@@ -52,6 +54,7 @@ interface Deployment {
   version?: string;
   dashboard?: SystemDashboard;
   usage?: SystemUsage;
+  checks?: SiteHealth;
 }
 
 interface Attention {
@@ -175,8 +178,14 @@ export const SettingsOverviewComponent = ({ onNavigate }: Props) => {
         version: APP_VERSION,
       });
     }
-    await Promise.all(
-      list
+    await Promise.all([
+      ...list
+        .filter((item) => item.health !== 'down')
+        .map(async (item) => {
+          // Older Sites have no health checks.
+          item.checks = await systemApi.getHealth(item.scope).catch(() => undefined);
+        }),
+      ...list
         .filter((item) => item.role === 'Site' && item.health !== 'down')
         .map(async (item) => {
           const [dashboard, usage] = await Promise.allSettled([
@@ -186,7 +195,7 @@ export const SettingsOverviewComponent = ({ onNavigate }: Props) => {
           if (dashboard.status === 'fulfilled') item.dashboard = dashboard.value;
           if (usage.status === 'fulfilled') item.usage = usage.value;
         }),
-    );
+    ]);
     setDeployments(list);
   }, []);
 
@@ -248,6 +257,15 @@ export const SettingsOverviewComponent = ({ onNavigate }: Props) => {
         });
       }
     }
+    for (const item of deployments ?? []) {
+      for (const check of item.checks ? failingChecks(item.checks) : []) {
+        items.push({
+          text: `${item.name}: ${check.title}. ${check.detail}`,
+          tab: 'health',
+          siteId: item.siteId,
+        });
+      }
+    }
     for (const item of behind) {
       items.push({
         text: `Site ${item.name} runs ${item.version}; this control plane runs ${APP_VERSION}`,
@@ -281,7 +299,7 @@ export const SettingsOverviewComponent = ({ onNavigate }: Props) => {
     for (const item of sites) {
       const disk =
         item.dashboard && percent(item.dashboard.diskUsedBytes, item.dashboard.diskTotalBytes);
-      if (disk !== undefined && disk >= 85) {
+      if (!item.checks && disk !== undefined && disk >= 85) {
         items.push({ text: `Disk on ${item.name} is ${Math.round(disk)}% full` });
       }
     }

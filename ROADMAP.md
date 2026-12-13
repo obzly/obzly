@@ -508,9 +508,11 @@ inventory and cloud connections"](ARCHITECTURE.md#synthetics-the-infrastructure-
 - **v0.57.0** (done): multi-step API monitors and maintenance windows.
 - **v1.1.0** (done): cost and security posture over the same cloud connections, with
   recommendations for both ([`docs/CLOUD_COST_POSTURE.md`](docs/CLOUD_COST_POSTURE.md)).
+- **v1.3.1**: browser monitors (one page load in Chromium, Web Vitals, failure screenshots), run by
+  a browser container beside the probe.
 - **Next:** AWS `tag:GetResources`
   breadth and Azure Resource Health, CloudWatch / Azure Monitor health for load balancers and
-  databases, browser monitors.
+  databases, Firefox for browser monitors, scripted browser steps.
 
 ## Phase 14 — Enterprise scale
 Takes Obzly to 1–5 TB/day ingest (5 TB/day sustained as the acceptance target) with ~1 PB stored at
@@ -772,7 +774,7 @@ path, not headcount (~4 quarters with 3–4 engineers if B and C run uninterrupt
     the Prometheus state machine, an outbox with backoff and silences, webhook/Slack/PagerDuty/
     email channels through a shared hardened egress client, and an Alerts tab. Rule to
     notification measured at 15.2 s; private-IP, redirect and rebinding egress refused in tests.
-    Not yet: notification grouping, org-scoped channels (with 9).
+    Notification grouping: v1.3.1. Not yet: org-scoped channels (with 9).
 
 Open questions (tracked in the plan): upgrade-status semantics, querier shape, interim channel
 authz, compression figures, CNPG at 1–5 GB, ingest mix, NATS packaging default, JetStream

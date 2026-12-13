@@ -49,7 +49,7 @@ export const failureReason = (run: RunResult): string => {
     if (run.reason === 'http_status' && run.httpStatus) return `HTTP ${run.httpStatus}`;
     if (run.reason === 'assertion') {
       const failed = run.assertions?.find((assertion) => !assertion.passed);
-      if (failed) return failed.description;
+      if (failed) return `${failed.description} failed`;
     }
     return REASON_LABEL[run.reason] ?? run.reason;
   }

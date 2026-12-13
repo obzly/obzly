@@ -149,6 +149,24 @@ func Test_Metrics_DownRuns_SendNoTimings_LogsKeepThem(t *testing.T) {
 }
 
 // A run's reason and tries are log fields, and its message says a retry passed after what.
+func Test_Metrics_BrowserRun_SendsItsWebVitals_UnlessItFailed(t *testing.T) {
+	lcp, cls := 1800.0, 0.04
+	up := spec.RunResult{
+		CheckID: "b1", Type: spec.TypeBrowser, StartedAt: time.Now().UTC(), Status: spec.StatusWarn, DurationMs: 2100,
+		Browser: &spec.BrowserResult{LCPMs: &lcp, CLS: &cls},
+	}
+	down := up
+	down.CheckID, down.Status = "b2", spec.StatusDown
+
+	points := gaugePoints(Metrics(nil, []spec.RunResult{up, down}))
+
+	require.Len(t, points["synthetics_web_vital_seconds"], 1, "only what was measured, and only of the passing run")
+	require.Equal(t, 1.8, points["synthetics_web_vital_seconds"][0].GetAsDouble())
+	require.Equal(t, "lcp", attribute(points["synthetics_web_vital_seconds"][0].Attributes, "vital"))
+	require.Len(t, points["synthetics_web_vital_cls"], 1)
+	require.Equal(t, 0.04, points["synthetics_web_vital_cls"][0].GetAsDouble())
+}
+
 func Test_Logs_RetriedRun_CarriesReasonAttemptsAndTheFailedTry(t *testing.T) {
 	started := time.Now().UTC()
 	retried := spec.RunResult{

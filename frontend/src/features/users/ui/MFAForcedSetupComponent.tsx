@@ -3,6 +3,7 @@ import { type JSX, useEffect, useState } from 'react';
 
 import { mfaApi, userApi } from '../../../entity/users';
 import type { MFASetupResponse } from '../../../entity/users/model/MFASetupResponse';
+import { getHttpStatus } from '../../../shared/api';
 import { StringUtils } from '../../../shared/lib';
 
 interface Props {
@@ -20,13 +21,26 @@ export function MFAForcedSetupComponent({ onEnabled }: Props): JSX.Element {
   const [code, setCode] = useState('');
   const [isLoading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [needsSignIn, setNeedsSignIn] = useState(false);
 
   useEffect(() => {
     mfaApi
       .setup()
       .then(setSetup)
-      .catch((e: unknown) => setError(StringUtils.capitalizeFirstLetter((e as Error).message)));
+      .catch((e: unknown) => {
+        // 403: enrolling needs a sign-in from the last 10 minutes.
+        if (getHttpStatus(e) === 403) {
+          setNeedsSignIn(true);
+          return;
+        }
+        setError(StringUtils.capitalizeFirstLetter((e as Error).message));
+      });
   }, []);
+
+  const signOut = () => {
+    userApi.logout();
+    window.location.reload();
+  };
 
   const submit = async () => {
     if (code.length !== 6) {
@@ -53,12 +67,18 @@ export function MFAForcedSetupComponent({ onEnabled }: Props): JSX.Element {
         <div className="mb-5 text-center text-2xl font-bold">Set up two-factor authentication</div>
 
         <div className="mb-4 text-center text-sm text-gray-600 dark:text-gray-300">
-          Every account requires two-factor authentication. Scan this QR code with an authenticator
-          app (Google Authenticator, Authy, 1Password, etc.), then enter the code it shows to
-          continue.
+          {needsSignIn
+            ? 'Every account requires two-factor authentication. You signed in a while ago, so sign in again to set it up.'
+            : 'Every account requires two-factor authentication. Scan this QR code with an authenticator app (Google Authenticator, Authy, 1Password, etc.), then enter the code it shows to continue.'}
         </div>
 
-        {!setup && !error && (
+        {needsSignIn && (
+          <Button className="w-full" onClick={signOut} type="primary">
+            Sign in again
+          </Button>
+        )}
+
+        {!setup && !error && !needsSignIn && (
           <div className="py-6 text-center text-sm text-gray-500 dark:text-gray-300">
             Generating your secret...
           </div>
@@ -106,18 +126,17 @@ export function MFAForcedSetupComponent({ onEnabled }: Props): JSX.Element {
 
         {error && <Alert className="mt-3" type="error" message={error} showIcon />}
 
-        <div className="mt-4 text-center text-sm text-gray-600 dark:text-gray-300">
-          <button
-            type="button"
-            onClick={() => {
-              userApi.logout();
-              window.location.reload();
-            }}
-            className="text-accent-600 hover:text-accent-700 cursor-pointer font-medium"
-          >
-            Sign out
-          </button>
-        </div>
+        {!needsSignIn && (
+          <div className="mt-4 text-center text-sm text-gray-600 dark:text-gray-300">
+            <button
+              type="button"
+              onClick={signOut}
+              className="text-accent-600 hover:text-accent-700 cursor-pointer font-medium"
+            >
+              Sign out
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

@@ -288,6 +288,7 @@ func Test_RollupSegments_WhenSourceIsGone_DeletesTheDerivedTiers(t *testing.T) {
 		require.NoError(t, err)
 		assert.Empty(t, rollups, stream)
 	}
+	sweepPastGrace(t, logs_core.LogRollupStreams...)
 	assert.NoFileExists(t, pods.Path)
 	assert.NoFileExists(t, hourly.Path)
 

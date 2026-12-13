@@ -1,5 +1,9 @@
 obzly-probe is starting in {{ .Release.Namespace }}: {{ .Values.replicas }} instance(s) of one probe
 group. Its monitors come from the control plane ({{ .Values.controlPlaneUrl }}), and each one runs on
 one live instance. The instances show under Synthetics -> Probe groups within a minute.
-
-Logs: kubectl -n {{ .Release.Namespace }} logs deploy/{{ include "obzly-probe.fullname" . }} -f
+{{ if .Values.browsers.chromium.enabled }}
+Browser monitors: the probe's log says "Browser checks are on" once Chromium works{{ if .Values.browsers.chromium.sandbox }} with its sandbox{{ else }} (without its
+sandbox: monitor only pages you trust){{ end }}. When it doesn't, the browser's own log says why:
+  kubectl -n {{ .Release.Namespace }} logs deploy/{{ include "obzly-probe.fullname" . }} -c chromium
+{{ end }}
+Logs: kubectl -n {{ .Release.Namespace }} logs deploy/{{ include "obzly-probe.fullname" . }} -c probe -f

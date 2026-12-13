@@ -6,6 +6,7 @@ import {
   CloudSyncOutlined,
   ClusterOutlined,
   FileSearchOutlined,
+  HeartOutlined,
   SafetyCertificateOutlined,
   SettingOutlined,
 } from '@ant-design/icons';
@@ -19,6 +20,7 @@ import { SitesComponent } from '../../sites';
 import { type SettingsTab, TAB_LABEL, readSettingsTab, rememberSettingsTab } from '../lib/tabs';
 import { AuditLogsComponent } from './AuditLogsComponent';
 import { GeneralSettingsComponent } from './GeneralSettingsComponent';
+import { HealthComponent } from './HealthComponent';
 import { IdentityAccessComponent } from './IdentityAccessComponent';
 import { SettingsOverviewComponent } from './SettingsOverviewComponent';
 import { UpdatesComponent } from './UpdatesComponent';
@@ -29,6 +31,7 @@ interface Props {
 
 const TAB_ICON: Record<SettingsTab, ReactNode> = {
   overview: <AppstoreOutlined />,
+  health: <HeartOutlined />,
   general: <SettingOutlined />,
   sites: <ClusterOutlined />,
   cloud: <CloudOutlined />,
@@ -59,6 +62,7 @@ export function SettingsComponent({ contentHeight }: Props) {
 
   const panes: { key: SettingsTab; render: () => ReactNode }[] = [
     { key: 'overview', render: () => <SettingsOverviewComponent onNavigate={open} /> },
+    { key: 'health', render: () => <HealthComponent focusSiteId={focusSiteId} /> },
     { key: 'general', render: () => <GeneralSettingsComponent /> },
     ...(IS_CONTROL_PLANE
       ? [

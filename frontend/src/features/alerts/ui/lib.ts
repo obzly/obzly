@@ -6,6 +6,7 @@ export const SYNTHETICS_TIP =
   "Kept by a Synthetics monitor's alerts in the control plane; change it there.";
 export const COST_TIP =
   'Kept by Cost (a budget, anomalies or commitments ending); change it there.';
+export const HEALTH_TIP = "Obzly's own health alert; choose its channels in Settings, Health.";
 export const POSTURE_TIP = "Kept by Posture's finding alerts; change it in Posture.";
 
 export interface ManagedRuleInfo {
@@ -25,6 +26,7 @@ export const managedRuleInfo = (
   if (managedBy.startsWith('cloud-cost:')) return { label: 'Cost', tone: 'muted', tip: COST_TIP };
   if (managedBy.startsWith('cloud-posture:'))
     return { label: 'Posture', tone: 'muted', tip: POSTURE_TIP };
+  if (managedBy === 'site-health') return { label: 'Health', tone: 'muted', tip: HEALTH_TIP };
   return { label: 'Synthetics', tone: 'info', tip: SYNTHETICS_TIP };
 };
 
@@ -47,6 +49,7 @@ export const toRequest = (rule: AlertRule): RuleRequest => ({
   channelIds: rule.channelIds,
   severity: rule.severity,
   description: rule.description,
+  groupAlerts: rule.groupAlerts,
 });
 
 /** A logs_sql rule's SQL on one short line, for the rules list. */

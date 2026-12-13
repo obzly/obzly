@@ -120,6 +120,20 @@ func describe(a spec.Assertion) string {
 			return a.Path + " exists"
 		}
 		return fmt.Sprintf("%s %s %q", a.Path, a.Op, a.Value)
+	case spec.AssertLoadTime:
+		return fmt.Sprintf("Page loads in under %.0f ms", a.Number)
+	case spec.AssertLCP:
+		return fmt.Sprintf("LCP below %.0f ms", a.Number)
+	case spec.AssertCLS:
+		return "CLS below " + strconv.FormatFloat(a.Number, 'f', -1, 64)
+	case spec.AssertElement:
+		return fmt.Sprintf("Element %s exists", a.Path)
+	case spec.AssertText:
+		return fmt.Sprintf("Page text contains %q", a.Value)
+	case spec.AssertTitle:
+		return fmt.Sprintf("Title contains %q", a.Value)
+	case spec.AssertPageErrors:
+		return "No uncaught page errors"
 	}
 	return a.Kind
 }

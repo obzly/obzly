@@ -8,10 +8,12 @@ import (
 	mfa_controllers "obzly/internal/features/users/mfa/controllers"
 	mfa_dto "obzly/internal/features/users/mfa/dto"
 	users_middleware "obzly/internal/features/users/middleware"
+	users_models "obzly/internal/features/users/models"
 	users_repositories "obzly/internal/features/users/repositories"
 	users_services "obzly/internal/features/users/services"
 	sso_models "obzly/internal/features/users/sso/models"
 	users_testing "obzly/internal/features/users/testing"
+	"obzly/internal/storage"
 	test_utils "obzly/internal/util/testing"
 
 	"github.com/gin-gonic/gin"
@@ -29,6 +31,7 @@ func createMFAGateRouter() *gin.Engine {
 	protected := v1.Group("")
 	protected.Use(users_middleware.AuthMiddleware(users_services.GetUserService()))
 	mfa_controllers.GetMFAController().RegisterProtectedRoutes(protected)
+	GetUserController().RegisterSessionRoutes(protected)
 	gated := protected.Group("")
 	gated.Use(users_middleware.RequireMFAIfEnforced())
 	gated.GET("/probe", func(ctx *gin.Context) { ctx.JSON(http.StatusOK, gin.H{"ok": true}) })
@@ -93,6 +96,22 @@ func Test_SSOCallback_TrustedIdPMFA_AdminSignsInWithoutLocalMFA(t *testing.T) {
 	)
 	assert.True(t, status.Required)
 	assert.False(t, status.SatisfiedByIdentityProvider)
+}
+
+// A session the MFA gate refuses can still sign out, which revokes it.
+func Test_SignOut_WhenMFAIsNotSetUp_RevokesTheSession(t *testing.T) {
+	gate := createMFAGateRouter()
+	user := users_testing.CreateTestUser(users_enums.UserRoleMember)
+	require.NoError(t, storage.GetDb().Model(&users_models.User{}).Where("id = ?", user.UserID).
+		Update("mfa_enabled", false).Error)
+	token := "Bearer " + user.Token
+	test_utils.MakeGetRequest(t, gate, "/api/v1/probe", token, http.StatusForbidden)
+
+	test_utils.MakeRequest(t, gate, test_utils.RequestOptions{
+		Method: "POST", URL: "/api/v1/users/logout", AuthToken: token, ExpectedStatus: http.StatusOK,
+	})
+
+	test_utils.MakeGetRequest(t, gate, "/api/v1/users/mfa/status", token, http.StatusUnauthorized)
 }
 
 // MFA is required for Members too, and trusting the provider's MFA still

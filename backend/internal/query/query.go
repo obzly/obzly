@@ -579,7 +579,12 @@ func (r *fragmentRun) execute(ctx context.Context, p part, failed map[string]boo
 		r.mu.Unlock()
 		return
 	}
-	if p.executor == nil || ctx.Err() != nil {
+	stale := errors.Is(err, segments.ErrStaleSegments)
+	if stale {
+		telemetry.QueryStaleFragments.Inc()
+	}
+	// Stale segments are gone for every executor: only planning again helps.
+	if p.executor == nil || ctx.Err() != nil || stale {
 		r.mu.Lock()
 		r.errs = append(r.errs, err)
 		r.mu.Unlock()

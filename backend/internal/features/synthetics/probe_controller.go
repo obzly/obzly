@@ -43,13 +43,15 @@ func (c *ProbeController) RegisterRoutes(router *gin.Engine) {
 // @Param Authorization header string true "Bearer obz_prb_..."
 // @Param If-None-Match header string false "ETag of the config the probe has"
 // @Param X-Probe-Version header string false "obzly-probe version"
+// @Param X-Obzly-Probe-Capabilities header string false "What the instance can run beyond the basic checks: browser. Browser checks are left out without it"
+// @Param X-Obzly-Probe-Browsers header string false "The instance's browsers, comma-separated, each with its version or why it doesn't work: chromium;version=Chrome/160.0, chromium;problem=sandbox"
 // @Success 200 {object} spec.ProbeConfig
 // @Success 304
 // @Failure 401 {object} map[string]string
 // @Router /synthetics/probe/config [get]
 func (c *ProbeController) GetConfig(ctx *gin.Context) {
 	probe := probeFrom(ctx)
-	config, etag, err := c.service.ProbeConfig(probe)
+	config, etag, err := c.service.ProbeConfig(probe, hasBrowser(ctx))
 	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to build the probe config"})
 		return
@@ -84,7 +86,8 @@ func (c *ProbeController) NextTask(ctx *gin.Context) {
 		}
 		wait = min(parsed, MaxTaskWaitSeconds)
 	}
-	task, err := c.service.NextTask(ctx.Request.Context(), probeFrom(ctx), time.Duration(wait)*time.Second)
+	task, err := c.service.NextTask(
+		ctx.Request.Context(), probeFrom(ctx), time.Duration(wait)*time.Second, hasBrowser(ctx))
 	c.members(ctx)
 	if errors.Is(err, ErrTooManyTaskPolls) {
 		ctx.Header("Retry-After", "30")
@@ -170,6 +173,8 @@ func (c *ProbeController) authenticate(ctx *gin.Context) {
 		ctx.GetHeader("X-Probe-Version"),
 		instanceName(ctx.GetHeader(spec.HeaderInstance)),
 		checks,
+		hasBrowser(ctx),
+		spec.ParseBrowsers(ctx.GetHeader(spec.HeaderBrowsers)),
 	); errors.Is(err, ErrTooManyMembers) {
 		ctx.Header("Retry-After", "60")
 		ctx.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": err.Error()})
@@ -188,9 +193,21 @@ func instanceName(raw string) string {
 	return raw
 }
 
-// members tells the instance who shares its group's monitors.
+// hasBrowser reports whether the instance says it can run browser checks.
+func hasBrowser(ctx *gin.Context) bool {
+	for _, capability := range strings.Split(ctx.GetHeader(spec.HeaderCapabilities), ",") {
+		if strings.TrimSpace(capability) == spec.CapabilityBrowser {
+			return true
+		}
+	}
+	return false
+}
+
+// members tells the instance who shares its group's monitors, and who its browser checks.
 func (c *ProbeController) members(ctx *gin.Context) {
-	ctx.Header(spec.HeaderMembers, strings.Join(c.service.LiveMembers(probeFrom(ctx)), ","))
+	all, withBrowser := c.service.LiveMembers(probeFrom(ctx))
+	ctx.Header(spec.HeaderMembers, strings.Join(all, ","))
+	ctx.Header(spec.HeaderBrowserMembers, strings.Join(withBrowser, ","))
 }
 
 func probeFrom(ctx *gin.Context) *Probe {

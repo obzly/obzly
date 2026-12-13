@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -52,9 +53,12 @@ const (
 
 	tokenCachePrefix = "synthetics:probe-token:"
 	taskQueuePrefix  = "synthetics:tasks:"
-	taskOwnerPrefix  = "synthetics:task-owner:"
-	taskResultPrefix = "synthetics:result:"
-	testPrefix       = "synthetics:test:"
+	// browserQueuePrefix + {the group's task queue}: tests only an instance with a browser takes.
+	// The braces put both queues in one Valkey cluster slot, for one BLPOP.
+	browserQueuePrefix = "synthetics:browser-tasks:"
+	taskOwnerPrefix    = "synthetics:task-owner:"
+	taskResultPrefix   = "synthetics:result:"
+	testPrefix         = "synthetics:test:"
 	// invalidToken caches a token that matched nothing, so guessing doesn't
 	// cost a database query each time.
 	invalidToken = "invalid"
@@ -67,7 +71,9 @@ var (
 )
 
 var (
-	lastTouched    sync.Map // probe id, or probe id/instance -> time.Time
+	lastTouched sync.Map // probe id, or probe id/instance -> time.Time
+	// memberBrowsers: probe id/instance -> string, what it last said of its browsers.
+	memberBrowsers sync.Map
 	refusedMembers sync.Map // probe id/instance -> time.Time
 	taskPolls      sync.Map // probe id -> *atomic.Int32
 	lastSweep      atomic.Int64
@@ -84,8 +90,32 @@ type configCache struct {
 type cachedConfig struct {
 	marker  string
 	builtAt time.Time
-	config  *spec.ProbeConfig
-	etag    string
+	full    builtConfig
+	// basic leaves out the browser checks.
+	basic builtConfig
+}
+
+type builtConfig struct {
+	config *spec.ProbeConfig
+	etag   string
+}
+
+func (c cachedConfig) pick(browser bool) (*spec.ProbeConfig, string, error) {
+	if browser {
+		return c.full.config, c.full.etag, nil
+	}
+	return c.basic.config, c.basic.etag, nil
+}
+
+func (c builtConfig) withoutBrowserChecks() (builtConfig, error) {
+	isBrowser := func(check spec.ProbeCheck) bool { return check.Definition.Type == spec.TypeBrowser }
+	if !slices.ContainsFunc(c.config.Checks, isBrowser) {
+		return c, nil
+	}
+	config := *c.config
+	config.Checks = slices.DeleteFunc(slices.Clone(config.Checks), isBrowser)
+	etag, err := configETag(&config)
+	return builtConfig{config: &config, etag: etag}, err
 }
 
 // AuthenticateProbe resolves a probe token. Revoking one drops it from the
@@ -126,7 +156,9 @@ func (s *Service) AuthenticateProbe(raw string) (*Probe, error) {
 // TouchProbe records the group (at most once a minute) and an instance (every memberTouchEvery) as
 // alive. A new instance beyond maxGroupMembers gets ErrTooManyMembers; instances unseen for a
 // day are forgotten.
-func (s *Service) TouchProbe(probe *Probe, version, instance string, checks int) error {
+func (s *Service) TouchProbe(
+	probe *Probe, version, instance string, checks int, browser bool, browsers []spec.BrowserStatus,
+) error {
 	now := s.now()
 	key := probe.ID.String() + "/" + instance
 	if refused, ok := refusedMembers.Load(key); ok {
@@ -134,9 +166,15 @@ func (s *Service) TouchProbe(probe *Probe, version, instance string, checks int)
 			return ErrTooManyMembers
 		}
 	}
+	// A change of its browsers is recorded at once.
+	saying := fmt.Sprint(browser, ";", spec.FormatBrowsers(browsers))
+	said, known := memberBrowsers.Swap(key, saying)
 	previous, _ := lastTouched.Load(key)
-	if at, ok := previous.(time.Time); !ok || now.Sub(at) >= memberTouchEvery {
-		member := &ProbeMember{ProbeID: probe.ID, Name: instance, Version: version, Checks: checks, LastSeenAt: now}
+	if at, ok := previous.(time.Time); !ok || now.Sub(at) >= memberTouchEvery || known && said != saying {
+		member := &ProbeMember{
+			ProbeID: probe.ID, Name: instance, Version: version, Checks: checks, LastSeenAt: now, Browser: browser,
+			Browsers: browsers,
+		}
 		added, err := s.repository.touchMember(member, maxGroupMembers, now.Add(-memberForgetAfter))
 		switch {
 		case err != nil:
@@ -173,19 +211,27 @@ func (s *Service) LeaveGroup(probe *Probe, instance string) error {
 	return s.repository.leaveMember(probe.ID, instance, s.now().Add(-memberLiveFor-time.Second))
 }
 
-// LiveMembers is the group's instances that run its monitors now.
-func (s *Service) LiveMembers(probe *Probe) []string {
-	names, err := s.repository.liveMembers(probe.ID, s.now().Add(-memberLiveFor))
+// LiveMembers is the group's instances that run its monitors now, and those of them that run its
+// browser checks.
+func (s *Service) LiveMembers(probe *Probe) (all, withBrowser []string) {
+	members, err := s.repository.liveMembers(probe.ID, s.now().Add(-memberLiveFor))
 	if err != nil {
 		logger.GetLogger().Warn("Failed to list probe instances", "probe", probe.ID, "error", err)
-		return nil
+		return nil, nil
 	}
-	return names
+	for _, member := range members {
+		all = append(all, member.Name)
+		if member.Browser {
+			withBrowser = append(withBrowser, member.Name)
+		}
+	}
+	return all, withBrowser
 }
 
 // ProbeConfig is the probe's enabled checks with secrets filled in, their destinations and an
-// ETag; rebuilt only when something it comes from changed.
-func (s *Service) ProbeConfig(probe *Probe) (*spec.ProbeConfig, string, error) {
+// ETag; rebuilt only when something it comes from changed. An instance without a browser gets no
+// browser checks.
+func (s *Service) ProbeConfig(probe *Probe, browser bool) (*spec.ProbeConfig, string, error) {
 	marker, err := s.repository.configVersion()
 	if err != nil {
 		return nil, "", err
@@ -196,16 +242,19 @@ func (s *Service) ProbeConfig(probe *Probe) (*spec.ProbeConfig, string, error) {
 	cached, ok := probeConfigs.entries[probe.ID]
 	probeConfigs.mu.Unlock()
 	if ok && cached.marker == marker && now.Sub(cached.builtAt) < configCacheFor {
-		return cached.config, cached.etag, nil
+		return cached.pick(browser)
 	}
-	config, etag, err := s.buildProbeConfig(probe)
-	if err != nil {
+	built := cachedConfig{marker: marker, builtAt: now}
+	if built.full.config, built.full.etag, err = s.buildProbeConfig(probe); err != nil {
+		return nil, "", err
+	}
+	if built.basic, err = built.full.withoutBrowserChecks(); err != nil {
 		return nil, "", err
 	}
 	probeConfigs.mu.Lock()
-	probeConfigs.entries[probe.ID] = cachedConfig{marker: marker, builtAt: now, config: config, etag: etag}
+	probeConfigs.entries[probe.ID] = built
 	probeConfigs.mu.Unlock()
-	return config, etag, nil
+	return built.pick(browser)
 }
 
 func (s *Service) buildProbeConfig(probe *Probe) (*spec.ProbeConfig, string, error) {
@@ -282,12 +331,17 @@ func (s *Service) buildProbeConfig(probe *Probe) (*spec.ProbeConfig, string, err
 		config.Destinations,
 		func(i, j int) bool { return config.Destinations[i].ID < config.Destinations[j].ID },
 	)
+	etag, err := configETag(config)
+	return config, etag, err
+}
+
+func configETag(config *spec.ProbeConfig) (string, error) {
 	encoded, err := json.Marshal(config)
 	if err != nil {
-		return nil, "", err
+		return "", err
 	}
 	sum := sha256.Sum256(encoded)
-	return config, `"` + hex.EncodeToString(sum[:16]) + `"`, nil
+	return `"` + hex.EncodeToString(sum[:16]) + `"`, nil
 }
 
 // CreateTest queues the definition for one online probe per location (all
@@ -300,8 +354,12 @@ func (s *Service) CreateTest(ctx context.Context, user *users_models.User, reque
 	if err != nil {
 		return nil, err
 	}
+	needsBrowser := check.Definition.Type == spec.TypeBrowser
 	run := &TestRun{ID: uuid.NewString()}
 	if request.FromControlPlane {
+		if needsBrowser {
+			return nil, errors.New("browser checks run on probes only; the control plane has no browser")
+		}
 		// Public addresses only, as for alert webhooks: unlike a probe, the
 		// control plane sits next to Obzly's own services.
 		env := config.GetEnv()
@@ -320,7 +378,11 @@ func (s *Service) CreateTest(ctx context.Context, user *users_models.User, reque
 		return run, nil
 	}
 
-	byLocation, err := s.onlineProbesByLocation()
+	capable, err := s.repository.browserProbes(s.now().Add(-memberLiveFor))
+	if err != nil {
+		return nil, err
+	}
+	byLocation, err := s.onlineProbesByLocation(func(probe *Probe) bool { return needsBrowser && capable[probe.ID] })
 	if err != nil {
 		return nil, err
 	}
@@ -343,12 +405,20 @@ func (s *Service) CreateTest(ctx context.Context, user *users_models.User, reque
 			run.Tasks = append(run.Tasks, TestTask{ID: uuid.NewString(), Location: location, Status: TaskNoProbe})
 			continue
 		}
+		if needsBrowser && !capable[probe.ID] {
+			run.Tasks = append(run.Tasks,
+				TestTask{ID: uuid.NewString(), Location: location, Probe: probe.Name, Status: TaskNoBrowser})
+			continue
+		}
 		task := spec.Task{ID: uuid.NewString(), Check: check}
 		encoded, err := json.Marshal(task)
 		if err != nil {
 			return nil, err
 		}
 		queue := taskQueuePrefix + probe.ID.String()
+		if needsBrowser {
+			queue = browserQueue(probe.ID)
+		}
 		for _, result := range client.DoMulti(valkeyCtx,
 			client.B().Set().Key(taskOwnerPrefix+task.ID).Value(probe.ID.String()).Ex(taskTTL).Build(),
 			client.B().Rpush().Key(queue).Element(string(encoded)).Build(),
@@ -410,8 +480,11 @@ func (s *Service) GetTest(ctx context.Context, user *users_models.User, id strin
 	return &run, nil
 }
 
-// NextTask waits up to wait for a test queued for probe; nil when none.
-func (s *Service) NextTask(ctx context.Context, probe *Probe, wait time.Duration) (*spec.Task, error) {
+// NextTask waits up to wait for a test queued for probe; nil when none. Browser tests go only to an
+// instance with a browser.
+func (s *Service) NextTask(
+	ctx context.Context, probe *Probe, wait time.Duration, browser bool,
+) (*spec.Task, error) {
 	counter, _ := taskPolls.LoadOrStore(probe.ID, &atomic.Int32{})
 	polls, _ := counter.(*atomic.Int32)
 	defer polls.Add(-1)
@@ -421,8 +494,11 @@ func (s *Service) NextTask(ctx context.Context, probe *Probe, wait time.Duration
 	client := cache.GetCache()
 	ctx, cancel := context.WithTimeout(ctx, wait+valkeyTimeout)
 	defer cancel()
-	reply, err := client.Do(ctx, client.B().Blpop().Key(taskQueuePrefix+probe.ID.String()).Timeout(wait.Seconds()).Build()).
-		AsStrSlice()
+	queues := []string{taskQueuePrefix + probe.ID.String()}
+	if browser {
+		queues = append(queues, browserQueue(probe.ID))
+	}
+	reply, err := client.Do(ctx, client.B().Blpop().Key(queues...).Timeout(wait.Seconds()).Build()).AsStrSlice()
 	if valkey.IsValkeyNil(err) || errors.Is(err, context.Canceled) {
 		return nil, nil
 	}
@@ -513,8 +589,13 @@ func (s *Service) resolvedDefinition(check *Check, extra map[string]string) (spe
 	}), used, nil
 }
 
-// onlineProbesByLocation picks, per location, the probe seen most recently.
-func (s *Service) onlineProbesByLocation() (map[string]*Probe, error) {
+func browserQueue(probeID uuid.UUID) string {
+	return browserQueuePrefix + "{" + taskQueuePrefix + probeID.String() + "}"
+}
+
+// onlineProbesByLocation picks, per location, the probe seen most recently among those preferred, if
+// any is.
+func (s *Service) onlineProbesByLocation(preferred func(*Probe) bool) (map[string]*Probe, error) {
 	probes, err := s.repository.probes()
 	if err != nil {
 		return nil, err
@@ -524,7 +605,9 @@ func (s *Service) onlineProbesByLocation() (map[string]*Probe, error) {
 		if !s.isOnline(probe) {
 			continue
 		}
-		if current, ok := byLocation[probe.Location]; !ok || probe.LastSeenAt.After(*current.LastSeenAt) {
+		current, ok := byLocation[probe.Location]
+		if !ok || preferred(probe) && !preferred(current) ||
+			preferred(probe) == preferred(current) && probe.LastSeenAt.After(*current.LastSeenAt) {
 			byLocation[probe.Location] = probe
 		}
 	}
@@ -542,6 +625,7 @@ func sweepTouched(now time.Time) {
 		touched.Range(func(key, value any) bool {
 			if at, ok := value.(time.Time); !ok || now.Sub(at) > time.Hour {
 				touched.Delete(key)
+				memberBrowsers.Delete(key)
 			}
 			return true
 		})

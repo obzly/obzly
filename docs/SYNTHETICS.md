@@ -68,12 +68,12 @@ stays light. A check can go as low as 30 s when you choose.
 - **ICMP:** packet loss and round-trip time. It needs `CAP_NET_RAW` or unprivileged ping sockets
   (`net.ipv4.ping_group_range`); the probe reports "unsupported" rather than failing silently.
 
-Later phases:
+Later phases, all built since:
 
-- multi-step API checks (variables carried between steps);
-- maintenance windows;
-- browser page loads (headless Chromium, Web Vitals, screenshot on failure) as a separate,
-  heavier probe image.
+- [multi-step API checks](#multi-step-api-checks) (variables carried between steps);
+- [maintenance windows](#maintenance-windows);
+- [browser checks](#browser-checks-v131) (page loads in Chromium, Web Vitals, a screenshot on
+  failure), run by a browser container beside the probe.
 
 ## Results format (OTLP)
 
@@ -86,7 +86,7 @@ doesn't start new series (the log lines keep it).
 | Metric | Meaning |
 | --- | --- |
 | `synthetics_up` | 1 if the run passed (all assertions), else 0 |
-| `synthetics_duration_seconds{phase=dns\|connect\|tls\|ttfb\|transfer\|total}` | Timing breakdown of passing and warning runs (a failed run's time, often the timeout, is only in its log line). Phases are summed over redirect hops, so they add up to about the total |
+| `synthetics_duration_seconds{phase=dns\|connect\|tls\|ttfb\|transfer\|page\|total}` | Timing breakdown of passing and warning runs (a failed run's time, often the timeout, is only in its log line). Phases are summed over redirect hops, so they add up to about the total |
 | `synthetics_http_status` | Last status code |
 | `synthetics_cert_expiry_seconds{tls_verified}` | Time from the run's start until the certificate expires |
 | `synthetics_icmp_rtt_seconds`, `synthetics_icmp_jitter_seconds` | ICMP round trip and jitter, for runs that got at least one reply |
@@ -96,6 +96,7 @@ doesn't start new series (the log lines keep it).
 | `synthetics_warn` | 1 if the run passed but breached a warning threshold (latency, certificate, `warn` assertion) |
 | `synthetics_tls_info{tls_verified,issuer,protocol,cipher}` | Always 1; carries TLS details as labels (sent with every run, so it is never stale in an instant query) |
 | `synthetics_step_up{step,step_index}`, `synthetics_step_duration_seconds{step,step_index}` | Multi-step: each step that ran; durations only for steps that passed |
+| `synthetics_web_vital_seconds{vital=lcp\|fcp\|ttfb}`, `synthetics_web_vital_cls` | Browser checks: Web Vitals of passing and warning runs |
 
 There is also **one log line per run** (`service.name=obzly-probe`): level `info` on success,
 `warn` on a warning, `error` on failure. It records:
@@ -315,6 +316,7 @@ it needs no extra storage.
     that signature when cosign is installed ([verifying a release](../SECURITY.md#verifying-a-release));
   - a systemd unit + install script;
   - image `ghcr.io/obzly/obzly-probe:<version>` (distroless);
+  - `compose.browser.yaml`: the probe with a browser container ([browser checks](#browser-checks-v131));
   - Helm chart `deploy/helm/obzly-probe` (Deployment + Secret).
 
 ## Release pipeline
@@ -324,7 +326,7 @@ In `.github/workflows/release.yml`, on a `vX.Y.Z` tag:
 - **image:** a second `build-push-action` from `Dockerfile.probe` to `ghcr.io/obzly/obzly-probe`
   with the same version tag as the main image;
 - **release:** the release job builds the static binaries and attaches them with `install.sh`, the
-  systemd unit, `checksums.txt` and its signature bundle, and the binaries' SBOMs; both images and
+  systemd unit, `compose.browser.yaml`, `seccomp-browser.json`, `checksums.txt` and its signature bundle, and the binaries' SBOMs; the images and
   the files get build provenance attestations;
 - **chart:** `helm.yml` lints the new chart.
 
@@ -637,3 +639,141 @@ against uptime.
     ends if the alert still fires.
   - Monitor SLOs and error budgets don't exist yet, so the detail shows uptime without
     maintenance only; the error-budget stat in the mock is for later.
+
+## Browser checks (v1.3.1)
+
+A monitor type **Browser** (`type: browser`) opens one page in Chromium, on a probe that has it, and
+checks what a visitor would see: the page loads, an element or text is there, it's fast enough. There
+are no scripted steps (clicks, sign-ins).
+
+- **Options:** URL, viewport (desktop 1366 × 768 or mobile 390 × 844), request headers with
+  `${env:NAME}` secrets, TLS verification, interval (default 300 s, minimum 60 s), timeout (default
+  30 s, maximum 60 s), and **wait for**: the load event, network idle, or a CSS selector to appear.
+  Headers go only to the page's own origin, never to third parties it loads from.
+- **Assertions**, each `fail` or `warn`: status of the page's own document, element exists (CSS
+  selector), page text contains, title contains, load time, LCP, CLS, and no uncaught page errors.
+- **YAML:**
+
+  ```yaml
+  - name: Shop front page
+    type: browser
+    interval: 300s
+    request:
+      url: https://shop.example.com/
+    browser:
+      viewport: mobile
+      wait_for: selector
+      selector: "#product-list"
+      screenshot: false
+    assertions:
+      - element: {path: "#add-to-cart", exists: true}
+      - lcp_ms: {below: 2500, severity: warn}
+      - page_errors: {none: true}
+  ```
+
+- **Results:** the usual metrics plus the Web Vitals above. INP isn't reported: it needs a visitor's
+  input. The run's log line adds the final URL and title, vitals, the number of requests, and the
+  first few console errors, uncaught page errors and failed requests with their counts.
+- **A failed subresource doesn't fail the run** by itself: it is listed, and assertions decide.
+
+### Where browser checks run
+
+- A probe says on every config poll whether it has a working browser (`X-Obzly-Probe-Capabilities: browser`),
+  and which version, or why it doesn't work (`X-Obzly-Probe-Browsers`). Browser monitors go only to
+  instances that have one, so a group can mix both kinds.
+- **No browser at a location:** the monitor doesn't run there, and the monitor list, the detail, the
+  editor and Test say so. It never counts as up.
+- A probe tests its browser at start, again after a run that couldn't use it, and every minute
+  while it doesn't work. The test opens a page that tries to reach the network around the probe's proxy;
+  a browser that manages to is refused.
+- One page at a time per instance by default (`OBZLY_PROBE_BROWSER_CONCURRENCY`); other checks don't
+  wait for it. A run that waited a whole interval for its turn is skipped with a warning in the log:
+  add instances or raise the concurrency.
+- The control plane has no browser, so *From the control plane* isn't offered for a browser Test.
+- Each run starts with an empty profile. A browser container gives every run a private session of its
+  own, closed when the run ends or times out; a browser installed on the host is started for each run and
+  killed after it. When the container's browser stops under a page, the page is loaded once more before
+  the run counts as failed.
+
+### Installing a probe with a browser
+
+The browser is a container beside the probe, from the public image
+[`chromedp/headless-shell`](https://hub.docker.com/r/chromedp/headless-shell) (about 230 MB to download),
+pinned to the version each release was tested with. It shares the probe's network and nothing else: not
+its token, the ingest keys or a cloud identity. Plan for up to 1 GiB of memory per page open at once.
+Synthetics → Probe groups gives the commands with the token filled in.
+
+**Docker:** put the settings in `.env` next to the two files.
+
+```bash
+curl -fsSLO https://github.com/obzly/obzly/releases/latest/download/compose.browser.yaml
+curl -fsSLO https://github.com/obzly/obzly/releases/latest/download/seccomp-browser.json
+(umask 077 && cat > .env) <<'EOF'
+OBZLY_CONTROL_PLANE_URL=https://obzly.example.com
+OBZLY_PROBE_TOKEN=obz_prb_...
+EOF
+docker compose -f compose.browser.yaml up -d
+```
+
+**Kubernetes:** `--set browsers.chromium.enabled=true` on the chart `deploy/helm/obzly-probe`; `browsers.*`
+in its `values.yaml` has the image, concurrency, resources, `/dev/shm` size and sandbox.
+
+**A Linux service:** install Chromium, Chrome or Edge yourself and give `install.sh` its path in
+`OBZLY_PROBE_CHROMIUM_PATH`. It then also lifts the unit's `MemoryDenyWriteExecute=true`, which stops
+JavaScript engines.
+
+**Another browser version or image:** set `browsers.chromium.image` (and `command`) in the chart, or the
+image in the Compose file. Any Chromium or Chrome started with the options there works; the probe checks
+them and says which one is missing. The default image has only the DejaVu fonts, so Chinese, Japanese and
+Korean text and emoji show as boxes in screenshots. Page text assertions don't depend on fonts.
+
+### The sandbox
+
+Chromium isolates pages in its own sandbox, which needs unprivileged user namespaces. Container
+runtimes' default seccomp profiles refuse those.
+
+- `deploy/probe/seccomp-browser.json` allows what the sandbox needs (`clone`, `unshare`, `chroot`) and
+  refuses the rest of what the defaults refuse. It is also a release file. The container still runs
+  as a non-root user, without capabilities and without privilege escalation.
+- In Kubernetes the chart uses `Unconfined` for the browser container (never the probe's) with the
+  sandbox on, because a profile file must be on the node first. With the file in the kubelet's
+  `seccomp` directory, set `browsers.chromium.seccompProfile` to `{type: Localhost, localhostProfile: seccomp-browser.json}`. Namespaces that
+  enforce the Pod Security `baseline` or `restricted` level refuse `Unconfined`.
+- The host must allow unprivileged user namespaces: `user.max_user_namespaces` above 0, and on Ubuntu
+  23.10 and later nothing refused by `kernel.apparmor_restrict_unprivileged_userns`.
+- **If the sandbox can't start, neither does the browser container**: its log says "No usable sandbox",
+  and the probe reports that the browser doesn't answer. The probe refuses a browser that was started
+  without its sandbox, unless told to accept it.
+- `OBZLY_PROBE_BROWSER_SANDBOX=off` (chart: `browsers.chromium.sandbox: false`) accepts that. A page
+  that exploits Chromium then controls the browser container, with its network, or on a Linux service the
+  probe itself, with its token and the ingest keys: use it only for pages you trust.
+
+### What a page can reach
+
+Every request of the page (subresources, redirects, frames, WebSockets) goes through a proxy inside the
+probe that applies the same address rules as HTTP checks: never loopback, link-local or cloud metadata,
+nor `OBZLY_PROBE_DENY_CIDRS`. A refused subresource is listed as blocked; a refused page fails the run
+with the reason `blocked`. QUIC, WebTransport, WebRTC outside the proxy and Chromium's own DNS are off,
+and a run stops receiving after 256 MB.
+
+### Failure screenshots
+
+- A failed run keeps a JPEG of the viewport, at most 300 KB. The quality is lowered to fit; when it
+  still doesn't, the run says there is none.
+- **A picture can show personal data and can't be redacted**, unlike the run's texts. Turn it off per
+  monitor with `browser.screenshot: false`.
+- The probe posts it to the destination Site's `POST /v1/synthetics/screenshots` with the project's
+  ingest key, beside `/v1/metrics`, so the Site's ingress must admit that path from probes. The
+  control plane's ingest relay doesn't carry it.
+- The Site takes 600 an hour per project (20 at once). They are kept in object storage under
+  `synthetic-screenshots/`, or below `LOGS_DATA_DIR` without it, for
+  `SYNTHETICS_SCREENSHOT_RETENTION_DAYS` (default 14) and at most 2000 per project. Anyone who can read
+  the project can see them.
+- A Test shows its picture in the editor and stores nothing.
+- When the Site refuses the picture (older than v1.3.1, or the path is blocked), the run is reported
+  without it.
+
+### Versions
+
+Upgrade the Sites, then the control plane, then the probes. Probes older than v1.3.1 are never given
+browser monitors.

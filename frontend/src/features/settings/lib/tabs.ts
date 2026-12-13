@@ -1,10 +1,19 @@
 import { IS_CONTROL_PLANE } from '../../../constants';
 
 export type SettingsTab =
-  'overview' | 'general' | 'sites' | 'cloud' | 'notifications' | 'identity' | 'updates' | 'audit';
+  | 'overview'
+  | 'health'
+  | 'general'
+  | 'sites'
+  | 'cloud'
+  | 'notifications'
+  | 'identity'
+  | 'updates'
+  | 'audit';
 
 export const TAB_LABEL: Record<SettingsTab, string> = {
   overview: 'Overview',
+  health: 'Health',
   general: 'General',
   sites: 'Sites',
   cloud: 'Cloud connections',

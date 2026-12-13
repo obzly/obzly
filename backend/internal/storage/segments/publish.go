@@ -26,13 +26,14 @@ type Publisher interface {
 }
 
 // CommitMerge replaces sources with merged in the catalog, then deletes the
-// sources' data with discard. With a publisher, merged is uploaded first: the
-// sources were deleted at once while the merge lived only on this worker until
-// a later upload, and a restart in between lost its rows. False when the merge
-// was discarded: a source was deleted meanwhile, or (ErrMergeNotPublished) the
-// upload failed.
+// sources' data with retire (queries planned before may still read it) - or,
+// when the merge is dropped, merged's with discard. With a publisher, merged
+// is uploaded first: the sources were deleted at once while the merge lived
+// only on this worker until a later upload, and a restart in between lost its
+// rows. False when the merge was discarded: a source was deleted meanwhile,
+// or (ErrMergeNotPublished) the upload failed.
 func CommitMerge(
-	ctx context.Context, repo *SegmentRepository, publisher Publisher, discard func([]*SegmentRecord) error,
+	ctx context.Context, repo *SegmentRepository, publisher Publisher, discard, retire func([]*SegmentRecord) error,
 	sources []*SegmentRecord, merged *SegmentRecord,
 ) (bool, error) {
 	if merged.ID == uuid.Nil {
@@ -69,7 +70,7 @@ func CommitMerge(
 				"segmentId", merged.ID, "error", err)
 		}
 	}
-	if err := discard(sources); err != nil {
+	if err := retire(sources); err != nil {
 		return true, fmt.Errorf("failed to clean up merged-away segments: %w", err)
 	}
 	return true, nil

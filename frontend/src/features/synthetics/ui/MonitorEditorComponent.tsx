@@ -22,12 +22,15 @@ import {
   type CheckView,
   type Definition,
   type Destination,
+  type Probe,
   type TestRun,
   syntheticsApi,
 } from '../../../entity/synthetics';
+import { locationsWithoutBrowser } from '../lib/browser';
 import { folderPaths } from '../lib/folders';
 import { cleanMultiDefinition, emptyStep } from '../lib/multiStep';
-import { HTTP_ASSERTIONS, METHODS } from '../lib/requests';
+import { BROWSER_ASSERTIONS, HTTP_ASSERTIONS, METHODS } from '../lib/requests';
+import { BrowserFields, NoBrowserAlert } from './BrowserFields';
 import { MultiStepEditor, VariablesPanel } from './MultiStepEditor';
 import { TestResults } from './RunDetailParts';
 import { AssertionsEditor, Field } from './editorParts';
@@ -37,6 +40,8 @@ interface Props {
   check?: CheckView;
   destinations: Destination[];
   locations: string[];
+  /** For where a browser monitor can run. */
+  probes: Probe[];
   /** Every monitor, for the folder suggestions and Depends on. */
   checks: CheckView[];
   /** Obzly settings' central channels, for alerts. */
@@ -47,6 +52,7 @@ interface Props {
 
 const TYPES: { value: CheckType; label: string }[] = [
   { value: 'http', label: 'HTTP / API' },
+  { value: 'browser', label: 'Browser (page load)' },
   { value: 'multi', label: 'Multi-step API' },
   { value: 'tls', label: 'TLS certificate' },
   { value: 'tcp', label: 'TCP port' },
@@ -55,6 +61,10 @@ const TYPES: { value: CheckType; label: string }[] = [
 ];
 
 const INTERVALS = [30, 60, 120, 180, 300, 600, 900, 1800, 3600];
+const DEFAULT_INTERVAL = 180;
+// A browser run loads a whole page, so it is slower and rarer than a request.
+const BROWSER_DEFAULT_INTERVAL = 300;
+const BROWSER_MIN_INTERVAL = 60;
 const RECORD_TYPES = ['A', 'AAAA', 'CNAME', 'MX', 'TXT', 'NS'];
 const REPEATS = [
   { value: 0, label: 'Never' },
@@ -75,6 +85,14 @@ const emptyDefinition = (type: CheckType): Definition => {
         timeoutSeconds: 10,
         request: { method: 'GET', url: 'https://', followRedirects: true },
         assertions: [{ kind: 'status', op: 'equals', value: '200', severity: 'fail' }],
+      };
+    case 'browser':
+      return {
+        type,
+        timeoutSeconds: 30,
+        request: { method: 'GET', url: 'https://', followRedirects: true },
+        assertions: [{ kind: 'status', op: 'equals', value: '200', severity: 'fail' }],
+        browser: { viewport: 'desktop', waitFor: 'load' },
       };
     case 'tls':
       return { type, timeoutSeconds: 10, target: '', tls: { warnDays: 21 } };
@@ -107,7 +125,7 @@ const requestFrom = (check: CheckView | undefined, destinations: Destination[]):
     : {
         name: '',
         enabled: true,
-        intervalSeconds: 180,
+        intervalSeconds: DEFAULT_INTERVAL,
         downLocations: 0,
         locations: [],
         destinationId: destinations.length === 1 ? destinations[0].id : '',
@@ -139,6 +157,7 @@ export const MonitorEditorComponent = ({
   check,
   destinations,
   locations,
+  probes,
   checks,
   channels,
   onSaved,
@@ -281,8 +300,15 @@ export const MonitorEditorComponent = ({
   };
 
   const assertionKinds: AssertionKind[] =
-    definition.type === 'http' ? HTTP_ASSERTIONS : ['response_time_ms'];
+    definition.type === 'http'
+      ? HTTP_ASSERTIONS
+      : definition.type === 'browser'
+        ? BROWSER_ASSERTIONS
+        : ['response_time_ms'];
   const multi = definition.type === 'multi';
+  const browser = definition.type === 'browser';
+  const defaultInterval = browser ? BROWSER_DEFAULT_INTERVAL : DEFAULT_INTERVAL;
+  const withoutBrowser = browser ? locationsWithoutBrowser(draft.locations, probes) : [];
   const hasBody = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(definition.request?.method ?? '');
 
   return (
@@ -332,23 +358,34 @@ export const MonitorEditorComponent = ({
                   options={TYPES}
                   onChange={(type: CheckType) => {
                     setHeaders([]);
-                    update({ definition: emptyDefinition(type) });
+                    // Follow the new type's default interval, unless another one was chosen.
+                    const next = type === 'browser' ? BROWSER_DEFAULT_INTERVAL : DEFAULT_INTERVAL;
+                    const keep =
+                      draft.intervalSeconds !== defaultInterval &&
+                      (type !== 'browser' || draft.intervalSeconds >= BROWSER_MIN_INTERVAL);
+                    if (type === 'browser') setFromControlPlane(false);
+                    update({
+                      definition: emptyDefinition(type),
+                      intervalSeconds: keep ? draft.intervalSeconds : next,
+                    });
                   }}
                 />
               </Field>
             </div>
 
-            {definition.type === 'http' && definition.request && (
+            {(definition.type === 'http' || browser) && definition.request && (
               <>
-                <div className="grid gap-3 sm:grid-cols-[120px_minmax(0,1fr)]">
-                  <Field label="Method">
-                    <Select
-                      value={definition.request.method}
-                      options={METHODS.map((method) => ({ value: method, label: method }))}
-                      onChange={(method) => updateRequest({ method })}
-                    />
-                  </Field>
-                  <Field label="URL">
+                <div className={browser ? '' : 'grid gap-3 sm:grid-cols-[120px_minmax(0,1fr)]'}>
+                  {!browser && (
+                    <Field label="Method">
+                      <Select
+                        value={definition.request.method}
+                        options={METHODS.map((method) => ({ value: method, label: method }))}
+                        onChange={(method) => updateRequest({ method })}
+                      />
+                    </Field>
+                  )}
+                  <Field label={browser ? 'Page URL' : 'URL'}>
                     <Input
                       className="font-mono"
                       value={definition.request.url}
@@ -356,9 +393,12 @@ export const MonitorEditorComponent = ({
                     />
                   </Field>
                 </div>
+                {browser && <BrowserFields definition={definition} onChange={updateDefinition} />}
                 <Field
                   label="Headers"
-                  hint="Use ${env:NAME} for secrets: values are stored encrypted, below."
+                  hint={`Use \${env:NAME} for secrets: values are stored encrypted, below.${
+                    browser ? " Sent to the page's own origin only." : ''
+                  }`}
                 >
                   <div className="flex flex-col gap-2">
                     {headers.map(([name, value], index) => (
@@ -407,7 +447,7 @@ export const MonitorEditorComponent = ({
                     </Button>
                   </div>
                 </Field>
-                {hasBody && (
+                {!browser && hasBody && (
                   <Field label="Body">
                     <Input.TextArea
                       className="font-mono"
@@ -418,44 +458,48 @@ export const MonitorEditorComponent = ({
                   </Field>
                 )}
                 <div className="flex flex-wrap gap-6">
-                  <label className="flex items-center gap-2 text-sm">
-                    <Switch
-                      size="small"
-                      checked={definition.request.followRedirects !== false}
-                      onChange={(followRedirects) => updateRequest({ followRedirects })}
-                    />{' '}
-                    Follow redirects
-                  </label>
+                  {!browser && (
+                    <label className="flex items-center gap-2 text-sm">
+                      <Switch
+                        size="small"
+                        checked={definition.request.followRedirects !== false}
+                        onChange={(followRedirects) => updateRequest({ followRedirects })}
+                      />{' '}
+                      Follow redirects
+                    </label>
+                  )}
                   <TLSVerify definition={definition} onChange={updateDefinition} />
                 </div>
               </>
             )}
 
-            {definition.type !== 'http' && definition.type !== 'multi' && (
-              <Field
-                label={
-                  {
-                    tls: 'Target (host:port)',
-                    tcp: 'Target (host:port)',
-                    dns: 'Name to resolve',
-                    icmp: 'Host or IP',
-                  }[definition.type]
-                }
-              >
-                <Input
-                  className="font-mono"
-                  value={definition.target ?? ''}
-                  onChange={(event) => updateDefinition({ target: event.target.value })}
-                  placeholder={
-                    definition.type === 'dns'
-                      ? 'example.com'
-                      : definition.type === 'icmp'
-                        ? '10.20.0.1'
-                        : 'db.internal:5432'
+            {definition.type !== 'http' &&
+              definition.type !== 'browser' &&
+              definition.type !== 'multi' && (
+                <Field
+                  label={
+                    {
+                      tls: 'Target (host:port)',
+                      tcp: 'Target (host:port)',
+                      dns: 'Name to resolve',
+                      icmp: 'Host or IP',
+                    }[definition.type]
                   }
-                />
-              </Field>
-            )}
+                >
+                  <Input
+                    className="font-mono"
+                    value={definition.target ?? ''}
+                    onChange={(event) => updateDefinition({ target: event.target.value })}
+                    placeholder={
+                      definition.type === 'dns'
+                        ? 'example.com'
+                        : definition.type === 'icmp'
+                          ? '10.20.0.1'
+                          : 'db.internal:5432'
+                    }
+                  />
+                </Field>
+              )}
 
             {definition.type === 'tls' && (
               <div className="flex flex-col gap-3">
@@ -600,13 +644,15 @@ export const MonitorEditorComponent = ({
               <Field label="Interval">
                 <Select
                   value={draft.intervalSeconds}
-                  options={INTERVALS.map((seconds) => ({
+                  options={INTERVALS.filter(
+                    (seconds) => !browser || seconds >= BROWSER_MIN_INTERVAL,
+                  ).map((seconds) => ({
                     value: seconds,
                     label:
                       seconds < 60
                         ? `${seconds} s`
                         : seconds < 3600
-                          ? `${seconds / 60} min${seconds === 180 ? ' (default)' : ''}`
+                          ? `${seconds / 60} min${seconds === defaultInterval ? ' (default)' : ''}`
                           : `${seconds / 3600} h`,
                   }))}
                   onChange={(intervalSeconds) => update({ intervalSeconds })}
@@ -622,7 +668,10 @@ export const MonitorEditorComponent = ({
                   max={multi ? 120 : 60}
                   value={definition.timeoutSeconds}
                   onChange={(timeoutSeconds) =>
-                    updateDefinition({ timeoutSeconds: timeoutSeconds ?? (multi ? 60 : 10) })
+                    updateDefinition({
+                      timeoutSeconds:
+                        timeoutSeconds ?? emptyDefinition(definition.type).timeoutSeconds,
+                    })
                   }
                 />
               </Field>
@@ -674,6 +723,7 @@ export const MonitorEditorComponent = ({
                 />
               </Field>
             </div>
+            <NoBrowserAlert locations={withoutBrowser} everywhere={draft.locations.length === 0} />
             <div className="grid gap-3 sm:grid-cols-2">
               <Field label="Folder" hint="Nest with /, e.g. Payments/EU. Empty: top level">
                 <AutoComplete
@@ -758,17 +808,18 @@ export const MonitorEditorComponent = ({
               </div>
             </Field>
 
-            {definition.type === 'http' && definition.request?.url.startsWith('https') && (
-              <Field label="Certificate warning (days)">
-                <InputNumber
-                  min={1}
-                  value={definition.tls?.warnDays ?? 21}
-                  onChange={(warnDays) =>
-                    updateDefinition({ tls: { ...definition.tls, warnDays: warnDays ?? 21 } })
-                  }
-                />
-              </Field>
-            )}
+            {(definition.type === 'http' || browser) &&
+              definition.request?.url.startsWith('https') && (
+                <Field label="Certificate warning (days)">
+                  <InputNumber
+                    min={1}
+                    value={definition.tls?.warnDays ?? 21}
+                    onChange={(warnDays) =>
+                      updateDefinition({ tls: { ...definition.tls, warnDays: warnDays ?? 21 } })
+                    }
+                  />
+                </Field>
+              )}
 
             {placeholders.length > 0 && (
               <Field
@@ -832,14 +883,25 @@ export const MonitorEditorComponent = ({
               <Select
                 mode="multiple"
                 className="min-w-[220px] flex-1"
-                placeholder="Every location with a probe online"
+                placeholder={
+                  browser
+                    ? 'Every location with a browser online'
+                    : 'Every location with a probe online'
+                }
                 disabled={fromControlPlane}
                 value={testLocations}
                 options={locations.map((location) => ({ value: location, label: location }))}
                 onChange={setTestLocations}
               />
-              <Tooltip title="For targets no probe can reach. Runs from the control plane, which can't reach loopback or cloud metadata.">
+              <Tooltip
+                title={
+                  browser
+                    ? 'Browser monitors run on probes only: the control plane has no browser.'
+                    : "For targets no probe can reach. Runs from the control plane, which can't reach loopback or cloud metadata."
+                }
+              >
                 <Checkbox
+                  disabled={browser}
                   checked={fromControlPlane}
                   onChange={(event) => setFromControlPlane(event.target.checked)}
                 >
@@ -848,7 +910,7 @@ export const MonitorEditorComponent = ({
               </Tooltip>
             </div>
             {testRun ? (
-              <TestResults run={testRun} onDone={onTestDone} />
+              <TestResults run={testRun} browser={browser} onDone={onTestDone} />
             ) : (
               <p className="text-sm text-gray-500 dark:text-gray-400">
                 Press <b>Test</b> to run the monitor once. Results come back within seconds through

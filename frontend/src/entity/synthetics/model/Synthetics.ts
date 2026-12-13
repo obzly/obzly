@@ -1,9 +1,22 @@
-export type CheckType = 'http' | 'multi' | 'tls' | 'tcp' | 'dns' | 'icmp';
+export type CheckType = 'http' | 'browser' | 'multi' | 'tls' | 'tcp' | 'dns' | 'icmp';
 export type RunStatus = 'up' | 'warn' | 'down';
 export type StepStatus = RunStatus | 'skipped';
 export type ExtractSource = 'json' | 'header' | 'status' | 'regex' | 'body';
-export type AssertionKind = 'status' | 'response_time_ms' | 'header' | 'json' | 'body';
-export type AssertionOp = 'equals' | 'in' | 'below' | 'contains' | 'matches' | 'exists';
+export type AssertionKind =
+  | 'status'
+  | 'response_time_ms'
+  | 'header'
+  | 'json'
+  | 'body'
+  // Browser checks only, next to status.
+  | 'load_time_ms'
+  | 'lcp_ms'
+  | 'cls'
+  | 'element'
+  | 'text'
+  | 'title'
+  | 'page_errors';
+export type AssertionOp = 'equals' | 'in' | 'below' | 'contains' | 'matches' | 'exists' | 'none';
 export type Severity = 'fail' | 'warn';
 
 export interface Assertion {
@@ -64,6 +77,19 @@ export interface Step {
   timeoutSeconds?: number;
 }
 
+export type Viewport = 'desktop' | 'mobile';
+export type WaitFor = 'load' | 'network_idle' | 'selector';
+
+/** How a browser check loads its page. */
+export interface BrowserOptions {
+  viewport?: Viewport;
+  waitFor?: WaitFor;
+  /** The CSS selector waitFor 'selector' waits for. */
+  selector?: string;
+  /** Keep a picture of a failed run; on unless false. */
+  screenshot?: boolean;
+}
+
 export interface Definition {
   type: CheckType;
   target?: string;
@@ -80,6 +106,7 @@ export interface Definition {
   variables?: Record<string, string>;
   /** Cookies carry between steps unless false. */
   cookies?: boolean;
+  browser?: BrowserOptions;
 }
 
 export interface DestinationRef {
@@ -122,6 +149,8 @@ export interface CheckView {
   version: number;
   createdAt: string;
   updatedAt: string;
+  /** A browser monitor's locations without a live probe that has a browser: it doesn't run there. */
+  noBrowserAt?: string[];
 }
 
 export interface CheckRequest {
@@ -151,6 +180,8 @@ export interface Probe {
   checks: number;
   /** The group's instances heard from in the last 24 h. */
   members: ProbeMember[];
+  /** A live instance has a browser, so the location runs browser monitors. */
+  browser: boolean;
 }
 
 export interface ProbeMember {
@@ -161,6 +192,16 @@ export interface ProbeMember {
   lastSeenAt: string;
   /** Heard from within the last minute, so it runs its share. */
   live: boolean;
+  /** It has a working browser. */
+  browser: boolean;
+  browsers: ProbeBrowser[];
+}
+
+/** A probe's browser: its version, or why it doesn't work. */
+export interface ProbeBrowser {
+  name: string;
+  version?: string;
+  problem?: 'starting' | 'unreachable' | 'sandbox' | 'options' | 'failed';
 }
 
 export interface ProbeTokenResponse {
@@ -265,6 +306,41 @@ export interface RunResult {
   fromControlPlane?: boolean;
   /** A multi-step run's steps in order, skipped ones too. */
   steps?: StepResult[];
+  browser?: BrowserResult;
+}
+
+/** What a browser run saw. The counts cover the whole run; the lists hold the first few. */
+export interface BrowserResult {
+  finalUrl?: string;
+  title?: string;
+  viewport?: Viewport;
+  loadMs?: number;
+  lcpMs?: number;
+  fcpMs?: number;
+  ttfbMs?: number;
+  cls?: number;
+  requests?: number;
+  pageErrorCount?: number;
+  pageErrors?: string[];
+  consoleErrorCount?: number;
+  consoleErrors?: string[];
+  failedRequestCount?: number;
+  failedRequests?: FailedRequest[];
+  /** A failure screenshot stored on the destination's Site. */
+  screenshotId?: string;
+  /** The picture itself (base64 JPEG), for tests only: those store nothing. */
+  screenshot?: string;
+  /** Why there is no screenshot. */
+  screenshotNote?: string;
+}
+
+export interface FailedRequest {
+  url: string;
+  type?: string;
+  status?: number;
+  error?: string;
+  /** The probe's egress rules refused the address. */
+  blocked?: boolean;
 }
 
 /** A failed try of a run that was tried again. */
@@ -298,7 +374,8 @@ export interface StepResult {
   afterFailure?: boolean;
 }
 
-export type TestTaskStatus = 'queued' | 'done' | 'no_probe' | 'expired' | 'not_found';
+export type TestTaskStatus =
+  'queued' | 'done' | 'no_probe' | 'no_browser' | 'expired' | 'not_found';
 
 export interface TestRun {
   id: string;

@@ -22,7 +22,7 @@ func (r *Runner) RunWithRetries(ctx context.Context, check spec.ProbeCheck, dead
 	retries := check.Definition.RetryCount()
 	timeout := time.Duration(check.Definition.TimeoutSeconds) * time.Second
 	if timeout <= 0 {
-		timeout = spec.DefaultTimeoutSeconds * time.Second
+		timeout = time.Duration(spec.DefaultTimeoutFor(check.Definition.Type)) * time.Second
 	}
 	var retried []spec.AttemptResult
 	for attempt := 0; attempt < retries && result.Status == spec.StatusDown && !result.Unsupported; attempt++ {

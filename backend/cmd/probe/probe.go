@@ -44,15 +44,19 @@ type probe struct {
 	instance string
 	// env fills the ${env:NAME} placeholders OBZLY_PROBE_ENV_ALLOW allows.
 	env *checks.EnvPolicy
+	// browser runs browser checks; nil without one.
+	browser *browserHost
 	// cloudTokens caches the control plane's federated tokens.
 	cloudTokens cloudTokenCache
 
-	mu        sync.Mutex
-	members   []string
-	config    *spec.ProbeConfig
-	etag      string
-	checks    map[string]*scheduled
-	contactAt time.Time
+	mu      sync.Mutex
+	members []string
+	// browserMembers of the group share its browser checks.
+	browserMembers []string
+	config         *spec.ProbeConfig
+	etag           string
+	checks         map[string]*scheduled
+	contactAt      time.Time
 }
 
 // scheduled is one check's run loop; fingerprint changes when anything
@@ -71,12 +75,17 @@ type cachedConfig struct {
 // A cached config starts the checks before the control plane answers.
 func (p *probe) run(ctx context.Context) {
 	p.loadCache()
+	var browserChanged <-chan struct{}
+	if p.browser != nil {
+		browserChanged = p.browser.changed
+	}
 	for {
 		wait := p.poll(ctx)
 		select {
 		case <-ctx.Done():
 			p.apply(ctx, nil, "")
 			return
+		case <-browserChanged:
 		case <-time.After(jitter(wait)):
 		}
 	}
@@ -159,8 +168,9 @@ func (p *probe) apply(ctx context.Context, config *spec.ProbeConfig, etag string
 // loop runs one check on its slots (see nextRun).
 func (p *probe) loop(ctx context.Context, check spec.ProbeCheck, destination spec.Destination, info spec.ProbeInfo) {
 	interval := max(time.Duration(check.IntervalSeconds)*time.Second, spec.MinIntervalSeconds*time.Second)
-	runner := &checks.Runner{Location: info.Location, Probe: info.Name, Policy: p.policy, Env: p.env}
-	timer := time.NewTimer(time.Until(nextRun(time.Now(), check.ID, interval)))
+	runner := p.runner(info)
+	next := nextRun(time.Now(), check.ID, interval)
+	timer := time.NewTimer(time.Until(next))
 	defer timer.Stop()
 	for {
 		select {
@@ -168,25 +178,59 @@ func (p *probe) loop(ctx context.Context, check spec.ProbeCheck, destination spe
 			return
 		case <-timer.C:
 		}
-		next := nextRun(time.Now(), check.ID, interval)
+		next = slotAfter(next, time.Now(), check.ID, interval)
 		timer.Reset(time.Until(next))
 		// In a probe group, one live member runs each monitor.
-		if ctx.Err() != nil || !p.owns(check.ID) {
+		if ctx.Err() != nil || !p.runs(check) {
 			continue
 		}
+		slots := p.slotsFor(check, p.slots)
 		select {
-		case p.slots <- struct{}{}:
+		case slots <- struct{}{}:
 		case <-ctx.Done():
 			return
+		}
+		// A browser check that waited past its next slot for a page before it leaves this run out.
+		if check.Definition.Type == spec.TypeBrowser && !time.Now().Before(next) {
+			<-slots
+			p.log.Warn("Skipped a browser check: the browser was busy for a whole interval; raise "+
+				"OBZLY_PROBE_BROWSER_CONCURRENCY or add a probe", "check", check.ID)
+			continue
 		}
 		p.running.Add(1)
 		// A restart or shutdown doesn't cut a started run short: its result would be a false
 		// failure, and the restarted loop only runs from the next slot. Retries end by the next
 		// slot, so runs never overlap.
 		result := runner.RunWithRetries(context.WithoutCancel(ctx), check, next)
-		<-p.slots
+		<-slots
+		p.settleBrowserRun(result)
+		storeScreenshot(context.WithoutCancel(ctx), p.sender.out, destination, &result, p.log)
 		p.sender.add(destination, info, result)
 		p.running.Add(-1)
+	}
+}
+
+// runner runs checks as this probe. A browser check needs a browser that works now.
+func (p *probe) runner(info spec.ProbeInfo) *checks.Runner {
+	runner := &checks.Runner{Location: info.Location, Probe: info.Name, Policy: p.policy, Env: p.env}
+	if p.browser != nil {
+		runner.Browser = p.browser.runner
+	}
+	return runner
+}
+
+// slotsFor is the queue check waits in: the browser's own, else usual.
+func (p *probe) slotsFor(check spec.ProbeCheck, usual chan struct{}) chan struct{} {
+	if check.Definition.Type == spec.TypeBrowser && p.browser != nil {
+		return p.browser.slots
+	}
+	return usual
+}
+
+// settleBrowserRun has the browser tested again when it couldn't start.
+func (p *probe) settleBrowserRun(result spec.RunResult) {
+	if result.Type == spec.TypeBrowser && result.Unsupported && p.browser != nil {
+		p.browser.suspect()
 	}
 }
 
@@ -199,25 +243,41 @@ func (p *probe) waitForRuns(timeout time.Duration) {
 }
 
 // setMembers takes the group's live members from the control plane.
-func (p *probe) setMembers(members []string) {
+func (p *probe) setMembers(members, browserMembers []string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if !slices.Equal(p.members, members) {
 		p.log.Info("Probe group members", "members", members)
 	}
-	p.members = members
+	p.members, p.browserMembers = members, browserMembers
 }
 
 // owns uses rendezvous hashing over the live members (itself included, so nothing goes unrun
 // while it joins): members agree without talking, and when one leaves only its monitors move.
-func (p *probe) owns(checkID string) bool {
+func (p *probe) owns(id string) bool {
 	p.mu.Lock()
-	members := p.members
-	p.mu.Unlock()
-	return owner(checkID, members, p.instance) == p.instance
+	defer p.mu.Unlock()
+	return owner(id, p.members, p.instance) == p.instance
+}
+
+// runs reports whether this instance runs check: as owns, but browser checks are shared by the
+// members that have a browser.
+func (p *probe) runs(check spec.ProbeCheck) bool {
+	capable := p.browser.capable()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.runsLocked(check, capable)
+}
+
+func (p *probe) runsLocked(check spec.ProbeCheck, capable bool) bool {
+	if check.Definition.Type != spec.TypeBrowser {
+		return owner(check.ID, p.members, p.instance) == p.instance
+	}
+	return capable && owner(check.ID, p.browserMembers, p.instance) == p.instance
 }
 
 func (p *probe) ownedCount() int {
+	capable := p.browser.capable()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.config == nil {
@@ -225,7 +285,7 @@ func (p *probe) ownedCount() int {
 	}
 	count := 0
 	for _, check := range p.config.Checks {
-		if owner(check.ID, p.members, p.instance) == p.instance {
+		if p.runsLocked(check, capable) {
 			count++
 		}
 	}
@@ -265,6 +325,15 @@ func nextRun(now time.Time, checkID string, interval time.Duration) time.Time {
 	at := uint64(now.UnixNano())
 	since := (at + period - offset) % period
 	return time.Unix(0, int64(at-since+period)).UTC()
+}
+
+// slotAfter is the slot that follows due. A timer can fire just before due by the wall clock, and
+// counting from now would then give due again: the same run twice.
+func slotAfter(due, now time.Time, checkID string, interval time.Duration) time.Time {
+	if now.Before(due) {
+		now = due
+	}
+	return nextRun(now, checkID, interval)
 }
 
 // runTasks answers the editor's Test runs through a long-poll.
@@ -308,14 +377,18 @@ func (p *probe) runTask(ctx context.Context, task spec.Task) {
 		info = p.config.Probe
 	}
 	p.mu.Unlock()
+	slots := p.slotsFor(task.Check, p.testSlots)
 	select {
-	case p.testSlots <- struct{}{}:
+	case slots <- struct{}{}:
 	case <-ctx.Done():
 		return
 	}
-	runner := &checks.Runner{Location: info.Location, Probe: info.Name, Policy: p.policy, Env: p.env}
+	runner := p.runner(info)
+	// The editor shows the page as it was, passing or not; nothing is stored.
+	runner.AlwaysScreenshot = true
 	result := runner.Run(ctx, task.Check)
-	<-p.testSlots
+	<-slots
+	p.settleBrowserRun(result)
 	if err := p.api.postResult(ctx, task.ID, result); err != nil {
 		p.log.Warn("Failed to report a test result", "task", task.ID, "error", err)
 	}

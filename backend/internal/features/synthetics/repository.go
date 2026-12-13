@@ -1,6 +1,7 @@
 package synthetics
 
 import (
+	"encoding/json"
 	"strings"
 	"time"
 
@@ -8,6 +9,7 @@ import (
 	"gorm.io/gorm"
 
 	"obzly/internal/storage"
+	"obzly/internal/synthetics/spec"
 )
 
 type repository struct{}
@@ -66,19 +68,27 @@ func (r *repository) replaceToken(
 // touchMember records an instance as alive. A new one is added only while the group has fewer
 // than limit instances seen since; false means it was refused.
 func (r *repository) touchMember(member *ProbeMember, limit int, since time.Time) (bool, error) {
+	browsers, err := json.Marshal(append([]spec.BrowserStatus{}, member.Browsers...))
+	if err != nil {
+		return false, err
+	}
 	db := storage.GetDb()
-	updated := db.Exec(`UPDATE synthetic_probe_members SET version = ?, checks = ?, last_seen_at = ?
-		WHERE probe_id = ? AND name = ?`, member.Version, member.Checks, member.LastSeenAt, member.ProbeID, member.Name)
+	updated := db.Exec(`UPDATE synthetic_probe_members
+		SET version = ?, checks = ?, last_seen_at = ?, browser = ?, browsers = ?
+		WHERE probe_id = ? AND name = ?`,
+		member.Version, member.Checks, member.LastSeenAt, member.Browser, string(browsers), member.ProbeID,
+		member.Name)
 	if updated.Error != nil || updated.RowsAffected > 0 {
 		return updated.RowsAffected > 0, updated.Error
 	}
-	inserted := db.Exec(`INSERT INTO synthetic_probe_members (probe_id, name, version, checks, first_seen, last_seen_at)
-		SELECT ?, ?, ?, ?, ?, ?
+	inserted := db.Exec(`INSERT INTO synthetic_probe_members
+			(probe_id, name, version, checks, first_seen, last_seen_at, browser, browsers)
+		SELECT ?, ?, ?, ?, ?, ?, ?, ?::jsonb
 		WHERE (SELECT count(*) FROM synthetic_probe_members WHERE probe_id = ? AND last_seen_at >= ?) < ?
 		ON CONFLICT (probe_id, name) DO UPDATE SET version = EXCLUDED.version, checks = EXCLUDED.checks,
-			last_seen_at = EXCLUDED.last_seen_at`,
+			last_seen_at = EXCLUDED.last_seen_at, browser = EXCLUDED.browser, browsers = EXCLUDED.browsers`,
 		member.ProbeID, member.Name, member.Version, member.Checks, member.LastSeenAt, member.LastSeenAt,
-		member.ProbeID, since, limit)
+		member.Browser, string(browsers), member.ProbeID, since, limit)
 	return inserted.RowsAffected > 0, inserted.Error
 }
 
@@ -113,11 +123,26 @@ func (r *repository) leaveMember(probeID uuid.UUID, name string, lastSeen time.T
 		Update("last_seen_at", lastSeen).Error
 }
 
-func (r *repository) liveMembers(probeID uuid.UUID, since time.Time) ([]string, error) {
-	var names []string
-	err := storage.GetDb().Model(&ProbeMember{}).Where("probe_id = ? AND last_seen_at >= ?", probeID, since).
-		Order("name").Pluck("name", &names).Error
-	return names, err
+func (r *repository) liveMembers(probeID uuid.UUID, since time.Time) ([]*ProbeMember, error) {
+	var members []*ProbeMember
+	err := storage.GetDb().Where("probe_id = ? AND last_seen_at >= ?", probeID, since).Order("name").
+		Find(&members).Error
+	return members, err
+}
+
+// browserProbes is the probe groups with an instance heard from since that has a browser.
+func (r *repository) browserProbes(since time.Time) (map[uuid.UUID]bool, error) {
+	var ids []uuid.UUID
+	err := storage.GetDb().Model(&ProbeMember{}).Where("browser AND last_seen_at >= ?", since).
+		Distinct().Pluck("probe_id", &ids).Error
+	if err != nil {
+		return nil, err
+	}
+	capable := make(map[uuid.UUID]bool, len(ids))
+	for _, id := range ids {
+		capable[id] = true
+	}
+	return capable, nil
 }
 
 func (r *repository) deleteProbe(id uuid.UUID) ([]string, error) {

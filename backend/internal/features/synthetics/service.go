@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -73,16 +74,21 @@ func (s *Service) ListChecks(user *users_models.User) ([]CheckView, error) {
 			return nil, err
 		}
 	}
+	noBrowser, err := s.browserGaps(checks)
+	if err != nil {
+		return nil, err
+	}
 	views := make([]CheckView, 0, len(checks))
 	for _, check := range checks {
-		if !user.CanUpdateSettings() {
-			views = append(views, s.summary(check, destinations, canRead))
-			continue
+		var view CheckView
+		if user.CanUpdateSettings() {
+			if view, err = s.view(check, destinations); err != nil {
+				return nil, err
+			}
+		} else {
+			view = s.summary(check, destinations, canRead)
 		}
-		view, err := s.view(check, destinations)
-		if err != nil {
-			return nil, err
-		}
+		view.NoBrowserAt = noBrowser(check)
 		views = append(views, view)
 	}
 	return views, nil
@@ -104,7 +110,12 @@ func (s *Service) GetCheck(user *users_models.User, id uuid.UUID) (*CheckView, e
 	if err != nil {
 		return nil, err
 	}
+	noBrowser, err := s.browserGaps([]*Check{check})
+	if err != nil {
+		return nil, err
+	}
 	view := s.summary(check, destinations, canRead)
+	view.NoBrowserAt = noBrowser(check)
 	return &view, nil
 }
 
@@ -117,8 +128,57 @@ func (s *Service) checkView(id uuid.UUID) (*CheckView, error) {
 	if err != nil {
 		return nil, err
 	}
+	noBrowser, err := s.browserGaps([]*Check{check})
+	if err != nil {
+		return nil, err
+	}
 	view, err := s.view(check, destinations)
+	view.NoBrowserAt = noBrowser(check)
 	return &view, err
+}
+
+// browserGaps returns each check's NoBrowserAt, from one look at the probes (none for checks without
+// a browser monitor).
+func (s *Service) browserGaps(checks []*Check) (func(*Check) []string, error) {
+	isBrowser := func(check *Check) bool { return check.Type == spec.TypeBrowser }
+	if !slices.ContainsFunc(checks, isBrowser) {
+		return func(*Check) []string { return nil }, nil
+	}
+	probes, err := s.repository.probes()
+	if err != nil {
+		return nil, err
+	}
+	capable, err := s.repository.browserProbes(s.now().Add(-memberLiveFor))
+	if err != nil {
+		return nil, err
+	}
+	locations, served := []string{}, map[string]bool{}
+	for _, probe := range probes {
+		if !slices.Contains(locations, probe.Location) {
+			locations = append(locations, probe.Location)
+		}
+		if capable[probe.ID] {
+			served[probe.Location] = true
+		}
+	}
+	return func(check *Check) []string {
+		if !isBrowser(check) {
+			return nil
+		}
+		if len(check.Locations) == 0 {
+			if len(served) > 0 {
+				return nil
+			}
+			return locations
+		}
+		var gaps []string
+		for _, location := range check.Locations {
+			if !served[location] {
+				gaps = append(gaps, location)
+			}
+		}
+		return gaps
+	}, nil
 }
 
 func (s *Service) CreateCheck(user *users_models.User, request CheckRequest) (*CheckView, error) {
@@ -342,6 +402,7 @@ func (s *Service) ListProbes(user *users_models.User) ([]ProbeView, error) {
 			if member.ProbeID == probe.ID {
 				live := s.now().Sub(member.LastSeenAt) <= memberLiveFor
 				view.Members = append(view.Members, MemberView{ProbeMember: *member, Live: live})
+				view.Browser = view.Browser || live && member.Browser
 			}
 		}
 		for _, check := range checks {
@@ -554,6 +615,11 @@ func (s *Service) summary(
 	}
 	if full.Request != nil {
 		view.Definition.Request = &spec.HTTPRequest{Method: full.Request.Method, URL: address(full.Request.URL)}
+	}
+	if full.Browser != nil {
+		view.Definition.Browser = &spec.BrowserOptions{
+			Viewport: full.Browser.Viewport, WaitFor: full.Browser.WaitFor, Screenshot: full.Browser.Screenshot,
+		}
 	}
 	for _, step := range full.Steps {
 		view.Definition.Steps = append(view.Definition.Steps, spec.Step{

@@ -86,6 +86,14 @@ type yamlMonitor struct {
 	Variables map[string]string `yaml:"variables,omitempty"`
 	Cookies   *bool             `yaml:"cookies,omitempty"`
 	Steps     []yamlStep        `yaml:"steps,omitempty"`
+	Browser   *yamlBrowser      `yaml:"browser,omitempty"`
+}
+
+type yamlBrowser struct {
+	Viewport   string `yaml:"viewport,omitempty"`
+	WaitFor    string `yaml:"wait_for,omitempty"`
+	Selector   string `yaml:"selector,omitempty"`
+	Screenshot *bool  `yaml:"screenshot,omitempty"`
 }
 
 type yamlStep struct {
@@ -336,6 +344,10 @@ func (raw yamlMonitor) toMonitor(defaults resolvedDefaults) (*Monitor, error) {
 			RTTWarnMs:    raw.ICMP.RTTWarnMs,
 		}
 	}
+	if raw.Browser != nil {
+		browser := BrowserOptions(*raw.Browser)
+		monitor.Definition.Browser = &browser
+	}
 	assertions, err := parseAssertions(raw.Assertions)
 	if err != nil {
 		return nil, err
@@ -407,7 +419,9 @@ func assertionNodes(assertions []Assertion) ([]yaml.Node, error) {
 
 // parseAssertion reads one list item: `status: 200`, `status: {in: [...]}`,
 // `response_time_ms: {below: 800, severity: warn}`, `header: {name, contains}`,
-// `json: {path, equals|exists}`, `body: {contains|matches}`.
+// `json: {path, equals|exists}`, `body: {contains|matches}`, and for browser checks
+// `load_time_ms|lcp_ms|cls: {below}`, `element: {path, exists}`, `text|title: {contains}`,
+// `page_errors: none`.
 func parseAssertion(node *yaml.Node) (Assertion, error) {
 	if node.Kind != yaml.MappingNode || len(node.Content) != 2 {
 		return Assertion{}, errors.New("each assertion is one `kind: value` entry")
@@ -415,6 +429,10 @@ func parseAssertion(node *yaml.Node) (Assertion, error) {
 	kind, value := node.Content[0].Value, node.Content[1]
 	assertion := Assertion{Kind: kind}
 	if value.Kind == yaml.ScalarNode {
+		if kind == AssertPageErrors && value.Value == OpNone {
+			assertion.Op = OpNone
+			return assertion, nil
+		}
 		if kind != AssertStatus {
 			return Assertion{}, fmt.Errorf("%s needs options, e.g. {below: 800}", kind)
 		}
@@ -451,12 +469,18 @@ func parseAssertion(node *yaml.Node) (Assertion, error) {
 				return Assertion{}, errors.New("exists only supports true")
 			}
 			assertion.Op = OpExists
+		case OpNone:
+			if option.Value != "true" {
+				return Assertion{}, errors.New("none only supports true")
+			}
+			assertion.Op = OpNone
 		default:
 			return Assertion{}, fmt.Errorf("unknown option %q", key)
 		}
 	}
 	if assertion.Op == "" {
-		return Assertion{}, fmt.Errorf("%s needs an operator (equals, in, below, contains, matches or exists)", kind)
+		return Assertion{}, fmt.Errorf(
+			"%s needs an operator (equals, in, below, contains, matches, exists or none)", kind)
 	}
 	return assertion, nil
 }
@@ -523,6 +547,10 @@ func fromMonitor(monitor Monitor) (yamlMonitor, error) {
 	if d.ICMP != nil {
 		raw.ICMP = &yamlICMP{Count: d.ICMP.Count, MaxLossRatio: d.ICMP.MaxLossRatio, RTTWarnMs: d.ICMP.RTTWarnMs}
 	}
+	if d.Browser != nil {
+		browser := yamlBrowser(*d.Browser)
+		raw.Browser = &browser
+	}
 	nodes, err := assertionNodes(d.Assertions)
 	if err != nil {
 		return raw, err
@@ -537,6 +565,8 @@ func assertionNode(a Assertion) (yaml.Node, error) {
 	case a.Kind == AssertStatus && a.Op == OpEquals && a.Severity != SeverityWarn:
 		code, _ := strconv.Atoi(a.Value)
 		value = code
+	case a.Op == OpNone && a.Severity != SeverityWarn:
+		value = OpNone
 	default:
 		options := map[string]any{}
 		switch a.Op {
@@ -546,6 +576,8 @@ func assertionNode(a Assertion) (yaml.Node, error) {
 			options[OpBelow] = a.Number
 		case OpExists:
 			options[OpExists] = true
+		case OpNone:
+			options[OpNone] = true
 		default:
 			options[a.Op] = a.Value
 		}
