@@ -91,6 +91,22 @@
       "pinDigests": true
     },
     {
+      "description": "The browser of browser monitors, pinned in the probe's Compose file and chart: updates carry security fixes, so a new major version is offered like any other, in one PR for both files",
+      "matchPackageNames": [
+        "/(^|/)chromedp/headless-shell$/"
+      ],
+      "groupName": "Chromium for browser monitors",
+      "groupSlug": "probe-chromium",
+      "dependencyDashboardApproval": false
+    },
+    {
+      "description": "Our own images are bumped by the release PR",
+      "matchPackageNames": [
+        "/^ghcr\\.io/obzly//"
+      ],
+      "enabled": false
+    },
+    {
       "description": "Floating tags in local/demo compose files are intentional",
       "matchCurrentValue": "/^(latest|main)$/",
       "enabled": false

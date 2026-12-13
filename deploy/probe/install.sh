@@ -6,15 +6,22 @@
 #
 # OBZLY_PROBE_VERSION picks a release (default: the latest); OBZLY_RELEASES
 # is where releases are downloaded from; OBZLY_PROBE_ENV_ALLOW is written to
-# the service's environment file. When cosign is installed, checksums.txt
-# must be signed by obzly/obzly's release workflow (releases from v1.2.5);
-# OBZLY_PROBE_SKIP_SIGNATURE=1 skips that, e.g. for an older release.
+# the service's environment file. OBZLY_PROBE_CHROMIUM_PATH names a Chromium,
+# Chrome or Edge installed here, for browser monitors.
+#
+# When cosign is installed, checksums.txt must be signed by obzly/obzly's
+# release workflow (releases from v1.2.5); OBZLY_PROBE_SKIP_SIGNATURE=1 skips
+# that, e.g. for an older release.
 set -eu
 
 : "${OBZLY_CONTROL_PLANE_URL:?set OBZLY_CONTROL_PLANE_URL to the control plane address}"
 : "${OBZLY_PROBE_TOKEN:?set OBZLY_PROBE_TOKEN to the token shown when the probe was added}"
 RELEASES="${OBZLY_RELEASES:-https://github.com/obzly/obzly/releases}"
 
+if [ -n "${OBZLY_PROBE_CHROMIUM_PATH:-}" ] && [ ! -x "$OBZLY_PROBE_CHROMIUM_PATH" ]; then
+  echo "no browser at $OBZLY_PROBE_CHROMIUM_PATH: install Chromium first, or leave OBZLY_PROBE_CHROMIUM_PATH out" >&2
+  exit 1
+fi
 [ "$(id -u)" -eq 0 ] || { echo "run as root (sudo)" >&2; exit 1; }
 command -v systemctl >/dev/null || { echo "systemd is required; use the Docker image otherwise" >&2; exit 1; }
 
@@ -83,8 +90,21 @@ OBZLY_PROBE_TOKEN=$OBZLY_PROBE_TOKEN
 # and the names OBZLY_PROBE_ENV_ALLOW lists (comma-separated, a trailing *
 # is a prefix); never OBZLY_PROBE_*, AWS_*, AZURE_* or GOOGLE_*.
 OBZLY_PROBE_ENV_ALLOW=${OBZLY_PROBE_ENV_ALLOW:-}
+# The browser of browser monitors; none when empty.
+OBZLY_PROBE_CHROMIUM_PATH=${OBZLY_PROBE_CHROMIUM_PATH:-}
 CONFIG
 chmod 0600 /etc/obzly-probe.env
+
+# JavaScript engines write the code they run, and Chromium's sandbox needs its
+# own namespaces: only a probe with a browser gets this.
+override=/etc/systemd/system/obzly-probe.service.d/browser.conf
+if [ -n "${OBZLY_PROBE_CHROMIUM_PATH:-}" ]; then
+  mkdir -p "${override%/*}"
+  (umask 022 && printf '[Service]\nMemoryDenyWriteExecute=false\n' > "$override")
+  chmod 0755 "${override%/*}"
+else
+  rm -f "$override"
+fi
 
 install -m 0644 "$workdir/obzly-probe.service" /etc/systemd/system/obzly-probe.service
 systemctl daemon-reload

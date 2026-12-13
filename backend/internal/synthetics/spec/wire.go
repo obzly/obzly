@@ -1,6 +1,11 @@
 package spec
 
-import "time"
+import (
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+)
 
 // TokenPrefix marks a probe token (obz_prb_...).
 const TokenPrefix = "obz_prb_"
@@ -11,7 +16,82 @@ const (
 	HeaderInstance = "X-Obzly-Probe-Instance"
 	HeaderChecks   = "X-Obzly-Probe-Checks"
 	HeaderMembers  = "X-Obzly-Probe-Members"
+	// HeaderCapabilities lists what this instance can do beyond the basic checks
+	// (CapabilityBrowser); HeaderBrowserMembers answers with the live members that have it, who
+	// share the group's browser checks.
+	HeaderCapabilities   = "X-Obzly-Probe-Capabilities"
+	HeaderBrowserMembers = "X-Obzly-Probe-Browser-Members"
+
+	// CapabilityBrowser: the instance has a working browser.
+	CapabilityBrowser = "browser"
+
+	// HeaderBrowsers lists the browsers the instance was given, working or not, as FormatBrowsers
+	// writes them; nothing for an instance without any.
+	HeaderBrowsers = "X-Obzly-Probe-Browsers"
 )
+
+// BrowserChromium is the one browser probes run so far. Edge and Chrome count as it.
+const BrowserChromium = "chromium"
+
+// Why a browser doesn't work (BrowserStatus.Problem).
+const (
+	BrowserProblemStarting    = "starting"
+	BrowserProblemUnreachable = "unreachable"
+	BrowserProblemSandbox     = "sandbox"
+	BrowserProblemOptions     = "options"
+	BrowserProblemFailed      = "failed"
+)
+
+// maxBrowsers and maxBrowserField bound what an instance may report.
+const (
+	maxBrowsers     = 8
+	maxBrowserField = 64
+)
+
+// BrowserStatus is one browser of a probe instance: Version when it works, else Problem.
+type BrowserStatus struct {
+	Name    string `json:"name"`
+	Version string `json:"version,omitempty"`
+	Problem string `json:"problem,omitempty"`
+}
+
+// Works reports whether browser checks can use it.
+func (s BrowserStatus) Works() bool { return s.Version != "" && s.Problem == "" }
+
+// FormatBrowsers writes browsers for HeaderBrowsers: chromium;version=Chrome/160.0.1, or
+// chromium;problem=sandbox.
+func FormatBrowsers(browsers []BrowserStatus) string {
+	var parts []string
+	for _, browser := range browsers {
+		if !browser.Works() {
+			parts = append(parts, browser.Name+";problem="+browser.Problem)
+		} else {
+			parts = append(parts, browser.Name+";version="+browser.Version)
+		}
+	}
+	return strings.Join(parts, ",")
+}
+
+// ParseBrowsers reads FormatBrowsers' text and leaves out what doesn't look like it.
+func ParseBrowsers(text string) []BrowserStatus {
+	browsers := []BrowserStatus{}
+	for _, part := range strings.Split(text, ",") {
+		name, detail, _ := strings.Cut(strings.TrimSpace(part), ";")
+		key, value, _ := strings.Cut(detail, "=")
+		if len(browsers) == maxBrowsers || !browserField.MatchString(name) || !browserField.MatchString(value) {
+			continue
+		}
+		switch key {
+		case "version":
+			browsers = append(browsers, BrowserStatus{Name: name, Version: value})
+		case "problem":
+			browsers = append(browsers, BrowserStatus{Name: name, Problem: value})
+		}
+	}
+	return browsers
+}
+
+var browserField = regexp.MustCompile(fmt.Sprintf(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,%d}$`, maxBrowserField-1))
 
 // ProbeConfig is what GET /api/v1/synthetics/probe/config returns: this
 // probe's checks with secrets filled in, and where to send results.
@@ -102,6 +182,48 @@ type RunResult struct {
 	FromControlPlane bool `json:"fromControlPlane,omitempty"`
 	// Steps: a multi-step run, every step in order (skipped ones too).
 	Steps []StepResult `json:"steps,omitempty"`
+	// Browser: what a browser run measured and saw.
+	Browser *BrowserResult `json:"browser,omitempty"`
+}
+
+// BrowserResult is the page of a browser run. URLs are kept without their query string.
+type BrowserResult struct {
+	FinalURL string `json:"finalUrl,omitempty"`
+	Title    string `json:"title,omitempty"`
+	Viewport string `json:"viewport,omitempty"`
+	// LoadMs is when the load event ended; the run's durationMs also covers what it waited for.
+	LoadMs float64 `json:"loadMs,omitempty"`
+	// Web Vitals, nil when the page never reported one.
+	LCPMs  *float64 `json:"lcpMs,omitempty"`
+	FCPMs  *float64 `json:"fcpMs,omitempty"`
+	TTFBMs *float64 `json:"ttfbMs,omitempty"`
+	CLS    *float64 `json:"cls,omitempty"`
+
+	Requests int `json:"requests,omitempty"`
+	// The counts cover the whole run; the lists hold the first few.
+	PageErrorCount     int             `json:"pageErrorCount,omitempty"`
+	PageErrors         []string        `json:"pageErrors,omitempty"`
+	ConsoleErrorCount  int             `json:"consoleErrorCount,omitempty"`
+	ConsoleErrors      []string        `json:"consoleErrors,omitempty"`
+	FailedRequestCount int             `json:"failedRequestCount,omitempty"`
+	FailedRequests     []FailedRequest `json:"failedRequests,omitempty"`
+
+	// ScreenshotID is a stored failure screenshot on the Site the results go to. Screenshot holds
+	// the picture itself for an editor Test only, which stores nothing. ScreenshotNote says why
+	// there is none.
+	ScreenshotID   string `json:"screenshotId,omitempty"`
+	Screenshot     []byte `json:"screenshot,omitempty"`
+	ScreenshotNote string `json:"screenshotNote,omitempty"`
+}
+
+// FailedRequest is a request of the page that got no answer or an error status.
+type FailedRequest struct {
+	URL    string `json:"url"`
+	Type   string `json:"type,omitempty"`
+	Status int    `json:"status,omitempty"`
+	Error  string `json:"error,omitempty"`
+	// Blocked: the probe's egress rules refused the address.
+	Blocked bool `json:"blocked,omitempty"`
 }
 
 // StepResult is one step of a multi-step run.

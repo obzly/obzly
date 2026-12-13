@@ -96,6 +96,7 @@ func (c *MetricCompactor) Close() error {
 // CompactSmallSegments merges runs of consecutive (by time) small segments
 // into fewer, larger ones, then builds missing rollups and partials.
 func (c *MetricCompactor) CompactSmallSegments(projectID uuid.UUID) (*CompactionResult, error) {
+	segments.SweepDue(c.objectStore, allStreams)
 	result := &CompactionResult{}
 	for _, stream := range streams {
 		if err := c.compactStream(projectID, stream, result); err != nil {
@@ -312,7 +313,7 @@ func (c *MetricCompactor) compactStream(projectID uuid.UUID, stream string, resu
 		}
 
 		committed, err := segments.CommitMerge(context.Background(), c.segmentRepo, c.publisher,
-			c.deleteSegmentData, group, segments.FromSegment(*merged))
+			c.discardSegmentData, c.deleteSegmentData, group, segments.FromSegment(*merged))
 		if errors.Is(err, segments.ErrMergeNotPublished) {
 			mergeErrs = append(mergeErrs, err)
 			continue
@@ -371,25 +372,16 @@ func (c *MetricCompactor) deleteSegments(records []*segments.SegmentRecord) erro
 }
 
 // deleteSegmentData removes the files and object-storage copies of segments
-// whose catalog rows are already gone.
+// whose catalog rows are already gone, after segments.DeleteGrace: queries
+// planned before the rows went may still read them.
 func (c *MetricCompactor) deleteSegmentData(records []*segments.SegmentRecord) error {
-	if err := c.compactor.DeleteSegmentFiles(records); err != nil {
-		return err
-	}
+	return segments.DeleteLater(c.compactor, c.objectStore, records, nil)
+}
 
-	if c.objectStore != nil {
-		var keys []string
-		for _, record := range records {
-			if record.ObjectKey != "" {
-				keys = append(keys, record.ObjectKey)
-			}
-		}
-		if err := c.objectStore.DeleteBatch(context.Background(), keys); err != nil {
-			return fmt.Errorf("failed to delete object storage copies of %d segments: %w", len(keys), err)
-		}
-	}
-
-	return nil
+// discardSegmentData removes data no catalog row ever listed (a merge
+// dropped before it replaced its sources) at once.
+func (c *MetricCompactor) discardSegmentData(records []*segments.SegmentRecord) error {
+	return segments.DeleteNow(context.Background(), c.compactor, c.objectStore, records, nil)
 }
 
 func idsOf(records []*segments.SegmentRecord) []uuid.UUID {

@@ -49,10 +49,12 @@ const (
 	evalParallelism = 8
 )
 
-// sample is one series' value from a rule's query.
+// sample is one series' value from a rule's query. Its notes are labels that describe
+// the alert without identifying it, so a changed note keeps the same alert.
 type sample struct {
 	labels Labels
 	value  float64
+	notes  Labels
 }
 
 // Evaluator runs alert rules on worker replicas, each of
@@ -181,6 +183,8 @@ func (e *Evaluator) advance(tx *gorm.DB, rule *AlertRule, samples []sample, now 
 		}
 		return silenced(silences, labels), nil
 	}
+	lastNotified, reminding := time.Time{}, false
+	var firing []*AlertState
 	active := map[string]bool{}
 	for _, s := range samples {
 		if !compare(rule.Comparison, s.value, rule.Threshold) {
@@ -188,10 +192,24 @@ func (e *Evaluator) advance(tx *gorm.DB, rule *AlertRule, samples []sample, now 
 		}
 		labels := alertLabels(rule, s.labels)
 		fp := fingerprint(labels)
+		if active[fp] {
+			continue
+		}
 		active[fp] = true
+		for name, value := range s.notes {
+			labels[name] = value
+		}
 		state, ok := states[fp]
 		if !ok || state.State == StateResolved {
 			state = &AlertState{RuleID: rule.ID, Fingerprint: fp, State: StatePending, ActiveAt: now}
+		}
+		if state.State == StateFiring && state.LastNotifiedAt != nil {
+			if state.LastNotifiedAt.After(lastNotified) {
+				lastNotified = *state.LastNotifiedAt
+			}
+			if severityRank(s.notes["severity"]) > severityRank(state.Labels["severity"]) {
+				state.LastNotifiedAt = nil // got worse: notify again
+			}
 		}
 		state.Labels, state.Value, state.UpdatedAt = labels, s.value, now
 		if state.State == StatePending && !now.Before(state.ActiveAt.Add(time.Duration(rule.ForSeconds)*time.Second)) {
@@ -200,7 +218,7 @@ func (e *Evaluator) advance(tx *gorm.DB, rule *AlertRule, samples []sample, now 
 				return err
 			}
 		}
-		if state.State == StateFiring && dueToNotify(rule, state, now) {
+		if state.State == StateFiring {
 			muted, err := mutedNow(labels)
 			if err != nil {
 				return err
@@ -208,20 +226,42 @@ func (e *Evaluator) advance(tx *gorm.DB, rule *AlertRule, samples []sample, now 
 			if muted {
 				// Held, not dropped: the first evaluation after the silence
 				// (a maintenance window) ends notifies if it still fires.
-				state.LastNotifiedAt = nil
-			} else {
-				if err := e.enqueue(tx, rule, state, StatusFiring, now); err != nil {
-					return err
+				if dueToNotify(rule, state, now) {
+					state.LastNotifiedAt = nil
 				}
-				state.LastNotifiedAt = &now
+			} else {
+				firing = append(firing, state)
+				reminding = reminding || state.LastNotifiedAt != nil && dueToNotify(rule, state, now)
 			}
 		}
-		if err := tx.Save(state).Error; err != nil {
-			return err
+		if state.State != StateFiring {
+			if err := tx.Save(state).Error; err != nil {
+				return err
+			}
+		} else {
+			states[fp] = state
 		}
 	}
+	var toNotify, resolved []*AlertState
+	for _, state := range firing {
+		// One reminder covers the whole group instead of one per alert's own clock.
+		if dueToNotify(rule, state, now) || rule.GroupAlerts && reminding {
+			state.LastNotifiedAt = &now
+			toNotify = append(toNotify, state)
+		}
+	}
+	if reminding {
+		lastNotified = time.Time{}
+	}
+	stillFiring := false
 	for fp, state := range states {
 		if active[fp] {
+			if state.State == StateFiring {
+				stillFiring = true
+				if err := tx.Save(state).Error; err != nil {
+					return err
+				}
+			}
 			continue
 		}
 		switch state.State {
@@ -231,9 +271,7 @@ func (e *Evaluator) advance(tx *gorm.DB, rule *AlertRule, samples []sample, now 
 			}
 		case StateFiring:
 			state.State, state.ResolvedAt, state.UpdatedAt = StateResolved, &now, now
-			if err := e.enqueue(tx, rule, state, StatusResolved, now); err != nil {
-				return err
-			}
+			resolved = append(resolved, state)
 			if err := tx.Save(state).Error; err != nil {
 				return err
 			}
@@ -245,7 +283,8 @@ func (e *Evaluator) advance(tx *gorm.DB, rule *AlertRule, samples []sample, now 
 			}
 		}
 	}
-	return nil
+	sort.Slice(resolved, func(i, j int) bool { return resolved[i].ActiveAt.Before(resolved[j].ActiveAt) })
+	return e.enqueueAll(tx, rule, toNotify, resolved, lastNotified, stillFiring, now)
 }
 
 func dueToNotify(rule *AlertRule, state *AlertState, now time.Time) bool {
@@ -254,26 +293,6 @@ func dueToNotify(rule *AlertRule, state *AlertState, now time.Time) bool {
 	}
 	return rule.RepeatSeconds > 0 &&
 		!now.Before(state.LastNotifiedAt.Add(time.Duration(rule.RepeatSeconds)*time.Second))
-}
-
-func (e *Evaluator) enqueue(tx *gorm.DB, rule *AlertRule, state *AlertState, status string, now time.Time) error {
-	ruleID := rule.ID
-	notification := Notification{
-		Status: status, ProjectID: rule.ProjectID, RuleID: &ruleID, RuleName: rule.Name, Source: rule.Source,
-		Summary: rule.Summary, Comparison: rule.Comparison, Threshold: rule.Threshold, Measured: state.Value,
-		Labels: state.Labels, Fingerprint: state.Fingerprint, StartsAt: state.ActiveAt, EndsAt: state.ResolvedAt,
-		Kind: KindAlert, Severity: notificationSeverity(rule, state.Labels), RuleDescription: rule.Description,
-	}
-	for _, channelID := range rule.ChannelIDs {
-		item := &OutboxItem{
-			ID: uuid.New(), ProjectID: rule.ProjectID, ChannelID: channelID, RuleID: &ruleID,
-			Fingerprint: state.Fingerprint, Status: status, Payload: notification, NextAttemptAt: now, CreatedAt: now,
-		}
-		if err := tx.Create(item).Error; err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // notificationSeverity is the rule's severity, or for a managed rule whose
@@ -381,9 +400,10 @@ func (e *Evaluator) query(ctx context.Context, rule *AlertRule, now time.Time) (
 			samples = []sample{{labels: Labels{}, value: 0}}
 		}
 		return samples, nil
-	case SourceAICost, SourceCloudCost, SourceCloudPosture:
+	case SourceAICost, SourceCloudCost, SourceCloudPosture, SourceSiteHealth:
 		source := map[string]AICostSource{
 			SourceAICost: aiCostSource, SourceCloudCost: cloudCostSource, SourceCloudPosture: cloudPostureSource,
+			SourceSiteHealth: siteHealthSource,
 		}[rule.Source]
 		if source == nil {
 			return nil, fmt.Errorf("the %s source isn't available on this Site", rule.Source)
@@ -394,7 +414,7 @@ func (e *Evaluator) query(ctx context.Context, rule *AlertRule, now time.Time) (
 		}
 		samples := make([]sample, 0, len(computed))
 		for _, s := range computed {
-			samples = append(samples, sample{labels: s.Labels, value: s.Value})
+			samples = append(samples, sample{labels: s.Labels, value: s.Value, notes: s.Notes})
 		}
 		if len(samples) > maxSeriesPerRule {
 			samples = samples[:maxSeriesPerRule]

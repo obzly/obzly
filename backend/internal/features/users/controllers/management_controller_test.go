@@ -924,6 +924,7 @@ func createInviteProjectTestRouter() *gin.Engine {
 	protected := v1.Group("").Use(users_middleware.AuthMiddleware(users_services.GetUserService()))
 
 	GetManagementController().RegisterRoutes(protected.(*gin.RouterGroup))
+	GetUserController().RegisterSessionRoutes(protected.(*gin.RouterGroup))
 	GetUserController().RegisterProtectedRoutes(protected.(*gin.RouterGroup))
 	projects_controllers.GetProjectController().RegisterRoutes(protected.(*gin.RouterGroup))
 	projects_controllers.GetMembershipController().RegisterRoutes(protected.(*gin.RouterGroup))

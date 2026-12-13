@@ -39,7 +39,7 @@ jobs:
           fi
           echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
 
-      # The charts, the Kubernetes manifests and the VM installer deploy
+      # The charts, the Kubernetes manifests, the probe's Compose file and the VM installer deploy
       # this release by default, so the release PR must have bumped them.
       - name: Check the repo points at this version
         run: |
@@ -53,7 +53,7 @@ jobs:
           grep -qx "OBZLY_IMAGE_TAG=v${VERSION}" deploy/docker/.env.example || { echo "::error file=deploy/docker/.env.example::OBZLY_IMAGE_TAG isn't v${VERSION}"; stale=1; }
           while IFS= read -r line; do
             echo "::error::${line} (expected :v${VERSION})"; stale=1
-          done < <(grep -rnE "image: ghcr\.io/obzly/obzly(-probe)?:" deploy/kubernetes | grep -v ":v${VERSION}\$" || true)
+          done < <(grep -rnE "image: ghcr\.io/obzly/obzly(-probe)?:" deploy/kubernetes deploy/probe | grep -v ":v${VERSION}\$" || true)
           # The notes become the GitHub Release body, where repo-relative links don't resolve.
           notes="docs/releases/v${VERSION}.md"
           if [ -f "$notes" ]; then
@@ -174,7 +174,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
           cache: false
 
       - name: Install cosign
@@ -201,7 +201,8 @@ jobs:
               -ldflags "-s -w -X main.version=${VERSION}" -o "$DIST/obzly-probe_linux_${arch}" ./cmd/probe)
             go version -m "$DIST/obzly-probe_linux_${arch}" | grep "vcs.modified=false" > /dev/null
           done
-          cp deploy/probe/install.sh deploy/probe/obzly-probe.service "$DIST/"
+          cp deploy/probe/install.sh deploy/probe/obzly-probe.service deploy/probe/seccomp-browser.json \
+            deploy/probe/compose.browser.yaml "$DIST/"
           # The VM installer (README), its image tag pinned to this release.
           sed "s/^OBZLY_DEFAULT_IMAGE_TAG=.*/OBZLY_DEFAULT_IMAGE_TAG=\"v${VERSION}\"/" install-obzly.sh > "$DIST/install-obzly.sh"
           grep -q "^OBZLY_DEFAULT_IMAGE_TAG=\"v${VERSION}\"$" "$DIST/install-obzly.sh"
@@ -226,7 +227,7 @@ jobs:
           set -euo pipefail
           DIST="$RUNNER_TEMP/dist"
           (cd "$DIST" && sha256sum obzly-probe_linux_amd64 obzly-probe_linux_arm64 install.sh obzly-probe.service \
-            install-obzly.sh obzly-probe_linux_amd64.spdx.json obzly-probe_linux_arm64.spdx.json > checksums.txt)
+            seccomp-browser.json compose.browser.yaml install-obzly.sh obzly-probe_linux_amd64.spdx.json obzly-probe_linux_arm64.spdx.json > checksums.txt)
           cosign sign-blob --yes --bundle "$DIST/checksums.txt.sigstore.json" "$DIST/checksums.txt"
 
       - name: Attest the release files' provenance
@@ -237,6 +238,8 @@ jobs:
             ${{ runner.temp }}/dist/obzly-probe_linux_arm64
             ${{ runner.temp }}/dist/install.sh
             ${{ runner.temp }}/dist/obzly-probe.service
+            ${{ runner.temp }}/dist/seccomp-browser.json
+            ${{ runner.temp }}/dist/compose.browser.yaml
             ${{ runner.temp }}/dist/install-obzly.sh
             ${{ runner.temp }}/dist/checksums.txt
 
@@ -279,6 +282,6 @@ jobs:
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Obzly v${VERSION}" --notes-file notes.md --generate-notes \
             "$DIST/obzly-probe_linux_amd64" "$DIST/obzly-probe_linux_arm64" "$DIST/install.sh" \
-            "$DIST/obzly-probe.service" "$DIST/install-obzly.sh" "$DIST/checksums.txt" \
+            "$DIST/obzly-probe.service" "$DIST/seccomp-browser.json" "$DIST/compose.browser.yaml" "$DIST/install-obzly.sh" "$DIST/checksums.txt" \
             "$DIST/checksums.txt.sigstore.json" "$DIST/obzly-probe_linux_amd64.spdx.json" \
             "$DIST/obzly-probe_linux_arm64.spdx.json"

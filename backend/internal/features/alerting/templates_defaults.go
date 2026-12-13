@@ -9,7 +9,8 @@ import (
 // The built-in templates. Each starts its title with .Emoji, empty when the
 // channel's "Use emoji" is off.
 const (
-	defaultTitle = `{{if .Emoji}}{{.Emoji}} {{end}}[{{upper .Status}}] {{if not .Test}}{{.Severity}}: {{end}}{{.Rule.Name}}`
+	defaultTitle = `{{if .Emoji}}{{.Emoji}} {{end}}[{{upper .Status}}] {{if not .Test}}{{.Severity}}: {{end}}{{.Rule.Name}}` +
+		`{{if .Alerts}} ({{.AlertCount}} alerts){{end}}`
 
 	defaultEmailBody = defaultTitle + `
 {{- if .Summary}}
@@ -22,6 +23,12 @@ Signals: {{.Incident.SignalCount}} ({{.Incident.ErrorLogs}} error logs, {{.Incid
 {{- range .Incident.TopServices}}
 - {{.Name}}: {{.Total}} errors
 {{- end}}
+{{else if .Alerts}}
+{{range .Alerts}}- {{range $i, $l := .SortedLabels}}{{if $i}}, {{end}}{{$l.Name}}={{$l.Value}}{{end}}: {{.Value}}{{if .Duration}} ({{.Duration}}){{end}}
+{{end -}}
+{{if .MoreAlerts}}and {{.MoreAlerts}} more
+{{end}}
+Threshold {{.Comparison}} {{.Threshold}}
 {{else if not .Test}}
 Value {{.Value}} ({{.Comparison}} {{.Threshold}})
 {{end -}}
@@ -48,6 +55,14 @@ Services: {{join ", " .Incident.Services}} · {{.Incident.SignalCount}} signals
 {{- range .Incident.TopServices}}
 • {{.Name}}: {{.Total}} errors
 {{- end}}
+{{- else if .Alerts}}
+{{- range .Alerts}}
+• {{range $i, $l := .SortedLabels}}{{if $i}}, {{end}}` + "`{{$l.Name}}={{$l.Value}}`" + `{{end}}: ` + "`{{.Value}}`" + `{{if .Duration}} ({{.Duration}}){{end}}
+{{- end}}
+{{- if .MoreAlerts}}
+and {{.MoreAlerts}} more
+{{- end}}
+Threshold {{.Comparison}} {{.Threshold}}
 {{- else if not .Test}}
 Value ` + "`{{.Value}}`" + ` ({{.Comparison}} {{.Threshold}})
 {{- end}}
@@ -107,6 +122,20 @@ func sampleNotifications(now time.Time) []templateSample {
 		}
 		return n
 	}
+	group := func(status string) Notification {
+		var alerts []GroupedAlert
+		for i, service := range []string{"checkout", "payments", "cart"} {
+			alerts = append(alerts, GroupedAlert{
+				Labels: Labels{"alertname": "High error rate", "env": "production", "service_name": service},
+				Value:  0.0734 + float64(i)/50, Severity: SeverityHigh, Fingerprint: service,
+				StartsAt: startsAt.Add(time.Duration(i) * time.Minute),
+			})
+		}
+		return regroup(Notification{
+			Kind: KindAlert, Status: status, ProjectID: projectID, RuleID: &ruleID, RuleName: "High error rate",
+			Source: SourceMetrics, Summary: "5xx responses above 5% for 5 minutes", Comparison: ">", Threshold: 0.05,
+		}, alerts)
+	}
 	test := Notification{
 		Kind: KindAlert, Status: StatusTest, Severity: SeverityMedium, RuleName: "Test notification from Obzly",
 		Summary: "If you can read this, the channel ops-alerts works.", Labels: Labels{"channel": "ops-alerts"},
@@ -143,5 +172,6 @@ func sampleNotifications(now time.Time) []templateSample {
 		{"test", "Test", test},
 		{"incident-open", "Incident opened", incident(StatusFiring)},
 		{"incident-end", "Incident ended", incident(StatusResolved)},
+		{"firing-group", "Several alerts firing", group(StatusFiring)},
 	}
 }

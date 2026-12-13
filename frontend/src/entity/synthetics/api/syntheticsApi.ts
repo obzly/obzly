@@ -95,6 +95,18 @@ export const syntheticsApi = {
       body(request).setSignal(signal),
     ),
 
+  /** A failed browser run's screenshot, kept on the destination's Site. */
+  screenshot: (
+    siteId: string,
+    projectId: string,
+    screenshotId: string,
+    signal?: AbortSignal,
+  ): Promise<Blob> =>
+    apiHelper.fetchGetBlob(
+      `${siteBase(siteId)}/projects/${projectId}/synthetics/screenshots/${encodeURIComponent(screenshotId)}`,
+      new RequestOptions().setSignal(signal),
+    ),
+
   /**
    * Run log lines of one check (newest first), each with its full result.
    * failuresOnly keeps the runs that weren't green (logged at warn or error).

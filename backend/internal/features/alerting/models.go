@@ -37,6 +37,9 @@ const (
 	// SourceCloudPosture: new or reopened posture findings (managed rules only; see
 	// SetCloudPostureSource).
 	SourceCloudPosture = "cloud_posture"
+	// SourceSiteHealth: this Site's failing health checks (one managed rule; see
+	// SetSiteHealthSource).
+	SourceSiteHealth = "site_health"
 )
 
 // Channel kinds.
@@ -149,6 +152,8 @@ type AlertRule struct {
 	Severity string `json:"severity" gorm:"column:severity"`
 	// Description is the rule's runbook text, .Rule.Description in templates.
 	Description string `json:"description" gorm:"column:description"`
+	// GroupAlerts: alerts that fire or resolve together go out as one message.
+	GroupAlerts bool `json:"groupAlerts" gorm:"column:group_alerts"`
 }
 
 func (AlertRule) TableName() string { return "alert_rules" }
@@ -279,6 +284,8 @@ type OutboxItem struct {
 	FailedAt      *time.Time   `gorm:"column:failed_at"`
 	LastError     string       `gorm:"column:last_error"`
 	CreatedAt     time.Time    `gorm:"column:created_at"`
+	// GroupOpen: a grouped notification waiting for NextAttemptAt, which alerts may join.
+	GroupOpen bool `gorm:"column:group_open"`
 }
 
 func (OutboxItem) TableName() string { return "notification_outbox" }
@@ -311,6 +318,9 @@ type Notification struct {
 	Fingerprint string           `json:"fingerprint,omitempty"`
 	StartsAt    time.Time        `json:"startsAt"`
 	EndsAt      *time.Time       `json:"endsAt,omitempty"`
+	// Alerts are a grouped notification's alerts; the fields above then describe them all
+	// (see regroup).
+	Alerts []GroupedAlert `json:"alerts,omitempty"`
 }
 
 // IncidentDetails is what an incident notification says about it.

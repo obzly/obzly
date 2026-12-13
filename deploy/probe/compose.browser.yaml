@@ -1,0 +1,91 @@
+# obzly-probe with a browser beside it, for browser monitors (docs/SYNTHETICS.md "Browser checks").
+# Keep seccomp-browser.json next to this file, and the settings in .env:
+#
+#   OBZLY_CONTROL_PLANE_URL=https://obzly.example.com
+#   OBZLY_PROBE_TOKEN=obz_prb_...
+#
+#   docker compose -f compose.browser.yaml up -d
+name: obzly-probe
+
+services:
+  probe:
+    image: ghcr.io/obzly/obzly-probe:v1.3.0
+    restart: unless-stopped
+    # Monitors' OBZLY_SECRET_* values go in .env as well.
+    env_file: .env
+    environment:
+      OBZLY_PROBE_CHROMIUM_URL: http://127.0.0.1:9223
+      # The browser container checks this to notice that the probe restarted.
+      OBZLY_PROBE_HEALTH_ADDR: 127.0.0.1:8080
+    volumes:
+      - obzly-probe:/var/lib/obzly-probe
+
+  # Shares the probe's network, so its DevTools port is reachable from the probe only. It gets none
+  # of the probe's settings.
+  chromium:
+    image: chromedp/headless-shell:160.0.8195.19@sha256:d37e2e4618c3c2616e71c17a22df2689c5c22ce526972fb759b60d009251832b
+    restart: unless-stopped
+    depends_on: [probe]
+    network_mode: service:probe
+    init: true
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+      # What Chromium's own sandbox needs, which Docker's default profile refuses.
+      - seccomp=seccomp-browser.json
+    tmpfs: ["/tmp:mode=1777"]
+    shm_size: 512m
+    mem_limit: 2g
+    environment:
+      HOME: /tmp
+    # A restarted probe has a new network, which this container joins only by starting again: it ends
+    # when the browser or the probe is gone, and the restart policy brings it back.
+    entrypoint:
+      - bash
+      - -c
+      - |
+        /headless-shell/headless-shell "$$@" &
+        while sleep 5 && kill -0 $$! && (: < /dev/tcp/127.0.0.1/8080); do :; done 2> /dev/null
+        exit 1
+      - chromium
+    # The probe refuses a browser without these; the same list as in the Helm chart.
+    command:
+      - --headless
+      - --remote-debugging-port=9223
+      - --user-data-dir=/tmp/profile
+      - --proxy-server=http://127.0.0.1:9
+      - '--proxy-bypass-list=<-loopback>'
+      - --enable-automation
+      - --no-first-run
+      - --enable-logging=none
+      - --no-default-browser-check
+      - --disable-background-networking
+      - --disable-background-timer-throttling
+      - --disable-backgrounding-occluded-windows
+      - --disable-renderer-backgrounding
+      - --disable-breakpad
+      - --disable-default-apps
+      - --disable-extensions
+      - --disable-hang-monitor
+      - --disable-sync
+      - --metrics-recording-only
+      - --password-store=basic
+      - --force-color-profile=srgb
+      - --disable-gpu
+      - --hide-scrollbars
+      - --mute-audio
+      - --lang=en-US
+      - '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1'
+      - --dns-prefetch-disable
+      - --disable-quic
+      - --force-webrtc-ip-handling-policy=disable_non_proxied_udp
+      - --webrtc-ip-handling-policy=disable_non_proxied_udp
+      - --no-pings
+      - --disable-component-update
+      - --disable-domain-reliability
+      - '--disable-features=Translate,AsyncDns,DnsOverHttps,MediaRouter,DialMediaRouteProvider,OptimizationHints,AutofillServerCommunication,CertificateTransparencyComponentUpdater,InterestFeedContentSuggestions,NetworkPrediction,WebTransport'
+
+volumes:
+  obzly-probe:

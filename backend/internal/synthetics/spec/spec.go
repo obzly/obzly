@@ -17,6 +17,8 @@ const (
 	TypeICMP = "icmp"
 	// TypeMulti runs HTTP steps in order, carrying values between them.
 	TypeMulti = "multi"
+	// TypeBrowser loads a page in Chromium, on probes that have it (CapabilityBrowser).
+	TypeBrowser = "browser"
 )
 
 // Run outcomes; also the monitor colours (plus "off" for disabled).
@@ -61,12 +63,23 @@ const (
 	AssertJSON         = "json"
 	AssertBody         = "body"
 
+	// Browser checks only, next to AssertStatus (the page's own document).
+	AssertLoadTime   = "load_time_ms"
+	AssertLCP        = "lcp_ms"
+	AssertCLS        = "cls"
+	AssertElement    = "element"
+	AssertText       = "text"
+	AssertTitle      = "title"
+	AssertPageErrors = "page_errors"
+
 	OpEquals   = "equals"
 	OpIn       = "in"
 	OpBelow    = "below"
 	OpContains = "contains"
 	OpMatches  = "matches"
 	OpExists   = "exists"
+	// OpNone: no uncaught page errors.
+	OpNone = "none"
 
 	SeverityFail = "fail"
 	SeverityWarn = "warn"
@@ -92,8 +105,27 @@ const (
 	MaxSteps                   = 10
 	MaxExtractsPerStep         = 10
 	MaxVariables               = 50
+
+	// A browser run loads a whole page, so it is slower and rarer than a request.
+	DefaultBrowserIntervalSeconds = 300
+	MinBrowserIntervalSeconds     = 60
+	DefaultBrowserTimeoutSeconds  = 30
+	MaxBrowserTimeoutSeconds      = 60
+	// MaxScreenshotBytes caps a failure screenshot (a JPEG of the viewport).
+	MaxScreenshotBytes = 300 << 10
+
 	// MaxValueBytes caps a variable's or an extracted value.
 	MaxValueBytes = 4 << 10
+)
+
+// Browser check options.
+const (
+	ViewportDesktop = "desktop"
+	ViewportMobile  = "mobile"
+
+	WaitLoad        = "load"
+	WaitNetworkIdle = "network_idle"
+	WaitSelector    = "selector"
 )
 
 // Extract sources.
@@ -132,6 +164,9 @@ type Definition struct {
 	Steps     []Step            `json:"steps,omitempty"`
 	Variables map[string]string `json:"variables,omitempty"`
 	Cookies   *bool             `json:"cookies,omitempty"`
+	// Browser: how a browser check loads Request's URL. Its request headers go to the page's own
+	// origin only.
+	Browser *BrowserOptions `json:"browser,omitempty"`
 }
 
 type HTTPRequest struct {
@@ -140,6 +175,17 @@ type HTTPRequest struct {
 	Headers         map[string]string `json:"headers,omitempty"`
 	Body            string            `json:"body,omitempty"`
 	FollowRedirects *bool             `json:"followRedirects,omitempty"`
+}
+
+// BrowserOptions are a browser check's viewport and when its page counts as loaded.
+type BrowserOptions struct {
+	// Viewport is ViewportDesktop or ViewportMobile.
+	Viewport string `json:"viewport,omitempty"`
+	// WaitFor is WaitLoad, WaitNetworkIdle or WaitSelector (Selector, after the load event).
+	WaitFor  string `json:"waitFor,omitempty"`
+	Selector string `json:"selector,omitempty"`
+	// Screenshot false keeps no picture of a failed run (pages can show personal data).
+	Screenshot *bool `json:"screenshot,omitempty"`
 }
 
 // Step is one request of a multi-step check. Its URL, header values, body
@@ -275,6 +321,22 @@ func (d Definition) VerifiesTLS() bool {
 // off.
 func (d Definition) KeepsCookies() bool {
 	return d.Cookies == nil || *d.Cookies
+}
+
+// KeepsScreenshot reports whether a failed browser run keeps a screenshot (the default).
+func (d Definition) KeepsScreenshot() bool {
+	return d.Browser == nil || d.Browser.Screenshot == nil || *d.Browser.Screenshot
+}
+
+// DefaultTimeoutFor is checkType's timeout when none is set, in seconds.
+func DefaultTimeoutFor(checkType string) int {
+	switch checkType {
+	case TypeMulti:
+		return DefaultMultiTimeoutSeconds
+	case TypeBrowser:
+		return DefaultBrowserTimeoutSeconds
+	}
+	return DefaultTimeoutSeconds
 }
 
 // RetryCount is how many times a failed run is tried again: Retries, else

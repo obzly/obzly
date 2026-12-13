@@ -1,0 +1,464 @@
+package system_health
+
+import (
+	"cmp"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+)
+
+// Minimum events before an error ratio means anything.
+const minEvents = 20
+
+// facts is everything the checks look at.
+type facts struct {
+	now                        time.Time
+	controlPlane               bool
+	objectStorage, jetStream   bool
+	replicas                   []Replica
+	pendingUploads             int64
+	oldestPendingUpload        *time.Time
+	labelIndexShare            float64
+	labelIndexFull             int
+	failedNotifications        int64
+	auditFinished              *time.Time
+	auditSampled, auditMissing int
+}
+
+type checkFunc func(f *facts) Check
+
+func evaluate(f *facts) []Check {
+	run := []checkFunc{replicasCheck, databaseCheck, valkeyCheck}
+	if !f.controlPlane {
+		run = append(run, ingestCheck, queriesCheck)
+		if f.jetStream {
+			run = append(run, bufferCheck)
+		}
+		if f.objectStorage {
+			run = append(run, uploadsCheck, objectStorageCheck, integrityCheck)
+		}
+		run = append(run, diskCheck, memoryCheck, compactionCheck, labelIndexCheck, notificationsCheck)
+	}
+	checks := make([]Check, 0, len(run))
+	for _, check := range run {
+		result := check(f)
+		if result.Status == StatusOK {
+			result.Hint = ""
+		}
+		checks = append(checks, result)
+	}
+	return checks
+}
+
+// worst is the overall status: that of the worst check.
+func worst(checks []Check) string {
+	status := StatusOK
+	for _, check := range checks {
+		if statusRank(check.Status) > statusRank(status) {
+			status = check.Status
+		}
+	}
+	return status
+}
+
+func replicasCheck(f *facts) Check {
+	check := Check{ID: "replicas", Title: "Replicas", Hint: "Look at the killed replica's last state: out of " +
+		"memory and failed liveness probes are the usual causes."}
+	var missing, crashed []string
+	crashes, live, workers := 0, 0, 0
+	for _, replica := range f.replicas {
+		if f.now.Sub(replica.ReportedAt) > replicaMissingAfter {
+			missing = append(missing, replica.Instance)
+			continue
+		}
+		live++
+		if replica.ServiceMode == "worker" || replica.ServiceMode == "all" {
+			workers++
+		}
+		recent := 0
+		for _, crash := range replica.Crashes {
+			if f.now.Sub(crash) < time.Hour {
+				recent++
+			}
+		}
+		if recent > 0 {
+			crashed = append(crashed, replica.Instance)
+			crashes += recent
+		}
+	}
+	var found []string
+	if !f.controlPlane && workers == 0 {
+		check.escalate(StatusCritical)
+		found = append(found, "No worker is reporting, so nothing is compacted, uploaded or alerted on")
+	}
+	if len(missing) > 0 {
+		check.escalate(StatusWarning)
+		found = append(found, fmt.Sprintf("%s stopped reporting without shutting down", names(missing)))
+	}
+	if crashes > 0 {
+		check.escalate(StatusWarning)
+		if crashes >= 3 {
+			check.escalate(StatusCritical)
+		}
+		found = append(
+			found,
+			fmt.Sprintf("%s killed and restarted %s in the last hour", names(crashed), times(crashes)),
+		)
+	}
+	return check.finish(found, fmt.Sprintf("%s reporting", plural(live, "replica")))
+}
+
+func databaseCheck(f *facts) Check {
+	check := Check{ID: "database", Title: "Database connections", Hint: "Requests are waiting for a Postgres " +
+		"connection: look for slow statements or locks in Postgres."}
+	var full []string
+	for _, replica := range f.live() {
+		if replica.Stats.DBConnectionsMax > 0 && replica.Stats.DBConnections >= replica.Stats.DBConnectionsMax {
+			full = append(full, replica.Instance)
+		}
+	}
+	if len(full) == 0 {
+		return check.finish(nil, "Every replica has free connections")
+	}
+	check.escalate(StatusWarning)
+	return check.finish([]string{names(full) + " using every Postgres connection allowed"}, "")
+}
+
+func valkeyCheck(f *facts) Check {
+	check := Check{ID: "valkey", Title: "Valkey", Hint: "Check that Valkey is running and reachable: locks, " +
+		"sessions and shared rate limits depend on it."}
+	if count := f.recent().ValkeyUnreachable; count > 0 {
+		check.escalate(StatusWarning)
+		return check.finish([]string{fmt.Sprintf("Unreachable %s in the last 10 minutes", times(int(count)))}, "")
+	}
+	return check.finish(nil, "Reachable")
+}
+
+func ingestCheck(f *facts) Check {
+	check := Check{ID: "ingest", Title: "Ingest", Hint: "Look for the reason in the api and worker logs."}
+	recent := f.recent()
+	var found []string
+	if recent.RowsLost > 0 {
+		check.escalate(StatusCritical)
+		found = append(found, fmt.Sprintf("%.0f rows lost in the last 10 minutes", recent.RowsLost))
+	}
+	if share, ok := ratio(recent.IngestErrors, recent.IngestRequests); ok && share >= 0.01 {
+		check.escalate(StatusWarning)
+		if share >= 0.1 {
+			check.escalate(StatusCritical)
+		}
+		found = append(found, fmt.Sprintf("%s of ingest requests failed in the last 10 minutes", percent(share)))
+	}
+	return check.finish(found, fmt.Sprintf("%.0f requests in the last 10 minutes, none lost", recent.IngestRequests))
+}
+
+func queriesCheck(f *facts) Check {
+	check := Check{ID: "queries", Title: "Queries", Hint: "Look for the failing requests in the system project's " +
+		"traces or the api logs."}
+	recent := f.recent()
+	share, ok := ratio(recent.QueryErrors, recent.Queries)
+	if !ok || share < 0.05 {
+		return check.finish(
+			nil,
+			fmt.Sprintf("%.0f in the last 10 minutes, %.0f failed", recent.Queries, recent.QueryErrors),
+		)
+	}
+	check.escalate(StatusWarning)
+	if share >= 0.25 {
+		check.escalate(StatusCritical)
+	}
+	return check.finish([]string{
+		fmt.Sprintf("%s of %.0f queries failed in the last 10 minutes", percent(share), recent.Queries),
+	}, "")
+}
+
+func bufferCheck(f *facts) Check {
+	check := Check{ID: "ingest-buffer", Title: "Ingest buffer", Hint: "A full buffer refuses new data. Add workers " +
+		"or CPU if it keeps growing; check the brokers if a copy is behind."}
+	streams := map[string]BufferStats{}
+	for _, replica := range f.live() {
+		for name, stats := range replica.Stats.Buffer {
+			streams[name] = stats
+		}
+	}
+	fullest, share := "", 0.0
+	var found []string
+	for _, name := range sortedKeys(streams) {
+		stats := streams[name]
+		if stats.MaxBytes > 0 && stats.Bytes/stats.MaxBytes >= share {
+			fullest, share = name, stats.Bytes/stats.MaxBytes
+		}
+		if stats.LaggingReplicas > 0 {
+			check.escalate(StatusWarning)
+			found = append(found, fmt.Sprintf("%s has %s behind or offline",
+				name, plural(int(stats.LaggingReplicas), "broker copy")))
+		}
+	}
+	if share >= 0.7 {
+		check.escalate(StatusWarning)
+		if share >= 0.9 {
+			check.escalate(StatusCritical)
+		}
+		found = append(found, fmt.Sprintf("%s is %s full", fullest, percent(share)))
+	}
+	if len(streams) == 0 {
+		return check.finish(nil, "Not measured yet")
+	}
+	return check.finish(found, fmt.Sprintf("%s full at most", percent(share)))
+}
+
+func uploadsCheck(f *facts) Check {
+	check := Check{ID: "uploads", Title: "Uploads to object storage", Hint: "Until a segment is uploaded its only " +
+		"copy is on a worker's disk. Check the bucket's permissions and the worker logs."}
+	if f.pendingUploads == 0 || f.oldestPendingUpload == nil {
+		return check.finish(nil, "Nothing waiting")
+	}
+	age := f.now.Sub(*f.oldestPendingUpload)
+	detail := fmt.Sprintf("%s waiting, the oldest for %s", plural(int(f.pendingUploads), "segment"), duration(age))
+	if age < 15*time.Minute {
+		return check.finish(nil, detail)
+	}
+	check.escalate(StatusWarning)
+	if age >= time.Hour {
+		check.escalate(StatusCritical)
+	}
+	return check.finish([]string{detail}, "")
+}
+
+func objectStorageCheck(f *facts) Check {
+	check := Check{ID: "object-storage", Title: "Object storage", Hint: "Check the bucket's permissions, " +
+		"credentials and network path."}
+	recent := f.recent()
+	share, ok := ratio(recent.ObjectStoreErrors, recent.ObjectStoreRequests)
+	if !ok || share < 0.05 {
+		return check.finish(nil, fmt.Sprintf("%.0f requests in the last 10 minutes, %.0f failed",
+			recent.ObjectStoreRequests, recent.ObjectStoreErrors))
+	}
+	check.escalate(StatusWarning)
+	if share >= 0.5 {
+		check.escalate(StatusCritical)
+	}
+	return check.finish([]string{fmt.Sprintf("%s of requests failed in the last 10 minutes", percent(share))}, "")
+}
+
+func integrityCheck(f *facts) Check {
+	check := Check{ID: "integrity", Title: "Stored data", Hint: "Sampled segments are missing or damaged in the " +
+		"bucket. Check for a lifecycle rule or anything else deleting objects."}
+	if f.auditFinished == nil || f.auditSampled == 0 {
+		return check.finish(nil, "Nothing checked yet")
+	}
+	if f.auditMissing == 0 {
+		return check.finish(nil, fmt.Sprintf("%s checked %s ago, all good",
+			plural(f.auditSampled, "segment"), duration(f.now.Sub(*f.auditFinished))))
+	}
+	check.escalate(StatusCritical)
+	return check.finish([]string{
+		fmt.Sprintf("%d of %s checked failed", f.auditMissing, plural(f.auditSampled, "segment")),
+	}, "")
+}
+
+// diskCheck warns above 85%: a Kubernetes node's disk sits just below it, where the kubelet
+// starts deleting unused images.
+func diskCheck(f *facts) Check {
+	return f.fullestReplica(Check{
+		ID: "disk", Title: "Disk", Hint: "Grow the volume, or find what keeps segments from being uploaded.",
+	}, "disk", 0.85, 0.95, func(s ReplicaStats) (uint64, uint64) { return s.DiskUsedBytes, s.DiskTotalBytes })
+}
+
+func memoryCheck(f *facts) Check {
+	return f.fullestReplica(Check{
+		ID: "memory", Title: "Memory", Hint: "Raise the memory limit before the replica is killed for using it all.",
+	}, "memory", 0.9, 0, func(s ReplicaStats) (uint64, uint64) { return s.MemoryUsedBytes, s.MemoryLimitBytes })
+}
+
+func compactionCheck(f *facts) Check {
+	check := Check{ID: "compaction", Title: "Compaction", Hint: "Queries slow down as small segments pile up. Look " +
+		"for compaction errors in the worker logs."}
+	// Passes move between workers, and a new worker hasn't finished one yet: the clock
+	// starts when the longest-running worker did.
+	var since time.Time
+	last := map[string]time.Time{}
+	for _, replica := range f.live() {
+		if replica.ServiceMode != "worker" && replica.ServiceMode != "all" {
+			continue
+		}
+		if since.IsZero() || replica.StartedAt.Before(since) {
+			since = replica.StartedAt
+		}
+		for task, at := range replica.Stats.Compaction {
+			if at.After(last[task]) || last[task].IsZero() {
+				last[task] = at
+			}
+		}
+	}
+	if since.IsZero() {
+		return check.finish(nil, "No worker is reporting")
+	}
+	var found []string
+	for _, task := range []string{"logs-compaction", "metrics-compaction", "spans-compaction"} {
+		at := last[task]
+		if at.Before(since) {
+			at = since
+		}
+		if age := f.now.Sub(at); age >= time.Hour {
+			check.escalate(StatusWarning)
+			if age >= 6*time.Hour {
+				check.escalate(StatusCritical)
+			}
+			found = append(found, fmt.Sprintf("No finished %s pass for %s",
+				strings.TrimSuffix(task, "-compaction"), duration(age)))
+		}
+	}
+	return check.finish(found, "Running")
+}
+
+func labelIndexCheck(f *facts) Check {
+	check := Check{ID: "label-index", Title: "Metric label index", Hint: "New label values stop showing in pickers, " +
+		"and lookups get slower. Drop labels with unique values, such as ids, before sending."}
+	if f.labelIndexShare < 0.8 {
+		return check.finish(nil, fmt.Sprintf("%s of the limit at most", percent(f.labelIndexShare)))
+	}
+	check.escalate(StatusWarning)
+	if f.labelIndexFull > 0 {
+		return check.finish([]string{plural(f.labelIndexFull, "project") + " at the limit"}, "")
+	}
+	return check.finish([]string{fmt.Sprintf("A project is at %s of the limit", percent(f.labelIndexShare))}, "")
+}
+
+func notificationsCheck(f *facts) Check {
+	check := Check{ID: "notifications", Title: "Alert delivery", Hint: "Test the channels in Settings → Notifications."}
+	if f.failedNotifications == 0 {
+		return check.finish(nil, "No failures in the last hour")
+	}
+	check.escalate(StatusWarning)
+	return check.finish([]string{
+		plural(int(f.failedNotifications), "notification") + " given up on in the last hour",
+	}, "")
+}
+
+func (f *facts) live() []Replica {
+	var live []Replica
+	for _, replica := range f.replicas {
+		if f.now.Sub(replica.ReportedAt) <= replicaMissingAfter {
+			live = append(live, replica)
+		}
+	}
+	return live
+}
+
+func (f *facts) recent() Counters {
+	var total Counters
+	for _, replica := range f.live() {
+		total = total.plus(replica.Stats.Recent)
+	}
+	return total
+}
+
+// fullestReplica compares the replica using the largest share of what to warn and
+// critical (0: never).
+func (f *facts) fullestReplica(
+	check Check, what string, warn, critical float64, use func(ReplicaStats) (used, total uint64),
+) Check {
+	fullest, share := "", 0.0
+	for _, replica := range f.live() {
+		used, total := use(replica.Stats)
+		if total > 0 && float64(used)/float64(total) >= share {
+			fullest, share = replica.Instance, float64(used)/float64(total)
+		}
+	}
+	if fullest == "" {
+		return check.finish(nil, "No limit set")
+	}
+	if share < warn {
+		return check.finish(nil, fmt.Sprintf("%s used at most", percent(share)))
+	}
+	check.escalate(StatusWarning)
+	if critical > 0 && share >= critical {
+		check.escalate(StatusCritical)
+	}
+	return check.finish([]string{fmt.Sprintf("%s uses %s of its %s", fullest, percent(share), what)}, "")
+}
+
+func (c *Check) escalate(status string) {
+	if statusRank(status) > statusRank(c.Status) {
+		c.Status = status
+	}
+}
+
+// finish sets the detail: what was found, or fine when nothing was.
+func (c Check) finish(found []string, fine string) Check {
+	if c.Status == "" {
+		c.Status = StatusOK
+	}
+	c.Detail = fine
+	if len(found) > 0 {
+		c.Detail = strings.Join(found, "; ")
+	}
+	return c
+}
+
+func statusRank(status string) int {
+	return slices.Index([]string{StatusOK, StatusWarning, StatusCritical}, status)
+}
+
+func ratio(part, total float64) (float64, bool) {
+	if total < minEvents {
+		return 0, false
+	}
+	return part / total, true
+}
+
+func percent(share float64) string {
+	if share > 0 && share < 0.1 {
+		return fmt.Sprintf("%.1f%%", share*100)
+	}
+	return fmt.Sprintf("%.0f%%", share*100)
+}
+
+func plural(count int, noun string) string {
+	if count == 1 {
+		return "1 " + noun
+	}
+	if stem, ok := strings.CutSuffix(noun, "y"); ok {
+		return fmt.Sprintf("%d %sies", count, stem)
+	}
+	return fmt.Sprintf("%d %ss", count, noun)
+}
+
+func times(count int) string {
+	if count == 1 {
+		return "once"
+	}
+	return fmt.Sprintf("%d times", count)
+}
+
+func duration(d time.Duration) string {
+	switch {
+	case d < time.Minute:
+		return "under a minute"
+	case d < 2*time.Hour:
+		return plural(int(d/time.Minute), "minute")
+	case d < 48*time.Hour:
+		return plural(int(d/time.Hour), "hour")
+	}
+	return plural(int(d/(24*time.Hour)), "day")
+}
+
+// names lists up to three instances.
+func names(instances []string) string {
+	slices.Sort(instances)
+	if len(instances) > 3 {
+		return fmt.Sprintf("%s and %d more", strings.Join(instances[:3], ", "), len(instances)-3)
+	}
+	return strings.Join(instances, ", ")
+}
+
+func sortedKeys[K cmp.Ordered, V any](m map[K]V) []K {
+	keys := make([]K, 0, len(m))
+	for key := range m {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	return keys
+}

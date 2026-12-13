@@ -119,6 +119,30 @@ monitors:
         assertions:
           - status: 204
 
+  # A page loaded in a real browser. Runs only on probes that have one
+  # (Synthetics, Probe groups). The assertions can also use status, text,
+  # load_time_ms and cls. A failed run keeps a screenshot: turn it off for
+  # pages that show personal data.
+  - name: Shop front page
+    type: browser
+    folder: Commerce
+    interval: 300s            # minimum 60s
+    timeout: 30s              # at most 60s
+    request:
+      url: https://shop.example.com/
+    browser:
+      viewport: mobile        # or desktop (default)
+      wait_for: selector      # load (default), network_idle or selector
+      selector: "#product-list"
+      screenshot: true
+    assertions:
+      - element: {path: "#add-to-cart", exists: true}
+      - title: {contains: Contoso}
+      - lcp_ms: {below: 2500, severity: warn}
+      - page_errors: none
+    locations: [office-blr]
+    down_locations: 1
+
   # Internal service with a self-signed certificate: TLS verification off.
   # The run still reports issuer and expiry, labelled tls_verified=false.
   - name: Internal admin portal

@@ -293,7 +293,7 @@ type EnvVariables struct {
 	// QueryPartialDownloads (QUERY_PARTIAL_DOWNLOADS, default true): read a
 	// large cold segment's needed columns from object storage instead of
 	// downloading it whole (segments/partial.go).
-	QueryPartialDownloads *bool `env:"QUERY_PARTIAL_DOWNLOADS"`
+	QueryPartialDownloads OnUnlessFalse `env:"QUERY_PARTIAL_DOWNLOADS"`
 	QueryCacheTTL         time.Duration
 	QueryCacheDelay       time.Duration
 	// QueryMaxScanGBRaw is QUERY_MAX_SCAN_GB as given: the most compressed data, in GiB,
@@ -366,6 +366,9 @@ type EnvVariables struct {
 	// McpActivityRetentionDays: MCP activity entries (one per tool call) older
 	// than this are deleted from the audit log; other entries are kept.
 	McpActivityRetentionDays int `env:"MCP_ACTIVITY_RETENTION_DAYS"`
+	// SyntheticsScreenshotRetentionDays: browser monitors' failure screenshots
+	// older than this are deleted.
+	SyntheticsScreenshotRetentionDays int `env:"SYNTHETICS_SCREENSHOT_RETENTION_DAYS"`
 	// SelfTracingSampleRateRaw is SELF_TRACING_SAMPLE_RATE as given: the fraction (0 to
 	// 1) of this replica's requests and background passes traced into the system
 	// project. Unset means DefaultSelfTracingSampleRate; "0" off. Read it through
@@ -427,7 +430,7 @@ type EnvVariables struct {
 	// identity may be attached to an existing local account with the same verified email.
 	// Never the root admin or an account with its own sign-in (password, SSO, GitHub/
 	// Google), only password-less ones such as invites. False always creates a new account.
-	ControlPlaneLinkByEmail *bool `env:"CONTROL_PLANE_LINK_BY_EMAIL"`
+	ControlPlaneLinkByEmail OnUnlessFalse `env:"CONTROL_PLANE_LINK_BY_EMAIL"`
 	// ControlPlaneEgressCIDRs (Site): comma-separated CIDRs the control plane's calls come
 	// from. When set, the exchange endpoint rejects other callers before doing any work.
 	// Empty = no source restriction (signature/aud/exp checks still apply).
@@ -438,7 +441,7 @@ type EnvVariables struct {
 	AppVersion string `env:"APP_VERSION"`
 	// UpdateCheck (UPDATE_CHECK, default true): Settings > Updates asks GitHub for the latest
 	// Obzly release (a plain anonymous request, cached 6 h). False turns the check off.
-	UpdateCheck *bool `env:"UPDATE_CHECK"`
+	UpdateCheck OnUnlessFalse `env:"UPDATE_CHECK"`
 	// MCPWriteEnabled (MCP_WRITE_ENABLED, default false): whether MCP clients can be given
 	// write access (silences, dashboards). Off, every token and app connection is read-only,
 	// including ones granted write access earlier.
@@ -477,12 +480,12 @@ func (e EnvVariables) EffectiveRootAdminEmail() string {
 
 // LinkByEmail resolves ControlPlaneLinkByEmail's "unset means true" default.
 func (e EnvVariables) LinkByEmail() bool {
-	return e.ControlPlaneLinkByEmail == nil || *e.ControlPlaneLinkByEmail
+	return e.ControlPlaneLinkByEmail.On()
 }
 
 // UpdateCheckEnabled resolves UpdateCheck's "unset means true" default.
 func (e EnvVariables) UpdateCheckEnabled() bool {
-	return e.UpdateCheck == nil || *e.UpdateCheck
+	return e.UpdateCheck.On()
 }
 
 // SiteExchangeEnabled reports whether this process accepts control-plane assertions
@@ -728,6 +731,10 @@ func loadEnvVariables() {
 		{"QUERY_JOB_RESULTS_TOTAL_MB", &env.QueryJobResultsTotalMB, DefaultQueryJobResultsTotalMB, 1048576},
 		{"QUERY_JOB_ORPHAN_SECONDS", &env.QueryJobOrphanSeconds, DefaultQueryJobOrphanSeconds, 3600},
 		{"MCP_ACTIVITY_RETENTION_DAYS", &env.McpActivityRetentionDays, DefaultMcpActivityRetentionDays, 3650},
+		{
+			"SYNTHETICS_SCREENSHOT_RETENTION_DAYS", &env.SyntheticsScreenshotRetentionDays,
+			DefaultSyntheticsScreenshotRetentionDays, 365,
+		},
 	} {
 		if *setting.value < 0 || *setting.value > setting.max {
 			log.Error(setting.name+" is out of range", "value", *setting.value, "max", setting.max)
@@ -981,6 +988,8 @@ const (
 	DefaultQueryJobOrphanSeconds = 120
 	// DefaultMcpActivityRetentionDays keeps a quarter of MCP activity.
 	DefaultMcpActivityRetentionDays = 90
+	// DefaultSyntheticsScreenshotRetentionDays: pages can show personal data.
+	DefaultSyntheticsScreenshotRetentionDays = 14
 	// DefaultSelfTracingSampleRate: 1% of requests.
 	DefaultSelfTracingSampleRate = 0.01
 	// DefaultQueryMemoryFraction: SQL-mode sandboxes and the long-lived

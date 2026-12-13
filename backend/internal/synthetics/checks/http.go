@@ -155,11 +155,16 @@ func (s *httpSession) close() {
 	s.transport.CloseIdleConnections()
 }
 
+func isHTTPURL(raw string) bool {
+	parsed, err := url.Parse(raw)
+	return err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Host != ""
+}
+
 // do sends request and reads at most maxBodyRead of the response.
 func (s *httpSession) do(ctx context.Context, request spec.HTTPRequest) exchange {
 	var outcome exchange
 	parsed, err := url.Parse(request.URL)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+	if err != nil || !isHTTPURL(request.URL) {
 		outcome.err = fmt.Sprintf("invalid URL %q", request.URL)
 		return outcome
 	}

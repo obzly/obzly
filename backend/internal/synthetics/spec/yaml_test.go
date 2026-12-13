@@ -16,7 +16,7 @@ func Test_ParseMonitorList_TheSampleFile_ParsesEveryMonitorWithDefaults(t *testi
 
 	require.Empty(t, problems)
 	require.False(t, list.Prune)
-	require.Len(t, list.Monitors, 9)
+	require.Len(t, list.Monitors, 10)
 	byName := map[string]Monitor{}
 	for _, monitor := range list.Monitors {
 		byName[monitor.Name] = monitor
@@ -173,4 +173,20 @@ monitors:
 	require.Equal(t, 0, off.Monitors[0].Definition.RetryCount())
 	require.Len(t, tooMany, 1)
 	require.Contains(t, tooMany[0].Message, "retries must be between 0 and 2")
+}
+
+func Test_ParseMonitorList_Locations_AreLowerCaseLikeProbes(t *testing.T) {
+	list, problems := ParseMonitorList([]byte(`
+apiVersion: obzly.com/synthetics/v1
+kind: MonitorList
+monitors:
+  - name: Shop
+    type: http
+    destination: synthetics
+    locations: [Auckland, " office "]
+    request: {url: "https://shop.example.com"}
+`))
+
+	require.Empty(t, problems)
+	require.Equal(t, []string{"auckland", "office"}, list.Monitors[0].Locations)
 }

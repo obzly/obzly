@@ -62,6 +62,10 @@ type ProbeMember struct {
 	Checks     int       `json:"checks"     gorm:"column:checks"`
 	FirstSeen  time.Time `json:"firstSeen"  gorm:"column:first_seen"`
 	LastSeenAt time.Time `json:"lastSeenAt" gorm:"column:last_seen_at"`
+	// Browser: one of Browsers works, so the instance runs browser checks.
+	Browser bool `json:"browser" gorm:"column:browser"`
+	// Browsers the instance was given, with the version of each or why it doesn't work.
+	Browsers []spec.BrowserStatus `json:"browsers" gorm:"column:browsers;serializer:json"`
 }
 
 func (ProbeMember) TableName() string { return "synthetic_probe_members" }

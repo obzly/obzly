@@ -39,7 +39,7 @@ describe('failureReason', () => {
           assertions: [{ description: 'Body contains "ok"', severity: 'fail', passed: false }],
         }),
       ),
-    ).toBe('Body contains "ok"');
+    ).toBe('Body contains "ok" failed');
   });
 
   it('reads the error of runs from probes before reasons', () => {

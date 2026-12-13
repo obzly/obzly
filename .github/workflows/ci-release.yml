@@ -46,10 +46,13 @@ jobs:
         id: diff
         run: |
           set -euo pipefail
-          # Anything but these paths is code; deploy/helm has helm.yml.
+          # Anything but these paths is code; deploy/helm has helm.yml. The probe's Compose file
+          # and chart count: they pin the browser that browser-probe tests.
+          changed=""
+          [ "$GITHUB_EVENT_NAME" != pull_request ] || changed=$(git diff --name-only HEAD^1 HEAD)
           if [ "$GITHUB_EVENT_NAME" != pull_request ] ||
-            git diff --name-only HEAD^1 HEAD |
-              grep -qvE '^(\.claude/|docs/|deploy/|tests/|assets/)|\.md$|^LICENSE$'; then
+            grep -qE '^deploy/(probe|helm/obzly-probe)/' <<< "$changed" ||
+            grep -qvE '^(\.claude/|docs/|deploy/|tests/|assets/)|\.md$|^LICENSE$' <<< "$changed"; then
             echo "code=true" >> "$GITHUB_OUTPUT"
           else
             echo "code=false" >> "$GITHUB_OUTPUT"
@@ -67,7 +70,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
           cache: true
           cache-dependency-path: backend/go.sum
 
@@ -166,6 +169,42 @@ jobs:
           docker run --rm -v "$out:/work" ghcr.io/yannh/kubeconform:v0.7.0 -strict -summary \
             -kubernetes-version 1.31.0 /work
 
+  # Browser monitors against real browsers: the tests skip without one, so
+  # test-backend doesn't cover them. First Chrome started by the probe, then
+  # the pinned browser container beside it, as users run it.
+  browser-probe:
+    runs-on: ubuntu-latest
+    needs: [changes]
+    # Runs when code changed, and also if the changes job failed (fail safe).
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') }}
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: "1.27.5"
+          cache: true
+          cache-dependency-path: backend/go.sum
+
+      - name: Browser checks in Chrome, and the probe
+        env:
+          OBZLY_TEST_BROWSER_PATH: /usr/bin/google-chrome
+        run: |
+          cd backend
+          go test ./internal/synthetics/browser ./cmd/probe
+
+      - name: Build the probe image and the browser tests
+        run: |
+          docker build -f Dockerfile.probe -t obzly-probe:ci .
+          cd backend && CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/browser.test" ./internal/synthetics/browser
+
+      - name: The probe with its browser container
+        run: .github/scripts/test-browser-sidecar.sh obzly-probe:ci "$RUNNER_TEMP/browser.test"
+
   # Not after lint-backend: in parallel the PR waits for the slower of the
   # two, not both.
   test-backend:
@@ -182,7 +221,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
           cache: true
           cache-dependency-path: backend/go.sum
 

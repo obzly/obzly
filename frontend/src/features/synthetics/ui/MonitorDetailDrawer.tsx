@@ -25,7 +25,7 @@ import { heatmapGrid, hourLabel, hourWindow } from '../lib/heatmap';
 import { heatmapTooltip } from '../lib/heatmapTooltip';
 import { durationText, intervalsFor, markMaintenance } from '../lib/maintenance';
 import { failedStep } from '../lib/multiStep';
-import { PHASE_LABELS, phaseColor } from '../lib/phases';
+import { PHASES, PHASE_LABELS, phaseColor } from '../lib/phases';
 import {
   indexBy,
   latestBy,
@@ -58,10 +58,12 @@ import {
   locationStrip,
   stripWindow,
 } from '../lib/useMonitorData';
+import { NoBrowserAlert } from './BrowserFields';
 import { type ChartColors, EChart } from './EChart';
 import { MaintenanceBanner } from './MaintenanceBanner';
 import { MonitorStepsPanel, RunSteps } from './MonitorStepsPanel';
 import { RunDetail, TestResults } from './RunDetailParts';
+import { WebVitalsPanel } from './WebVitalsPanel';
 import { IconAction, Panel, StatusBadge, StatusDot, Strip, TypeTag } from './parts';
 
 interface Props {
@@ -433,7 +435,7 @@ export const MonitorDetailDrawer = ({
       },
       xAxis: timeAxis(colors, detail?.from ?? 0, detail?.now ?? 0),
       yAxis: valueAxis(colors, (value) => formatMs(value)),
-      series: ['dns', 'connect', 'tls', 'ttfb', 'transfer']
+      series: PHASES.map(({ key }) => key)
         .map((phase) => (detail?.phases ?? []).find((item) => item.labels.phase === phase))
         .filter((item): item is PromQLSeries => !!item)
         .map((item) => ({
@@ -774,6 +776,12 @@ export const MonitorDetailDrawer = ({
         />
       </div>
 
+      {/* antd resets the alert's own margin. */}
+      {check.noBrowserAt?.length ? (
+        <div className="mb-4">
+          <NoBrowserAlert locations={check.noBrowserAt} everywhere={check.locations.length === 0} />
+        </div>
+      ) : null}
       {monitor?.impactedBy && (
         <Alert
           type="warning"
@@ -881,9 +889,15 @@ export const MonitorDetailDrawer = ({
             />
           )}
 
+          {check.type === 'browser' && (
+            <WebVitalsPanel check={check} range={range} location={location} refresh={refresh} />
+          )}
+
           <div className="grid gap-4 lg:grid-cols-2">
             <Panel
-              title="Response time by location"
+              title={
+                check.type === 'browser' ? 'Run time by location' : 'Response time by location'
+              }
               subtitle="Average per bucket"
               className={check.type === 'multi' ? 'lg:col-span-2' : ''}
             >
@@ -923,7 +937,9 @@ export const MonitorDetailDrawer = ({
 
           <div className="grid gap-4 lg:grid-cols-3">
             <Panel
-              title={check.type === 'http' ? 'Status codes' : 'Outcomes'}
+              title={
+                check.type === 'http' || check.type === 'browser' ? 'Status codes' : 'Outcomes'
+              }
               subtitle={
                 runsCapped
                   ? `Newest ${runs.length} runs, since ${since(detail.runs)}`
@@ -950,7 +966,7 @@ export const MonitorDetailDrawer = ({
                 <span className="text-sm text-gray-500">No failures. 🎉</span>
               )}
             </Panel>
-            {check.type === 'multi' ? null : check.type === 'http' ? (
+            {check.type === 'multi' ? null : check.type === 'http' || check.type === 'browser' ? (
               <Panel title="Response size and redirects">
                 <EChart option={sizeChart} height={180} />
               </Panel>
@@ -1108,7 +1124,7 @@ export const MonitorDetailDrawer = ({
         title="Run detail"
         destroyOnHidden
       >
-        {openRun && <RunDetail run={openRun} />}
+        {openRun && <RunDetail run={openRun} destination={check.destination} />}
       </Modal>
       <Modal
         open={!!testRun}
@@ -1118,7 +1134,7 @@ export const MonitorDetailDrawer = ({
         title="Run now"
         destroyOnHidden
       >
-        {testRun && <TestResults run={testRun} />}
+        {testRun && <TestResults run={testRun} browser={check.type === 'browser'} />}
       </Modal>
     </Drawer>
   );

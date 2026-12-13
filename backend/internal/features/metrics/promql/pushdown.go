@@ -2,6 +2,7 @@ package metrics_promql
 
 import (
 	"context"
+	"errors"
 	"math"
 	"slices"
 	"strconv"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	metrics_core "obzly/internal/features/metrics/core"
+	"obzly/internal/storage/segments"
 	"obzly/internal/telemetry"
 
 	"github.com/google/uuid"
@@ -45,21 +47,63 @@ var pushdownAggregations = map[parser.ItemType]string{
 func NewRangeQuery(
 	ctx context.Context, projectID uuid.UUID, expression string, start, end time.Time, step time.Duration,
 ) (promql.Query, error) {
-	queryable, expression, err := pushDown(ctx, projectID, expression,
-		start.UnixMilli(), end.UnixMilli(), step.Milliseconds())
-	if err != nil {
-		return nil, err
-	}
-	return engine.NewRangeQuery(ctx, queryable, nil, expression, start, end, step)
+	return newReplanningQuery(func() (promql.Query, error) {
+		queryable, rewritten, err := pushDown(ctx, projectID, expression,
+			start.UnixMilli(), end.UnixMilli(), step.Milliseconds())
+		if err != nil {
+			return nil, err
+		}
+		return engine.NewRangeQuery(ctx, queryable, nil, rewritten, start, end, step)
+	})
 }
 
 // NewInstantQuery is NewRangeQuery at one time.
 func NewInstantQuery(ctx context.Context, projectID uuid.UUID, expression string, at time.Time) (promql.Query, error) {
-	queryable, expression, err := pushDown(ctx, projectID, expression, at.UnixMilli(), at.UnixMilli(), 0)
+	return newReplanningQuery(func() (promql.Query, error) {
+		queryable, rewritten, err := pushDown(ctx, projectID, expression, at.UnixMilli(), at.UnixMilli(), 0)
+		if err != nil {
+			return nil, err
+		}
+		return engine.NewInstantQuery(ctx, queryable, nil, rewritten, at)
+	})
+}
+
+// replanningQuery plans and runs its query once more when storage replaced
+// segments its plan read (segments.ErrStaleSegments): the second plan lists
+// what replaced them. Only once - a second miss is returned.
+type replanningQuery struct {
+	promql.Query
+	build     func() (promql.Query, error)
+	replanned bool
+}
+
+func newReplanningQuery(build func() (promql.Query, error)) (promql.Query, error) {
+	query, err := build()
+	replanned := errors.Is(err, segments.ErrStaleSegments)
+	if replanned {
+		telemetry.PromQLReplans.Inc()
+		query, err = build()
+	}
 	if err != nil {
 		return nil, err
 	}
-	return engine.NewInstantQuery(ctx, queryable, nil, expression, at)
+	return &replanningQuery{Query: query, build: build, replanned: replanned}, nil
+}
+
+func (q *replanningQuery) Exec(ctx context.Context) *promql.Result {
+	result := q.Query.Exec(ctx)
+	if q.replanned || !errors.Is(result.Err, segments.ErrStaleSegments) || ctx.Err() != nil {
+		return result
+	}
+	q.replanned = true
+	telemetry.PromQLReplans.Inc()
+	next, err := q.build()
+	if err != nil {
+		return &promql.Result{Err: err}
+	}
+	q.Close()
+	q.Query = next
+	return next.Exec(ctx)
 }
 
 // pushDown evaluates each pushable subtree of expression in storage and

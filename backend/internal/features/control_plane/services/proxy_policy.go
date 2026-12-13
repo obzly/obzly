@@ -57,6 +57,11 @@ func IsProxyPathAllowed(method, cleanedPath string) bool {
 	if cleanedPath == "/api/v1/system/usage" && method == http.MethodGet {
 		return true
 	}
+	// Settings → Health and where its alert goes; admin-only.
+	if cleanedPath == "/api/v1/system/site-health" && method == http.MethodGet ||
+		cleanedPath == "/api/v1/system/site-health/alerts" && method == http.MethodPut {
+		return true
+	}
 	for _, re := range proxyDenylist {
 		if re.MatchString(cleanedPath) {
 			return false

@@ -727,6 +727,10 @@ definitions:
         type: boolean
       forSeconds:
         type: integer
+      groupAlerts:
+        description: 'GroupAlerts: alerts that fire or resolve together go out as
+          one message.'
+        type: boolean
       id:
         type: string
       intervalSeconds:
@@ -799,6 +803,15 @@ definitions:
         type: integer
       silences:
         type: integer
+    type: object
+  alerting.ChannelChoice:
+    properties:
+      id:
+        type: string
+      kind:
+        type: string
+      name:
+        type: string
     type: object
   alerting.ChannelConfig:
     properties:
@@ -1065,6 +1078,11 @@ definitions:
         type: boolean
       forSeconds:
         type: integer
+      groupAlerts:
+        description: |-
+          GroupAlerts: alerts that fire or resolve together go out as one message. Nil keeps
+          the rule's setting (on for a new rule).
+        type: boolean
       intervalSeconds:
         type: integer
       labels:
@@ -6260,6 +6278,86 @@ definitions:
       startedAt:
         type: string
     type: object
+  spec.BrowserOptions:
+    properties:
+      screenshot:
+        description: Screenshot false keeps no picture of a failed run (pages can
+          show personal data).
+        type: boolean
+      selector:
+        type: string
+      viewport:
+        description: Viewport is ViewportDesktop or ViewportMobile.
+        type: string
+      waitFor:
+        description: WaitFor is WaitLoad, WaitNetworkIdle or WaitSelector (Selector,
+          after the load event).
+        type: string
+    type: object
+  spec.BrowserResult:
+    properties:
+      cls:
+        type: number
+      consoleErrorCount:
+        type: integer
+      consoleErrors:
+        items:
+          type: string
+        type: array
+      failedRequestCount:
+        type: integer
+      failedRequests:
+        items:
+          $ref: '#/definitions/spec.FailedRequest'
+        type: array
+      fcpMs:
+        type: number
+      finalUrl:
+        type: string
+      lcpMs:
+        description: Web Vitals, nil when the page never reported one.
+        type: number
+      loadMs:
+        description: LoadMs is when the load event ended; the run's durationMs also
+          covers what it waited for.
+        type: number
+      pageErrorCount:
+        description: The counts cover the whole run; the lists hold the first few.
+        type: integer
+      pageErrors:
+        items:
+          type: string
+        type: array
+      requests:
+        type: integer
+      screenshot:
+        items:
+          type: integer
+        type: array
+      screenshotId:
+        description: |-
+          ScreenshotID is a stored failure screenshot on the Site the results go to. Screenshot holds
+          the picture itself for an editor Test only, which stores nothing. ScreenshotNote says why
+          there is none.
+        type: string
+      screenshotNote:
+        type: string
+      title:
+        type: string
+      ttfbMs:
+        type: number
+      viewport:
+        type: string
+    type: object
+  spec.BrowserStatus:
+    properties:
+      name:
+        type: string
+      problem:
+        type: string
+      version:
+        type: string
+    type: object
   spec.CloudConnection:
     properties:
       access:
@@ -6451,6 +6549,12 @@ definitions:
         items:
           $ref: '#/definitions/spec.Assertion'
         type: array
+      browser:
+        allOf:
+        - $ref: '#/definitions/spec.BrowserOptions'
+        description: |-
+          Browser: how a browser check loads Request's URL. Its request headers go to the page's own
+          origin only.
       cookies:
         type: boolean
       dns:
@@ -6509,6 +6613,20 @@ definitions:
       secret:
         type: boolean
       value:
+        type: string
+    type: object
+  spec.FailedRequest:
+    properties:
+      blocked:
+        description: 'Blocked: the probe''s egress rules refused the address.'
+        type: boolean
+      error:
+        type: string
+      status:
+        type: integer
+      type:
+        type: string
+      url:
         type: string
     type: object
   spec.HTTPRequest:
@@ -6694,6 +6812,10 @@ definitions:
         type: integer
       bodySnippet:
         type: string
+      browser:
+        allOf:
+        - $ref: '#/definitions/spec.BrowserResult'
+        description: 'Browser: what a browser run measured and saw.'
       check:
         type: string
       checkId:
@@ -7225,6 +7347,13 @@ definitions:
         type: array
       name:
         type: string
+      noBrowserAt:
+        description: |-
+          NoBrowserAt: a browser monitor's locations without a live probe that has a browser, where it
+          doesn't run. A monitor that runs at every location lists them only when none has one.
+        items:
+          type: string
+        type: array
       parentIds:
         items:
           type: string
@@ -7616,6 +7745,16 @@ definitions:
     type: object
   synthetics.MemberView:
     properties:
+      browser:
+        description: 'Browser: one of Browsers works, so the instance runs browser
+          checks.'
+        type: boolean
+      browsers:
+        description: Browsers the instance was given, with the version of each or
+          why it doesn't work.
+        items:
+          $ref: '#/definitions/spec.BrowserStatus'
+        type: array
       checks:
         type: integer
       firstSeen:
@@ -7676,6 +7815,10 @@ definitions:
     type: object
   synthetics.ProbeView:
     properties:
+      browser:
+        description: 'Browser: a live instance has a browser, so the location runs
+          browser checks.'
+        type: boolean
       checks:
         type: integer
       createdAt:
@@ -7757,6 +7900,152 @@ definitions:
       result:
         $ref: '#/definitions/spec.RunResult'
       status:
+        type: string
+    type: object
+  system_health.AlertSettings:
+    properties:
+      channelIds:
+        items:
+          type: string
+        type: array
+      channels:
+        description: Channels are those the alert can use.
+        items:
+          $ref: '#/definitions/alerting.ChannelChoice'
+        type: array
+      mode:
+        type: string
+    type: object
+  system_health.AlertSettingsRequest:
+    properties:
+      channelIds:
+        items:
+          type: string
+        type: array
+      mode:
+        type: string
+    type: object
+  system_health.BufferStats:
+    properties:
+      bytes:
+        type: number
+      laggingReplicas:
+        type: number
+      maxBytes:
+        type: number
+      messages:
+        type: number
+    type: object
+  system_health.Check:
+    properties:
+      detail:
+        description: Detail says what was found, with the numbers.
+        type: string
+      hint:
+        description: Hint is what to do about it; empty when ok.
+        type: string
+      id:
+        type: string
+      status:
+        type: string
+      title:
+        type: string
+    type: object
+  system_health.Counters:
+    properties:
+      ingestErrors:
+        type: number
+      ingestRequests:
+        type: number
+      objectStoreErrors:
+        type: number
+      objectStoreRequests:
+        type: number
+      queries:
+        type: number
+      queryErrors:
+        type: number
+      rowsLost:
+        type: number
+      valkeyUnreachable:
+        type: number
+    type: object
+  system_health.Replica:
+    properties:
+      crashes:
+        items:
+          type: string
+        type: array
+      instance:
+        type: string
+      reportedAt:
+        type: string
+      serviceMode:
+        type: string
+      startedAt:
+        type: string
+      stats:
+        $ref: '#/definitions/system_health.ReplicaStats'
+      version:
+        type: string
+    type: object
+  system_health.ReplicaStats:
+    properties:
+      buffer:
+        additionalProperties:
+          $ref: '#/definitions/system_health.BufferStats'
+        description: Buffer is the ingest buffer by stream, from the replica that
+          samples the broker.
+        type: object
+      compaction:
+        additionalProperties:
+          type: string
+        description: |-
+          Compaction is when this process last finished each compaction pass; zero when it ran
+          one and none finished.
+        type: object
+      dbConnections:
+        description: Postgres connections in use, of at most DBConnectionsMax.
+        type: integer
+      dbConnectionsMax:
+        type: integer
+      diskTotalBytes:
+        type: integer
+      diskUsedBytes:
+        description: The volume holding LOGS_DATA_DIR.
+        type: integer
+      memoryLimitBytes:
+        type: integer
+      memoryUsedBytes:
+        description: 'Resident memory against the container''s limit (0: none).'
+        type: integer
+      recent:
+        allOf:
+        - $ref: '#/definitions/system_health.Counters'
+        description: Recent counts events over the last counterWindow.
+    type: object
+  system_health.Response:
+    properties:
+      alerts:
+        allOf:
+        - $ref: '#/definitions/system_health.AlertSettings'
+        description: Alerts is absent on a control plane, which evaluates no alert
+          rules.
+      checkedAt:
+        type: string
+      checks:
+        items:
+          $ref: '#/definitions/system_health.Check'
+        type: array
+      replicas:
+        items:
+          $ref: '#/definitions/system_health.Replica'
+        type: array
+      serviceMode:
+        type: string
+      status:
+        type: string
+      version:
         type: string
     type: object
   system_healthcheck.HealthcheckResponse:
@@ -16688,6 +16977,44 @@ paths:
       summary: End a silence now
       tags:
       - alerting
+  /projects/{id}/synthetics/screenshots/{screenshotId}:
+    get:
+      description: The JPEG a run's log line names; deleted after SYNTHETICS_SCREENSHOT_RETENTION_DAYS
+      parameters:
+      - description: Project ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Screenshot ID
+        in: path
+        name: screenshotId
+        required: true
+        type: string
+      produces:
+      - image/jpeg
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: file
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "404":
+          description: Not Found
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: A browser monitor's failure screenshot
+      tags:
+      - synthetics
   /projects/{id}/web-analytics/report:
     get:
       description: 'Requests, visitors, status codes and top lists for a range: closed
@@ -20698,6 +21025,16 @@ paths:
         in: header
         name: X-Probe-Version
         type: string
+      - description: 'What the instance can run beyond the basic checks: browser.
+          Browser checks are left out without it'
+        in: header
+        name: X-Obzly-Probe-Capabilities
+        type: string
+      - description: 'The instance''s browsers, comma-separated, each with its version
+          or why it doesn''t work: chromium;version=Chrome/160.0, chromium;problem=sandbox'
+        in: header
+        name: X-Obzly-Probe-Browsers
+        type: string
       produces:
       - application/json
       responses:
@@ -21195,6 +21532,69 @@ paths:
       summary: Check readiness to receive traffic
       tags:
       - system/health
+  /system/site-health:
+    get:
+      description: Checks on this deployment (replicas, database, Valkey and, on a
+        Site, ingest, queries, the ingest buffer, uploads, object storage, stored
+        data, disk, memory, compaction, the metric label index and alert delivery),
+        each ok, warning or critical, with every replica's last report. On a Site
+        also where the Site health alert goes. At most 15 seconds old.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/system_health.Response'
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Obzly's own health checks (admin)
+      tags:
+      - system
+  /system/site-health/alerts:
+    put:
+      consumes:
+      - application/json
+      description: mode "all" (the default) sends to every channel available to all
+        projects, ones added later included; "custom" to channelIds; "none" keeps
+        the alert in Alerts only. Sites only.
+      parameters:
+      - description: Where the alert goes
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/system_health.AlertSettingsRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/system_health.AlertSettings'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Choose the channels the Site health alert goes to (admin)
+      tags:
+      - system
   /system/upgrade-status:
     get:
       description: Database schema version vs the migrations this build ships, progress
@@ -22756,6 +23156,54 @@ paths:
       summary: Receive a posture batch from a probe
       tags:
       - posture
+  /v1/synthetics/screenshots:
+    post:
+      consumes:
+      - image/jpeg
+      description: obzly-probe sends the JPEG (at most 300 KB) with the X-API-Key
+        of the destination project, then names the returned ID in the run's log line
+      parameters:
+      - description: An API key of the destination project
+        in: header
+        name: X-API-Key
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "429":
+          description: Too Many Requests
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      summary: Receive a browser monitor's failure screenshot from a probe
+      tags:
+      - synthetics
 schemes:
 - http
 swagger: "2.0"

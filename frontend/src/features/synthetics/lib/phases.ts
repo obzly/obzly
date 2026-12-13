@@ -4,6 +4,8 @@ export const PHASES: { key: string; label: string }[] = [
   { key: 'tls', label: 'TLS' },
   { key: 'ttfb', label: 'Server (TTFB)' },
   { key: 'transfer', label: 'Transfer' },
+  // Browser runs: the rest of the page load (redirects, scripts, images).
+  { key: 'page', label: 'Page' },
 ];
 
 export const PHASE_LABELS = Object.fromEntries(PHASES.map((phase) => [phase.key, phase.label]));

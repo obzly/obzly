@@ -48,13 +48,18 @@ func (c *UserController) RegisterRoutes(router *gin.RouterGroup) {
 	router.POST("/auth/site/exchange", c.ExchangeCentralAssertion)
 }
 
+// RegisterSessionRoutes holds what a signed-in user may do before they satisfy MFA:
+// sign out. Behind the MFA gate, such a session could never be revoked.
+func (c *UserController) RegisterSessionRoutes(router *gin.RouterGroup) {
+	router.POST("/users/logout", c.SignOut)
+}
+
 func (c *UserController) RegisterProtectedRoutes(router *gin.RouterGroup) {
 	router.GET("/users/me", c.GetCurrentUser)
 	router.PUT("/users/me", c.UpdateUserInfo)
 	router.PUT("/users/me/preferences", c.UpdateUIPreferences)
 	router.PUT("/users/change-password", c.ChangePassword)
 	router.POST("/users/invite", c.InviteUser)
-	router.POST("/users/logout", c.SignOut)
 }
 
 // SignUp

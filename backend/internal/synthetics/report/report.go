@@ -162,6 +162,19 @@ func Metrics(resource *resourcev1.Resource, results []spec.RunResult) *collector
 			}
 			add("synthetics_icmp_loss_ratio", result.ICMP.LossRatio, at, labels)
 		}
+		if page := result.Browser; page != nil && result.Status != spec.StatusDown {
+			for _, vital := range []struct {
+				name string
+				ms   *float64
+			}{{"lcp", page.LCPMs}, {"fcp", page.FCPMs}, {"ttfb", page.TTFBMs}} {
+				if vital.ms != nil {
+					add("synthetics_web_vital_seconds", *vital.ms/1000, at, withLabel(labels, "vital", vital.name))
+				}
+			}
+			if page.CLS != nil {
+				add("synthetics_web_vital_cls", *page.CLS, at, labels)
+			}
+		}
 		// Skipped steps report nothing: they neither passed nor failed.
 		for _, step := range result.Steps {
 			if step.Status == spec.StatusSkipped {

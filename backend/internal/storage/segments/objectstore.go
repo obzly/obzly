@@ -237,6 +237,11 @@ func (o *ObjectStore) ReadRange(ctx context.Context, key string, offset, length 
 	return data, nil
 }
 
+// IsNotFound reports whether err is an object storage "no such key".
+func IsNotFound(err error) bool {
+	return err != nil && gcerrors.Code(err) == gcerrors.NotFound
+}
+
 // Size is key's size; found is false when it doesn't exist.
 func (o *ObjectStore) Size(ctx context.Context, key string) (size int64, found bool, err error) {
 	start := time.Now()

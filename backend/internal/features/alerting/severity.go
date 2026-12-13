@@ -1,6 +1,9 @@
 package alerting
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 // Rule severities, stored lowercase.
 const (
@@ -143,4 +146,13 @@ func managedSeriesSeverity(label string) (string, bool) {
 		return SeverityLow, true
 	}
 	return SeverityFromLabel(label)
+}
+
+// severityRank orders severities, low first; 0 for none.
+func severityRank(severity string) int {
+	mapped, ok := managedSeriesSeverity(severity)
+	if !ok {
+		return 0
+	}
+	return len(severities) - slices.Index(severities, mapped)
 }

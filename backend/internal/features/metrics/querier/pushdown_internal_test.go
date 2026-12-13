@@ -179,7 +179,7 @@ func spreadExecutors(t *testing.T, _ uuid.UUID) func(*MetricQuerier) []query.Exe
 	return func(q *MetricQuerier) []query.Executor {
 		var executors []query.Executor
 		for i := range 3 {
-			executors = append(executors, query.NewLocalExecutor(fmt.Sprintf("e%d", i), q.db, nil, ""))
+			executors = append(executors, query.NewLocalExecutor(fmt.Sprintf("e%d", i), q.db, nil, "", nil))
 		}
 		return executors
 	}

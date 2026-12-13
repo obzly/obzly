@@ -38,6 +38,37 @@ env: []
 # ${env:NAME} besides OBZLY_SECRET_*, e.g. "ORDERS_API_TOKEN,TEAM_A_*".
 envAllow: ""
 
+# Browser monitors (page loads, Web Vitals, failure screenshots) need a
+# browser: a container beside the probe, which only the probe reaches. The
+# group then runs browser monitors at its location.
+browsers:
+  # Pages open at once per instance; each needs up to about 1 GiB.
+  concurrency: 1
+  chromium:
+    enabled: false
+    # Any Chromium or Chrome with its DevTools port works; this one is built by
+    # the maintainers of the library the probe drives it with.
+    image:
+      repository: docker.io/chromedp/headless-shell
+      tag: 160.0.8195.19@sha256:d37e2e4618c3c2616e71c17a22df2689c5c22ce526972fb759b60d009251832b
+      pullPolicy: IfNotPresent
+    command: [/headless-shell/headless-shell]
+    # Its own sandbox. It needs unprivileged user namespaces, which the
+    # RuntimeDefault seccomp profile refuses, so this container then runs with
+    # seccompProfile below. Where that isn't allowed (Pod Security "baseline"
+    # and "restricted" refuse Unconfined), install deploy/probe/seccomp-browser.json
+    # on the nodes and use {type: Localhost, localhostProfile: seccomp-browser.json},
+    # or turn the sandbox off and only monitor pages you trust. When the
+    # sandbox can't start the browser doesn't either, and the probe says so.
+    sandbox: true
+    seccompProfile:
+      type: Unconfined
+    # /dev/shm, in memory (counts towards the memory limit).
+    shmSize: 512Mi
+    resources:
+      requests: {cpu: 500m, memory: 1Gi}
+      limits: {memory: 2Gi}
+
 resources:
   requests: {cpu: 100m, memory: 128Mi}
   limits: {memory: 512Mi}

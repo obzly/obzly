@@ -69,6 +69,7 @@ import (
 	projects_services "obzly/internal/features/projects/services"
 	prometheus_remotewrite "obzly/internal/features/prometheus/remotewrite"
 	"obzly/internal/features/savedviews"
+	"obzly/internal/features/screenshots"
 	"obzly/internal/features/servicemap"
 	"obzly/internal/features/sharedconfig"
 	spans_cleanup "obzly/internal/features/spans/cleanup"
@@ -77,6 +78,7 @@ import (
 	spans_parquetstore "obzly/internal/features/spans/parquetstore"
 	"obzly/internal/features/synthetics"
 	system_catalog "obzly/internal/features/system/catalog"
+	system_health "obzly/internal/features/system/health"
 	system_healthcheck "obzly/internal/features/system/healthcheck"
 	system_integrity "obzly/internal/features/system/integrity"
 	system_selfmetrics "obzly/internal/features/system/selfmetrics"
@@ -203,7 +205,7 @@ func main() {
 	// several replicas at once (leader lock, single-root-admin index).
 	runMigrations(log)
 	logMasterKeys(log)
-	segments.SetPartialDownloads(config.GetEnv().QueryPartialDownloads == nil || *config.GetEnv().QueryPartialDownloads)
+	segments.SetPartialDownloads(config.GetEnv().QueryPartialDownloads.On())
 	if err := system_upgradestatus.RecordRelease(); err != nil {
 		log.Warn("Failed to record this release's schema", "error", err)
 	}
@@ -248,6 +250,7 @@ func main() {
 		os.Exit(1)
 	}
 
+	system_health.StartReporter(context.Background(), log)
 	orgplan.Start(context.Background(), log)
 	// Dynamically registered OAuth clients never used within a day (leader-locked).
 	oauth.GetOAuthService().StartClientCleanup(context.Background())
@@ -261,6 +264,7 @@ func main() {
 	alerting.SetAICostSource(aiusage.GetAIUsageService().EvaluateBudgetRule)
 	alerting.SetCloudCostSource(cloudcost.GetService().EvaluateRule)
 	alerting.SetCloudPostureSource(posture.GetService().EvaluateRule)
+	alerting.SetSiteHealthSource(system_health.GetService().EvaluateRule)
 	alerting.SetIncidentImpactSource(incidentImpact)
 	sharedconfig.SetTemplatesChanged(alerting.ForgetTemplates)
 	sharedconfig.Start(context.Background(), log)
@@ -487,9 +491,18 @@ func runQuerier(log *slog.Logger) {
 			waitForWarmCache(ctx, log, warmed, env.QuerierWarmWait)
 		}
 	}
+	// The catalog tells a segment replaced since a fragment was planned from
+	// a lost one; without it, both are left out as before.
+	var catalog segments.SegmentCatalog
+	if env.DatabaseDsn != "" {
+		catalog = &segments.SegmentRepository{}
+	} else {
+		log.Warn("DATABASE_DSN is not set: fragments planned on replaced segments answer without them")
+	}
+	executor := query.NewLocalExecutor(env.NatsServerName, db, store, filepath.Join(env.LogsDataDir, "cache"), catalog)
 	err = query.Serve(ctx, query.ServeConfig{
 		Conn:          client.Conn,
-		Executor:      query.NewLocalExecutor(env.NatsServerName, db, store, filepath.Join(env.LogsDataDir, "cache")),
+		Executor:      executor,
 		ResultsDir:    resultsDir,
 		ListenAddr:    env.QuerierGRPCAddr,
 		AdvertiseAddr: env.QuerierAdvertiseAddr,
@@ -833,6 +846,7 @@ func waitForShutdownSignal(log *slog.Logger) {
 	uploadOwnSegmentsBeforeExit(log)
 	stopIngestConsumers(log)
 	broker.ShutdownDefault()
+	system_health.StopReporter()
 
 	log.Info("Worker shut down")
 }
@@ -986,6 +1000,8 @@ func startServerWithGracefulShutdown(log *slog.Logger, app *gin.Engine, grpcServ
 		broker.ShutdownDefault()
 	}
 
+	system_health.StopReporter()
+
 	// Data is safe now; queries still running (a Logs query takes up to 170 s)
 	// may finish within SHUTDOWN_REQUEST_GRACE_SECONDS. If the pod is killed
 	// first, only they are cut off.
@@ -1123,9 +1139,10 @@ func setUpIdentityRoutes(r *gin.Engine, v1 *gin.RouterGroup) *gin.RouterGroup {
 	protected := v1.Group("")
 	protected.Use(authMiddleware)
 
-	// Self-service MFA routes go BEFORE the MFA-enforcement middleware: they're how
-	// an admin satisfies it. Everything registered after requires MFA when enforced.
+	// Self-service MFA routes and sign-out go BEFORE the MFA-enforcement middleware: the
+	// first are how an admin satisfies it. Everything after requires MFA when enforced.
 	mfa_controllers.GetMFAController().RegisterProtectedRoutes(protected)
+	userController.RegisterSessionRoutes(protected)
 	protected.Use(users_middleware.RequireMFAIfEnforced())
 
 	audit_logs.GetAuditLogController().RegisterRoutes(protected)
@@ -1142,6 +1159,7 @@ func setUpIdentityRoutes(r *gin.Engine, v1 *gin.RouterGroup) *gin.RouterGroup {
 	// Served everywhere: a control plane reports its own schema, a Site
 	// adds its rewrite and segment backlog (the service checks the mode).
 	system_upgradestatus.GetController().RegisterRoutes(protected)
+	system_health.GetController().RegisterRoutes(protected)
 
 	return protected
 }
@@ -1167,6 +1185,8 @@ func setUpSiteRoutes(r *gin.Engine, v1 *gin.RouterGroup, protected *gin.RouterGr
 	// API-key auth like OTLP/HTTP, but the key needs the cloud scope.
 	cloudcost.GetController().RegisterReceiver(r)
 	posture.GetController().RegisterReceiver(r)
+	// Browser monitors' failure screenshots from probes.
+	screenshots.GetController().RegisterReceiver(r)
 
 	// Jaeger- and Prometheus-compatible query APIs: root-mounted with their own
 	// auth (readauth) for datasources that send a personal access token, not
@@ -1194,6 +1214,7 @@ func setUpSiteRoutes(r *gin.Engine, v1 *gin.RouterGroup, protected *gin.RouterGr
 	inventory.GetController().RegisterRoutes(protected)
 	cloudcost.GetController().RegisterRoutes(protected)
 	posture.GetController().RegisterRoutes(protected)
+	screenshots.GetController().RegisterRoutes(protected)
 	ingestion.GetController().RegisterRoutes(protected)
 	webanalytics.GetController().RegisterRoutes(protected)
 	// Organizations live where users are managed: here only on a standalone
@@ -1285,6 +1306,8 @@ func runBackgroundCleanupWorkers(log *slog.Logger) {
 	alerting.GetDispatcher().Start(context.Background())
 	// Puts back AI budget rules an older replica removed (leader-locked).
 	aiusage.GetAIUsageService().StartBudgetRuleSync(context.Background())
+	// The alert on this Site's own health (leader-locked).
+	system_health.GetService().StartRuleSync(context.Background())
 	// The infrastructure inventory, rebuilt every 5 minutes (leader-locked).
 	inventory.GetBuilder().Start(context.Background())
 	// Web analytics hourly and daily rollups (leader-locked).
@@ -1292,6 +1315,7 @@ func runBackgroundCleanupWorkers(log *slog.Logger) {
 	// Drops cost batches that never completed, hourly (leader-locked).
 	cloudcost.GetService().StartMaintenance(context.Background())
 	posture.GetService().StartMaintenance(context.Background())
+	screenshots.GetService().StartSweep(context.Background())
 	// A sample of uploaded segments against object storage, weekly.
 	if url := config.GetEnv().ObjectStorageURL; url != "" {
 		if store, err := segments.NewObjectStore(context.Background(), url); err != nil {

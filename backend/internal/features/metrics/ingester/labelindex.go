@@ -250,6 +250,27 @@ func indexFull(table string, projectID uuid.UUID, limit int) (bool, error) {
 	return rows >= int64(limit), nil
 }
 
+// LabelIndexUsage is the largest share of the label index cap any project uses, and how
+// many projects are at it. An index the planner estimates well below the cap isn't counted.
+func LabelIndexUsage() (share float64, full int, err error) {
+	limit := float64(maxLabelIndexRowsPerProject)
+	var estimate float64
+	err = storage.GetDb().Raw(`SELECT GREATEST(reltuples, 0) FROM pg_class WHERE oid = 'metric_label_index'::regclass`).
+		Scan(&estimate).Error
+	if err != nil || estimate < limit/2 {
+		return estimate / limit, 0, err
+	}
+	var counts []float64
+	err = storage.GetDb().Raw(`SELECT count(*) FROM metric_label_index GROUP BY project_id`).Scan(&counts).Error
+	for _, count := range counts {
+		share = max(share, count/limit)
+		if count >= limit {
+			full++
+		}
+	}
+	return share, full, err
+}
+
 func reportSkipped(table string, projectID uuid.UUID, skipped int) {
 	if skipped <= 0 {
 		return

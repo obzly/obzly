@@ -1,0 +1,6 @@
+controlPlaneUrl: https://obzly.example.com
+token: obz_prb_ci
+browsers:
+  concurrency: 2
+  chromium:
+    enabled: true

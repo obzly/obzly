@@ -1030,7 +1030,7 @@ Kept current as of this writing:
 
 | Component | Version | Where pinned |
 |---|---|---|
-| Go | 1.27.4 | `Dockerfile` and `Dockerfile.probe` (`golang:1.27.4-bookworm`), `backend/go.mod` (`go` directive), `.github/workflows/ci-release.yml` (`go-version`, 3 jobs), `.github/workflows/vulncheck.yml` |
+| Go | 1.27.5 | `Dockerfile` and `Dockerfile.probe` (`golang:1.27.5-bookworm`), `backend/go.mod` (`go` directive), `.github/workflows/ci-release.yml` (`go-version`, 3 jobs), `.github/workflows/vulncheck.yml` |
 | Node.js | 26.14.0 (exact pin, not a floating major tag) | `Dockerfile` (`node:26.14.0-alpine`), `.github/workflows/ci-release.yml` (`node-version`) |
 | TypeScript | 7.0 for `tsc` (the `@typescript/native` alias); the `typescript` name holds the 6.0 API (`@typescript/typescript6`) because typescript-eslint doesn't support 7.0. Drop the alias once it does | `frontend/package.json` |
 | PostgreSQL | 18 | `deploy/docker/docker-compose.yml.example`, `backend/docker-compose.yml.example` (dev/test, what CI's `test-backend` job runs against), `install-obzly.sh` (all `postgres:18-alpine`) |
@@ -1471,6 +1471,13 @@ embedded in `api` replicas in HA.
   `ObjectStore.DeleteBatch` deletes up to 1,000 keys per S3 `DeleteObjects` request on `s3://`
   buckets (AWS, MinIO - via the s3blob client, as gocloud blob has no batch delete) and runs 8
   parallel single deletes elsewhere; compaction and retention use it.
+- **Deferred deletes (2026-12-09).** A query lists its segments when it starts and reads them over
+  the next minutes, so compaction and retention no longer delete a segment's data with its row:
+  `segments.DeleteLater` queues it in `segment_deletions` for `segments.DeleteGrace` (15 min) -
+  the objects, with local files removed at once (readers fetch the object), or, without object
+  storage, the local files - and each compaction pass sweeps what is due (`segments.SweepDue`,
+  idempotent, any replica). A merge discarded before it replaced its sources is deleted at once.
+  `reconcile` never reports or adopts a queued key as an orphan.
 - **Built (14-B, item 1): leveled, shard-owned compaction.** `segments.PlanCompaction` replaces the
   three copies of "merge every small segment every pass": L0 runs (a writer's flushes) merge into L1
   once they reach 128 MB or 256 MB raw or 16 files, or once their oldest file is a day old (a lone
@@ -1641,23 +1648,30 @@ the audit columns with their consumers (items 6, 10c).
   service `obzly-query` (subject `obzly.query.exec.<id>`, result address in its metadata);
   coordinators ping it every 5 s and drop an executor after 3 missed pings. Only segments with an
   object key are sent out; the query-time tail and not-yet-uploaded segments run in-process. A
-  failed fragment's segments go to their next-ranked executor (2 tries), then in-process. Results
-  are fetched over `QUERIER_GRPC_ADDR` (default `:4319`, `/obzly.query.v1.Results/Fetch`, a stream
-  of 1 MB chunks) with `QUERIER_TOKEN` as a bearer token, and removed once fetched (unfetched
-  ones after 5 min). One fragment in-process runs the final SQL itself, so a single replica pays
-  no merge. Settings: `SERVICE_MODE=querier` needs `NATS_URL`, `NATS_TOKEN`, `QUERIER_TOKEN` and
-  `OBJECT_STORAGE_URL`; `QUERIER_ADVERTISE_ADDR` (default hostname and port; the pod IP on
-  Kubernetes), `QUERIER_CONCURRENCY` (default CPU count). `api` replicas use executors when
-  `QUERIER_TOKEN` is set with `INGEST_BUFFER=jetstream`. Coordinators sign each fragment with an
-  HMAC-SHA256 keyed by `QUERIER_TOKEN` (header `Obzly-Fragment-Signature`) and executors refuse an
-  unsigned or wrongly signed one, so holding `NATS_TOKEN` alone no longer lets a client send an
-  executor SQL; the broker still stays inside the Site like the result listener. The executor's one
-  DuckDB handle, shared by every concurrent fragment, is capped at 60% of the pod's memory limit
-  and spills under `LOGS_DATA_DIR/query-results/spill`; DuckDB's default of 80% left the Go side
-  (result streaming, the cold cache) little room before an OOM kill. Every DuckDB handle (queriers,
-  SQL-mode sandboxes, compactors, token filters) spills to a directory of its own (`h-*` under the
-  spill root, removed on close, leftovers removed at start): handles sharing one directory wrote
-  spill files with the same names and crashed the process. Query handles cap their spill files at
+  failed fragment's segments go to their next-ranked executor (2 tries), then in-process. A fragment
+  fails rather than answering without a segment it couldn't fetch, so it is retried; only a segment
+  not uploaded yet, or one the catalog still lists whose file is gone everywhere (lost, for
+  `reconcile`), is left out. One whose catalog row has gone since planning (merged away, retired)
+  fails the query with `segments.ErrStaleSegments` (wire code 409, never retried: no executor can
+  read it), and PromQL queries plan once more. Before 2026-12-09 such a fragment answered "empty"
+  and its steps silently vanished: a week-long chart missed four hours. Results are fetched over
+  `QUERIER_GRPC_ADDR` (default `:4319`, `/obzly.query.v1.Results/Fetch`, a stream of 1 MB chunks)
+  with `QUERIER_TOKEN` as a bearer token, and removed once fetched (unfetched ones after 5 min). One
+  fragment in-process runs the final SQL itself, so a single replica pays no merge. Settings:
+  `SERVICE_MODE=querier` needs `NATS_URL`, `NATS_TOKEN`, `QUERIER_TOKEN`, `OBJECT_STORAGE_URL` and
+  `DATABASE_DSN` (to tell replaced segments from lost ones); `QUERIER_ADVERTISE_ADDR` (default
+  hostname and port; the pod IP on Kubernetes), `QUERIER_CONCURRENCY` (default CPU count). `api`
+  replicas use executors when `QUERIER_TOKEN` is set with `INGEST_BUFFER=jetstream`. Coordinators
+  sign each fragment with an HMAC-SHA256 keyed by `QUERIER_TOKEN` (header
+  `Obzly-Fragment-Signature`) and executors refuse an unsigned or wrongly signed one, so holding
+  `NATS_TOKEN` alone no longer lets a client send an executor SQL; the broker still stays inside the
+  Site like the result listener. The executor's one DuckDB handle, shared by every concurrent
+  fragment, is capped at 60% of the pod's memory limit and spills under
+  `LOGS_DATA_DIR/query-results/spill`; DuckDB's default of 80% left the Go side (result streaming,
+  the cold cache) little room before an OOM kill. Every DuckDB handle (queriers, SQL-mode sandboxes,
+  compactors, token filters) spills to a directory of its own (`h-*` under the spill root, removed
+  on close, leftovers removed at start): handles sharing one directory wrote spill files with the
+  same names and crashed the process. Query handles cap their spill files at
   `QUERIER_SPILL_MAX_SIZE`.
 - **What runs where (4d).** Through fragments: logs search, count, histogram/aggregations,
   patterns, field discovery; trace search (per-trace partials, filters applied to the merged
@@ -2218,8 +2232,33 @@ design, project-scoped), `alert_states` (per rule and label fingerprint), `notif
   query, once), 15 quiet minutes end it (`EndQuietIncidents`, end queued once by a guarded
   `UPDATE ... WHERE ended_at IS NULL`); both go through the outbox with labels
   `alertname=Incident`, `obzly_kind=incident`, `severity`.
-- Measured: rule to notification 15.2 s with the real loops (target < 60 s). Not yet: grouping
-  several alerts into one notification (`group_wait`), org-scoped channels (item 9).
+- Measured: rule to notification 15.2 s with the real loops (target < 60 s). Not yet:
+  org-scoped channels (item 9).
+- **Alert grouping (v1.3.1, `alert_rules.group_alerts`, on by default):** alerts of a rule that fire
+  in one evaluation are one outbox row per channel (`alerting/grouping.go`), listing up to 20
+  (`.Alerts`, `.AlertCount`, `.MoreAlerts`); labels they all share are the message's own. The first
+  message goes at once. Alerts that join within two minutes of it, and alerts that resolve while
+  others still fire, wait in an open row (`notification_outbox.group_open`) that later evaluations
+  add to, so a spreading problem sends at most one message every two minutes; claiming the row
+  closes it. An alert that resolves before its firing message went out leaves that message.
+  Reminders cover the whole group. Silences drop their alerts from a group at dispatch. PagerDuty
+  (one incident per alert), webhooks without a template (one-alert JSON body) and custom templates
+  that use neither `.Alerts` nor `.AlertCount` get one message per alert.
+- **Site health (v1.3.1, `features/system/health`):** every replica with database access upserts a
+  row in `system_replicas` every 30 s: disk, memory, Postgres connections, the last 10 minutes'
+  query, ingest and object storage errors and lost rows from its own Prometheus collectors, its
+  last compaction passes, and (the replica sampling the brokers) the ingest streams. It deletes
+  the row as the last step of a clean shutdown, so a row found at startup means the last run was
+  killed, and one not updated for 3 minutes that the replica is gone (dropped after 20). Checks over
+  these rows and the catalog (stuck uploads, the integrity audit, the metric label index, failed
+  notifications) are ok, warning or critical: `GET /api/v1/system/site-health` (admins, cached 15 s),
+  Settings → Health, which asks every Site through the control plane's proxy. A control plane checks
+  its own replicas, database and Valkey only. Brokers and queriers write no row.
+  One managed rule, `site-health`, in the system project (source `site_health`, a series per check,
+  severity and detail as notes that don't identify the alert) fires when a check fails for 5 minutes,
+  to every channel open to all projects; `PUT /system/site-health/alerts` picks other channels or none.
+  It runs on the Site's own workers, so it can't report a Site that is down altogether: watch that
+  with a Synthetics monitor on the control plane or an outside check.
 
 ### Organizations, teams and SCIM
 
@@ -2722,6 +2761,18 @@ Diagram: `docs/ARCHITECTURE.drawio`, page "Synthetics and cloud" (`docs/ARCHITEC
 - **Folders and dependencies (v0.56.0):** `synthetic_checks.folder` (a path) and `parent_ids`
   (loops refused, a deleted parent forgotten). Status is computed in the browser from the latest run
   per location; a failing monitor with a down parent shows **Impacted**.
+- **Browser monitors (v1.3.1):** a probe drives Chromium over the DevTools protocol
+  (`internal/synthetics/browser`): a stock browser container beside it, where each run gets a session
+  of its own (cookies, cache, proxy), or one installed on the host, started for each run. The browser
+  container holds none of the probe's secrets. The probe refuses a browser whose command line or
+  self-test shows a way around its proxy. It reports each browser's version, or why it doesn't work,
+  on every poll (`synthetic_probe_members.browser`, `.browsers`); members with a working one
+  share the browser monitors by the same hashing, and a location without one shows a warning instead
+  of results. All of a page's traffic goes through an in-process proxy on the guarded dialer HTTP
+  checks use. Chromium's sandbox stays on unless turned off explicitly. Failure screenshots go to the
+  destination Site (`POST /v1/synthetics/screenshots`, the project's ingest key), which keeps them in
+  object storage or on local disk (`synthetic_screenshots`, swept hourly) and serves them to project
+  readers through the proxy.
 - **Alerts per monitor (v0.56.0):** central notification channels per monitor, delivered as
   managed alert rules on the destination Site (see "Alerting": Managed rules).
 
@@ -2776,7 +2827,8 @@ Tabs: Overview, General, Sites (control plane), Cloud connections (control plane
 alerting, Identity & access, Updates and Audit logs (CSV export). Overview reads, per Site through
 the proxy, the system dashboard and `GET /api/v1/system/usage` (admin-only, cached a minute): data
 received per hour over the last day and data kept, by signal, summed from `stream_segments`. That
-route and `/system/upgrade-status` are the only `/system/` routes the proxy forwards.
+route, `/system/upgrade-status`, `/system/usage` and `/system/site-health` are the only `/system/`
+routes the proxy forwards.
 
 ## Attribute naming
 

@@ -216,6 +216,10 @@ func Test_NextRun_EveryReplicaAndRestartAgrees_AlignedToTheClock(t *testing.T) {
 	}
 	require.Equal(t, next.Add(interval), nextRun(next, "check-a", interval), "a run at its slot never repeats it")
 	require.Equal(t, next.Add(interval), nextRun(next.Add(time.Millisecond), "check-a", interval))
+	require.Equal(t, next.Add(interval), slotAfter(next, next.Add(-time.Millisecond), "check-a", interval),
+		"a timer that fires early doesn't get its own slot again")
+	require.Equal(t, next.Add(4*interval), slotAfter(next, next.Add(3*interval), "check-a", interval),
+		"slots missed while running are left out")
 	require.Equal(t, next.UnixNano()%int64(interval), nextRun(now.Add(5*interval), "check-a", interval).
 		UnixNano()%int64(interval), "the same offset in every interval")
 	offsets := map[int64]bool{}

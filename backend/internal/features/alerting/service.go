@@ -91,6 +91,9 @@ type RuleRequest struct {
 	Severity string `json:"severity"`
 	// Description is the rule's runbook text (.Rule.Description in templates).
 	Description string `json:"description"`
+	// GroupAlerts: alerts that fire or resolve together go out as one message. Nil keeps
+	// the rule's setting (on for a new rule).
+	GroupAlerts *bool `json:"groupAlerts"`
 }
 
 // SilenceRequest creates a silence; StartsAt defaults to now. MCPClient is
@@ -122,7 +125,7 @@ func (s *Service) ListRules(projectID uuid.UUID, user *users_models.User) ([]*Al
 
 func (s *Service) CreateRule(projectID uuid.UUID, request RuleRequest, user *users_models.User) (*AlertRule, error) {
 	now := time.Now().UTC()
-	rule := &AlertRule{ID: uuid.New(), ProjectID: projectID, CreatedBy: &user.ID, CreatedAt: now}
+	rule := &AlertRule{ID: uuid.New(), ProjectID: projectID, CreatedBy: &user.ID, CreatedAt: now, GroupAlerts: true}
 	if err := s.applyRule(rule, request); err != nil {
 		return nil, err
 	}
@@ -472,6 +475,9 @@ func (s *Service) applyRule(rule *AlertRule, request RuleRequest) error {
 	rule.Severity = ruleSeverity(request.Severity, rule.Labels)
 	rule.Description = strings.TrimSpace(request.Description)
 	rule.ChannelIDs = uniqueIDs(request.ChannelIDs)
+	if request.GroupAlerts != nil {
+		rule.GroupAlerts = *request.GroupAlerts
+	}
 	return nil
 }
 

@@ -267,6 +267,7 @@ export const SyntheticsComponent = ({ contentHeight, canManage }: Props) => {
           check={editing === 'new' ? undefined : editing}
           destinations={destinations}
           locations={locations}
+          probes={probes}
           checks={allChecks}
           channels={channels}
           onClose={() => setEditing(undefined)}

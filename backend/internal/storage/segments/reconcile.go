@@ -187,6 +187,12 @@ func reconcileObjects(
 	if err != nil {
 		return err
 	}
+	// Merged away or retired, kept for queries still reading it: adopting
+	// it would bring those rows back twice.
+	pending, err := pendingDeletionKeys()
+	if err != nil {
+		return err
+	}
 	cutoff := time.Now().Add(-opts.OrphanMinAge)
 	var orphans []orphanSegment
 	prefixes := []string{stream + "/"}
@@ -199,7 +205,7 @@ func reconcileObjects(
 	visit := func(object ObjectInfo) error {
 		report.ObjectsListed++
 		orphan, ok := parseObjectKey(object.Key)
-		if ok && known[orphan.id] {
+		if (ok && known[orphan.id]) || pending[object.Key] {
 			return nil
 		}
 		if object.ModTime.After(cutoff) {

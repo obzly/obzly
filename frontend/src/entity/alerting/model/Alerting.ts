@@ -1,8 +1,16 @@
 import type { QueryNode } from '../../query';
 
-// ai_cost rules are kept by AI budgets only; cloud_cost rules by cost budgets and anomaly alerts.
+// ai_cost rules are kept by AI budgets only; cloud_cost rules by cost budgets and anomaly alerts;
+// site_health is the one rule on Obzly's own health.
 export type RuleSource =
-  'metrics' | 'logs' | 'log_patterns' | 'logs_sql' | 'traces' | 'ai_cost' | 'cloud_cost';
+  | 'metrics'
+  | 'logs'
+  | 'log_patterns'
+  | 'logs_sql'
+  | 'traces'
+  | 'ai_cost'
+  | 'cloud_cost'
+  | 'site_health';
 export type Comparison = '>' | '>=' | '<' | '<=' | '==' | '!=';
 export type ChannelKind = 'webhook' | 'slack' | 'pagerduty' | 'email';
 export type Severity = 'critical' | 'high' | 'medium' | 'low';
@@ -49,6 +57,8 @@ export interface AlertRule {
   severity: Severity;
   /** Runbook text, .Rule.Description in message templates. */
   description: string;
+  /** One message for the alerts that fire together; missing from older Sites. */
+  groupAlerts?: boolean;
 }
 
 export type RuleRequest = Omit<

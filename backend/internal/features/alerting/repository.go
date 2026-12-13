@@ -247,7 +247,8 @@ func (r *repository) claimOutbox(limit int, now, leaseUntil time.Time) ([]*Outbo
 		for i, item := range items {
 			ids[i] = item.ID
 		}
-		return tx.Model(&OutboxItem{}).Where("id IN ?", ids).Update("next_attempt_at", leaseUntil).Error
+		return tx.Model(&OutboxItem{}).Where("id IN ?", ids).
+			Updates(map[string]any{"next_attempt_at": leaseUntil, "group_open": false}).Error
 	})
 	return items, err
 }

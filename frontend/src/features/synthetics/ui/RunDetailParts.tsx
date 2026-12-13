@@ -8,6 +8,7 @@ import { Spin } from 'antd';
 import { useEffect, useState } from 'react';
 
 import {
+  type DestinationRef,
   type RunResult,
   type StepResult,
   type StepStatus,
@@ -19,6 +20,7 @@ import { formatMs } from '../lib/format';
 import { PHASES, phaseColor } from '../lib/phases';
 import { REASON_LABEL, failureReason } from '../lib/runReasons';
 import { STATUS_COLOR } from '../lib/status';
+import { BrowserRunDetail } from './BrowserRunDetail';
 import { StatusBadge } from './parts';
 
 /** Where a run's time went, DNS to transfer, as offset bars. */
@@ -181,7 +183,7 @@ export const StepResults = ({ run }: { run: RunResult }) => {
         </div>
       ))}
       <div className="flex flex-wrap gap-3 text-[11px] text-gray-500 dark:text-gray-400">
-        {PHASES.map((phase) => (
+        {PHASES.filter((phase) => phase.key !== 'page').map((phase) => (
           <span key={phase.key} className="inline-flex items-center gap-1">
             <span
               className="inline-block h-2 w-2"
@@ -222,7 +224,14 @@ export const Assertions = ({ run, onlyFailed }: { run: RunResult; onlyFailed?: b
 };
 
 /** Everything one run measured: verdict, timings, assertions, response and connection. */
-export const RunDetail = ({ run }: { run: RunResult }) => (
+export const RunDetail = ({
+  run,
+  destination,
+}: {
+  run: RunResult;
+  /** Where the run's results went, to read its stored screenshot. */
+  destination?: DestinationRef;
+}) => (
   <div className="flex flex-col gap-4">
     <div className="flex flex-wrap items-center gap-2">
       <StatusBadge status={run.status} />
@@ -278,6 +287,9 @@ export const RunDetail = ({ run }: { run: RunResult }) => (
         <Assertions run={run} />
       </Section>
     ) : null}
+    {run.browser && (
+      <BrowserRunDetail page={run.browser} destination={destination} Section={Section} />
+    )}
     {run.httpStatus ? (
       <Section title="Response">
         <pre className="m-0 max-h-64 overflow-auto rounded-xl bg-gray-50 p-3 font-mono text-xs whitespace-pre-wrap dark:bg-gray-900">
@@ -290,6 +302,13 @@ export const RunDetail = ({ run }: { run: RunResult }) => (
     {!run.steps?.length && (
       <Section title="Connection">
         <dl className="m-0 grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 text-xs">
+          {run.browser?.finalUrl && run.browser.finalUrl !== run.target ? (
+            <Row label="Final URL" value={run.browser.finalUrl} />
+          ) : null}
+          {run.browser?.title ? <Row label="Page title" value={run.browser.title} /> : null}
+          {run.browser?.requests ? (
+            <Row label="Requests" value={String(run.browser.requests)} />
+          ) : null}
           {run.resolvedIps?.length ? (
             <Row label="Resolved IPs" value={run.resolvedIps.join(', ')} />
           ) : null}
@@ -340,9 +359,19 @@ const Row = ({ label, value }: { label: string; value: string }) => (
 
 const POLL_MS = 1000;
 const GIVE_UP_MS = 90_000;
+// A browser run takes up to a minute, after the ones waiting for the probe's browser.
+const BROWSER_GIVE_UP_MS = 180_000;
 
 /** A test run's per-location results, polled until every location has answered. */
-export const TestResults = ({ run, onDone }: { run: TestRun; onDone?: (run: TestRun) => void }) => {
+export const TestResults = ({
+  run,
+  browser = false,
+  onDone,
+}: {
+  run: TestRun;
+  browser?: boolean;
+  onDone?: (run: TestRun) => void;
+}) => {
   const [current, setCurrent] = useState(run);
   const [timedOut, setTimedOut] = useState(false);
 
@@ -369,7 +398,7 @@ export const TestResults = ({ run, onDone }: { run: TestRun; onDone?: (run: Test
         } catch {
           /* keep polling until the give-up time */
         }
-        if (Date.now() - started > GIVE_UP_MS) {
+        if (Date.now() - started > (browser ? BROWSER_GIVE_UP_MS : GIVE_UP_MS)) {
           setTimedOut(true);
           return;
         }
@@ -396,9 +425,11 @@ export const TestResults = ({ run, onDone }: { run: TestRun; onDone?: (run: Test
                 )}
                 {task.status === 'no_probe'
                   ? 'no probe online in this location'
-                  : timedOut
-                    ? 'the probe did not answer in time'
-                    : `waiting for ${task.probe}`}
+                  : task.status === 'no_browser'
+                    ? 'no probe with a browser in this location'
+                    : timedOut
+                      ? 'the probe did not answer in time'
+                      : `waiting for ${task.probe}`}
               </span>
             </div>
           )}

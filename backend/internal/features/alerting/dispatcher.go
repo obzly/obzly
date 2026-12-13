@@ -108,7 +108,9 @@ func (d *Dispatcher) dispatchOnce(ctx context.Context) (int, error) {
 				}
 				silencesByProject[item.ProjectID] = silences
 			}
-			if silenced(silences, item.Payload.Labels) {
+			payload, ok := unsilenced(silences, item.Payload)
+			item.Payload = payload
+			if !ok {
 				telemetry.AlertNotifications.WithLabelValues("silenced").Inc()
 				err := d.repo.updateOutbox(item.ID, map[string]any{"sent_at": now, "last_error": "silenced"})
 				if err != nil {

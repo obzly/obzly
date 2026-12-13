@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -26,8 +27,10 @@ type controlPlane struct {
 	instance string
 	// onMembers receives the group's live members from every answer;
 	// ownedChecks is how many monitors this instance runs now.
-	onMembers   func([]string)
+	onMembers   func(all, withBrowser []string)
 	ownedChecks func() int
+	// browsers is this instance's browsers as they are now.
+	browsers func() []spec.BrowserStatus
 }
 
 // config fetches the probe's config; nil with no error means unchanged.
@@ -187,6 +190,15 @@ func (c *controlPlane) request(ctx context.Context, method, path string, body io
 	if c.ownedChecks != nil {
 		request.Header.Set(spec.HeaderChecks, strconv.Itoa(c.ownedChecks()))
 	}
+	if c.browsers != nil {
+		statuses := c.browsers()
+		if len(statuses) > 0 {
+			request.Header.Set(spec.HeaderBrowsers, spec.FormatBrowsers(statuses))
+		}
+		if slices.ContainsFunc(statuses, spec.BrowserStatus.Works) {
+			request.Header.Set(spec.HeaderCapabilities, spec.CapabilityBrowser)
+		}
+	}
 	return request, nil
 }
 
@@ -197,14 +209,18 @@ func (c *controlPlane) readMembers(response *http.Response) {
 		return
 	}
 	if values, ok := response.Header[http.CanonicalHeaderKey(spec.HeaderMembers)]; ok && len(values) > 0 {
-		var members []string
-		for _, name := range strings.Split(values[0], ",") {
-			if name = strings.TrimSpace(name); name != "" {
-				members = append(members, name)
-			}
-		}
-		c.onMembers(members)
+		c.onMembers(memberNames(values[0]), memberNames(response.Header.Get(spec.HeaderBrowserMembers)))
 	}
+}
+
+func memberNames(list string) []string {
+	var members []string
+	for _, name := range strings.Split(list, ",") {
+		if name = strings.TrimSpace(name); name != "" {
+			members = append(members, name)
+		}
+	}
+	return members
 }
 
 func unexpected(response *http.Response) error {

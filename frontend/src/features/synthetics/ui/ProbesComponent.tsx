@@ -1,28 +1,17 @@
-import { CopyOutlined, DeleteOutlined, KeyOutlined, PlusOutlined } from '@ant-design/icons';
-import {
-  Alert,
-  App,
-  Button,
-  Checkbox,
-  Input,
-  Modal,
-  Popconfirm,
-  Segmented,
-  Table,
-  Tag,
-  Tooltip,
-} from 'antd';
+import { DeleteOutlined, KeyOutlined, PlusOutlined } from '@ant-design/icons';
+import { App, Button, Checkbox, Popconfirm, Table, Tag, Tooltip } from 'antd';
 import { useState } from 'react';
 
-import { APP_VERSION, getApplicationServer } from '../../../constants';
+import { APP_VERSION } from '../../../constants';
 import {
   type Probe,
   type ProbeMember,
   type ProbeTokenResponse,
   syntheticsApi,
 } from '../../../entity/synthetics';
-import { copyToClipboard } from '../../../shared/lib';
 import { Card } from '../../../shared/ui/v2';
+import { browserState } from '../lib/probeInstall';
+import { ProbeWizard } from './ProbeWizard';
 import { IconAction, StatusDot } from './parts';
 
 interface Props {
@@ -31,68 +20,21 @@ interface Props {
   onChanged: () => void;
 }
 
-type InstallKind = 'linux' | 'docker' | 'helm';
-
 const RECENT_STOP_MS = 10 * 60_000;
 
 const releaseVersion = () => (APP_VERSION && /^\d/.test(APP_VERSION) ? APP_VERSION : '');
 
-const installSnippet = (kind: InstallKind, token: string): string => {
-  const controlPlane = getApplicationServer() || window.location.origin;
-  const version = releaseVersion();
-  const tag = version ? `v${version}` : 'latest';
-  switch (kind) {
-    case 'linux':
-      return [
-        `curl -fsSL https://github.com/obzly/obzly/releases/${version ? `download/v${version}` : 'latest/download'}/install.sh | \\`,
-        `  sudo OBZLY_CONTROL_PLANE_URL=${controlPlane} OBZLY_PROBE_TOKEN=${token} sh`,
-      ].join('\n');
-    case 'docker':
-      return [
-        'docker run -d --name obzly-probe --restart unless-stopped \\',
-        `  -e OBZLY_CONTROL_PLANE_URL=${controlPlane} \\`,
-        `  -e OBZLY_PROBE_TOKEN=${token} \\`,
-        '  -v obzly-probe:/var/lib/obzly-probe \\',
-        `  ghcr.io/obzly/obzly-probe:${tag}`,
-      ].join('\n');
-    default:
-      return [
-        'helm upgrade --install obzly-probe deploy/helm/obzly-probe \\',
-        '  --namespace obzly-probe --create-namespace \\',
-        `  --set controlPlaneUrl=${controlPlane} \\`,
-        `  --set token=${token} \\`,
-        '  --set replicas=3',
-      ].join('\n');
-  }
-};
-
 export const ProbesComponent = ({ probes, canManage, onChanged }: Props) => {
   const { message } = App.useApp();
   const [adding, setAdding] = useState(false);
-  const [form, setForm] = useState({ name: '', location: '', description: '' });
-  const [created, setCreated] = useState<ProbeTokenResponse>();
+  const [replaced, setReplaced] = useState<ProbeTokenResponse>();
   const [revokeOld, setRevokeOld] = useState(false);
-  const [install, setInstall] = useState<InstallKind>('linux');
-  const [saving, setSaving] = useState(false);
-
-  const create = async () => {
-    setSaving(true);
-    try {
-      const response = await syntheticsApi.createProbe(form.name, form.location, form.description);
-      setCreated(response);
-      setAdding(false);
-      setForm({ name: '', location: '', description: '' });
-      onChanged();
-    } catch (reason) {
-      message.error((reason as Error).message);
-    } finally {
-      setSaving(false);
-    }
-  };
 
   const rotate = async (probe: Probe) => {
     try {
-      setCreated(await syntheticsApi.rotateProbeToken(probe.id, revokeOld));
+      const response = await syntheticsApi.rotateProbeToken(probe.id, revokeOld);
+      // The list knows the group's instances, and so its browsers.
+      setReplaced({ ...response, probe });
       message.success(
         revokeOld
           ? `New token for ${probe.name}; the old one no longer works`
@@ -112,8 +54,6 @@ export const ProbesComponent = ({ probes, canManage, onChanged }: Props) => {
       message.error((reason as Error).message);
     }
   };
-
-  const snippet = created ? installSnippet(install, created.token) : '';
 
   return (
     <Card>
@@ -188,6 +128,16 @@ export const ProbesComponent = ({ probes, canManage, onChanged }: Props) => {
           },
           { title: 'Group', dataIndex: 'name' },
           {
+            title: 'Browser',
+            key: 'browser',
+            render: (_, probe) => (
+              <BrowserCell
+                members={(probe.members ?? []).filter((member) => member.live)}
+                none="Browser monitors don't run here: no live instance has a browser"
+              />
+            ),
+          },
+          {
             title: 'Version',
             dataIndex: 'version',
             render: (value: string) => (
@@ -259,86 +209,16 @@ export const ProbesComponent = ({ probes, canManage, onChanged }: Props) => {
         ]}
       />
 
-      <Modal
-        open={adding}
-        title="Add a probe group"
-        okText="Create"
-        confirmLoading={saving}
-        okButtonProps={{ disabled: !form.name.trim() || !form.location.trim() }}
-        onOk={create}
-        onCancel={() => setAdding(false)}
-      >
-        <div className="flex flex-col gap-3">
-          <label className="flex flex-col gap-1 text-xs font-medium">
-            Name
-            <Input
-              value={form.name}
-              placeholder="aws-ap-south-1"
-              onChange={(event) => setForm({ ...form, name: event.target.value })}
-            />
-          </label>
-          <label className="flex flex-col gap-1 text-xs font-medium">
-            Location
-            <Input
-              className="font-mono"
-              value={form.location}
-              placeholder="aws-ap-south-1"
-              onChange={(event) => setForm({ ...form, location: event.target.value.toLowerCase() })}
-            />
-            <span className="font-normal text-gray-500 dark:text-gray-400">
-              Monitors pick where they run by this label. One group per location.
-            </span>
-          </label>
-          <label className="flex flex-col gap-1 text-xs font-medium">
-            Description
-            <Input
-              value={form.description}
-              onChange={(event) => setForm({ ...form, description: event.target.value })}
-            />
-          </label>
-        </div>
-      </Modal>
-
-      <Modal
-        open={!!created}
-        title={`Install ${created?.probe.name ?? ''}`}
-        footer={null}
-        width={720}
-        onCancel={() => setCreated(undefined)}
-      >
-        <Alert
-          type="warning"
-          showIcon
-          className="mb-3"
-          title="Copy the token now: it is shown only once."
+      {(adding || replaced) && (
+        <ProbeWizard
+          replaced={replaced}
+          onChanged={onChanged}
+          onClose={() => {
+            setAdding(false);
+            setReplaced(undefined);
+          }}
         />
-        <Segmented<InstallKind>
-          className="mb-3"
-          value={install}
-          onChange={setInstall}
-          options={[
-            { value: 'linux', label: 'Linux (systemd)' },
-            { value: 'docker', label: 'Docker' },
-            { value: 'helm', label: 'Kubernetes (Helm)' },
-          ]}
-        />
-        <pre className="m-0 overflow-x-auto rounded-xl bg-gray-50 p-3 font-mono text-xs dark:bg-gray-900">
-          {snippet}
-        </pre>
-        <p className="mt-2 mb-0 text-xs text-gray-500 dark:text-gray-400">
-          {install === 'helm'
-            ? 'Three replicas by default, spread over zones and nodes; change replicas for more or fewer.'
-            : 'Run the same command on more machines to add instances to the group; each names itself after its host.'}
-        </p>
-        <div className="mt-3 flex justify-end">
-          <Button
-            icon={<CopyOutlined />}
-            onClick={() => copyToClipboard(snippet).then(() => message.success('Copied'))}
-          >
-            Copy
-          </Button>
-        </div>
-      </Modal>
+      )}
     </Card>
   );
 };
@@ -371,6 +251,11 @@ const Members = ({ members }: { members: ProbeMember[] }) => (
         dataIndex: 'version',
         render: (value: string) => <span className="font-mono text-xs">{value || '—'}</span>,
       },
+      {
+        title: 'Browser',
+        key: 'browser',
+        render: (_, member) => <BrowserCell members={[member]} />,
+      },
       { title: 'Monitors', dataIndex: 'checks', align: 'right' },
       {
         title: 'First seen',
@@ -385,3 +270,28 @@ const Members = ({ members }: { members: ProbeMember[] }) => (
     ]}
   />
 );
+
+/** Their browsers' versions, or why none works. */
+const BrowserCell = ({ members, none }: { members: ProbeMember[]; none?: string }) => {
+  const { state, title, detail } = browserState(members);
+  return (
+    <Tooltip title={detail ?? (state === 'none' ? none : undefined)}>
+      <span
+        className={
+          state === 'problem'
+            ? 'text-red-600 dark:text-red-400'
+            : state === 'works'
+              ? undefined
+              : 'text-gray-500 dark:text-gray-400'
+        }
+      >
+        {title}
+        {state === 'works' && detail && (
+          <Tag color="warning" className="ml-2">
+            not everywhere
+          </Tag>
+        )}
+      </span>
+    </Tooltip>
+  );
+};

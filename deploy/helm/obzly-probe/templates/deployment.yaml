@@ -25,6 +25,11 @@ spec:
         {{- end }}
       annotations:
         checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- if .Values.browsers.chromium.enabled }}
+        # The browser gets none of the cloud identity the webhooks add.
+        eks.amazonaws.com/skip-containers: chromium
+        azure.workload.identity/skip-containers: chromium
+        {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -46,7 +51,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: probe
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default (printf "v%s" .Chart.AppVersion) }}"
+          image: {{ include "obzly-probe.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           env:
             - name: OBZLY_CONTROL_PLANE_URL
@@ -75,6 +80,14 @@ spec:
             - name: OBZLY_PROBE_ENV_ALLOW
               value: {{ . | quote }}
             {{- end }}
+            {{- if .Values.browsers.chromium.enabled }}
+            - name: OBZLY_PROBE_CHROMIUM_URL
+              value: http://127.0.0.1:9223
+            - name: OBZLY_PROBE_BROWSER_CONCURRENCY
+              value: {{ .Values.browsers.concurrency | quote }}
+            - name: OBZLY_PROBE_BROWSER_SANDBOX
+              value: {{ ternary "on" "off" .Values.browsers.chromium.sandbox | quote }}
+            {{- end }}
             {{- with .Values.env }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -100,9 +113,66 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /var/lib/obzly-probe
+        {{- with .Values.browsers.chromium }}
+        {{- if .enabled }}
+        # The browser of browser monitors. Its DevTools port listens on the pod's loopback only, and
+        # it holds none of the probe's secrets.
+        - name: chromium
+          image: {{ printf "%s:%s" .image.repository .image.tag | quote }}
+          imagePullPolicy: {{ .image.pullPolicy }}
+          command:
+            {{- toYaml .command | nindent 12 }}
+          args:
+            {{- include "obzly-probe.chromiumArgs" $ | nindent 12 }}
+            {{- if not .sandbox }}
+            - --no-sandbox
+            {{- end }}
+          env:
+            - name: HOME
+              value: /tmp
+          # exec: the kubelet can't reach the pod's loopback.
+          livenessProbe:
+            exec:
+              command:
+                - bash
+                - -c
+                - >-
+                  exec 3<>/dev/tcp/127.0.0.1/9223 &&
+                  printf 'GET /json/version HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 &&
+                  read -t 5 -r line <&3 && [[ $line == *200* ]]
+            initialDelaySeconds: 15
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 4
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            {{- if .sandbox }}
+            seccompProfile:
+              {{- toYaml .seccompProfile | nindent 14 }}
+            {{- end }}
+          resources:
+            {{- toYaml .resources | nindent 12 }}
+          volumeMounts:
+            - name: chromium-tmp
+              mountPath: /tmp
+            - name: chromium-shm
+              mountPath: /dev/shm
+        {{- end }}
+        {{- end }}
       volumes:
         - name: data
           emptyDir: {}
+        {{- if .Values.browsers.chromium.enabled }}
+        - name: chromium-tmp
+          emptyDir: {}
+        - name: chromium-shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ .Values.browsers.chromium.shmSize }}
+        {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

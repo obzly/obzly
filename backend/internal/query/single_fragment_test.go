@@ -113,8 +113,8 @@ func Test_Coordinator_SingleFragment_FallsBackInProcess(t *testing.T) {
 			return []query.Executor{failingShipper{id: "broken", calls: &atomic.Int64{}}}
 		}},
 	} {
-		local := &countingShipper{LocalExecutor: query.NewLocalExecutor("local", db, nil, "")}
-		remote := &countingShipper{LocalExecutor: query.NewLocalExecutor("remote", db, nil, "")}
+		local := &countingShipper{LocalExecutor: query.NewLocalExecutor("local", db, nil, "", nil)}
+		remote := &countingShipper{LocalExecutor: query.NewLocalExecutor("remote", db, nil, "", nil)}
 		executors := scenario.remote
 		if executors == nil {
 			executors = func() []query.Executor { return []query.Executor{remote} }
@@ -201,7 +201,7 @@ func singleFragmentInputs(t *testing.T, dir string) ([]*segments.SegmentRecord, 
 
 func oldExecutors(db *sql.DB, calls *atomic.Int64) func() []query.Executor {
 	return func() []query.Executor {
-		return []query.Executor{oldExecutor{LocalExecutor: query.NewLocalExecutor("old", db, nil, ""), calls: calls}}
+		return []query.Executor{oldExecutor{LocalExecutor: query.NewLocalExecutor("old", db, nil, "", nil), calls: calls}}
 	}
 }
 

@@ -107,6 +107,21 @@ func redact(result *spec.RunResult, secrets []string) {
 	if result.TLS != nil {
 		result.TLS.VerifyError = replacer.Replace(result.TLS.VerifyError)
 	}
+	if page := result.Browser; page != nil {
+		page.FinalURL = replacer.Replace(page.FinalURL)
+		page.Title = replacer.Replace(page.Title)
+		page.ScreenshotNote = replacer.Replace(page.ScreenshotNote)
+		for i := range page.PageErrors {
+			page.PageErrors[i] = replacer.Replace(page.PageErrors[i])
+		}
+		for i := range page.ConsoleErrors {
+			page.ConsoleErrors[i] = replacer.Replace(page.ConsoleErrors[i])
+		}
+		for i := range page.FailedRequests {
+			page.FailedRequests[i].URL = replacer.Replace(page.FailedRequests[i].URL)
+			page.FailedRequests[i].Error = replacer.Replace(page.FailedRequests[i].Error)
+		}
+	}
 	for i := range result.Steps {
 		step := &result.Steps[i]
 		step.URL = replacer.Replace(step.URL)

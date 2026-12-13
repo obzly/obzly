@@ -15,7 +15,8 @@ Also here:
 
 - **[`helm/obzly-probe/`](helm/obzly-probe/)** - the Synthetics probe (`obzly-probe`) as a probe
   group: 3 replicas sharing one token by default, spread across zones, with a service account for
-  IRSA or Azure workload identity when it scans cloud connections (see
+  IRSA or Azure workload identity when it scans cloud connections, and
+  `browsers.chromium.enabled` for a browser container that runs browser monitors (see
   [`../docs/SYNTHETICS.md`](../docs/SYNTHETICS.md)).
 - **[`cloud/`](cloud/)** - read-only CloudFormation and Bicep templates for cloud connections; the
   wizard in Settings → Cloud connections fills them in.

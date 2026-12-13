@@ -22,12 +22,17 @@ const (
 	ManagedByCloudCostPrefix = "cloud-cost:"
 	// ManagedByCloudPosturePrefix: finding alerts kept by this Site's cloud posture.
 	ManagedByCloudPosturePrefix = "cloud-posture:"
+	// ManagedBySiteHealth: the alert on this Site's own health checks.
+	ManagedBySiteHealth = "site-health"
 )
 
 // SourceSample is one series' value from a source another feature computes.
 type SourceSample struct {
 	Labels Labels
 	Value  float64
+	// Notes are labels that describe the alert without identifying it: a changed note
+	// keeps the same alert. A raised "severity" note notifies again.
+	Notes Labels
 }
 
 // AICostSource computes an ai_cost rule's series at now.
@@ -52,6 +57,13 @@ func SetCloudPostureSource(source AICostSource) {
 	cloudPostureSource = source
 }
 
+var siteHealthSource AICostSource
+
+// SetSiteHealthSource wires the site_health source (set at startup, before the evaluator runs).
+func SetSiteHealthSource(source AICostSource) {
+	siteHealthSource = source
+}
+
 // ManagedRule is a rule a feature on this Site keeps in sync; Key is its
 // managed_by. Users can't edit or delete it in Alerts.
 type ManagedRule struct {
@@ -64,6 +76,7 @@ type ManagedRule struct {
 	Threshold       float64
 	IntervalSeconds int
 	RepeatSeconds   int
+	ForSeconds      int
 	Labels          Labels
 	Summary         string
 	ChannelIDs      []uuid.UUID
@@ -99,7 +112,7 @@ func SaveManagedRule(managed *ManagedRule) error {
 		rule.ProjectID, rule.Name, rule.Source, rule.Query = managed.ProjectID, managed.Name, managed.Source, managed.Query
 		rule.Comparison, rule.Threshold = managed.Comparison, managed.Threshold
 		rule.IntervalSeconds, rule.WindowSeconds = managed.IntervalSeconds, managed.IntervalSeconds
-		rule.RepeatSeconds, rule.ForSeconds = managed.RepeatSeconds, 0
+		rule.RepeatSeconds, rule.ForSeconds, rule.GroupAlerts = managed.RepeatSeconds, managed.ForSeconds, true
 		rule.Labels, rule.Summary = managed.Labels, truncate(managed.Summary, 2000)
 		if rule.Labels == nil {
 			rule.Labels = Labels{}
@@ -128,6 +141,29 @@ func DeleteManagedRule(key string) error {
 		}
 		return tx.Where("id IN ?", ids).Delete(&AlertRule{}).Error
 	})
+}
+
+// ManagedRuleByKey is the rule keyed by key with its channels, or nil.
+func ManagedRuleByKey(key string) (*AlertRule, error) {
+	var rules []*AlertRule
+	if err := storage.GetDb().Where("managed_by = ?", key).Limit(1).Find(&rules).Error; err != nil || len(rules) == 0 {
+		return nil, err
+	}
+	return rules[0], (&repository{}).attachChannels(rules)
+}
+
+// ChannelChoice is a channel as a setting offers it.
+type ChannelChoice struct {
+	ID   uuid.UUID `json:"id"`
+	Name string    `json:"name"`
+	Kind string    `json:"kind"`
+}
+
+// ChannelChoices are the channels projectID may use, by name.
+func ChannelChoices(projectID uuid.UUID) ([]ChannelChoice, error) {
+	choices := []ChannelChoice{}
+	err := availableTo(storage.GetDb().Model(&NotificationChannel{}), projectID).Order("name").Find(&choices).Error
+	return choices, err
 }
 
 // ManagedRuleKeys are the managed_by keys of the rules starting with prefix.

@@ -46,6 +46,8 @@ const (
 	NotifyDown     = "down"
 	NotifyDegraded = "degraded"
 	maxFolderDepth = 5
+	// maxSelectorLength bounds a browser check's CSS selectors.
+	maxSelectorLength = 500
 )
 
 var (
@@ -76,18 +78,23 @@ func (m *Monitor) Normalize() error {
 	if len(m.Name) > 200 {
 		return errors.New("name is longer than 200 characters")
 	}
-	if m.IntervalSeconds == 0 {
-		m.IntervalSeconds = DefaultIntervalSeconds
+	defaultInterval, minInterval := DefaultIntervalSeconds, MinIntervalSeconds
+	if strings.EqualFold(strings.TrimSpace(m.Definition.Type), TypeBrowser) {
+		defaultInterval, minInterval = DefaultBrowserIntervalSeconds, MinBrowserIntervalSeconds
 	}
-	if m.IntervalSeconds < MinIntervalSeconds {
-		return fmt.Errorf("interval must be at least %ds", MinIntervalSeconds)
+	if m.IntervalSeconds == 0 {
+		m.IntervalSeconds = defaultInterval
+	}
+	if m.IntervalSeconds < minInterval {
+		return fmt.Errorf("interval must be at least %ds", minInterval)
 	}
 	if m.DownLocations < 0 {
 		return errors.New("down_locations can't be negative")
 	}
 	var locations []string
 	for _, location := range m.Locations {
-		location = strings.TrimSpace(location)
+		// Lower case, as probes' locations are stored.
+		location = strings.ToLower(strings.TrimSpace(location))
 		if location != "" && location != "all" {
 			locations = append(locations, location)
 		}
@@ -167,12 +174,15 @@ func normalizeFolder(folder string) (string, error) {
 // Normalize fills defaults in d and reports the first problem found.
 func (d *Definition) Normalize() error {
 	d.Type = strings.ToLower(strings.TrimSpace(d.Type))
-	defaultTimeout, maxTimeout := DefaultTimeoutSeconds, MaxTimeoutSeconds
-	if d.Type == TypeMulti {
-		defaultTimeout, maxTimeout = DefaultMultiTimeoutSeconds, MaxMultiTimeoutSeconds
+	maxTimeout := MaxTimeoutSeconds
+	switch d.Type {
+	case TypeMulti:
+		maxTimeout = MaxMultiTimeoutSeconds
+	case TypeBrowser:
+		maxTimeout = MaxBrowserTimeoutSeconds
 	}
 	if d.TimeoutSeconds == 0 {
-		d.TimeoutSeconds = defaultTimeout
+		d.TimeoutSeconds = DefaultTimeoutFor(d.Type)
 	}
 	if d.TimeoutSeconds < 1 || d.TimeoutSeconds > maxTimeout {
 		return fmt.Errorf("timeout must be between 1s and %ds", maxTimeout)
@@ -182,6 +192,9 @@ func (d *Definition) Normalize() error {
 	}
 	if d.Type != TypeMulti && (len(d.Steps) > 0 || len(d.Variables) > 0 || d.Cookies != nil) {
 		return errors.New("steps, variables and cookies apply to multi-step checks only")
+	}
+	if d.Type != TypeBrowser && d.Browser != nil {
+		return errors.New("browser options apply to browser checks only")
 	}
 	switch d.Type {
 	case TypeHTTP:
@@ -208,8 +221,12 @@ func (d *Definition) Normalize() error {
 		if err := d.normalizeMulti(); err != nil {
 			return err
 		}
+	case TypeBrowser:
+		if err := d.normalizeBrowser(); err != nil {
+			return err
+		}
 	default:
-		return fmt.Errorf("type must be one of http, multi, tls, tcp, dns, icmp (got %q)", d.Type)
+		return fmt.Errorf("type must be one of http, browser, multi, tls, tcp, dns, icmp (got %q)", d.Type)
 	}
 	if d.TLS != nil {
 		d.TLS.MinProtocol = strings.ToUpper(strings.ReplaceAll(d.TLS.MinProtocol, " ", ""))
@@ -233,6 +250,69 @@ func (d *Definition) normalizeHTTP() error {
 		return errors.New("request.url is required")
 	}
 	return d.Request.normalize()
+}
+
+func (d *Definition) normalizeBrowser() error {
+	if d.Request == nil {
+		return errors.New("request.url is required")
+	}
+	if err := d.Request.normalize(); err != nil {
+		return err
+	}
+	if d.Request.Method != "GET" || d.Request.Body != "" {
+		return errors.New("a browser check opens its URL with GET and no body")
+	}
+	if !d.Request.FollowsRedirects() {
+		return errors.New("a browser check always follows redirects")
+	}
+	for name := range d.Request.Headers {
+		if strings.EqualFold(strings.TrimSpace(name), "Host") {
+			return errors.New("a browser check can't set the Host header")
+		}
+	}
+	d.Target, d.DNS, d.ICMP = "", nil, nil
+	if d.Browser == nil {
+		d.Browser = &BrowserOptions{}
+	}
+	return d.Browser.normalize()
+}
+
+func (b *BrowserOptions) normalize() error {
+	b.Viewport = strings.ToLower(strings.TrimSpace(b.Viewport))
+	if b.Viewport == "" {
+		b.Viewport = ViewportDesktop
+	}
+	if b.Viewport != ViewportDesktop && b.Viewport != ViewportMobile {
+		return fmt.Errorf("browser.viewport must be desktop or mobile (got %q)", b.Viewport)
+	}
+	b.WaitFor = strings.ToLower(strings.TrimSpace(b.WaitFor))
+	b.Selector = strings.TrimSpace(b.Selector)
+	if b.WaitFor == "" {
+		b.WaitFor = WaitLoad
+		if b.Selector != "" {
+			b.WaitFor = WaitSelector
+		}
+	}
+	switch b.WaitFor {
+	case WaitLoad, WaitNetworkIdle:
+		b.Selector = ""
+	case WaitSelector:
+		return checkSelector(b.Selector, "browser.selector")
+	default:
+		return fmt.Errorf("browser.wait_for must be load, network_idle or selector (got %q)", b.WaitFor)
+	}
+	return nil
+}
+
+// checkSelector only bounds a CSS selector; the page's own parser decides whether it is valid.
+func checkSelector(selector, field string) error {
+	if strings.TrimSpace(selector) == "" {
+		return fmt.Errorf("%s needs a CSS selector, e.g. #checkout", field)
+	}
+	if len(selector) > maxSelectorLength {
+		return fmt.Errorf("%s is longer than %d characters", field, maxSelectorLength)
+	}
+	return nil
 }
 
 func (r *HTTPRequest) normalize() error {
@@ -468,11 +548,52 @@ func (a *Assertion) normalize(checkType string) error {
 		default:
 			return fmt.Errorf("body supports contains or matches (got %q)", a.Op)
 		}
+	case AssertLoadTime, AssertLCP, AssertCLS, AssertElement, AssertText, AssertTitle, AssertPageErrors:
+		if checkType != TypeBrowser {
+			return fmt.Errorf("%s assertions apply to browser checks only", a.Kind)
+		}
+		return a.normalizeBrowser()
 	default:
 		return fmt.Errorf("unknown assertion %q", a.Kind)
 	}
-	if checkType != TypeHTTP && a.Kind != AssertResponseTime {
+	switch {
+	case checkType == TypeBrowser && a.Kind == AssertResponseTime:
+		return errors.New("browser checks use load_time_ms instead of response_time_ms")
+	case checkType == TypeBrowser && a.Kind != AssertStatus:
+		return fmt.Errorf("%s assertions don't apply to browser checks", a.Kind)
+	case checkType != TypeBrowser && checkType != TypeHTTP && a.Kind != AssertResponseTime:
 		return fmt.Errorf("%s assertions apply to http checks only", a.Kind)
+	}
+	return nil
+}
+
+func (a *Assertion) normalizeBrowser() error {
+	switch a.Kind {
+	case AssertLoadTime, AssertLCP:
+		if a.Op != OpBelow || a.Number <= 0 {
+			return fmt.Errorf("%s needs below: <milliseconds>", a.Kind)
+		}
+	case AssertCLS:
+		if a.Op != OpBelow || a.Number <= 0 {
+			return errors.New("cls needs below: <score>, e.g. 0.1")
+		}
+	case AssertElement:
+		if a.Op != OpExists {
+			return fmt.Errorf("element supports exists (got %q)", a.Op)
+		}
+		a.Path = strings.TrimSpace(a.Path)
+		return checkSelector(a.Path, "element path")
+	case AssertText, AssertTitle:
+		if a.Op != OpContains {
+			return fmt.Errorf("%s supports contains (got %q)", a.Kind, a.Op)
+		}
+		if a.Value == "" {
+			return fmt.Errorf("%s contains needs a text", a.Kind)
+		}
+	case AssertPageErrors:
+		if a.Op != OpNone {
+			return errors.New("page_errors only supports none")
+		}
 	}
 	return nil
 }

@@ -3,6 +3,7 @@ import RequestOptions from '../../../shared/api/RequestOptions';
 import { apiHelper } from '../../../shared/api/apiHelper';
 import type { SystemDashboard } from '../../query/model/SystemDashboard';
 import type { LatestRelease } from '../model/LatestRelease';
+import type { HealthAlertMode, HealthAlertSettings, SiteHealth } from '../model/SiteHealth';
 import type { SystemUsage } from '../model/SystemUsage';
 import type { UpgradeStatus } from '../model/UpgradeStatus';
 
@@ -32,6 +33,19 @@ export const systemApi = {
   /** Hourly ingest over a day and data kept, by signal; Sites only. */
   async getUsage(scope: UpgradeStatusScope): Promise<SystemUsage> {
     return apiHelper.fetchGetJson(`${base(scope)}/system/usage`, new RequestOptions());
+  },
+  /** Obzly's own checks on a deployment; a control plane checks only its own processes. */
+  async getHealth(scope: UpgradeStatusScope): Promise<SiteHealth> {
+    return apiHelper.fetchGetJson(`${base(scope)}/system/site-health`, new RequestOptions());
+  },
+  async saveHealthAlerts(
+    scope: UpgradeStatusScope,
+    mode: HealthAlertMode,
+    channelIds: string[],
+  ): Promise<HealthAlertSettings> {
+    const options = new RequestOptions();
+    options.setBody(JSON.stringify({ mode, channelIds }));
+    return apiHelper.fetchPutJson(`${base(scope)}/system/site-health/alerts`, options);
   },
   /** Host CPU, memory and disk and log totals; Sites only. */
   async getDashboard(scope: UpgradeStatusScope): Promise<SystemDashboard> {

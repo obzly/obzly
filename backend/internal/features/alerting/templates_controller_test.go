@@ -82,7 +82,7 @@ func Test_MessageTemplatesAPI_AdminOnlyValidatedAndAudited(t *testing.T) {
 	test_utils.MakePostRequestAndUnmarshal(t, router, "/api/v1/settings/message-templates/preview", adminAuth,
 		preview, http.StatusOK, &rendered)
 	require.Empty(t, rendered.Errors)
-	require.Len(t, rendered.Samples, 8)
+	require.Len(t, rendered.Samples, 9)
 	assert.Equal(t, "📣❗🔥", rendered.Samples[0].Emoji)
 	assert.Equal(t, "📣❗🔥 *High error rate on checkout* 5xx responses above 5% for 5 minutes",
 		rendered.Samples[0].Text)
@@ -98,7 +98,13 @@ func Test_MessageTemplatesAPI_AdminOnlyValidatedAndAudited(t *testing.T) {
 	assert.Equal(t, 3, rendered.Errors[0].Line)
 
 	// Send test to a channel of another kind: refused.
-	channelID := createSettingsChannel(t, router, adminAuth, "email", &alerting.ChannelConfig{To: []string{"a@example.com"}})
+	channelID := createSettingsChannel(
+		t,
+		router,
+		adminAuth,
+		"email",
+		&alerting.ChannelConfig{To: []string{"a@example.com"}},
+	)
 	test_utils.MakePostRequest(t, router, "/api/v1/settings/message-templates/test", adminAuth,
 		alerting.TemplateTestRequest{TemplatePreviewRequest: preview, ChannelID: channelID}, http.StatusBadRequest)
 

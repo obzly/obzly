@@ -47,7 +47,13 @@ func ApplyManagedRules(alerts []sharedconfig.MonitorAlert) error {
 			}
 			rule, ok := byKey[alert.Key]
 			if !ok {
-				rule = &AlertRule{ID: uuid.New(), CreatedAt: now, ManagedBy: alert.Key, Enabled: true}
+				rule = &AlertRule{
+					ID:          uuid.New(),
+					CreatedAt:   now,
+					ManagedBy:   alert.Key,
+					Enabled:     true,
+					GroupAlerts: true,
+				}
 			}
 			changed := !ok || rule.ProjectID != projectID || rule.Name != alert.Name ||
 				rule.Query.PromQL != alert.PromQL || rule.Comparison != alert.Comparison ||

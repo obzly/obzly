@@ -157,6 +157,7 @@ func createUserTestRouter() *gin.Engine {
 	GetUserController().RegisterRoutes(v1)
 
 	protected := v1.Group("").Use(users_middleware.AuthMiddleware(users_services.GetUserService()))
+	GetUserController().RegisterSessionRoutes(protected.(*gin.RouterGroup))
 	GetUserController().RegisterProtectedRoutes(protected.(*gin.RouterGroup))
 
 	users_services.GetUserService().SetAuditLogWriter(&AuditLogWriterStub{})
@@ -229,6 +230,7 @@ func createE2ETestRouter() *gin.Engine {
 
 	// MFA routes and the enforcement middleware go first, as in cmd/main.go.
 	mfa_controllers.GetMFAController().RegisterProtectedRoutes(protectedGroup)
+	GetUserController().RegisterSessionRoutes(protectedGroup)
 	protectedGroup.Use(users_middleware.RequireMFAIfEnforced())
 
 	GetUserController().RegisterProtectedRoutes(protectedGroup)

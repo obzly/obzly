@@ -85,6 +85,7 @@ func (c *SpanCompactor) Close() error {
 func (c *SpanCompactor) CompactSmallSegments(
 	projectID uuid.UUID, sampling spans_core.SpanSampling,
 ) (*CompactionResult, error) {
+	segments.SweepDue(c.objectStore, []string{streamSpans})
 	records, err := c.segmentRepo.ListByProject(projectID, streamSpans)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list segments: %w", err)
@@ -148,7 +149,7 @@ func (c *SpanCompactor) CompactSmallSegments(
 		}
 
 		committed, err := segments.CommitMerge(context.Background(), c.segmentRepo, c.publisher,
-			c.deleteSegmentData, group, segments.FromSegment(*merged))
+			c.discardSegmentData, c.deleteSegmentData, group, segments.FromSegment(*merged))
 		if errors.Is(err, segments.ErrMergeNotPublished) {
 			mergeErrs = append(mergeErrs, err)
 			continue
@@ -228,25 +229,16 @@ func (c *SpanCompactor) deleteSegments(records []*segments.SegmentRecord) error 
 }
 
 // deleteSegmentData removes the files and object-storage copies of segments
-// whose catalog rows are already gone.
+// whose catalog rows are already gone, after segments.DeleteGrace: queries
+// planned before the rows went may still read them.
 func (c *SpanCompactor) deleteSegmentData(records []*segments.SegmentRecord) error {
-	if err := c.compactor.DeleteSegmentFiles(records); err != nil {
-		return err
-	}
+	return segments.DeleteLater(c.compactor, c.objectStore, records, nil)
+}
 
-	if c.objectStore != nil {
-		var keys []string
-		for _, record := range records {
-			if record.ObjectKey != "" {
-				keys = append(keys, record.ObjectKey)
-			}
-		}
-		if err := c.objectStore.DeleteBatch(context.Background(), keys); err != nil {
-			return fmt.Errorf("failed to delete object storage copies of %d segments: %w", len(keys), err)
-		}
-	}
-
-	return nil
+// discardSegmentData removes data no catalog row ever listed (a merge
+// dropped before it replaced its sources) at once.
+func (c *SpanCompactor) discardSegmentData(records []*segments.SegmentRecord) error {
+	return segments.DeleteNow(context.Background(), c.compactor, c.objectStore, records, nil)
 }
 
 func idsOf(records []*segments.SegmentRecord) []uuid.UUID {

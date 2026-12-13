@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"obzly/internal/synthetics/browser"
 	"obzly/internal/synthetics/checks"
 	"obzly/internal/synthetics/report"
 	"obzly/internal/util/egress"
@@ -23,6 +24,9 @@ import (
 
 // shutdownGrace bounds each shutdown step, well inside Kubernetes' default 30 s grace period.
 const shutdownGrace = 5 * time.Second
+
+// maxBrowserConcurrency: each open page takes a Chromium of a few hundred MB.
+const maxBrowserConcurrency = 16
 
 // version is set at build time (-ldflags "-X main.version=...").
 var version = "dev"
@@ -37,6 +41,12 @@ type settings struct {
 	deny            string
 	instance        string
 	envAllow        string
+
+	// browserPath is a browser the probe starts, browserURL one that runs beside it.
+	browserPath        string
+	browserURL         string
+	browserConcurrency int
+	browserNoSandbox   bool
 }
 
 func main() {
@@ -64,13 +74,20 @@ func main() {
 		base: strings.TrimRight(config.controlPlaneURL, "/"), token: config.token, http: httpClient,
 		instance: config.instance,
 	}
+	host, err := newBrowserHost(config, log)
+	if err != nil {
+		log.Error("Invalid browser settings", "error", err)
+		os.Exit(2)
+	}
 	sender := newSender(&report.Sender{Client: report.NewClient(30 * time.Second), Version: version}, log)
 	agent := &probe{
 		api: api, sender: sender, log: log, policy: checks.ProbePolicy(deny),
 		cachePath: filepath.Join(config.dataDir, "config.json"), slots: make(chan struct{}, config.concurrency),
 		taskWait: config.taskWait, checks: map[string]*scheduled{}, instance: config.instance,
 		env: checks.NewEnvPolicy(config.envAllow, os.LookupEnv), testSlots: make(chan struct{}, maxTestRuns),
+		browser: host,
 	}
+	api.browsers = host.statuses
 	api.onMembers, api.ownedChecks = agent.setMembers, agent.ownedCount
 	if config.healthAddr != "" {
 		go agent.serveHealth(config.healthAddr)
@@ -83,6 +100,9 @@ func main() {
 		defer close(senderDone)
 		sender.run(ctx)
 	}()
+	if host != nil {
+		go host.supervise(ctx)
+	}
 	go agent.runTasks(ctx)
 	agent.run(ctx)
 	shutdown(api, agent, sender, senderDone, log)
@@ -115,6 +135,10 @@ func loadSettings() (settings, error) {
 		taskWait:        25 * time.Second,
 		instance:        os.Getenv("OBZLY_PROBE_INSTANCE"),
 		envAllow:        os.Getenv("OBZLY_PROBE_ENV_ALLOW"),
+
+		browserPath:        os.Getenv("OBZLY_PROBE_CHROMIUM_PATH"),
+		browserURL:         os.Getenv("OBZLY_PROBE_CHROMIUM_URL"),
+		browserConcurrency: 1,
 	}
 	// An instance's name in its group: the pod name in Kubernetes.
 	if config.instance == "" {
@@ -129,6 +153,28 @@ func loadSettings() (settings, error) {
 			return config, fmt.Errorf("OBZLY_PROBE_MAX_CONCURRENCY must be a positive number")
 		}
 		config.concurrency = value
+	}
+	if config.browserURL != "" {
+		if config.browserPath != "" {
+			return config, fmt.Errorf("set OBZLY_PROBE_CHROMIUM_PATH or OBZLY_PROBE_CHROMIUM_URL, not both")
+		}
+		if err := browser.CheckURL(config.browserURL); err != nil {
+			return config, fmt.Errorf("OBZLY_PROBE_CHROMIUM_URL %w", err)
+		}
+	}
+	if raw := os.Getenv("OBZLY_PROBE_BROWSER_CONCURRENCY"); raw != "" {
+		value, err := strconv.Atoi(raw)
+		if err != nil || value < 1 || value > maxBrowserConcurrency {
+			return config, fmt.Errorf("OBZLY_PROBE_BROWSER_CONCURRENCY must be between 1 and %d", maxBrowserConcurrency)
+		}
+		config.browserConcurrency = value
+	}
+	switch raw := os.Getenv("OBZLY_PROBE_BROWSER_SANDBOX"); raw {
+	case "", "on":
+	case "off":
+		config.browserNoSandbox = true
+	default:
+		return config, fmt.Errorf("OBZLY_PROBE_BROWSER_SANDBOX must be on or off, not %q", raw)
 	}
 	if raw := os.Getenv("OBZLY_PROBE_TASK_WAIT"); raw != "" {
 		value, err := time.ParseDuration(raw)

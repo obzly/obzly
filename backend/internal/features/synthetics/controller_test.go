@@ -547,7 +547,7 @@ func Test_Import_TheSampleFile_PreviewApplyThenUnchanged(t *testing.T) {
 	test_utils.MakePostRequestAndUnmarshal(t, router, "/api/v1/synthetics/checks/import/preview", bearer(admin),
 		synthetics.ImportRequest{YAML: string(data)}, http.StatusOK, &again)
 
-	require.Len(t, preview.Create, 9)
+	require.Len(t, preview.Create, 10)
 	require.Empty(t, before, "a preview changes nothing")
 	require.True(t, applied.Applied)
 	require.Equal(t, []synthetics.SecretState{
@@ -555,7 +555,7 @@ func Test_Import_TheSampleFile_PreviewApplyThenUnchanged(t *testing.T) {
 	}, applied.Secrets)
 	require.Empty(t, again.Create)
 	require.Empty(t, again.Update)
-	require.Len(t, again.Unchanged, 9)
+	require.Len(t, again.Unchanged, 10)
 
 	changed := strings.Replace(string(data), "    interval: 300s\n", "    interval: 600s\n", 1)
 	var update synthetics.ImportPreview

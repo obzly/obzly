@@ -128,7 +128,7 @@ func NewMetricQuerier(opts ...QuerierOption) (*MetricQuerier, error) {
 		}
 		return nil, err
 	}
-	local := query.NewLocalExecutor("local", db, querier.objectStore, querier.cacheDir)
+	local := query.NewLocalExecutor("local", db, querier.objectStore, querier.cacheDir, querier.segmentRepo)
 	querier.coordinator, err = query.NewCoordinator(
 		querier.queryDir,
 		db,
