@@ -32619,6 +32619,10 @@ const docTemplate = `{
                         "type": "string"
                     }
                 },
+                "compactionSharded": {
+                    "description": "CompactionSharded: this worker compacts only the projects whose ingest shard it\nowns, so no other worker's pass stands in for its own.",
+                    "type": "boolean"
+                },
                 "dbConnections": {
                     "description": "Postgres connections in use, of at most DBConnectionsMax.",
                     "type": "integer"
