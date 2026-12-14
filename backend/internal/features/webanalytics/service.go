@@ -1002,7 +1002,7 @@ func kindOf(source *Source, dialect string) string {
 	for _, candidate := range []string{identity.Service, identity.Name} {
 		lower := strings.ToLower(candidate)
 		for _, known := range []struct{ marker, kind string }{
-			{"nginx", "Nginx"}, {"apache", "Apache HTTP Server"}, {"httpd", "Apache HTTP Server"},
+			{"aws-alb", "AWS ALB"}, {"aws-s3-access", "AWS S3"}, {"nginx", "Nginx"}, {"apache", "Apache HTTP Server"}, {"httpd", "Apache HTTP Server"},
 			{"envoy", "Envoy"}, {"traefik", "Traefik"}, {"haproxy", "HAProxy"}, {"iis", "IIS"}, {"caddy", "Caddy"},
 		} {
 			if strings.Contains(lower, known.marker) {

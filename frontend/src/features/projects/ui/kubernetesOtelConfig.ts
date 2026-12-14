@@ -362,7 +362,7 @@ ${blankLinesFilterYaml('      ')}
       # "severity": "HIGH" is the app's data, not a log level. Obzly normalizes
       # the aliases (notice, WARNING, crit, ...). Lines with no level stay
       # info. Tested on
-      # otelcol-contrib 0.161.0 and 0.162.0.
+      # otelcol-contrib 0.162.0 and 0.166.0.
       transform/severity:
         error_mode: ignore
         log_statements:

@@ -97,6 +97,9 @@ type ReplicaStats struct {
 	// Compaction is when this process last finished each compaction pass; zero when it ran
 	// one and none finished.
 	Compaction map[string]time.Time `json:"compaction,omitempty"`
+	// CompactionSharded: this worker compacts only the projects whose ingest shard it
+	// owns, so no other worker's pass stands in for its own.
+	CompactionSharded bool `json:"compactionSharded,omitempty"`
 }
 
 // BufferStats is one ingest stream on the brokers.

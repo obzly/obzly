@@ -106,6 +106,10 @@ export const DataSourceConfigModal = ({
   const selectedKeyNeedsRelay =
     useRelay && !!selectedKey && !(selectedKey.scopes ?? []).includes(ApiKeyScope.RELAY);
 
+  const visibleFields = definition.fields.filter(
+    ({ showWhen }) => !showWhen || fieldValues[showWhen.key] === showWhen.value,
+  );
+
   const updateField = (key: string, value: string) => {
     setFieldValues((prev) => ({ ...prev, [key]: value }));
   };
@@ -137,6 +141,19 @@ export const DataSourceConfigModal = ({
     if (selectedKey && !pastedToken.trim()) {
       setError('Paste the value of the selected API key');
       return;
+    }
+
+    for (const field of visibleFields) {
+      const value = (fieldValues[field.key] ?? '').trim();
+      if (field.required && !value) {
+        setError(`${field.label} is required`);
+        return;
+      }
+      const problem = value ? field.validate?.(value) : undefined;
+      if (problem) {
+        setError(problem);
+        return;
+      }
     }
 
     setError(null);
@@ -321,7 +338,7 @@ export const DataSourceConfigModal = ({
             </div>
           </div>
 
-          {definition.fields.map((field) => (
+          {visibleFields.map((field) => (
             <div key={field.key}>
               {field.type !== 'checkbox' && (
                 <label className="mb-1 block text-sm font-medium text-gray-700 dark:text-gray-200">
@@ -409,7 +426,9 @@ export const DataSourceConfigModal = ({
             </div>
           ))}
 
-          <div className="text-xs text-gray-500 dark:text-gray-400">{result.instructions}</div>
+          <div className="text-xs whitespace-pre-line text-gray-500 dark:text-gray-400">
+            {result.instructions}
+          </div>
         </div>
       )}
     </Modal>

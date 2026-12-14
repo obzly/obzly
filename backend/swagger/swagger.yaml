@@ -8004,6 +8004,11 @@ definitions:
           Compaction is when this process last finished each compaction pass; zero when it ran
           one and none finished.
         type: object
+      compactionSharded:
+        description: |-
+          CompactionSharded: this worker compacts only the projects whose ingest shard it
+          owns, so no other worker's pass stands in for its own.
+        type: boolean
       dbConnections:
         description: Postgres connections in use, of at most DBConnectionsMax.
         type: integer

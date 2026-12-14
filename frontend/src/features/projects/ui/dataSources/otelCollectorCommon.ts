@@ -5,7 +5,7 @@
 // OTLP_GRPC_TLS_CERT_FILE/_KEY_FILE.
 import type { DataSourceField } from './types';
 
-export const COLLECTOR_VERSION = '0.162.0';
+export const COLLECTOR_VERSION = '0.166.0';
 export const COLLECTOR_IMAGE = `otel/opentelemetry-collector-contrib:${COLLECTOR_VERSION}`;
 
 export function otlpHttpExporterYaml(baseUrl: string): string {
@@ -78,7 +78,7 @@ export const MEMORY_LIMITER_PROCESSOR_YAML = `  memory_limiter:
     limit_mib: 512
     spike_limit_mib: 128`;
 
-// Tested on otelcol-contrib 0.161.0 and 0.162.0.
+// Tested on otelcol-contrib 0.162.0 and 0.166.0.
 export function blankLinesFilterYaml(indent = '  '): string {
   return [
     `${indent}# Blank lines (empty or whitespace only) carry nothing, and Obzly refuses`,

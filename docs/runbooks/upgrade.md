@@ -855,6 +855,17 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
     needs a seccomp setting; see [SYNTHETICS.md](../SYNTHETICS.md#browser-checks-v131). For
     failure screenshots the Site's ingress must admit `POST /v1/synthetics/screenshots` from probes,
     beside `/v1/metrics`.
+- **v1.3.2** - AWS data sources: CloudWatch, CloudTrail, Application Load Balancer, WAF, S3 access
+  logs, S3 files and Data Firehose. Nothing to do on upgrade.
+  - Collector templates move to **OpenTelemetry Collector Contrib 0.166.0**. Collectors you already
+    run keep working; regenerate a config to move it.
+  - SQL Server: on 0.166.0, `sqlserver.database.backup_or_restore.rate` is reported per database, so
+    sum it in charts and alerts that expect one series.
+  - **A log field sent without a value** (an empty OTLP attribute or JSON `null`) is no longer stored
+    as the text `<nil>`; the log is stored without that field. Logs already stored keep the text.
+  - **The Compaction health check no longer raises a false alarm on JetStream.** In v1.3.1 it turned
+    to a warning after 1 hour and critical after 6 although compaction ran. It clears once the workers
+    are upgraded, and now names the worker whose passes fail.
 
 ## Order
 

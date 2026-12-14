@@ -8,8 +8,28 @@ import type { DataSourceConfigFile, DataSourceDefinition } from './types';
 
 const CTX = { baseUrl: 'https://obzly.example.com', apiKey: 'obz_test_key' };
 
+const AWS_QUEUE = 'https://sqs.eu-west-1.amazonaws.com/123456789012/contoso-logs';
+
 // Field values that change the output beyond each field's own options.
 const EXTRA_VARIANTS: Record<string, Record<string, string>[]> = {
+  'aws-waf': [
+    { logGroup: 'aws-waf-logs-*', sourceName: 'contoso-prod' },
+    { delivery: 's3', bucket: 'aws-waf-logs-contoso', queueUrl: AWS_QUEUE },
+  ],
+  'aws-alb': [{ bucket: 'contoso-logs', prefix: 'alb/', queueUrl: AWS_QUEUE, sourceName: 'edge' }],
+  'aws-cloudtrail': [{ bucket: 'contoso-trail', queueUrl: AWS_QUEUE }],
+  'aws-cloudwatch': [
+    { logGroups: '/aws/lambda/*, /ecs/orders, /ecs/web', namespaces: 'AWS/RDS, Contoso/Orders' },
+    { namespaces: 'AWS/ApplicationELB', metricLimit: '50' },
+  ],
+  'aws-s3-access': [
+    { bucket: 'contoso-logs', prefix: 's3/', queueUrl: AWS_QUEUE, sourceName: 'edge' },
+  ],
+  'aws-s3': [{ bucket: 'contoso-logs', queueUrl: AWS_QUEUE, serviceName: 'contoso "orders": $x' }],
+  'aws-firehose': [
+    { host: 'firehose.example.com', https: 'own', format: 'cloudwatch' },
+    { host: 'firehose.example.com', serviceName: 'contoso-orders' },
+  ],
   nginx: [{ sourceName: 'edge "proxy": eu' }],
   envoy: [{ sourceName: 'envoy-edge' }],
   kubernetes: [
@@ -135,12 +155,13 @@ describe('data source catalog', () => {
       expect(local, source.id).not.toMatch(/0\.0\.0\.0:431[78]/);
       expect(remoteText, source.id).toContain('endpoint: 0.0.0.0:4318');
     }
-    // Every collector template outside Kubernetes offers the choice, except
-    // the client gateway, which serves browsers and phones and must be public.
+    // Every collector template outside Kubernetes that takes OTLP offers the
+    // choice, except the client gateway, which serves browsers and phones and
+    // must be public.
     const withCollector = dataSourceCatalog.filter((s) => {
       const files = render(s, defaults(s)).files;
       return (
-        files.some((f) => /^receivers:/m.test(f.content)) &&
+        files.some((f) => /^receivers:/m.test(f.content) && /^ {2}otlp:/m.test(f.content)) &&
         !files.some((f) => f.filename === GATEWAY_CONFIG_FILE)
       );
     });

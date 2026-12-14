@@ -216,6 +216,20 @@ func Test_RunExclusiveBlocking_TimesOutIfLockNeverFrees(t *testing.T) {
 	require.Error(t, err)
 }
 
+func Test_RunUnlocked_RecordsEachPassByResult(t *testing.T) {
+	name := uniqueName(t)
+	failure := errors.New("pass failed")
+
+	err := leaderlock.RunUnlocked(context.Background(), name, func(context.Context) error { return failure })
+	require.ErrorIs(t, err, failure)
+	require.Equal(t, 1.0, testutil.ToFloat64(telemetry.LeaderTaskRuns.WithLabelValues(name, telemetry.ResultError)))
+	require.Equal(t, 0.0, testutil.ToFloat64(telemetry.LeaderTaskLastSuccess.WithLabelValues(name)))
+
+	require.NoError(t, leaderlock.RunUnlocked(context.Background(), name, func(context.Context) error { return nil }))
+	require.Equal(t, 1.0, testutil.ToFloat64(telemetry.LeaderTaskRuns.WithLabelValues(name, telemetry.ResultOK)))
+	require.Greater(t, testutil.ToFloat64(telemetry.LeaderTaskLastSuccess.WithLabelValues(name)), 0.0)
+}
+
 func Test_RunExclusive_RecordsEachPassByResult(t *testing.T) {
 	client := cache.GetCache()
 	name := uniqueName(t)

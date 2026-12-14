@@ -275,25 +275,47 @@ func memoryCheck(f *facts) Check {
 func compactionCheck(f *facts) Check {
 	check := Check{ID: "compaction", Title: "Compaction", Hint: "Queries slow down as small segments pile up. Look " +
 		"for compaction errors in the worker logs."}
-	// Passes move between workers, and a new worker hasn't finished one yet: the clock
-	// starts when the longest-running worker did.
-	var since time.Time
-	last := map[string]time.Time{}
+	var workers, shared []Replica
 	for _, replica := range f.live() {
 		if replica.ServiceMode != "worker" && replica.ServiceMode != "all" {
 			continue
 		}
-		if since.IsZero() || replica.StartedAt.Before(since) {
+		workers = append(workers, replica)
+		if !replica.Stats.CompactionSharded {
+			shared = append(shared, replica)
+		}
+	}
+	if len(workers) == 0 {
+		return check.finish(nil, "No worker is reporting")
+	}
+	found := f.stalledCompaction(&check, shared, "")
+	for _, replica := range workers {
+		if replica.Stats.CompactionSharded {
+			found = append(found, f.stalledCompaction(&check, []Replica{replica}, " on "+replica.Instance)...)
+		}
+	}
+	return check.finish(found, "Running")
+}
+
+// stalledCompaction escalates check for each signal that none of workers finished a
+// pass of lately, and describes them. Passes move between workers that share the work,
+// and a new worker hasn't finished one yet: the clock starts when the longest-running
+// worker did.
+func (f *facts) stalledCompaction(check *Check, workers []Replica, where string) []string {
+	if len(workers) == 0 {
+		return nil
+	}
+	since := workers[0].StartedAt
+	last := map[string]time.Time{}
+	for _, replica := range workers {
+		if replica.StartedAt.Before(since) {
 			since = replica.StartedAt
 		}
 		for task, at := range replica.Stats.Compaction {
-			if at.After(last[task]) || last[task].IsZero() {
+			if at.After(last[task]) {
 				last[task] = at
 			}
 		}
-	}
-	if since.IsZero() {
-		return check.finish(nil, "No worker is reporting")
 	}
 	var found []string
 	for _, task := range []string{"logs-compaction", "metrics-compaction", "spans-compaction"} {
@@ -306,11 +328,11 @@ func compactionCheck(f *facts) Check {
 			if age >= 6*time.Hour {
 				check.escalate(StatusCritical)
 			}
-			found = append(found, fmt.Sprintf("No finished %s pass for %s",
-				strings.TrimSuffix(task, "-compaction"), duration(age)))
+			found = append(found, fmt.Sprintf("No finished %s pass%s for %s",
+				strings.TrimSuffix(task, "-compaction"), where, duration(age)))
 		}
 	}
-	return check.finish(found, "Running")
+	return found
 }
 
 func labelIndexCheck(f *facts) Check {

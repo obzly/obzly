@@ -194,6 +194,12 @@ func RunExclusiveBlocking(
 	}
 }
 
+// RunUnlocked runs fn without a lock and records the pass like the locked
+// runs, for a pass every replica does on its own share of the work.
+func RunUnlocked(ctx context.Context, name string, fn func(ctx context.Context) error) error {
+	return record(ctx, name, fn)
+}
+
 // keepRenewed renews the lock every ttl/3 until the returned stop is
 // called, and calls lost when the lock is taken by another owner or a
 // renewal fails so late that the lease would expire before the next one.
@@ -237,7 +243,12 @@ func runObserved(ctx context.Context, name string, fn func(ctx context.Context) 
 	held := telemetry.LeaderLockHeld.WithLabelValues(name)
 	held.Set(1)
 	defer held.Set(0)
+	return record(ctx, name, fn)
+}
 
+// record runs fn in its own trace and counts its result, duration and last
+// success. The compaction health check reads these.
+func record(ctx context.Context, name string, fn func(ctx context.Context) error) error {
 	ctx, span := telemetry.StartRootSpan(
 		ctx,
 		"task "+name,

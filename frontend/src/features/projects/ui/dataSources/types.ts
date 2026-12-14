@@ -11,6 +11,11 @@ export interface DataSourceField {
   options?: { value: string; label: string }[];
   /** A checkbox instead of free text; build() receives 'yes' or 'no'. */
   type?: 'checkbox';
+  /** Only shown while another field has this value. */
+  showWhen?: { key: string; value: string };
+  required?: boolean;
+  /** What's wrong with a value that isn't empty, if anything. */
+  validate?: (value: string) => string | undefined;
 }
 
 export interface DataSourceBuildContext {
@@ -43,12 +48,13 @@ export interface DataSourceConfigResult {
    * `filename`/`content` are ignored.
    */
   files?: DataSourceConfigFile[];
-  /** Short plain-text note shown below the generated config (e.g. how to apply/run it). */
+  /** Plain text, its line breaks kept, shown below the generated config (e.g. how to apply/run it). */
   instructions: string;
 }
 
 export type DataSourceCategory =
   | 'Infrastructure'
+  | 'Cloud'
   | 'Web Servers'
   | 'Databases'
   | 'Message Queues'

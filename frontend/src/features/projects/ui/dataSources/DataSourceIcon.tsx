@@ -95,7 +95,7 @@ interface Props {
 }
 
 /**
- * A data source's logo (a subset of simple-icons, MIT, used only to identify
+ * A data source's logo (simple-icons, MIT, and AWS's own icons; used only to identify
  * the technology), or a generic glyph for what the source is when no suitable
  * logo exists.
  */

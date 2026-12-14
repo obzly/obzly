@@ -243,3 +243,23 @@ func Test_ConvertResourceLogs_WithKvlistBody_MessageIsJSON(t *testing.T) {
 
 	assert.Equal(t, `{"selectedMid":"MID-204","weight":70}`, messageFor(record))
 }
+
+func Test_ConvertResourceLogs_WithAttributesWithoutAValue_LeavesThemOut(t *testing.T) {
+	items := ConvertResourceLogs([]*logsv1.ResourceLogs{{
+		Resource: &resourcev1.Resource{Attributes: []*commonv1.KeyValue{
+			{Key: "host.name", Value: stringValue("vm-1")},
+			{Key: "host.id", Value: &commonv1.AnyValue{}},
+		}},
+		ScopeLogs: []*logsv1.ScopeLogs{{LogRecords: []*logsv1.LogRecord{{
+			Body: stringValue("m"),
+			Attributes: []*commonv1.KeyValue{
+				{Key: "host.name", Value: &commonv1.AnyValue{}}, // must not hide the resource's
+				{Key: "user.id"},
+				{Key: "note", Value: stringValue("")},
+			},
+		}}}},
+	}})
+
+	require.Len(t, items, 1)
+	assert.Equal(t, map[string]any{"host_name": "vm-1", "note": ""}, items[0].Fields)
+}

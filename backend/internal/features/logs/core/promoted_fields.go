@@ -63,6 +63,8 @@ func PromotedColumnValue(fields map[string]any, key string) string {
 // every consumer stores or compares (fields column, promoted columns, Live Tail).
 func StringifyFieldValue(value any) string {
 	switch typed := value.(type) {
+	case nil:
+		return ""
 	case float64:
 		if typed == float64(int64(typed)) {
 			return fmt.Sprintf("%.0f", typed)
