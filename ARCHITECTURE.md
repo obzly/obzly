@@ -1045,7 +1045,7 @@ Kept current as of this writing:
 | Component | Version | Where pinned |
 |---|---|---|
 | Go | 1.27.5 | `Dockerfile` and `Dockerfile.probe` (`golang:1.27.5-bookworm`), `backend/go.mod` (`go` directive), `.github/workflows/ci-release.yml` (`go-version`, 3 jobs), `.github/workflows/vulncheck.yml` |
-| Node.js | 26.14.0 (exact pin, not a floating major tag) | `Dockerfile` (`node:26.14.0-alpine`), `.github/workflows/ci-release.yml` (`node-version`) |
+| Node.js | 26.15.0 (exact pin, not a floating major tag) | `Dockerfile` (`node:26.15.0-alpine`), `.github/workflows/ci-release.yml` (`node-version`) |
 | TypeScript | 7.0 for `tsc` (the `@typescript/native` alias); the `typescript` name holds the 6.0 API (`@typescript/typescript6`) because typescript-eslint doesn't support 7.0. Drop the alias once it does | `frontend/package.json` |
 | PostgreSQL | 18 | `deploy/docker/docker-compose.yml.example`, `backend/docker-compose.yml.example` (dev/test, what CI's `test-backend` job runs against), `install-obzly.sh` (all `postgres:18-alpine`) |
 | Valkey | 9.2 | `deploy/docker/*.example`, `backend/docker-compose.yml.example`, `deploy/kubernetes/eks/{common,control-plane}/valkey-deployment.yaml`, `deploy/helm/obzly/values.yaml`, `install-obzly.sh` (all `valkey/valkey:9.2-alpine`) |
