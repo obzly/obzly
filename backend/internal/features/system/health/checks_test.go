@@ -8,6 +8,29 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// With ingest shards a worker compacts only its own projects, so a healthy worker
+// mustn't hide one whose passes fail; without them passes move between workers.
+func Test_CompactionCheck_WhenOneOfTwoWorkersStalls_ReportsItOnlyWithShards(t *testing.T) {
+	twoWorkers := func(sharded bool) *facts {
+		f := healthyFacts()
+		stalled := f.replicas[1]
+		stalled.Instance = "worker-1"
+		stalled.Stats.Compaction = map[string]time.Time{
+			"logs-compaction": testNow.Add(-2 * time.Hour), "metrics-compaction": testNow.Add(-time.Minute),
+			"spans-compaction": testNow.Add(-time.Minute),
+		}
+		f.replicas = append(f.replicas, stalled)
+		f.replicas[1].Stats.CompactionSharded, f.replicas[2].Stats.CompactionSharded = sharded, sharded
+		return f
+	}
+
+	check := checkByID(t, twoWorkers(true), "compaction")
+	assert.Equal(t, StatusWarning, check.Status)
+	assert.Equal(t, "No finished logs pass on worker-1 for 2 hours", check.Detail)
+
+	assert.Equal(t, StatusOK, checkByID(t, twoWorkers(false), "compaction").Status)
+}
+
 var testNow = time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 
 // healthyFacts is a Site with an api and a worker replica and nothing wrong.

@@ -140,32 +140,34 @@ func (s *MetricCleanupBackgroundService) compactionWorker() {
 			return
 
 		case <-ticker.C:
-			// With JetStream each worker compacts the projects whose ingest
-			// shard it owns, so compaction scales with workers; otherwise
-			// one replica at a time compacts everything.
-			if _, sharded := broker.OwnsProject(broker.SignalMetrics, uuid.Nil); sharded {
-				if err := s.compactAllProjects(ownedProject); err != nil {
-					s.logger.Error("Error during compaction", slog.String("error", err.Error()))
-				}
-				if err := metrics_core.GetMetricCoreRepository().UploadPendingSegments(); err != nil {
-					s.logger.Error("Failed to upload pending segments", slog.String("error", err.Error()))
-				}
-				continue
-			}
-			ran, err := leaderlock.RunAtMostEvery(s.ctx, s.leaderLockClient, "metrics-compaction",
-				compactionInterval, compactionInterval,
-				func(ctx context.Context) error { return s.compactAllProjects(nil) })
-			if err != nil {
-				s.logger.Error("Error during compaction", slog.String("error", err.Error()))
-			} else if !ran {
-				s.logger.Debug("Skipping compaction pass - ran or is running on another replica this interval")
-			}
+			s.runCompaction(s.ctx)
 			// Every replica uploads its own segments, after compaction so
 			// object storage mostly gets full-sized ones.
 			if err := metrics_core.GetMetricCoreRepository().UploadPendingSegments(); err != nil {
 				s.logger.Error("Failed to upload pending segments", slog.String("error", err.Error()))
 			}
 		}
+	}
+}
+
+// runCompaction runs one compaction pass. With JetStream each worker compacts
+// the projects whose ingest shard it owns, so compaction scales with workers;
+// otherwise one replica at a time compacts everything.
+func (s *MetricCleanupBackgroundService) runCompaction(ctx context.Context) {
+	if _, sharded := broker.OwnsProject(broker.SignalMetrics, uuid.Nil); sharded {
+		if err := leaderlock.RunUnlocked(ctx, "metrics-compaction",
+			func(context.Context) error { return s.compactAllProjects(ownedProject) }); err != nil {
+			s.logger.Error("Error during compaction", slog.String("error", err.Error()))
+		}
+		return
+	}
+	ran, err := leaderlock.RunAtMostEvery(ctx, s.leaderLockClient, "metrics-compaction",
+		compactionInterval, compactionInterval,
+		func(context.Context) error { return s.compactAllProjects(nil) })
+	if err != nil {
+		s.logger.Error("Error during compaction", slog.String("error", err.Error()))
+	} else if !ran {
+		s.logger.Debug("Skipping compaction pass - ran or is running on another replica this interval")
 	}
 }
 

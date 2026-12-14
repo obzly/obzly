@@ -863,6 +863,9 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
     sum it in charts and alerts that expect one series.
   - **A log field sent without a value** (an empty OTLP attribute or JSON `null`) is no longer stored
     as the text `<nil>`; the log is stored without that field. Logs already stored keep the text.
+  - **The Compaction health check no longer raises a false alarm on JetStream.** In v1.3.1 it turned
+    to a warning after 1 hour and critical after 6 although compaction ran. It clears once the workers
+    are upgraded, and now names the worker whose passes fail.
 
 ## Order
 

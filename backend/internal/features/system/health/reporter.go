@@ -9,11 +9,13 @@ import (
 	"sync"
 	"time"
 
+	"obzly/internal/broker"
 	"obzly/internal/config"
 	"obzly/internal/storage"
 	"obzly/internal/storage/segments"
 	"obzly/internal/telemetry"
 
+	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/shirou/gopsutil/v4/disk"
 	"github.com/shirou/gopsutil/v4/process"
@@ -166,6 +168,7 @@ func (r *Reporter) measure(now time.Time) ReplicaStats {
 		stats.DBConnections, stats.DBConnectionsMax = pool.InUse, pool.MaxOpenConnections
 	}
 	stats.Compaction, stats.Buffer = compactionRuns(), bufferStats()
+	_, stats.CompactionSharded = broker.OwnsProject(broker.SignalLogs, uuid.Nil)
 
 	current := reading{at: now, counters: readCounters()}
 	r.readings = append(r.readings, current)

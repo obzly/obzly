@@ -448,13 +448,13 @@ var (
 	LeaderTaskRuns = factory.NewCounterVec(prometheus.CounterOpts{
 		Namespace: namespace,
 		Name:      "leader_task_runs_total",
-		Help:      "Leader-locked background passes; skipped = another replica holds the lock.",
+		Help:      "Background passes by result; skipped = another replica holds the lock.",
 	}, []string{"task", "result"})
 
 	LeaderTaskDuration = factory.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace: namespace,
 		Name:      "leader_task_duration_seconds",
-		Help:      "Duration of leader-locked passes this replica ran.",
+		Help:      "Duration of background passes this replica ran.",
 		Buckets:   []float64{0.01, 0.1, 0.5, 1, 5, 15, 30, 60, 120, 300, 600, 1800},
 	}, []string{"task"})
 
