@@ -806,6 +806,10 @@ definitions:
     type: object
   alerting.ChannelChoice:
     properties:
+      healthAlerts:
+        description: HealthAlerts is false for a channel set not to get Obzly health
+          alerts.
+        type: boolean
       id:
         type: string
       kind:
@@ -939,6 +943,9 @@ definitions:
         type: string
       createdBy:
         type: string
+      healthAlerts:
+        description: 'HealthAlerts: it gets alerts about Obzly''s own health.'
+        type: boolean
       id:
         type: string
       kind:
@@ -1111,6 +1118,9 @@ definitions:
     properties:
       allProjects:
         type: boolean
+      healthAlerts:
+        description: 'HealthAlerts: it gets alerts about Obzly''s own health.'
+        type: boolean
       id:
         type: string
       kind:
@@ -1154,6 +1164,9 @@ definitions:
         type: boolean
       config:
         $ref: '#/definitions/alerting.ChannelConfig'
+      healthAlerts:
+        description: 'HealthAlerts: nil keeps the stored choice (on for a new channel).'
+        type: boolean
       kind:
         type: string
       name:
@@ -7946,6 +7959,11 @@ definitions:
         type: string
       id:
         type: string
+      quiet:
+        description: |-
+          Quiet: a problem that went away by itself, such as a replaced replica or a short
+          blip. It shows here but doesn't alert.
+        type: boolean
       status:
         type: string
       title:
@@ -8019,6 +8037,16 @@ definitions:
       diskUsedBytes:
         description: The volume holding LOGS_DATA_DIR.
         type: integer
+      failedMinutes:
+        additionalProperties:
+          items:
+            format: int64
+            type: integer
+          type: array
+        description: |-
+          FailedMinutes are the Unix minutes of the last counterWindow in which each failure*
+          happened: a blip fills one or two, a lasting problem most of them.
+        type: object
       memoryLimitBytes:
         type: integer
       memoryUsedBytes:

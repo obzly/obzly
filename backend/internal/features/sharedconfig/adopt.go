@@ -41,6 +41,7 @@ type localChannel struct {
 	AllProjects      bool      `gorm:"column:all_projects"`
 	ProjectIDs       string    `gorm:"column:project_ids"`
 	UseEmoji         bool      `gorm:"column:use_emoji"`
+	HealthAlerts     bool      `gorm:"column:health_alerts"`
 	TemplateOverride bool      `gorm:"column:template_override"`
 	TemplateSubject  string    `gorm:"column:template_subject"`
 	TemplateBody     string    `gorm:"column:template_body"`
@@ -72,10 +73,10 @@ func ExportLocal(ctx context.Context) (string, error) {
 		}
 		var projectIDs []string
 		_ = json.Unmarshal([]byte(row.ProjectIDs), &projectIDs)
-		useEmoji := row.UseEmoji
+		useEmoji, healthAlerts := row.UseEmoji, row.HealthAlerts
 		content.Channels = append(content.Channels, SyncedChannel{
 			ID: row.ID, Name: row.Name, Kind: row.Kind, Config: json.RawMessage(plain),
-			AllProjects: row.AllProjects, ProjectIDs: projectIDs, UseEmoji: &useEmoji,
+			AllProjects: row.AllProjects, ProjectIDs: projectIDs, UseEmoji: &useEmoji, HealthAlerts: &healthAlerts,
 			TemplateOverride: row.TemplateOverride, TemplateSubject: row.TemplateSubject,
 			TemplateBody: row.TemplateBody,
 		})
@@ -163,6 +164,7 @@ func Adopt(siteID, sealed string, createdBy uuid.UUID) (*AdoptResult, error) {
 			adopted := SharedChannel{
 				ID: channel.ID, Name: name, Kind: channel.Kind, ConfigEncrypted: encrypted, Scope: scope,
 				CreatedBy: &createdBy, CreatedAt: now, UpdatedAt: now, UseEmoji: channel.EmojiOn(),
+				HealthAlerts:     channel.HealthAlertsOn(),
 				TemplateOverride: channel.TemplateOverride, TemplateSubject: channel.TemplateSubject,
 				TemplateBody: channel.TemplateBody,
 			}

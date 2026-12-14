@@ -38,8 +38,9 @@ const (
 
 var (
 	ErrInvalidAlertMode = errors.New("mode must be all, custom or none")
-	ErrUnusableChannel  = errors.New("a chosen channel doesn't exist or isn't available to all projects")
-	ErrNoAlerts         = errors.New("a control plane evaluates no alert rules; set this on each Site")
+	ErrUnusableChannel  = errors.New("a chosen channel doesn't exist, isn't available to all projects or is set " +
+		"not to get Obzly health alerts")
+	ErrNoAlerts = errors.New("a control plane evaluates no alert rules; set this on each Site")
 )
 
 type Service struct {
@@ -89,7 +90,7 @@ func (s *Service) SaveAlertSettings(user *users_models.User, request AlertSettin
 		if err != nil {
 			return nil, err
 		}
-		usable, err := alerting.UsableChannelIDs(project.ID, request.ChannelIDs)
+		usable, err := healthChannels(project.ID, request.ChannelIDs)
 		if err != nil {
 			return nil, err
 		}
@@ -158,10 +159,12 @@ func (s *Service) SyncRule() error {
 			return err
 		}
 		for _, choice := range choices {
-			channels = append(channels, choice.ID)
+			if choice.HealthAlerts {
+				channels = append(channels, choice.ID)
+			}
 		}
 	case AlertModeCustom:
-		if channels, err = alerting.UsableChannelIDs(project.ID, current.ChannelIDs); err != nil {
+		if channels, err = healthChannels(project.ID, current.ChannelIDs); err != nil {
 			return err
 		}
 	}
@@ -181,7 +184,7 @@ func (s *Service) SyncRule() error {
 }
 
 // EvaluateRule is the site_health alert source: a series per check, 0 ok, 1 warning,
-// 2 critical.
+// 2 critical; 0 for a quiet one too.
 func (s *Service) EvaluateRule(
 	_ context.Context, _ *alerting.AlertRule, now time.Time,
 ) ([]alerting.SourceSample, error) {
@@ -195,8 +198,12 @@ func (s *Service) EvaluateRule(
 		if check.Status == StatusCritical {
 			severity = alerting.SeverityCritical
 		}
+		value := float64(statusRank(check.Status))
+		if check.Quiet {
+			value = 0
+		}
 		samples = append(samples, alerting.SourceSample{
-			Labels: alerting.Labels{"check": check.Title}, Value: float64(statusRank(check.Status)),
+			Labels: alerting.Labels{"check": check.Title}, Value: value,
 			Notes: alerting.Labels{"severity": severity, "detail": check.Detail},
 		})
 	}
@@ -294,6 +301,22 @@ func (s *Service) alertSettings() (*AlertSettings, error) {
 		chosen = []uuid.UUID{}
 	}
 	return &AlertSettings{Mode: current.AlertMode, ChannelIDs: chosen, Channels: choices}, nil
+}
+
+// healthChannels are those of ids the Site health alert may go to: usable by the system
+// project and not set against health alerts.
+func healthChannels(projectID uuid.UUID, ids []uuid.UUID) ([]uuid.UUID, error) {
+	choices, err := alerting.ChannelChoices(projectID)
+	if err != nil {
+		return nil, err
+	}
+	allowed := []uuid.UUID{}
+	for _, choice := range choices {
+		if choice.HealthAlerts && slices.Contains(ids, choice.ID) {
+			allowed = append(allowed, choice.ID)
+		}
+	}
+	return allowed, nil
 }
 
 func readSettings() (settings, error) {

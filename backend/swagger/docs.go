@@ -22279,6 +22279,10 @@ const docTemplate = `{
         "alerting.ChannelChoice": {
             "type": "object",
             "properties": {
+                "healthAlerts": {
+                    "description": "HealthAlerts is false for a channel set not to get Obzly health alerts.",
+                    "type": "boolean"
+                },
                 "id": {
                     "type": "string"
                 },
@@ -22478,6 +22482,10 @@ const docTemplate = `{
                 },
                 "createdBy": {
                     "type": "string"
+                },
+                "healthAlerts": {
+                    "description": "HealthAlerts: it gets alerts about Obzly's own health.",
+                    "type": "boolean"
                 },
                 "id": {
                     "type": "string"
@@ -22705,6 +22713,10 @@ const docTemplate = `{
                 "allProjects": {
                     "type": "boolean"
                 },
+                "healthAlerts": {
+                    "description": "HealthAlerts: it gets alerts about Obzly's own health.",
+                    "type": "boolean"
+                },
                 "id": {
                     "type": "string"
                 },
@@ -22765,6 +22777,10 @@ const docTemplate = `{
                 },
                 "config": {
                     "$ref": "#/definitions/alerting.ChannelConfig"
+                },
+                "healthAlerts": {
+                    "description": "HealthAlerts: nil keeps the stored choice (on for a new channel).",
+                    "type": "boolean"
                 },
                 "kind": {
                     "type": "string"
@@ -32536,6 +32552,10 @@ const docTemplate = `{
                 "id": {
                     "type": "string"
                 },
+                "quiet": {
+                    "description": "Quiet: a problem that went away by itself, such as a replaced replica or a short\nblip. It shows here but doesn't alert.",
+                    "type": "boolean"
+                },
                 "status": {
                     "type": "string"
                 },
@@ -32636,6 +32656,17 @@ const docTemplate = `{
                 "diskUsedBytes": {
                     "description": "The volume holding LOGS_DATA_DIR.",
                     "type": "integer"
+                },
+                "failedMinutes": {
+                    "description": "FailedMinutes are the Unix minutes of the last counterWindow in which each failure*\nhappened: a blip fills one or two, a lasting problem most of them.",
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "array",
+                        "items": {
+                            "type": "integer",
+                            "format": "int64"
+                        }
+                    }
                 },
                 "memoryLimitBytes": {
                     "type": "integer"

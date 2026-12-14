@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -53,6 +54,7 @@ type Reporter struct {
 	log      *slog.Logger
 	replica  Replica
 	readings []reading
+	failed   map[string][]int64
 	process  *process.Process
 
 	mu      sync.Mutex
@@ -171,6 +173,11 @@ func (r *Reporter) measure(now time.Time) ReplicaStats {
 	_, stats.CompactionSharded = broker.OwnsProject(broker.SignalLogs, uuid.Nil)
 
 	current := reading{at: now, counters: readCounters()}
+	previous := Counters{}
+	if len(r.readings) > 0 {
+		previous = r.readings[len(r.readings)-1].counters
+	}
+	stats.FailedMinutes = r.failedMinutes(now, current.counters.minus(previous))
 	r.readings = append(r.readings, current)
 	for len(r.readings) > 2 && now.Sub(r.readings[1].at) >= counterWindow {
 		r.readings = r.readings[1:]
@@ -182,6 +189,32 @@ func (r *Reporter) measure(now time.Time) ReplicaStats {
 	}
 	stats.Recent = current.counters.minus(base)
 	return stats
+}
+
+// failedMinutes adds now to each kind of failure in since, what happened after the last
+// reading, and drops the minutes older than counterWindow.
+func (r *Reporter) failedMinutes(now time.Time, since Counters) map[string][]int64 {
+	minute, oldest := now.Unix()/60, now.Add(-counterWindow).Unix()/60
+	minutes := map[string][]int64{}
+	for failure, count := range map[string]float64{
+		failureValkey: since.ValkeyUnreachable, failureIngest: since.IngestErrors,
+		failureQueries: since.QueryErrors, failureObjectStorage: since.ObjectStoreErrors,
+	} {
+		kept := []int64{}
+		for _, at := range r.failed[failure] {
+			if at > oldest && at != minute {
+				kept = append(kept, at)
+			}
+		}
+		if count > 0 || slices.Contains(r.failed[failure], minute) {
+			kept = append(kept, minute)
+		}
+		if len(kept) > 0 {
+			minutes[failure] = kept
+		}
+	}
+	r.failed = minutes
+	return minutes
 }
 
 // diskUsage is the volume holding dir, or its nearest existing parent.

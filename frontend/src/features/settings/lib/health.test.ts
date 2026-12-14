@@ -2,7 +2,13 @@ import dayjs from 'dayjs';
 import { describe, expect, it } from 'vitest';
 
 import type { CheckStatus, HealthReplica, SiteHealth } from '../../../entity/system';
-import { failingChecks, formatShare, healthSummary, recentCrashes } from './health';
+import {
+  failingChecks,
+  formatShare,
+  healthAlertsNote,
+  healthSummary,
+  recentCrashes,
+} from './health';
 
 const health = (...statuses: CheckStatus[]): SiteHealth => ({
   status: 'ok',
@@ -42,5 +48,22 @@ describe('site health', () => {
     } as HealthReplica;
     expect(recentCrashes(replica, now)).toEqual(['2026-12-13T01:00:00Z', '2026-12-13T11:00:00Z']);
     expect(recentCrashes({ crashes: null } as HealthReplica, now)).toEqual([]);
+  });
+
+  it('says who health alerts reach', () => {
+    const ops = { id: '1', name: 'ops', kind: 'slack' };
+    const quiet = { id: '2', name: 'quiet', kind: 'email', healthAlerts: false };
+    const note = (
+      mode: 'all' | 'custom' | 'none',
+      channelIds: string[],
+      channels: (typeof ops)[],
+    ) => healthAlertsNote({ mode, channelIds, channels });
+
+    expect(note('all', [], [])).toContain('No channel is open to all projects');
+    expect(note('all', [], [ops, quiet])).toMatch(/^Now ops;/);
+    expect(note('all', [], [quiet])).toContain('Every channel has Obzly health alerts turned off');
+    expect(note('custom', ['2'], [ops, quiet])).toContain('nobody is notified');
+    expect(note('custom', ['1', '2'], [ops, quiet])).toContain('Obzly (system) project');
+    expect(note('none', [], [ops])).toContain('Obzly (system) project');
   });
 });

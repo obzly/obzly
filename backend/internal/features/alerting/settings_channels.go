@@ -34,6 +34,8 @@ type SettingsChannel struct {
 	ProjectIDs  []string            `json:"projectIds"`
 	UsedBy      int                 `json:"usedBy"`
 	UpdatedAt   time.Time           `json:"updatedAt"`
+	// HealthAlerts: it gets alerts about Obzly's own health.
+	HealthAlerts bool `json:"healthAlerts"`
 	// UseEmoji and the template override: see ChannelTemplateRequest.
 	UseEmoji         bool   `json:"useEmoji"`
 	TemplateOverride bool   `json:"templateOverride"`
@@ -54,6 +56,8 @@ type SettingsChannelRequest struct {
 	Scope       *sharedconfig.Scope `json:"scope"`
 	AllProjects bool                `json:"allProjects"`
 	ProjectIDs  []string            `json:"projectIds"`
+	// HealthAlerts: nil keeps the stored choice (on for a new channel).
+	HealthAlerts *bool `json:"healthAlerts"`
 }
 
 // SettingsService manages channels in Obzly settings: the central ones on a
@@ -89,8 +93,8 @@ func (s *SettingsService) List(user *users_models.User) ([]SettingsChannel, erro
 				Source:     sharedconfig.SourceCentral,
 				Scope:      &scope,
 				ProjectIDs: []string{},
-				UpdatedAt:  channel.UpdatedAt,
-				UseEmoji:   channel.UseEmoji, TemplateOverride: channel.TemplateOverride,
+				UpdatedAt:  channel.UpdatedAt, HealthAlerts: channel.HealthAlerts,
+				UseEmoji: channel.UseEmoji, TemplateOverride: channel.TemplateOverride,
 				TemplateSubject: channel.TemplateSubject, TemplateBody: channel.TemplateBody,
 			})
 		}
@@ -119,8 +123,8 @@ func (s *SettingsService) List(user *users_models.User) ([]SettingsChannel, erro
 			AllProjects: channel.AllProjects,
 			ProjectIDs:  projectIDs,
 			UsedBy:      counts[channel.ID],
-			UpdatedAt:   channel.UpdatedAt,
-			UseEmoji:    channel.UseEmoji, TemplateOverride: channel.TemplateOverride,
+			UpdatedAt:   channel.UpdatedAt, HealthAlerts: channel.HealthAlerts,
+			UseEmoji: channel.UseEmoji, TemplateOverride: channel.TemplateOverride,
 			TemplateSubject: channel.TemplateSubject, TemplateBody: channel.TemplateBody,
 			TemplateError: channel.TemplateError, TemplateErrorAt: channel.TemplateErrorAt,
 		})
@@ -273,6 +277,7 @@ func (s *SettingsService) save(
 		channel := sharedconfig.SharedChannel{
 			ID: id, Name: request.Name, Kind: kind, ConfigEncrypted: encrypted, Scope: scope,
 			CreatedBy: &user.ID, CreatedAt: now, UpdatedAt: now, UseEmoji: true,
+			HealthAlerts: true,
 		}
 		if !create {
 			var existing sharedconfig.SharedChannel
@@ -281,10 +286,14 @@ func (s *SettingsService) save(
 			}
 			channel.CreatedAt, channel.CreatedBy = existing.CreatedAt, existing.CreatedBy
 			channel.UseEmoji, channel.TemplateOverride = existing.UseEmoji, existing.TemplateOverride
+			channel.HealthAlerts = existing.HealthAlerts
 			channel.TemplateSubject, channel.TemplateBody = existing.TemplateSubject, existing.TemplateBody
 			if kind != existing.Kind {
 				channel.TemplateOverride, channel.TemplateSubject, channel.TemplateBody = false, "", ""
 			}
+		}
+		if request.HealthAlerts != nil {
+			channel.HealthAlerts = *request.HealthAlerts
 		}
 		if err := storage.GetDb().Save(&channel).Error; err != nil {
 			return nil, duplicateName(err, request.Name)
@@ -305,6 +314,7 @@ func (s *SettingsService) save(
 			CreatedAt:       now,
 			UpdatedAt:       now,
 			UseEmoji:        true,
+			HealthAlerts:    true,
 		}
 		if !create {
 			existing, err := s.repo.channelByID(id)
@@ -313,12 +323,16 @@ func (s *SettingsService) save(
 			}
 			channel.CreatedAt, channel.CreatedBy, channel.ProjectID = existing.CreatedAt, existing.CreatedBy, existing.ProjectID
 			channel.UseEmoji, channel.TemplateOverride = existing.UseEmoji, existing.TemplateOverride
+			channel.HealthAlerts = existing.HealthAlerts
 			channel.TemplateSubject, channel.TemplateBody = existing.TemplateSubject, existing.TemplateBody
 			channel.TemplateError, channel.TemplateErrorAt = existing.TemplateError, existing.TemplateErrorAt
 			if kind != existing.Kind {
 				channel.TemplateOverride, channel.TemplateSubject, channel.TemplateBody = false, "", ""
 				channel.TemplateError, channel.TemplateErrorAt = "", nil
 			}
+		}
+		if request.HealthAlerts != nil {
+			channel.HealthAlerts = *request.HealthAlerts
 		}
 		if err := s.repo.saveChannel(channel); err != nil {
 			return nil, err

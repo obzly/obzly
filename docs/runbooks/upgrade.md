@@ -866,7 +866,19 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
   - **The Compaction health check no longer raises a false alarm on JetStream.** In v1.3.1 it turned
     to a warning after 1 hour and critical after 6 although compaction ran. It clears once the workers
     are upgraded, and now names the worker whose passes fail.
-- **v1.3.3** - Nothing to do on upgrade.
+- **v1.3.3** - Fewer alerts about Obzly's own health. Upgrade Sites, then the control plane (both run
+  a migration); nothing to configure.
+  - **The Site health alert skips problems that went away by themselves**, such as a lost Spot
+    instance or a short blip. Settings → Health still shows them, marked *Not alerting*. It no longer
+    alerts on a replica killed without shutting down when another of its role takes over within about
+    10 minutes, or on a single restart. Valkey, failed queries, refused ingest and object storage
+    errors alert only when they happened in at least 3 of the last 10 minutes, so a real outage
+    alerts about 2 minutes later than before. Unchanged: no worker running, a replica restarting
+    twice in an hour, three restarts in an hour over all replicas, lost rows, stuck uploads, and the
+    disk, memory, compaction and other checks.
+  - **Send Obzly health alerts**, a new checkbox on each notification channel, on for every channel.
+    Clear it and no Site sends its health alert there, even if Settings → Health picks that channel.
+    Set it on the control plane for all Sites, after they run v1.3.3; it takes up to 10 minutes.
   - **CloudWatch log groups encrypted with your own KMS key**: the AWS WAF, CloudTrail and CloudWatch
     data sources now take the key's ARN and add `kms:Decrypt` for it to the generated IAM policy. If a
     collector from v1.3.2 logs `AccessDenied` for such a group, regenerate and attach the policy.

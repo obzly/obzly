@@ -79,6 +79,8 @@ type SharedChannel struct {
 	CreatedBy       *uuid.UUID `json:"-"         gorm:"column:created_by"`
 	CreatedAt       time.Time  `json:"createdAt" gorm:"column:created_at"`
 	UpdatedAt       time.Time  `json:"updatedAt" gorm:"column:updated_at"`
+	// HealthAlerts: it gets alerts about each Site's own health.
+	HealthAlerts bool `json:"healthAlerts" gorm:"column:health_alerts"`
 	// UseEmoji and the template override travel to the Sites with the channel.
 	UseEmoji         bool   `json:"useEmoji"         gorm:"column:use_emoji"`
 	TemplateOverride bool   `json:"templateOverride" gorm:"column:template_override"`
@@ -235,6 +237,8 @@ type SyncedChannel struct {
 	Config      json.RawMessage `json:"config"`
 	AllProjects bool            `json:"allProjects"`
 	ProjectIDs  []string        `json:"projectIds"`
+	// HealthAlerts is nil from a control plane older than v1.3.3 (on).
+	HealthAlerts *bool `json:"healthAlerts,omitempty"`
 	// UseEmoji is nil from a control plane older than message templates (on).
 	UseEmoji         *bool  `json:"useEmoji,omitempty"`
 	TemplateOverride bool   `json:"templateOverride,omitempty"`
@@ -244,6 +248,9 @@ type SyncedChannel struct {
 
 // EmojiOn is UseEmoji with its default.
 func (c SyncedChannel) EmojiOn() bool { return c.UseEmoji == nil || *c.UseEmoji }
+
+// HealthAlertsOn is HealthAlerts with its default.
+func (c SyncedChannel) HealthAlertsOn() bool { return c.HealthAlerts == nil || *c.HealthAlerts }
 
 // CentralTemplates lists the control plane's organisation-default templates.
 func CentralTemplates() ([]MessageTemplate, error) {
@@ -477,10 +484,10 @@ func (p *payloadSource) payloadFor(siteID string) ([]byte, string, error) {
 		if err != nil {
 			return nil, "", err
 		}
-		useEmoji := channel.UseEmoji
+		useEmoji, healthAlerts := channel.UseEmoji, channel.HealthAlerts
 		content.Channels = append(content.Channels, SyncedChannel{
 			ID: channel.ID, Name: channel.Name, Kind: channel.Kind, Config: json.RawMessage(config),
-			AllProjects: allProjects, ProjectIDs: projectIDs, UseEmoji: &useEmoji,
+			AllProjects: allProjects, ProjectIDs: projectIDs, UseEmoji: &useEmoji, HealthAlerts: &healthAlerts,
 			TemplateOverride: channel.TemplateOverride, TemplateSubject: channel.TemplateSubject,
 			TemplateBody: channel.TemplateBody,
 		})

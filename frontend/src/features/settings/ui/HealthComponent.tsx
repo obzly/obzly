@@ -18,7 +18,14 @@ import {
 } from '../../../entity/system';
 import { useVisibleInterval } from '../../../shared/lib';
 import { Card } from '../../../shared/ui/v2';
-import { CHECK_PILL, formatShare, healthSummary, recentCrashes, sortChecks } from '../lib/health';
+import {
+  CHECK_PILL,
+  formatShare,
+  healthAlertsNote,
+  healthSummary,
+  recentCrashes,
+  sortChecks,
+} from '../lib/health';
 
 interface Props {
   /** Scrolls to and opens this Site. */
@@ -50,6 +57,11 @@ const CheckRow = ({ check }: { check: HealthCheck }) => (
       {check.detail}
       {check.hint && (
         <span className="mt-0.5 block text-gray-500 dark:text-gray-400">{check.hint}</span>
+      )}
+      {check.quiet && (
+        <span className="mt-0.5 block text-gray-500 dark:text-gray-400">
+          Not alerting: only problems that last or keep happening do.
+        </span>
       )}
     </span>
     <span className={`${PILL} ${CHECK_PILL[check.status].cls}`}>
@@ -150,7 +162,10 @@ const AlertChannels = ({
     }
   };
 
-  const none = alerts.channels.length === 0;
+  // One turned off after it was chosen isn't shown as chosen; saving it again is refused.
+  const isOff = (id: string) =>
+    alerts.channels.some((channel) => channel.id === id && channel.healthAlerts === false);
+  const none = alerts.channels.every((channel) => channel.healthAlerts === false);
   return (
     <div className="flex flex-col gap-2 border-t border-gray-200 pt-3 dark:border-gray-700">
       <div className="flex flex-wrap items-center gap-2 text-sm">
@@ -172,9 +187,13 @@ const AlertChannels = ({
         {mode === 'custom' && (
           <Select
             mode="multiple"
-            value={alerts.mode === 'custom' ? alerts.channelIds : []}
+            value={alerts.mode === 'custom' ? alerts.channelIds.filter((id) => !isOff(id)) : []}
             onChange={(channelIds) => void save('custom', channelIds)}
-            options={alerts.channels.map((c) => ({ value: c.id, label: `${c.name} (${c.kind})` }))}
+            options={alerts.channels.map((c) => ({
+              value: c.id,
+              label: `${c.name} (${c.healthAlerts === false ? 'health alerts off' : c.kind})`,
+              disabled: c.healthAlerts === false,
+            }))}
             placeholder="Pick at least one"
             disabled={isSaving}
             style={{ minWidth: 240 }}
@@ -183,11 +202,7 @@ const AlertChannels = ({
         )}
       </div>
       <p className="m-0 text-xs text-gray-500 dark:text-gray-400">
-        {none
-          ? 'No channel is open to all projects yet, so nobody is notified. Add one in Notifications & alerting.'
-          : mode === 'all'
-            ? `Now ${alerts.channels.map((c) => c.name).join(', ')}; channels added later join by themselves`
-            : 'The alert also shows in the Obzly (system) project'}
+        {healthAlertsNote({ ...alerts, mode })}
       </p>
     </div>
   );

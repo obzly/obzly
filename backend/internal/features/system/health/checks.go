@@ -11,6 +11,13 @@ import (
 // Minimum events before an error ratio means anything.
 const minEvents = 20
 
+const (
+	// lastingMinutes: failures in fewer of the last 10 minutes are a blip and don't alert.
+	lastingMinutes = 3
+	// replacementWait: how long a lost replica may take to be replaced before it alerts.
+	replacementWait = 5 * time.Minute
+)
+
 // facts is everything the checks look at.
 type facts struct {
 	now                        time.Time
@@ -64,12 +71,14 @@ func worst(checks []Check) string {
 
 func replicasCheck(f *facts) Check {
 	check := Check{ID: "replicas", Title: "Replicas", Hint: "Look at the killed replica's last state: out of " +
-		"memory and failed liveness probes are the usual causes."}
-	var missing, crashed []string
+		"memory, failed liveness probes and a lost node, such as a reclaimed Spot instance, are the usual causes."}
+	var missing []Replica
+	var crashed []string
+	crashedAgain := false
 	crashes, live, workers := 0, 0, 0
 	for _, replica := range f.replicas {
 		if f.now.Sub(replica.ReportedAt) > replicaMissingAfter {
-			missing = append(missing, replica.Instance)
+			missing = append(missing, replica)
 			continue
 		}
 		live++
@@ -85,6 +94,7 @@ func replicasCheck(f *facts) Check {
 		if recent > 0 {
 			crashed = append(crashed, replica.Instance)
 			crashes += recent
+			crashedAgain = crashedAgain || recent > 1
 		}
 	}
 	var found []string
@@ -92,12 +102,21 @@ func replicasCheck(f *facts) Check {
 		check.escalate(StatusCritical)
 		found = append(found, "No worker is reporting, so nothing is compacted, uploaded or alerted on")
 	}
-	if len(missing) > 0 {
-		check.escalate(StatusWarning)
-		found = append(found, fmt.Sprintf("%s stopped reporting without shutting down", names(missing)))
+	replaced, lost := f.splitReplaced(missing)
+	if len(lost) > 0 {
+		// Its replacement may still be starting.
+		check.escalateIf(StatusWarning, slices.ContainsFunc(lost, func(replica Replica) bool {
+			return f.now.Sub(replica.ReportedAt) > replacementWait
+		}))
+		found = append(found, instances(lost)+" stopped reporting without shutting down")
+	}
+	if len(replaced) > 0 {
+		check.escalateIf(StatusWarning, false)
+		found = append(found, instances(replaced)+" stopped reporting without shutting down, since replaced")
 	}
 	if crashes > 0 {
-		check.escalate(StatusWarning)
+		// One restart each is what losing a node looks like for replicas that keep their name.
+		check.escalateIf(StatusWarning, crashedAgain)
 		if crashes >= 3 {
 			check.escalate(StatusCritical)
 		}
@@ -129,7 +148,7 @@ func valkeyCheck(f *facts) Check {
 	check := Check{ID: "valkey", Title: "Valkey", Hint: "Check that Valkey is running and reachable: locks, " +
 		"sessions and shared rate limits depend on it."}
 	if count := f.recent().ValkeyUnreachable; count > 0 {
-		check.escalate(StatusWarning)
+		check.escalateIf(StatusWarning, f.lasting(failureValkey))
 		return check.finish([]string{fmt.Sprintf("Unreachable %s in the last 10 minutes", times(int(count)))}, "")
 	}
 	return check.finish(nil, "Reachable")
@@ -144,9 +163,10 @@ func ingestCheck(f *facts) Check {
 		found = append(found, fmt.Sprintf("%.0f rows lost in the last 10 minutes", recent.RowsLost))
 	}
 	if share, ok := ratio(recent.IngestErrors, recent.IngestRequests); ok && share >= 0.01 {
-		check.escalate(StatusWarning)
+		lasting := f.lasting(failureIngest)
+		check.escalateIf(StatusWarning, lasting)
 		if share >= 0.1 {
-			check.escalate(StatusCritical)
+			check.escalateIf(StatusCritical, lasting)
 		}
 		found = append(found, fmt.Sprintf("%s of ingest requests failed in the last 10 minutes", percent(share)))
 	}
@@ -164,9 +184,10 @@ func queriesCheck(f *facts) Check {
 			fmt.Sprintf("%.0f in the last 10 minutes, %.0f failed", recent.Queries, recent.QueryErrors),
 		)
 	}
-	check.escalate(StatusWarning)
+	lasting := f.lasting(failureQueries)
+	check.escalateIf(StatusWarning, lasting)
 	if share >= 0.25 {
-		check.escalate(StatusCritical)
+		check.escalateIf(StatusCritical, lasting)
 	}
 	return check.finish([]string{
 		fmt.Sprintf("%s of %.0f queries failed in the last 10 minutes", percent(share), recent.Queries),
@@ -235,9 +256,10 @@ func objectStorageCheck(f *facts) Check {
 		return check.finish(nil, fmt.Sprintf("%.0f requests in the last 10 minutes, %.0f failed",
 			recent.ObjectStoreRequests, recent.ObjectStoreErrors))
 	}
-	check.escalate(StatusWarning)
+	lasting := f.lasting(failureObjectStorage)
+	check.escalateIf(StatusWarning, lasting)
 	if share >= 0.5 {
-		check.escalate(StatusCritical)
+		check.escalateIf(StatusCritical, lasting)
 	}
 	return check.finish([]string{fmt.Sprintf("%s of requests failed in the last 10 minutes", percent(share))}, "")
 }
@@ -377,6 +399,41 @@ func (f *facts) recent() Counters {
 	return total
 }
 
+// lasting: failure happened in enough of the last 10 minutes, on any replica, to be more
+// than a blip.
+func (f *facts) lasting(failure string) bool {
+	minutes := map[int64]bool{}
+	for _, replica := range f.live() {
+		for _, minute := range replica.Stats.FailedMinutes[failure] {
+			minutes[minute] = true
+		}
+	}
+	return len(minutes) >= lastingMinutes
+}
+
+// splitReplaced tells the missing replicas another of the same mode took over from. Each
+// replacement counts once, and may have started while the old one was shutting down.
+func (f *facts) splitReplaced(missing []Replica) (replaced, lost []Replica) {
+	missing = slices.Clone(missing)
+	// Last gone first: it has the fewest candidates.
+	slices.SortFunc(missing, func(a, b Replica) int { return b.ReportedAt.Compare(a.ReportedAt) })
+	candidates := f.live()
+	for _, gone := range missing {
+		index := slices.IndexFunc(candidates, func(replica Replica) bool {
+			return replica.ServiceMode == gone.ServiceMode &&
+				replica.StartedAt.After(gone.StartedAt) &&
+				replica.StartedAt.After(gone.ReportedAt.Add(-replacementWait))
+		})
+		if index < 0 {
+			lost = append(lost, gone)
+			continue
+		}
+		candidates = slices.Delete(candidates, index, index+1)
+		replaced = append(replaced, gone)
+	}
+	return replaced, lost
+}
+
 // fullestReplica compares the replica using the largest share of what to warn and
 // critical (0: never).
 func (f *facts) fullestReplica(
@@ -402,7 +459,14 @@ func (f *facts) fullestReplica(
 	return check.finish([]string{fmt.Sprintf("%s uses %s of its %s", fullest, percent(share), what)}, "")
 }
 
+// escalate raises the check to at least status, and alerts.
 func (c *Check) escalate(status string) {
+	c.escalateIf(status, true)
+}
+
+// escalateIf raises the check to at least status, and alerts only if loud.
+func (c *Check) escalateIf(status string, loud bool) {
+	c.loud = c.loud || loud
 	if statusRank(status) > statusRank(c.Status) {
 		c.Status = status
 	}
@@ -413,6 +477,7 @@ func (c Check) finish(found []string, fine string) Check {
 	if c.Status == "" {
 		c.Status = StatusOK
 	}
+	c.Quiet = c.Status != StatusOK && !c.loud
 	c.Detail = fine
 	if len(found) > 0 {
 		c.Detail = strings.Join(found, "; ")
@@ -465,6 +530,14 @@ func duration(d time.Duration) string {
 		return plural(int(d/time.Hour), "hour")
 	}
 	return plural(int(d/(24*time.Hour)), "day")
+}
+
+func instances(replicas []Replica) string {
+	list := make([]string, 0, len(replicas))
+	for _, replica := range replicas {
+		list = append(list, replica.Instance)
+	}
+	return names(list)
 }
 
 // names lists up to three instances.

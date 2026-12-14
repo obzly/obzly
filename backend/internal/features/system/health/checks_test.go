@@ -190,3 +190,105 @@ func Test_CompactionCheck_WhenTheWorkerJustStarted_IsOK(t *testing.T) {
 	f.replicas[1].Stats.Compaction = nil
 	assert.Equal(t, StatusOK, checkByID(t, f, "compaction").Status)
 }
+
+// What a Spot instance taken away or a short blip looks like shows but doesn't alert; what
+// lasts, repeats or loses data does.
+func Test_Evaluate_OnlyLastingProblems_Alert(t *testing.T) {
+	minutes := func(count int) []int64 {
+		var list []int64
+		for i := range count {
+			list = append(list, testNow.Unix()/60-int64(i))
+		}
+		return list
+	}
+	gone := func(f *facts, ago time.Duration) {
+		f.replicas = append(f.replicas, Replica{
+			Instance: "api-gone", ServiceMode: "api",
+			StartedAt: testNow.Add(-12 * time.Hour), ReportedAt: testNow.Add(-ago),
+		})
+	}
+	started := func(f *facts, instance, mode string, ago time.Duration) {
+		f.replicas = append(f.replicas, Replica{
+			Instance: instance, ServiceMode: mode, StartedAt: testNow.Add(-ago), ReportedAt: testNow,
+		})
+	}
+	tests := []struct {
+		name, check, status string
+		quiet               bool
+		change              func(f *facts)
+	}{
+		{"lost and replaced", "replicas", StatusWarning, true, func(f *facts) {
+			gone(f, 12*time.Minute)
+			started(f, "api-new", "api", 10*time.Minute)
+		}},
+		{"replacement started during the shutdown", "replicas", StatusWarning, true, func(f *facts) {
+			gone(f, 12*time.Minute)
+			started(f, "api-new", "api", 14*time.Minute)
+		}},
+		{"lost a moment ago", "replicas", StatusWarning, true, func(f *facts) { gone(f, 4*time.Minute) }},
+		{"lost and not replaced", "replicas", StatusWarning, false, func(f *facts) { gone(f, 12*time.Minute) }},
+		{"only another role started", "replicas", StatusWarning, false, func(f *facts) {
+			gone(f, 12*time.Minute)
+			started(f, "worker-new", "worker", 10*time.Minute)
+		}},
+		{"two lost, one replaced", "replicas", StatusWarning, false, func(f *facts) {
+			gone(f, 12*time.Minute)
+			gone(f, 11*time.Minute)
+			started(f, "api-new", "api", 10*time.Minute)
+		}},
+		{"restarted once", "replicas", StatusWarning, true, func(f *facts) {
+			f.replicas[1].Crashes = Times{testNow.Add(-10 * time.Minute)}
+		}},
+		{"one replica restarted twice", "replicas", StatusWarning, false, func(f *facts) {
+			f.replicas[1].Crashes = Times{testNow.Add(-10 * time.Minute), testNow.Add(-5 * time.Minute)}
+		}},
+		{"three restarts over the replicas", "replicas", StatusCritical, false, func(f *facts) {
+			started(f, "worker-1", "worker", time.Hour)
+			for i := range f.replicas {
+				f.replicas[i].Crashes = Times{testNow.Add(-10 * time.Minute)}
+			}
+		}},
+		{"no worker", "replicas", StatusCritical, false, func(f *facts) { f.replicas = f.replicas[:1] }},
+		{"a Valkey blip", "valkey", StatusWarning, true, func(f *facts) {
+			// Both replicas saw the same two minutes.
+			for i := range f.replicas {
+				f.replicas[i].Stats.Recent.ValkeyUnreachable = 5
+				f.replicas[i].Stats.FailedMinutes = map[string][]int64{failureValkey: minutes(2)}
+			}
+		}},
+		{"Valkey down", "valkey", StatusWarning, false, func(f *facts) {
+			f.replicas[0].Stats.Recent.ValkeyUnreachable = 50
+			f.replicas[0].Stats.FailedMinutes = map[string][]int64{failureValkey: minutes(3)}
+		}},
+		{"a burst of failed queries", "queries", StatusCritical, true, func(f *facts) {
+			f.replicas[0].Stats.Recent.QueryErrors = 100
+			f.replicas[0].Stats.FailedMinutes = map[string][]int64{failureQueries: minutes(1)}
+		}},
+		{"queries keep failing", "queries", StatusCritical, false, func(f *facts) {
+			f.replicas[0].Stats.Recent.QueryErrors = 100
+			f.replicas[0].Stats.FailedMinutes = map[string][]int64{failureQueries: minutes(4)}
+		}},
+		{"a burst of refused ingest", "ingest", StatusWarning, true, func(f *facts) {
+			f.replicas[0].Stats.Recent.IngestErrors = 50
+		}},
+		{"rows lost in a burst", "ingest", StatusCritical, false, func(f *facts) {
+			f.replicas[0].Stats.Recent.IngestErrors, f.replicas[1].Stats.Recent.RowsLost = 50, 1
+		}},
+		{"a burst of storage errors", "object-storage", StatusCritical, true, func(f *facts) {
+			f.replicas[1].Stats.Recent.ObjectStoreRequests, f.replicas[1].Stats.Recent.ObjectStoreErrors = 100, 80
+		}},
+		{"uploads stuck", "uploads", StatusCritical, false, func(f *facts) {
+			oldest := testNow.Add(-64 * time.Minute)
+			f.pendingUploads, f.oldestPendingUpload = 1, &oldest
+		}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			f := healthyFacts()
+			test.change(f)
+			check := checkByID(t, f, test.check)
+			assert.Equal(t, test.status, check.Status, check.Detail)
+			assert.Equal(t, test.quiet, check.Quiet, check.Detail)
+		})
+	}
+}

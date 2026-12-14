@@ -44,6 +44,7 @@ func Test_PayloadAndApply_TemplatesArriveWithTheChannels(t *testing.T) {
 	require.False(t, content.Channels[0].EmojiOn())
 	require.True(t, content.Channels[0].TemplateOverride)
 	require.Equal(t, "custom {{.Rule.Name}}", content.Channels[0].TemplateBody)
+	require.False(t, content.Channels[0].HealthAlertsOn())
 
 	// The Site side (same database here): the control plane's own rows are
 	// replaced by what it receives.
@@ -53,12 +54,14 @@ func Test_PayloadAndApply_TemplatesArriveWithTheChannels(t *testing.T) {
 
 	var row struct {
 		UseEmoji         bool   `gorm:"column:use_emoji"`
+		HealthAlerts     bool   `gorm:"column:health_alerts"`
 		TemplateOverride bool   `gorm:"column:template_override"`
 		TemplateBody     string `gorm:"column:template_body"`
 	}
-	require.NoError(t, storage.GetDb().Raw(`SELECT use_emoji, template_override, template_body
+	require.NoError(t, storage.GetDb().Raw(`SELECT use_emoji, health_alerts, template_override, template_body
 		FROM notification_channels WHERE id = ?`, channelID).Scan(&row).Error)
 	require.False(t, row.UseEmoji)
+	require.False(t, row.HealthAlerts)
 	require.True(t, row.TemplateOverride)
 	require.Equal(t, "custom {{.Rule.Name}}", row.TemplateBody)
 	templates, err := CentralTemplates()
@@ -74,11 +77,12 @@ func Test_PayloadAndApply_TemplatesArriveWithTheChannels(t *testing.T) {
 	require.Empty(t, templates, "a template the control plane reset is the built-in one again")
 }
 
-// A control plane older than message templates sends no useEmoji: emoji stay on.
-func Test_SyncedChannel_WithoutUseEmoji_KeepsEmojiOn(t *testing.T) {
+// An older control plane doesn't send useEmoji or healthAlerts: both stay on.
+func Test_SyncedChannel_WithoutTheNewerFlags_KeepsThemOn(t *testing.T) {
 	var channel SyncedChannel
 	require.NoError(t, json.Unmarshal([]byte(`{"id":"`+uuid.NewString()+`","name":"a","kind":"slack"}`), &channel))
 	require.True(t, channel.EmojiOn())
+	require.True(t, channel.HealthAlertsOn())
 }
 
 func documentWith(t *testing.T, version string, issued time.Time, content payload) *document {

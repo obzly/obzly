@@ -157,6 +157,8 @@ type ChannelChoice struct {
 	ID   uuid.UUID `json:"id"`
 	Name string    `json:"name"`
 	Kind string    `json:"kind"`
+	// HealthAlerts is false for a channel set not to get Obzly health alerts.
+	HealthAlerts bool `json:"healthAlerts"`
 }
 
 // ChannelChoices are the channels projectID may use, by name.

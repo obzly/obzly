@@ -7,6 +7,8 @@ export interface HealthCheck {
   detail: string;
   /** What to do about it; absent when ok. */
   hint?: string;
+  /** Shown, but not alerted on: it went away by itself. */
+  quiet?: boolean;
 }
 
 export interface HealthReplica {
@@ -32,7 +34,8 @@ export type HealthAlertMode = 'all' | 'custom' | 'none';
 export interface HealthAlertSettings {
   mode: HealthAlertMode;
   channelIds: string[];
-  channels: { id: string; name: string; kind: string }[];
+  /** healthAlerts is false for a channel set not to get them; absent before v1.3.3. */
+  channels: { id: string; name: string; kind: string; healthAlerts?: boolean }[];
 }
 
 export interface SiteHealth {

@@ -186,7 +186,7 @@ on its own (`SERVICE_MODE`), so each part scales and fails independently:
   restore, a weekly integrity audit, and an Upgrade status page that says when it's safe to
   deploy.
 - **Monitoring Obzly itself**: Settings → Health checks every Site (replicas, ingest, queries,
-  uploads, disk, memory, compaction) and alerts through your channels when something fails; every role serves Prometheus metrics on an internal port, with a
+  uploads, disk, memory, compaction) and alerts through the channels you allow when a problem lasts; every role serves Prometheus metrics on an internal port, with a
   ready Grafana dashboard and SLO alert rules in
   [`deploy/observability`](deploy/observability/README.md), and samples its own requests and
   background work as traces in a system project.
