@@ -67,7 +67,7 @@ jobs:
       - name: Install tools
         run: |
           go install github.com/swaggo/swag/cmd/swag@v1.16.6
-          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
           echo "$(go env GOPATH)/bin" >> $GITHUB_PATH
 
       # cmd/main.go imports the generated swagger package (gitignored), so
