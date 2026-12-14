@@ -1011,7 +1011,20 @@ covering many sources, per `frontend/src/features/projects/ui/dataSources/`.
 - **Fluent Bit** is the one entry that isn't an OTel Collector config at all - Fluent Bit ships its
   own built-in OpenTelemetry output plugin, so the generated artifact is a `[OUTPUT]` block for an
   existing `fluent-bit.conf`, not a collector YAML.
-- **Card icons** (`public/icons/datasources/<id>.svg`, rendered via `DataSourceIcon`) are a curated
+- **AWS sources** (`awsCommon.ts`) pull, so the collector needs AWS read access and the generated
+  files include its IAM policy. CloudWatch Logs are read through the API (`aws_cloudwatch`, with a
+  `delay` because CloudWatch delivers late, and stored offsets). S3 files are read as they arrive
+  through an SQS queue (`aws_s3`), whose queue policy is generated too. CloudWatch metrics name
+  their statistics: without them the receiver sends Summary metrics, which Obzly skips. ALB lines
+  are stored under the OpenTelemetry HTTP names, so Web analytics reads them. CloudTrail files go
+  through the streaming `aws_logs_encoding` decoder, as one file can hold many thousands of events,
+  and each event's JSON is rebuilt as its message. S3 access log lines get the same HTTP names as
+  ALB's, and the signatures of presigned URLs are removed from them. Other S3 files are read as
+  lines, JSON or CloudWatch data, with the time found in each log when it states its zone. Firehose
+  is the exception that pushes: it needs a public HTTPS address, so the generated Compose file can
+  put Caddy in front of the collector, and the Obzly API key doubles as its access key.
+- **Card icons** (`public/icons/datasources/<id>.svg`, rendered via `DataSourceIcon`) are the
+  official AWS Architecture Icons for the AWS sources, and for the rest a curated
   subset of [simple-icons](https://simpleicons.org) (MIT-licensed), used purely to indicate which
   technology each card is for, not as any claim of endorsement - extracted at build time rather
   than pulled in as a runtime dependency, since only ~25 of the ~1000s of icons in that package are
@@ -1019,7 +1032,8 @@ covering many sources, per `frontend/src/features/projects/ui/dataSources/`.
   belongs to a distinct product we shouldn't visually conflate it with, e.g. Valkey vs. Redis) fall
   back to the generic Data Sources nav glyph instead of guessing.
 - Full current catalog: Kubernetes, Docker, Linux Server, Windows Server, Syslog, SNMP, ZooKeeper,
-  VMware vCenter, Consul, etcd, Nginx, Apache, HAProxy, Traefik, Envoy, IIS, PostgreSQL, MySQL,
+  VMware vCenter, Consul, etcd, AWS CloudWatch, AWS CloudTrail, AWS Application Load Balancer,
+  AWS WAF, AWS S3 access logs, AWS S3 files, Amazon Data Firehose, Nginx, Apache, HAProxy, Traefik, Envoy, IIS, PostgreSQL, MySQL,
   MongoDB, Redis, Valkey, Elasticsearch, Cassandra, CouchDB, Memcached, SQL Server, Riak, RabbitMQ,
   Kafka, JVM, Apache Flink, Apache Spark, Custom (OTLP), Prometheus-format metrics, StatsD,
   HTTP Uptime Check, Fluent Bit - more added over time in `dataSources/catalog.ts`.

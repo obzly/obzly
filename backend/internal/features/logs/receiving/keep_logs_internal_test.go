@@ -28,6 +28,15 @@ func Test_ProcessLogItems_WithoutLevel_KeptAsInfo(t *testing.T) {
 	assert.NotContains(t, stored.Fields, FieldOriginalLevel)
 }
 
+func Test_ProcessLogItems_WithFieldsWithoutAValue_StoredWithoutThem(t *testing.T) {
+	stored := processOne(t, &projects_models.Project{}, LogItemRequestDTO{
+		Message: "m",
+		Fields:  map[string]any{"user_id": nil, "region": "", "attempts": float64(0), "cached": false},
+	})
+
+	assert.Equal(t, map[string]any{"region": "", "attempts": "0", "cached": "false"}, stored.Fields)
+}
+
 // Empty messages are still refused: ingesting them crashed before.
 func Test_ProcessLogItems_WithEmptyMessage_OnlyThatItemRefused(t *testing.T) {
 	service := &LogReceivingService{}

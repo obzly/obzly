@@ -122,12 +122,16 @@ func hexEncodeID(id []byte) string {
 	return hex.EncodeToString(id)
 }
 
+// addAttributes leaves out attributes without a value, so an empty record
+// attribute doesn't hide the resource's value of the same name.
 func addAttributes(dest map[string]any, prefix string, attributes []*commonv1.KeyValue) {
 	for _, attribute := range attributes {
 		if attribute.GetKey() == "" {
 			continue
 		}
-		dest[prefix+attribute.GetKey()] = anyValueToGo(attribute.GetValue())
+		if value := anyValueToGo(attribute.GetValue()); value != nil {
+			dest[prefix+attribute.GetKey()] = value
+		}
 	}
 }
 

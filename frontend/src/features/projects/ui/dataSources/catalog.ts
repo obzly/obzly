@@ -1,4 +1,11 @@
 import { apacheDataSource } from './apacheDataSource';
+import { awsAlbDataSource } from './awsAlbDataSource';
+import { awsCloudTrailDataSource } from './awsCloudTrailDataSource';
+import { awsCloudWatchDataSource } from './awsCloudWatchDataSource';
+import { awsFirehoseDataSource } from './awsFirehoseDataSource';
+import { awsS3AccessDataSource } from './awsS3AccessDataSource';
+import { awsS3FilesDataSource } from './awsS3FilesDataSource';
+import { awsWafDataSource } from './awsWafDataSource';
 import { browserJsSdkDataSource } from './browserJsSdkDataSource';
 import { cassandraDataSource } from './cassandraDataSource';
 import { claudeCodeDataSource } from './claudeCodeDataSource';
@@ -67,6 +74,13 @@ export const dataSourceCatalog: DataSourceDefinition[] = [
   vcenterDataSource,
   consulDataSource,
   etcdDataSource,
+  awsCloudWatchDataSource,
+  awsCloudTrailDataSource,
+  awsAlbDataSource,
+  awsWafDataSource,
+  awsS3AccessDataSource,
+  awsS3FilesDataSource,
+  awsFirehoseDataSource,
   nginxDataSource,
   apacheDataSource,
   haproxyDataSource,
@@ -114,6 +128,7 @@ export const dataSourceCatalog: DataSourceDefinition[] = [
 
 export const dataSourceCategoryOrder: DataSourceCategory[] = [
   'Infrastructure',
+  'Cloud',
   'Web Servers',
   'Databases',
   'Message Queues',

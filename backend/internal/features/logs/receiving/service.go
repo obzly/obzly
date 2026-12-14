@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"strconv"
 	"strings"
@@ -194,6 +195,8 @@ func (s *LogReceivingService) processLogItems(
 	for i, logItem := range logItems {
 		// Every item takes its id, so ids follow the item's position.
 		id := ids.Next()
+		// A field without a value (JSON null) counts as not sent.
+		maps.DeleteFunc(logItem.Fields, func(_ string, value any) bool { return value == nil })
 		logSize := s.calculateLogSize(&logItem)
 		totalBatchSize += logSize
 		// Empty messages are still refused: ingesting them crashed before.

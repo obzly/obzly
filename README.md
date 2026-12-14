@@ -204,7 +204,8 @@ architecture"). The scale work and its load and failure testing are tracked as P
 
 The **Data Sources** catalog generates a ready-to-run OTel Collector config (with a dedicated,
 freshly-created API key baked in) for common infrastructure - web servers, databases, message
-queues, container/orchestration platforms, and more - so onboarding a new source is usually
+queues, container/orchestration platforms, AWS (CloudWatch, CloudTrail, ALB, WAF, S3, Firehose), and more - so
+onboarding a new source is usually
 copy, paste, run.
 
 #### Languages
