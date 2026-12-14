@@ -7,6 +7,7 @@ import {
   cloudWatchLogReceivers,
   copyField,
   deliveryFields,
+  listValues,
   readLogGroupsStatements,
   s3Location,
   s3Receiver,
@@ -70,7 +71,7 @@ export const awsWafDataSource: DataSourceDefinition = {
       ctx,
       receiversYaml: fromS3 ? s3Receiver(region, location, TEXT_LINES) : cloudWatch.yaml,
       s3: fromS3 ? { region, location, format: TEXT_LINES } : undefined,
-      policy: readLogGroupsStatements(region, logGroups),
+      policy: readLogGroupsStatements(region, logGroups, listValues(fieldValues.kmsKeys)),
       processorsYaml: WAF_PROCESSOR_YAML,
       logs: { receivers: fromS3 ? ['aws_s3'] : cloudWatch.ids, processors: ['transform/waf'] },
       notes:

@@ -80,6 +80,23 @@ export const QUEUE_URL_FIELD: DataSourceField = {
     'A standard queue, used only for this, that the bucket notifies about new files. The generated files include its access policy.',
 };
 
+// An alias doesn't work here: policies match keys by their own ARN.
+const KMS_KEY_ARN_PATTERN = /^arn:aws[a-z-]*:kms:[a-z0-9-]+:\d{12}:key\/[\w-]+$/;
+
+/** For log groups encrypted with a customer's own KMS keys. */
+export const KMS_KEYS_FIELD: DataSourceField = {
+  key: 'kmsKeys',
+  label: 'KMS key ARN (optional)',
+  defaultValue: '',
+  validate: (value) =>
+    listValues(value).every((arn) => KMS_KEY_ARN_PATTERN.test(arn))
+      ? undefined
+      : 'Use the key’s full ARN, like arn:aws:kms:us-east-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab',
+  placeholder: 'arn:aws:kms:us-east-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab',
+  helpText:
+    'Only for log groups encrypted with your own KMS key: the collector can’t read them without it. Separate several with commas.',
+};
+
 /** Copies a value to a log attribute; a missing one would become an empty attribute. */
 export function copyField(attribute: string, source: string): string {
   return `      - set(log.attributes["${attribute}"], ${source}) where ${source} != nil`;
@@ -219,6 +236,7 @@ export function deliveryFields(options: {
       helpText: options.logGroupHelp,
       showWhen: FROM_CLOUDWATCH,
     },
+    { ...KMS_KEYS_FIELD, showWhen: FROM_CLOUDWATCH },
     { ...BUCKET_FIELD, showWhen: FROM_S3 },
     { ...PREFIX_FIELD, showWhen: FROM_S3 },
     { ...QUEUE_URL_FIELD, showWhen: FROM_S3 },
@@ -372,7 +390,11 @@ function logGroupArns(region: string, group: string): string[] {
   return group.endsWith('*') ? [arn] : [arn, `${arn}:*`];
 }
 
-export function readLogGroupsStatements(region: string, logGroups: string[]): PolicyStatement[] {
+export function readLogGroupsStatements(
+  region: string,
+  logGroups: string[],
+  kmsKeys: string[],
+): PolicyStatement[] {
   const statements: PolicyStatement[] = [
     {
       Sid: 'ReadLogGroups',
@@ -387,6 +409,16 @@ export function readLogGroupsStatements(region: string, logGroups: string[]): Po
       Effect: 'Allow',
       Action: 'logs:DescribeLogGroups',
       Resource: '*',
+    });
+  }
+  if (kmsKeys.length > 0) {
+    statements.push({
+      Sid: 'DecryptLogGroups',
+      Effect: 'Allow',
+      Action: 'kms:Decrypt',
+      Resource: kmsKeys,
+      // Only for reading logs, not for anything else the keys protect.
+      Condition: { StringEquals: { 'kms:ViaService': `logs.${region}.amazonaws.com` } },
     });
   }
   return statements;
@@ -577,7 +609,11 @@ volumes:
   }
   steps.push(
     'Attach iam-policy.json to the role or user the collector runs as' +
-      (s3 ? ', and add kms:Decrypt if the bucket or queue uses its own KMS key.' : '.'),
+      (s3 ? ', and add kms:Decrypt if the bucket or queue uses its own KMS key.' : '.') +
+      (storesPosition && !ctx.fieldValues.kmsKeys?.trim()
+        ? ' If a log group is encrypted with your own KMS key, go back and enter its ARN first: ' +
+          'the policy then lets the collector decrypt it.'
+        : ''),
     'Save the first two files next to each other and run: docker compose up -d. On EC2 with a ' +
       'role, set the instance metadata hop limit to 2 so the container can use it.' +
       (storesPosition ? ' The first start also reads the last 24 hours of logs.' : ''),

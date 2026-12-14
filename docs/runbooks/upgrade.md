@@ -866,6 +866,10 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
   - **The Compaction health check no longer raises a false alarm on JetStream.** In v1.3.1 it turned
     to a warning after 1 hour and critical after 6 although compaction ran. It clears once the workers
     are upgraded, and now names the worker whose passes fail.
+- **v1.3.3** - Nothing to do on upgrade.
+  - **CloudWatch log groups encrypted with your own KMS key**: the AWS WAF, CloudTrail and CloudWatch
+    data sources now take the key's ARN and add `kms:Decrypt` for it to the generated IAM policy. If a
+    collector from v1.3.2 logs `AccessDenied` for such a group, regenerate and attach the policy.
 
 ## Order
 
