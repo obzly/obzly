@@ -882,6 +882,17 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
   - **CloudWatch log groups encrypted with your own KMS key**: the AWS WAF, CloudTrail and CloudWatch
     data sources now take the key's ARN and add `kms:Decrypt` for it to the generated IAM policy. If a
     collector from v1.3.2 logs `AccessDenied` for such a group, regenerate and attach the policy.
+  - **AWS WAF dashboard preset** (Dashboards → Dashboard Presets → AWS WAF): requests, blocks,
+    rules, client IPs, countries, URIs, fingerprints, labels and count-mode matches. Its charts read
+    fields the collector copies from each WAF record; v1.3.3 copies six more (`httpRequest_httpVersion`,
+    `httpRequest_scheme`, `ja3Fingerprint`, `ja4Fingerprint`, `requestBodySize`, `oversizeFields`).
+    Regenerate the AWS WAF collector config to fill those charts; the rest work with a v1.3.2
+    collector. Its *Rule details* tab reads the full record with SQL: keep it to short ranges.
+  - **Export and import Obzly dashboards**: Export downloads a dashboard as JSON, and Import with
+    Source *Obzly dashboard JSON* brings it into any project with its queries. Grafana and
+    OpenObserve imports still bring the layout only.
+  - **Dashboards with several SQL panels no longer fail with "too little memory is free"**: the
+    browser runs two SQL panels at a time and retries one the Site turns away for lack of memory.
 
 ## Order
 

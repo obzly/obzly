@@ -33,7 +33,7 @@ export interface PanelQueryRequest {
   timeRange?: TimeRangeDTO;
 }
 
-export type DashboardImportFormat = 'grafana' | 'openobserve';
+export type DashboardImportFormat = 'obzly' | 'grafana' | 'openobserve';
 
 export interface ImportDashboardRequest {
   format: DashboardImportFormat;

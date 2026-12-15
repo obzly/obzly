@@ -9261,7 +9261,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Best-effort layout-level import (title, panel titles/types/grid position) - queries are not translated; see response Warnings",
+                "description": "An Obzly export (format obzly) is imported whole, queries included. Grafana and OpenObserve imports are layout-level (title, panel titles/types/grid position) - their queries are not translated; see response Warnings",
                 "consumes": [
                     "application/json"
                 ],
@@ -9271,7 +9271,7 @@ const docTemplate = `{
                 "tags": [
                     "dashboards"
                 ],
-                "summary": "Import a Grafana or OpenObserve dashboard JSON export",
+                "summary": "Import a dashboard JSON export (Obzly, Grafana or OpenObserve)",
                 "parameters": [
                     {
                         "type": "string",
@@ -24544,6 +24544,7 @@ const docTemplate = `{
                 "format": {
                     "type": "string",
                     "enum": [
+                        "obzly",
                         "grafana",
                         "openobserve"
                     ]

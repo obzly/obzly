@@ -26,6 +26,7 @@ import {
   valuesOnGrid,
 } from '../lib/panelKinds';
 import { sqlPanelData } from '../lib/sqlPanel';
+import { runSqlPanelQuery } from '../lib/sqlPanelQueue';
 import {
   DonutView,
   GaugeView,
@@ -110,8 +111,8 @@ export const PanelChartComponent = ({
     setBuckets([]);
     setTable(null);
     setSqlProblem(null);
-    dashboardApi
-      .streamPanelQuery(
+    const query = () =>
+      dashboardApi.streamPanelQuery(
         projectId,
         {
           panel: { ...panel, bucketMs: effectiveBucketMs },
@@ -128,7 +129,8 @@ export const PanelChartComponent = ({
           setSqlProblem(data.problem);
           setBuckets(data.buckets);
         },
-      )
+      );
+    (effectivePanelSource(panel) === 'logs_sql' ? runSqlPanelQuery(query, abort.signal) : query())
       .catch((e: unknown) => {
         if (!cancelled) setError((e as Error).message);
       })

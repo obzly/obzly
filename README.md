@@ -77,8 +77,9 @@ One place for all three signals, correlated by the same project/API key:
   project API key that has the "Read metrics and traces" scope (required for a Site behind a control
   plane; other keys only send data). 5-minute and 1-hour rollups keep long
   ranges fast and can outlive raw samples
-- **Dashboards**: build your own (a log SQL result can be saved as a panel), or import an existing
-  Grafana or OpenObserve dashboard JSON
+- **Dashboards**: build your own (a log SQL result can be saved as a panel), start from a preset
+  (AWS WAF among them), export one to another project or Obzly with its queries, or import the layout
+  of a Grafana or OpenObserve dashboard JSON
 - **Incidents**: error logs, failed spans and their shared traces grouped into incident sessions
 - **AI Observability**: Claude Code usage per project - cost, tokens, cache use and sessions;
   LLM apps instrumented with OpenTelemetry `gen_ai.*` (calls, tokens, latency, errors, estimated

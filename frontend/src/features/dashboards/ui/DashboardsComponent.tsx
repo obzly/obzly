@@ -4,6 +4,7 @@ import {
   DownOutlined,
   DownloadOutlined,
   EditOutlined,
+  ExportOutlined,
   FolderOutlined,
   FullscreenExitOutlined,
   FullscreenOutlined,
@@ -44,8 +45,10 @@ import {
   dashboardApi,
 } from '../../../entity/dashboards';
 import { ProjectRole } from '../../../entity/users';
+import { downloadText } from '../../../shared/lib';
 import { Card } from '../../../shared/ui/v2';
 import { type TimeRange, TimeRangePickerComponent } from '../../query';
+import { dashboardExportFileName, dashboardExportJSON } from '../lib/dashboardExport';
 import { type DashboardFilters, EMPTY_FILTERS } from '../lib/dashboardFilters';
 import { dashboardTemplates } from '../lib/dashboardTemplates';
 import { PANEL_TYPE_OPTIONS } from '../lib/panelDescription';
@@ -305,6 +308,14 @@ export const DashboardsComponent = ({
     }
   };
 
+  const handleExport = (dashboard: Dashboard) => {
+    downloadText(
+      dashboardExportFileName(dashboard.title),
+      dashboardExportJSON(dashboard),
+      'application/json',
+    );
+  };
+
   const handleDeleteDashboard = async () => {
     if (!selected) return;
     try {
@@ -481,6 +492,16 @@ export const DashboardsComponent = ({
           </Tooltip>
         )}
         {selected && (
+          <Tooltip title="Export: download as JSON, to import into another project or Obzly">
+            <Button
+              size="small"
+              icon={<ExportOutlined />}
+              aria-label="Export"
+              onClick={() => handleExport(selected)}
+            />
+          </Tooltip>
+        )}
+        {selected && (
           <Tooltip title="View as JSON">
             <Button
               size="small"
@@ -551,7 +572,7 @@ export const DashboardsComponent = ({
 
       {!selected && (
         <Card className="items-center py-10 text-center">
-          <Empty description="No dashboards yet - create a blank one, generate the auto Overview, or import an existing Grafana/OpenObserve dashboard." />
+          <Empty description="No dashboards yet - create a blank one, generate the auto Overview, or import a dashboard exported from Obzly, Grafana or OpenObserve." />
         </Card>
       )}
 
@@ -726,19 +747,33 @@ export const DashboardsComponent = ({
           open
           onCancel={() => setShowJsonModal(false)}
           footer={
-            <Button
-              onClick={() => {
-                navigator.clipboard.writeText(JSON.stringify(selected, null, 2));
-                message.success('Copied to clipboard');
-              }}
-            >
-              Copy
-            </Button>
+            <>
+              <Button
+                onClick={() => {
+                  navigator.clipboard
+                    .writeText(dashboardExportJSON(selected))
+                    .then(() => message.success('Copied to clipboard'))
+                    .catch(() => message.error("Couldn't copy: select the JSON and copy it"));
+                }}
+              >
+                Copy
+              </Button>
+              <Button
+                type="primary"
+                icon={<ExportOutlined />}
+                onClick={() => handleExport(selected)}
+              >
+                Download
+              </Button>
+            </>
           }
           width={720}
         >
+          <p className="mt-0 text-sm text-gray-600 dark:text-gray-300">
+            What Export writes. Import it in any project with Source set to Obzly dashboard JSON.
+          </p>
           <pre className="max-h-[60vh] overflow-auto rounded bg-gray-50 p-3 text-xs dark:bg-gray-900">
-            {JSON.stringify(selected, null, 2)}
+            {dashboardExportJSON(selected)}
           </pre>
         </Modal>
       )}

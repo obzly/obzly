@@ -254,3 +254,131 @@ func Test_ImportDashboard_UnsupportedFormat_ReturnsBadRequest(t *testing.T) {
 		"Bearer "+owner.Token, body, http.StatusBadRequest,
 	)
 }
+
+func Test_ImportDashboard_ObzlyFormat_KeepsTabsQueriesAndVariables(t *testing.T) {
+	router := CreateDashboardTestRouter()
+	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
+	project, _ := projects_testing.CreateTestProjectWithToken("Import Obzly", owner.Token, router)
+
+	// What Export writes, plus an API read's id and project, which are left behind.
+	exported, err := json.Marshal(map[string]any{
+		"obzlyDashboard": 1,
+		"id":             "8f1f0a52-6a8e-4a43-9d55-0c4c3f6e2b11",
+		"projectId":      "0b7c1e6e-55c0-4f5e-9b8a-9f4d1d2c3a44",
+		"isPinned":       true,
+		"title":          "Contoso edge",
+		"description":    "Requests at the edge.",
+		"variables": []map[string]any{
+			{"key": "service", "label": "Service", "source": "services"},
+		},
+		"tabs": []map[string]any{
+			{"id": "tab-overview", "title": "Overview", "panels": []map[string]any{{
+				"id": "p1", "title": "Blocked by rule", "type": "rankedList", "source": "logs",
+				"query": map[string]any{"type": "condition", "condition": map[string]any{
+					"field": "action", "operator": "equals", "value": "BLOCK",
+				}},
+				"groupField": "terminatingRuleId", "limit": 15,
+				"gridPos": map[string]any{"x": 0, "y": 0, "w": 6, "h": 9},
+			}}},
+			{"id": "tab-sql", "title": "SQL", "panels": []map[string]any{{
+				"id": "p2", "title": "Requests", "type": "stat", "source": "logs_sql",
+				"sql":     "SELECT count(*) AS requests FROM logs",
+				"gridPos": map[string]any{"x": 0, "y": 0, "w": 3, "h": 4},
+			}}},
+		},
+	})
+	require.NoError(t, err)
+
+	var response dashboards_dto.ImportDashboardResponseDTO
+	test_utils.MakePostRequestAndUnmarshal(
+		t, router,
+		fmt.Sprintf("/api/v1/projects/dashboards/%s/import", project.ID.String()),
+		"Bearer "+owner.Token,
+		dashboards_dto.ImportDashboardRequestDTO{Format: "obzly", JSON: string(exported)},
+		http.StatusOK, &response,
+	)
+
+	dashboard := response.Dashboard
+	require.NotNil(t, dashboard)
+	assert.Empty(t, response.Warnings)
+	assert.Equal(t, "Contoso edge", dashboard.Title)
+	assert.Equal(t, "Requests at the edge.", dashboard.Description)
+	assert.Equal(t, project.ID, dashboard.ProjectID)
+	assert.NotEqual(t, "8f1f0a52-6a8e-4a43-9d55-0c4c3f6e2b11", dashboard.ID.String())
+	assert.False(t, dashboard.IsPinned)
+	require.Len(t, dashboard.Variables, 1)
+	assert.Equal(t, "service", dashboard.Variables[0].Key)
+
+	require.Len(t, dashboard.Tabs, 2)
+	assert.Equal(t, "Overview", dashboard.Tabs[0].Title)
+	ranked := dashboard.Tabs[0].Panels[0]
+	require.NotNil(t, ranked.Query)
+	assert.Equal(t, "BLOCK", ranked.Query.Condition.Value)
+	assert.Equal(t, "terminatingRuleId", ranked.GroupField)
+	assert.Equal(t, 15, ranked.Limit)
+	assert.Equal(t, dashboards_models.GridPos{X: 0, Y: 0, W: 6, H: 9}, ranked.GridPos)
+	assert.Equal(t, "SELECT count(*) AS requests FROM logs", dashboard.Tabs[1].Panels[0].SQL)
+
+	var stored dashboards_models.Dashboard
+	test_utils.MakeGetRequestAndUnmarshal(
+		t, router,
+		fmt.Sprintf("/api/v1/projects/dashboards/%s/%s", project.ID, dashboard.ID),
+		"Bearer "+owner.Token, http.StatusOK, &stored,
+	)
+	assert.Len(t, stored.Tabs, 2)
+}
+
+func Test_ImportDashboard_ObzlyFormat_FromNewerObzly_Warns(t *testing.T) {
+	router := CreateDashboardTestRouter()
+	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
+	project, _ := projects_testing.CreateTestProjectWithToken("Import Obzly Newer", owner.Token, router)
+
+	request := dashboards_dto.ImportDashboardRequestDTO{
+		Format: "obzly",
+		JSON:   `{"obzlyDashboard": 2, "title": "  ", "tabs": []}`,
+	}
+	var response dashboards_dto.ImportDashboardResponseDTO
+	test_utils.MakePostRequestAndUnmarshal(
+		t, router,
+		fmt.Sprintf("/api/v1/projects/dashboards/%s/import", project.ID.String()),
+		"Bearer "+owner.Token, request, http.StatusOK, &response,
+	)
+
+	assert.Len(t, response.Warnings, 1)
+	assert.Equal(t, "Imported dashboard", response.Dashboard.Title)
+	require.Len(t, response.Dashboard.Tabs, 1, "a dashboard always has a tab")
+}
+
+func Test_ImportDashboard_ObzlyFormat_WithGrafanaJSON_ReturnsBadRequest(t *testing.T) {
+	router := CreateDashboardTestRouter()
+	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
+	project, _ := projects_testing.CreateTestProjectWithToken("Import Obzly Wrong", owner.Token, router)
+
+	request := dashboards_dto.ImportDashboardRequestDTO{
+		Format: "obzly",
+		JSON:   `{"title": "From Grafana", "panels": [{"title": "Requests", "type": "timeseries"}]}`,
+	}
+	response := test_utils.MakePostRequest(
+		t, router,
+		fmt.Sprintf("/api/v1/projects/dashboards/%s/import", project.ID.String()),
+		"Bearer "+owner.Token, request, http.StatusBadRequest,
+	)
+	assert.Contains(t, string(response.Body), "no tabs")
+}
+
+func Test_ImportDashboard_ObzlyFormat_InvalidPanel_ReturnsBadRequest(t *testing.T) {
+	router := CreateDashboardTestRouter()
+	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
+	project, _ := projects_testing.CreateTestProjectWithToken("Import Obzly Invalid", owner.Token, router)
+
+	request := dashboards_dto.ImportDashboardRequestDTO{
+		Format: "obzly",
+		JSON: `{"title": "Bad", "tabs": [{"title": "T", "panels": [` +
+			`{"title": "Gauge from SQL", "type": "gauge", "source": "logs_sql", "sql": "SELECT 1"}]}]}`,
+	}
+	test_utils.MakePostRequest(
+		t, router,
+		fmt.Sprintf("/api/v1/projects/dashboards/%s/import", project.ID.String()),
+		"Bearer "+owner.Token, request, http.StatusBadRequest,
+	)
+}

@@ -682,8 +682,8 @@ func (c *DashboardController) GenerateOverview(ctx *gin.Context) {
 }
 
 // ImportDashboard
-// @Summary Import a Grafana or OpenObserve dashboard JSON export
-// @Description Best-effort layout-level import (title, panel titles/types/grid position) - queries are not translated; see response Warnings
+// @Summary Import a dashboard JSON export (Obzly, Grafana or OpenObserve)
+// @Description An Obzly export (format obzly) is imported whole, queries included. Grafana and OpenObserve imports are layout-level (title, panel titles/types/grid position) - their queries are not translated; see response Warnings
 // @Tags dashboards
 // @Accept json
 // @Produce json

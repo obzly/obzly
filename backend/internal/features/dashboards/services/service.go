@@ -621,9 +621,9 @@ func metricSeriesLabel(lbls labels.Labels) string {
 	return strings.Join(parts, ", ")
 }
 
-// ImportDashboard saves a Grafana or OpenObserve dashboard export as a new
-// dashboard. Layout, titles and types translate; queries do not (see
-// ARCHITECTURE.md "Dashboards").
+// ImportDashboard saves a dashboard export as a new dashboard. An Obzly export
+// comes across whole; from Grafana or OpenObserve, layout, titles and types
+// translate but queries do not (see ARCHITECTURE.md "Dashboards").
 func (s *DashboardService) ImportDashboard(
 	projectID uuid.UUID,
 	request *dashboards_dto.ImportDashboardRequestDTO,
@@ -635,6 +635,10 @@ func (s *DashboardService) ImportDashboard(
 
 	if len(request.JSON) > maxImportJSONBytes {
 		return nil, fmt.Errorf("the dashboard JSON can't be larger than %d MiB", maxImportJSONBytes>>20)
+	}
+
+	if request.Format == "obzly" {
+		return s.importObzly(projectID, request.JSON, user)
 	}
 
 	var title string
@@ -676,6 +680,47 @@ func (s *DashboardService) ImportDashboard(
 		return nil, fmt.Errorf("failed to save imported dashboard: %w", err)
 	}
 
+	return &dashboards_dto.ImportDashboardResponseDTO{Dashboard: dashboard, Warnings: warnings}, nil
+}
+
+func (s *DashboardService) importObzly(
+	projectID uuid.UUID,
+	rawJSON string,
+	user *users_models.User,
+) (*dashboards_dto.ImportDashboardResponseDTO, error) {
+	export, warnings, err := importObzlyDashboard(rawJSON)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse dashboard JSON: %w", err)
+	}
+	if len(export.Description) > maxTextBytes {
+		return nil, fmt.Errorf("the description can't be longer than %d bytes", maxTextBytes)
+	}
+	tabs, err := normalizeTabs(export.Tabs)
+	if err != nil {
+		return nil, err
+	}
+	for t := range tabs {
+		for i := range tabs[t].Panels {
+			normalizePanelNames(&tabs[t].Panels[i])
+		}
+	}
+	variables, err := normalizeVariables(export.Variables)
+	if err != nil {
+		return nil, err
+	}
+
+	dashboard := &dashboards_models.Dashboard{
+		ID:          uuid.New(),
+		ProjectID:   projectID,
+		Title:       export.Title,
+		Description: export.Description,
+		Tabs:        tabs,
+		Variables:   variables,
+		CreatedBy:   &user.ID,
+	}
+	if err := s.dashboardRepository.Create(dashboard); err != nil {
+		return nil, fmt.Errorf("failed to save imported dashboard: %w", err)
+	}
 	return &dashboards_dto.ImportDashboardResponseDTO{Dashboard: dashboard, Warnings: warnings}, nil
 }
 

@@ -14,25 +14,40 @@ import {
 } from './awsCommon';
 import type { DataSourceDefinition } from './types';
 
-// The field names Obzly's "Parse JSON messages into fields" would give, so
-// searches work the same with that setting on or off.
+/**
+ * The WAF record's fields copied into log fields, by name: the names Obzly's "Parse JSON
+ * messages into fields" would give, so searches and the AWS WAF dashboard preset work the
+ * same with that setting on or off.
+ */
+export const WAF_FIELDS: Record<string, string> = {
+  action: '["action"]',
+  terminatingRuleId: '["terminatingRuleId"]',
+  terminatingRuleType: '["terminatingRuleType"]',
+  webaclId: '["webaclId"]',
+  httpSourceName: '["httpSourceName"]',
+  httpSourceId: '["httpSourceId"]',
+  httpRequest_clientIp: '["httpRequest"]["clientIp"]',
+  httpRequest_country: '["httpRequest"]["country"]',
+  httpRequest_httpMethod: '["httpRequest"]["httpMethod"]',
+  httpRequest_httpVersion: '["httpRequest"]["httpVersion"]',
+  httpRequest_scheme: '["httpRequest"]["scheme"]',
+  httpRequest_host: '["httpRequest"]["host"]',
+  httpRequest_uri: '["httpRequest"]["uri"]',
+  httpRequest_requestId: '["httpRequest"]["requestId"]',
+  ja3Fingerprint: '["ja3Fingerprint"]',
+  ja4Fingerprint: '["ja4Fingerprint"]',
+  requestBodySize: '["requestBodySize"]',
+  oversizeFields: '["oversizeFields"]',
+};
+
 const WAF_PROCESSOR_YAML = `  transform/waf:
     error_mode: ignore
     log_statements:
       - set(log.cache["waf"], ParseJSON(log.body))
       - set(log.time_unix_nano, Int(log.cache["waf"]["timestamp"]) * 1000000) where log.cache["waf"]["timestamp"] != nil
-${copyField('action', 'log.cache["waf"]["action"]')}
-${copyField('terminatingRuleId', 'log.cache["waf"]["terminatingRuleId"]')}
-${copyField('terminatingRuleType', 'log.cache["waf"]["terminatingRuleType"]')}
-${copyField('webaclId', 'log.cache["waf"]["webaclId"]')}
-${copyField('httpSourceName', 'log.cache["waf"]["httpSourceName"]')}
-${copyField('httpSourceId', 'log.cache["waf"]["httpSourceId"]')}
-${copyField('httpRequest_clientIp', 'log.cache["waf"]["httpRequest"]["clientIp"]')}
-${copyField('httpRequest_country', 'log.cache["waf"]["httpRequest"]["country"]')}
-${copyField('httpRequest_httpMethod', 'log.cache["waf"]["httpRequest"]["httpMethod"]')}
-${copyField('httpRequest_host', 'log.cache["waf"]["httpRequest"]["host"]')}
-${copyField('httpRequest_uri', 'log.cache["waf"]["httpRequest"]["uri"]')}
-${copyField('httpRequest_requestId', 'log.cache["waf"]["httpRequest"]["requestId"]')}
+${Object.entries(WAF_FIELDS)
+  .map(([name, path]) => copyField(name, `log.cache["waf"]${path}`))
+  .join('\n')}
 ${DROP_CLOUDWATCH_EVENT_ID}
       # Requests WAF stopped are warnings; the rest are info.
       - set(log.severity_text, "info")
@@ -77,7 +92,8 @@ export const awsWafDataSource: DataSourceDefinition = {
       notes:
         'WAF logs hold request headers and query strings, so redact cookies and authorization ' +
         'headers in the web ACL’s logging settings first. A logging filter there that keeps only ' +
-        'blocked and counted requests cuts the volume a lot. Then search for action=BLOCK.',
+        'blocked and counted requests cuts the volume a lot. Then search for action=BLOCK, or ' +
+        'create the AWS WAF dashboard from Dashboards, Dashboard Presets.',
     });
   },
 };

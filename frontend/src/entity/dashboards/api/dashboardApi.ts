@@ -1,7 +1,11 @@
 import { getApiBase } from '../../../constants';
 import RequestOptions from '../../../shared/api/RequestOptions';
 import { apiHelper } from '../../../shared/api/apiHelper';
-import { StreamUnavailableError, streamNdjson } from '../../../shared/api/ndjsonStream';
+import {
+  StreamUnavailableError,
+  isBusyError,
+  streamNdjson,
+} from '../../../shared/api/ndjsonStream';
 import type {
   AggregationBucket,
   AggregationResponse,
@@ -122,7 +126,8 @@ export const dashboardApi = {
         },
       );
     } catch (error) {
-      if (!(error instanceof StreamUnavailableError)) throw error;
+      // A busy Site would refuse the plain query too: the caller retries.
+      if (!(error instanceof StreamUnavailableError) || isBusyError(error)) throw error;
       const response = await dashboardApi.executePanelQuery(projectId, request, signal);
       onBuckets(response.buckets);
       if (response.table) onTable?.(response.table);
