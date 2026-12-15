@@ -31,7 +31,10 @@ describe('AWS WAF template', () => {
 
   it('reads only WAF logs', () => {
     for (const panel of logPanels) expect(isWafOnly(panel.query)).toBe(true);
-    for (const panel of sqlPanels) expect(panel.sql).toContain("'$.service_name') = 'aws-waf'");
+    for (const panel of sqlPanels) {
+      expect(isWafOnly(panel.query), `${panel.title}: pre-filter`).toBe(true);
+      expect(panel.sql).toContain("'$.service_name') = 'aws-waf'");
+    }
   });
 
   it('only uses fields the WAF data source copies', () => {

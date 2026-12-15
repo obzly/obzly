@@ -113,7 +113,13 @@ func (q *LogQuerier) ExecuteSQLQueryContext(
 	}
 	prepareCtx, cancelPrepare := context.WithTimeout(parent, prepareTimeout)
 	defer cancelPrepare()
-	sandbox, err := q.openLogsSandbox(prepareCtx, projectID, from, to, tableShape{}, request.ScanBudget)
+	var shape tableShape
+	if request.Filter != nil {
+		filterSQL, filterArgs := newWhereBuilder(projectID).Build(request.Filter)
+		hints := hintsFor(request.Filter)
+		shape = tableShape{rawFilter: filterSQL, rawFilterArgs: filterArgs, hints: &hints}
+	}
+	sandbox, err := q.openLogsSandbox(prepareCtx, projectID, from, to, shape, request.ScanBudget)
 	if err != nil {
 		return nil, outOfMemoryError(err)
 	}
@@ -237,6 +243,9 @@ type tableShape struct {
 	tableFilter   string
 	rawColumns    []string
 	rawFilter     string
+	rawFilterArgs []any
+	// hints, when set, skip segments that can't hold a row rawFilter keeps.
+	hints *segments.PruningHints
 	// memoryLimit (bytes) and threads replace the querier's caps when set.
 	memoryLimit int64
 	threads     int
@@ -304,7 +313,13 @@ func (s *logsSandbox) close() {
 func (q *LogQuerier) openLogsSandbox(
 	ctx context.Context, projectID uuid.UUID, from, to time.Time, shape tableShape, scanBudget int64,
 ) (*logsSandbox, error) {
-	records, err := q.segmentRepo.ListByTimeRange(projectID, q.stream, from, to)
+	var records []*segments.SegmentRecord
+	var err error
+	if shape.hints != nil {
+		records, err = q.segmentRepo.PlanSegments(projectID, q.stream, from, to, *shape.hints)
+	} else {
+		records, err = q.segmentRepo.ListByTimeRange(projectID, q.stream, from, to)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to list segments for project: %w", err)
 	}
@@ -343,7 +358,7 @@ func (q *LogQuerier) openLogsSandbox(
 	sandboxDB.SetMaxOpenConns(1)
 	// Before prepareLogsTable turns off external access (temp_directory
 	// can't be set after that). Each sandbox spills to its own directory.
-	spillDir, err := segments.ConfigureMemory(sandboxDB, limit, filepath.Join(q.queryDir, "spill"))
+	spillDir, err := segments.ConfigureBudgetedMemory(sandboxDB, limit, filepath.Join(q.queryDir, "spill"))
 	if err == nil {
 		err = segments.SetHandleLimits(sandboxDB, "", threads)
 	}
@@ -401,6 +416,7 @@ func (q *LogQuerier) prepareLogsTable(
 		}
 		if shape.rawFilter != "" {
 			rawSQL += " AND (" + shape.rawFilter + ")"
+			rawArgs = append(rawArgs, shape.rawFilterArgs...)
 		}
 	}
 	if shape.table == "" {

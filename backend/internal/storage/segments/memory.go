@@ -38,10 +38,7 @@ const (
 	// once; past the cap the tables spill instead of failing the flush.
 	WriterMemoryLimit = "384MB"
 	writerThreads     = 2
-	// TailMergerMemoryLimit: the tail merger copies a project's pending
-	// delta files (at most one L0 batch) into one file.
-	TailMergerMemoryLimit = "256MB"
-	TailMergerThreads     = 2
+	TailMergerThreads = 2
 	// ShortLivedMemoryLimit: one-off reads of a single segment (reconcile's
 	// row counts and stats), spilling past it.
 	ShortLivedMemoryLimit = "256MB"
@@ -51,6 +48,14 @@ const (
 	metadataMemoryLimit = "32MB"
 	metadataThreads     = 1
 )
+
+// TailMergerMemoryLimit caps the tail merger, which copies a project's
+// pending delta files (up to 256 MB of batches) into one file: an eighth of
+// the container, 256 MB to 1 GB. A fixed 256 MB ran out of memory ~80 times
+// a day on a busy Site's API pods (4 GiB), leaving the newest rows unread.
+func TailMergerMemoryLimit() string {
+	return ContainerShare(ContainerMemoryLimit(), 1.0/8, 256_000_000, 1_000_000_000)
+}
 
 // writerHandle is the database every Writer in the process shares.
 var writerHandle = &sharedHandle{kind: "writer", limit: WriterMemoryLimit, threads: writerThreads}

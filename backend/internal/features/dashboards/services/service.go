@@ -264,6 +264,30 @@ func (s *DashboardService) SetPinned(
 	return dashboard, nil
 }
 
+// SetKeepWarm turns the background computing of a dashboard's finished
+// hours on or off (Warmer).
+func (s *DashboardService) SetKeepWarm(
+	projectID, dashboardID uuid.UUID,
+	keepWarm bool,
+	user *users_models.User,
+) (*dashboards_models.Dashboard, error) {
+	if err := s.requireWriteAccess(projectID, user); err != nil {
+		return nil, err
+	}
+
+	dashboard, err := s.getOwnedDashboard(projectID, dashboardID)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := s.dashboardRepository.SetKeepWarm(dashboardID, keepWarm); err != nil {
+		return nil, fmt.Errorf("failed to update dashboard keep warm: %w", err)
+	}
+
+	dashboard.KeepWarm = keepWarm
+	return dashboard, nil
+}
+
 func (s *DashboardService) DeleteDashboard(projectID, dashboardID uuid.UUID, user *users_models.User) error {
 	if err := s.requireWriteAccess(projectID, user); err != nil {
 		return err

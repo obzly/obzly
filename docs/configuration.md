@@ -60,7 +60,7 @@ its memory, the rate limit from its own bucket, and shard workers keep the shard
 | Variable | Default | |
 | --- | --- | --- |
 | `OBJECT_STORAGE_URL` | empty (local disk only) | `s3://bucket?region=...`, `gs://bucket`, `azblob://container`; MinIO: `s3://bucket?endpoint=http://minio:9000&region=us-east-1&use_path_style=true&disable_https=true&hostname_immutable=true`. **Required for the `ha` shape**: replicas read segments others wrote. Credentials come from the cloud SDK chain (IRSA, workload identity, `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`) |
-| `COLD_CACHE_MAX_SIZE_MB` | `20000` | Local cache of segments downloaded back from object storage, least recently used first out |
+| `COLD_CACHE_MAX_SIZE_MB` | `20000` | Local cache of segments downloaded back from object storage, least recently used first out. It never takes more than 70% of its volume, and a download that would leave less than 10% free evicts older files first |
 
 ## Ingest buffer (JetStream) and brokers
 
@@ -112,9 +112,10 @@ its memory, the rate limit from its own bucket, and shard workers keep the shard
 | `QUERY_RESULTS_TLS_SERVER_NAME` | the dialled host | On `api` replicas: the name the executors' certificate is verified against. Executors advertise `QUERIER_ADVERTISE_ADDR`, the pod IP on Kubernetes, so without this the certificate needs that IP as a SAN; set it to a DNS name the certificate covers (e.g. `obzly-querier.<namespace>.svc`) |
 | `QUERIER_CONCURRENCY` | CPU count | Fragments an executor runs at once |
 | `QUERIER_SPILL_MAX_SIZE` | `8GB` | Most disk one DuckDB query handle's spill files may use: the executor's, and on `api`/`worker` replicas each stream's querier and each SQL-mode query (they share the data volume with segments and JetStream); a query that needs more fails instead of filling the disk. Leftover spill files are removed at start |
+| `SPILL_DISK_BUDGET` | `12GB` | Most disk the short-lived DuckDB handles of one replica (SQL-mode queries, SQL panels, MCP query results) spill together; each still stops at `QUERIER_SPILL_MAX_SIZE`, and one opened with the budget used up gets 256 MB. Keep the `api` scratch volume above this plus `COLD_CACHE_MAX_SIZE_MB` |
 | `QUERIER_WARM_HOURS` | `24` | On start, an executor downloads its share of this many hours of segments into its cache (up to half of `COLD_CACHE_MAX_SIZE_MB`), and from then on each segment it owns as it is uploaded; `0` turns both off |
 | `QUERIER_WARM_WAIT_SECONDS` | `300` | An executor that starts while others are running (a rolling update) warms its share before it takes fragments or opens its results port, for at most this long, so the rollout waits for it while the others serve; `0` joins at once |
-| `QUERY_CACHE_TTL_HOURS` | `24` | Histograms and dashboard series keep each finished hour's counts in Valkey this long, so asking again only scans what changed; `0` off |
+| `QUERY_CACHE_TTL_HOURS` | `24` | Histograms and dashboard logs panels (series, stats and top N; counts, sums, minimums, maximums and averages) keep each finished hour in Valkey this long, so asking again only scans what changed. Dashboards marked *Keep fast* have their finished hours computed every 10 minutes. `0` turns both off |
 | `LOG_CONTEXT_DEFAULT_FIELDS` | | Comma-separated fields added to "Show logs around"'s default scope (the log's cluster, namespace, deployment/statefulset/daemonset/job, container and service), e.g. `team` |
 | `QUERY_PARTIAL_DOWNLOADS` | `true` | Read only the columns a query needs from a large cold segment (ranged reads into a sparse cache file) instead of downloading it whole |
 | `QUERY_CACHE_DELAY_SECONDS` | `300` | Partitions ending within this many seconds of now are never cached - rows still arrive for them |

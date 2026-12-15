@@ -60,6 +60,11 @@ export const dashboardApi = {
     await apiHelper.fetchDeleteJson(`${baseUrl(projectId)}/${dashboardId}`, new RequestOptions());
   },
 
+  async setKeepWarm(projectId: string, dashboardId: string, keepWarm: boolean): Promise<Dashboard> {
+    const requestOptions = new RequestOptions().setBody(JSON.stringify({ keepWarm }));
+    return apiHelper.fetchPutJson(`${baseUrl(projectId)}/${dashboardId}/keep-warm`, requestOptions);
+  },
+
   async setPinned(projectId: string, dashboardId: string, pinned: boolean): Promise<Dashboard> {
     const requestOptions = new RequestOptions().setBody(JSON.stringify({ pinned }));
     return apiHelper.fetchPutJson(`${baseUrl(projectId)}/${dashboardId}/pin`, requestOptions);

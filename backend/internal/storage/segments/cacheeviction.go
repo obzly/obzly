@@ -36,7 +36,25 @@ func EvictColdCache(cacheDir string, maxBytes int64) error {
 	if maxBytes <= 0 {
 		return fmt.Errorf("maxBytes must be positive, got %d", maxBytes)
 	}
+	files, totalSize, err := listColdCache(cacheDir)
+	if err != nil || totalSize <= maxBytes {
+		return err
+	}
+	return evictOldest(files, totalSize, int64(float64(maxBytes)*coldCacheLowWaterMarkRatio))
+}
 
+// freeColdCache evicts the least recently used files until bytes are freed
+// (or only held files are left).
+func freeColdCache(cacheDir string, bytes int64) error {
+	files, totalSize, err := listColdCache(cacheDir)
+	if err != nil {
+		return err
+	}
+	return evictOldest(files, totalSize, totalSize-bytes)
+}
+
+// listColdCache is every file in cacheDir with the disk it takes.
+func listColdCache(cacheDir string) ([]cachedSegmentFile, int64, error) {
 	var files []cachedSegmentFile
 	var totalSize int64
 
@@ -71,19 +89,18 @@ func EvictColdCache(cacheDir string, maxBytes int64) error {
 	})
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil // cold tier configured but nothing downloaded into it yet
+			return nil, 0, nil // cold tier configured but nothing downloaded into it yet
 		}
-		return fmt.Errorf("failed to walk cold cache directory %q: %w", cacheDir, err)
+		return nil, 0, fmt.Errorf("failed to walk cold cache directory %q: %w", cacheDir, err)
 	}
+	return files, totalSize, nil
+}
 
-	if totalSize <= maxBytes {
-		return nil
-	}
-
-	// Oldest first: frees the least recently used files first.
+// evictOldest removes files, least recently used first, until totalSize is
+// at most targetSize. Files a running query holds stay.
+func evictOldest(files []cachedSegmentFile, totalSize, targetSize int64) error {
 	sort.Slice(files, func(i, j int) bool { return files[i].modTime < files[j].modTime })
 
-	targetSize := int64(float64(maxBytes) * coldCacheLowWaterMarkRatio)
 	var lastErr error
 	for _, f := range files {
 		if totalSize <= targetSize {

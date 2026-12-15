@@ -40,6 +40,10 @@ type SetPinnedRequestDTO struct {
 	Pinned bool `json:"pinned"`
 }
 
+type SetKeepWarmRequestDTO struct {
+	KeepWarm bool `json:"keepWarm"`
+}
+
 type CreateFolderRequestDTO struct {
 	Title string `json:"title" binding:"required,min=1,max=255"`
 }

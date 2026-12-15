@@ -300,7 +300,8 @@ func describeOrphan(
 	if err != nil {
 		return nil, err
 	}
-	spillDir, err := ConfigureMemory(db, ShortLivedMemoryLimit, filepath.Join(opts.DataDir, "spill", "reconcile"))
+	spillRoot := filepath.Join(opts.DataDir, "spill", "reconcile")
+	spillDir, err := ConfigureBudgetedMemory(db, ShortLivedMemoryLimit, spillRoot)
 	if err == nil {
 		err = SetHandleLimits(db, "", shortLivedThreads)
 	}

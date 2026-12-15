@@ -192,3 +192,67 @@ func Test_StreamPanelQuery_LogsSQLPanelThatFailsToRun_SendsAnErrorFrame(t *testi
 	assert.Equal(t, http.StatusBadRequest, last.Status)
 	assert.Contains(t, last.Error, "no_such_column")
 }
+
+// A SQL panel's query is its pre-filter: it is saved, and the "logs" table
+// holds only the lines it matches.
+func Test_ExecutePanelQuery_LogsSQLPanelWithFilter_ReadsOnlyMatchingLogs(t *testing.T) {
+	router := CreateDashboardTestRouter()
+	owner, project, _ := SetUpProjectWithLogs(t, router, "SQL Panel Filter")
+	panel := sqlPanel(dashboards_models.PanelTypeDonut, levelCountsSQL)
+	panel.Query = &logs_core.QueryNode{
+		Type: logs_core.QueryNodeTypeCondition,
+		Condition: &logs_core.ConditionNode{
+			Field: "level", Operator: logs_core.ConditionOperatorEquals, Value: "error",
+		},
+	}
+
+	var created dashboards_models.Dashboard
+	test_utils.MakePostRequestAndUnmarshal(t, router,
+		fmt.Sprintf("/api/v1/projects/dashboards/%s", project.ID.String()), "Bearer "+owner.Token,
+		dashboards_dto.CreateDashboardRequestDTO{
+			Title: "SQL", Tabs: []dashboards_models.Tab{{ID: "tab", Panels: []dashboards_models.Panel{panel}}},
+		}, http.StatusOK, &created)
+	saved := created.Tabs[0].Panels[0]
+	require.NotNil(t, saved.Query, "the filter is kept")
+
+	var response dashboards_dto.PanelQueryResponseDTO
+	test_utils.MakePostRequestAndUnmarshal(t, router,
+		fmt.Sprintf("/api/v1/projects/dashboards/%s/query", project.ID.String()), "Bearer "+owner.Token,
+		dashboards_dto.PanelQueryRequestDTO{Panel: saved, TimeRange: timeRangeCoveringNow()}, http.StatusOK, &response)
+
+	require.NotNil(t, response.Table)
+	assert.Equal(t, [][]any{{"error", float64(2)}}, response.Table.Rows, "the 3 info lines never reach the table")
+}
+
+func Test_SetKeepWarm_TurnsItOnAndOff(t *testing.T) {
+	router := CreateDashboardTestRouter()
+	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
+	project, _ := projects_testing.CreateTestProjectWithToken("Keep Warm", owner.Token, router)
+	var created dashboards_models.Dashboard
+	test_utils.MakePostRequestAndUnmarshal(t, router,
+		fmt.Sprintf("/api/v1/projects/dashboards/%s", project.ID.String()), "Bearer "+owner.Token,
+		dashboards_dto.CreateDashboardRequestDTO{Title: "Edge"}, http.StatusOK, &created)
+	require.False(t, created.KeepWarm)
+	url := fmt.Sprintf("/api/v1/projects/dashboards/%s/%s/keep-warm", project.ID.String(), created.ID.String())
+
+	var on dashboards_models.Dashboard
+	test_utils.MakePutRequestAndUnmarshal(t, router, url, "Bearer "+owner.Token,
+		dashboards_dto.SetKeepWarmRequestDTO{KeepWarm: true}, http.StatusOK, &on)
+	var fetched dashboards_models.Dashboard
+	test_utils.MakeGetRequestAndUnmarshal(t, router,
+		fmt.Sprintf("/api/v1/projects/dashboards/%s/%s", project.ID.String(), created.ID.String()),
+		"Bearer "+owner.Token, http.StatusOK, &fetched)
+	var off dashboards_models.Dashboard
+	test_utils.MakePutRequestAndUnmarshal(t, router, url, "Bearer "+owner.Token,
+		dashboards_dto.SetKeepWarmRequestDTO{KeepWarm: false}, http.StatusOK, &off)
+
+	assert.True(t, on.KeepWarm)
+	assert.True(t, fetched.KeepWarm, "stored")
+	assert.False(t, off.KeepWarm)
+
+	stranger := users_testing.CreateTestUser(users_enums.UserRoleMember)
+	test_utils.MakeRequest(t, router, test_utils.RequestOptions{
+		Method: http.MethodPut, URL: url, Body: dashboards_dto.SetKeepWarmRequestDTO{KeepWarm: true},
+		AuthToken: "Bearer " + stranger.Token, ExpectedStatus: http.StatusForbidden,
+	})
+}

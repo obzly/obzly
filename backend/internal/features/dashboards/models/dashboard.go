@@ -31,6 +31,9 @@ type Dashboard struct {
 	// IsPinned sorts a dashboard to the top of the list; it is shared by the
 	// project, not per user.
 	IsPinned bool `json:"isPinned" gorm:"column:is_pinned"`
+	// KeepWarm has the Site compute its logs panels' finished hours in the
+	// background (dashboards_services.Warmer), so opening it reads the cache.
+	KeepWarm bool `json:"keepWarm" gorm:"column:keep_warm"`
 	// FolderID is nil for unfiled; deleting a folder un-files its dashboards
 	// (ON DELETE SET NULL) rather than deleting them.
 	FolderID  *uuid.UUID `json:"folderId,omitempty"  gorm:"column:folder_id"`

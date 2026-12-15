@@ -91,7 +91,7 @@ func (q *LogQuerier) computeWithRollups(
 		return nil, err
 	}
 	if len(sources) == 1 {
-		return q.queryRanges(ctx, q.stream, grouped, tail, ordered, whereClause, whereArgs, plan, size, ranges,
+		return q.queryRanges(ctx, q.stream, grouped, false, tail, ordered, whereClause, whereArgs, plan, size, ranges,
 			request.ScanBudget, tokens)
 	}
 
@@ -113,11 +113,37 @@ func (q *LogQuerier) computeWithRollups(
 		}
 		var computed map[int64][]partitionCount
 		if source.rollup {
-			computed, err = q.queryRanges(ctx, source.stream, grouped, nil, source.records, rollupWhere, rollupArgs,
-				rollupPlan, size, sourceRanges, request.ScanBudget, nil)
+			computed, err = q.queryRanges(
+				ctx,
+				source.stream,
+				grouped,
+				false,
+				nil,
+				source.records,
+				rollupWhere,
+				rollupArgs,
+				rollupPlan,
+				size,
+				sourceRanges,
+				request.ScanBudget,
+				nil,
+			)
 		} else {
-			computed, err = q.queryRanges(ctx, q.stream, grouped, source.tail, source.records, whereClause, whereArgs,
-				plan, size, sourceRanges, request.ScanBudget, tokens)
+			computed, err = q.queryRanges(
+				ctx,
+				q.stream,
+				grouped,
+				false,
+				source.tail,
+				source.records,
+				whereClause,
+				whereArgs,
+				plan,
+				size,
+				sourceRanges,
+				request.ScanBudget,
+				tokens,
+			)
 		}
 		if err != nil {
 			return nil, err

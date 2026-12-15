@@ -30,6 +30,10 @@ const slowRequest = time.Second
 // log within minutes.
 var routinePrefixes = []string{"/v1/", "/api/v1/system/live", "/api/v1/system/ready", "/api/v1/system/health"}
 
+// routinePaths are routine as a whole path only: "/" is the load balancer's
+// health check, half of a control plane's log lines.
+var routinePaths = []string{"/"}
+
 // Middleware logs one structured entry per request, replacing gin.Logger(). Use it with
 // gin.New() plus gin.Recovery().
 func Middleware(log *slog.Logger) gin.HandlerFunc {
@@ -52,14 +56,33 @@ func Middleware(log *slog.Logger) gin.HandlerFunc {
 	}
 }
 
+// AbortRecovery ends a request quietly when its handler panics with
+// http.ErrAbortHandler: a reverse proxy does that when the client leaves
+// mid-response, and gin.Recovery logged each one with the request's headers
+// (client IPs, referrers) and a stack trace. Use it inside gin.Recovery().
+func AbortRecovery(log *slog.Logger) gin.HandlerFunc {
+	return func(ctx *gin.Context) {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				if recovered != http.ErrAbortHandler { //nolint:errorlint // recover() returns the panic value itself
+					panic(recovered)
+				}
+				log.Debug("request aborted: the client left mid-response", "path", ctx.Request.URL.Path)
+				ctx.Abort()
+			}
+		}()
+		ctx.Next()
+	}
+}
+
 // requestLevel is Warn for a server error, Debug for a routine request that
 // succeeded in time, else Info.
 func requestLevel(path string, status int, took time.Duration) slog.Level {
 	switch {
 	case status >= http.StatusInternalServerError:
 		return slog.LevelWarn
-	case status < http.StatusBadRequest && took < slowRequest &&
-		slices.ContainsFunc(routinePrefixes, func(prefix string) bool { return strings.HasPrefix(path, prefix) }):
+	case status < http.StatusBadRequest && took < slowRequest && (slices.Contains(routinePaths, path) ||
+		slices.ContainsFunc(routinePrefixes, func(prefix string) bool { return strings.HasPrefix(path, prefix) })):
 		return slog.LevelDebug
 	default:
 		return slog.LevelInfo

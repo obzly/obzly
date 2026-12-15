@@ -64,9 +64,13 @@ func Test_Middleware_LogsRoutineRequestsAtDebugUnlessTheyFail(t *testing.T) {
 	router.POST("/v1/logs", func(ctx *gin.Context) { ctx.Status(http.StatusOK) })
 	router.POST("/v1/traces", func(ctx *gin.Context) { ctx.Status(http.StatusServiceUnavailable) })
 	router.GET("/api/v1/projects", func(ctx *gin.Context) { ctx.Status(http.StatusOK) })
+	router.GET("/", func(ctx *gin.Context) { ctx.Status(http.StatusOK) })
+	router.GET("/assets/app.js", func(ctx *gin.Context) { ctx.Status(http.StatusOK) })
 
 	for _, request := range []struct{ method, path, level string }{
 		{http.MethodPost, "/v1/logs", "level=DEBUG"},
+		{http.MethodGet, "/", "level=DEBUG"},
+		{http.MethodGet, "/assets/app.js", "level=INFO"},
 		{http.MethodPost, "/v1/traces", "level=WARN"},
 		{http.MethodGet, "/api/v1/projects", "level=INFO"},
 	} {
@@ -75,4 +79,31 @@ func Test_Middleware_LogsRoutineRequestsAtDebugUnlessTheyFail(t *testing.T) {
 		router.ServeHTTP(httptest.NewRecorder(), req)
 		assert.Contains(t, logBuf.String(), request.level, request.path)
 	}
+}
+
+// A proxy aborting because the client left is not a crash: no stack, no
+// header dump, and other panics still reach gin.Recovery.
+func Test_AbortRecovery_EndsAbortedRequestsQuietlyAndPassesOtherPanicsOn(t *testing.T) {
+	var logBuf bytes.Buffer
+	gin.SetMode(gin.TestMode)
+	log := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	router := gin.New()
+	router.Use(gin.CustomRecoveryWithWriter(&logBuf, func(ctx *gin.Context, _ any) {
+		ctx.AbortWithStatus(http.StatusInternalServerError)
+	}))
+	router.Use(requestlog.AbortRecovery(log))
+	router.GET("/stream", func(*gin.Context) { panic(http.ErrAbortHandler) })
+	router.GET("/bug", func(*gin.Context) { panic("a real bug") })
+
+	aborted := httptest.NewRecorder()
+	router.ServeHTTP(aborted, httptest.NewRequest(http.MethodGet, "/stream", nil))
+	quiet := logBuf.String()
+	logBuf.Reset()
+	crashed := httptest.NewRecorder()
+	router.ServeHTTP(crashed, httptest.NewRequest(http.MethodGet, "/bug", nil))
+
+	assert.Contains(t, quiet, "the client left mid-response")
+	assert.NotContains(t, quiet, "panic")
+	assert.Equal(t, http.StatusInternalServerError, crashed.Code)
+	assert.Contains(t, logBuf.String(), "a real bug")
 }

@@ -15,6 +15,7 @@ import {
   PushpinFilled,
   PushpinOutlined,
   ReloadOutlined,
+  RocketOutlined,
   SettingOutlined,
   ThunderboltOutlined,
 } from '@ant-design/icons';
@@ -166,6 +167,23 @@ export const DashboardsComponent = ({
     }
   };
 
+  const handleToggleKeepWarm = async (dashboard: Dashboard) => {
+    const keepWarm = !dashboard.keepWarm;
+    setDashboards((prev) => prev.map((d) => (d.id === dashboard.id ? { ...d, keepWarm } : d)));
+    try {
+      await dashboardApi.setKeepWarm(projectId, dashboard.id, keepWarm);
+      message.success(
+        keepWarm
+          ? 'Kept fast: each hour of the last day is computed as it ends'
+          : 'No longer kept fast',
+      );
+      loadDashboards(dashboard.id);
+    } catch (e) {
+      message.error((e as Error).message);
+      loadDashboards(dashboard.id);
+    }
+  };
+
   const loadDashboards = async (selectIDAfterLoad?: string) => {
     setIsLoading(true);
     try {
@@ -301,6 +319,9 @@ export const DashboardsComponent = ({
         tabs: template.buildTabs(),
         variables: template.variables,
       });
+      if (template.keepWarm) {
+        await dashboardApi.setKeepWarm(projectId, dashboard.id, true);
+      }
       await loadDashboards(dashboard.id);
       message.success(`"${template.title}" dashboard created`);
     } catch (e) {
@@ -488,6 +509,24 @@ export const DashboardsComponent = ({
               aria-pressed={selected.isPinned}
               className={selected.isPinned ? 'text-accent-600 dark:text-accent-400' : ''}
               onClick={() => handleTogglePinned(selected)}
+            />
+          </Tooltip>
+        )}
+        {selected && canWrite && (
+          <Tooltip
+            title={
+              selected.keepWarm
+                ? 'Kept fast: the Site computes the logs panels for each hour as it ends, so the last day opens from the cache. Click to stop.'
+                : 'Keep fast: have the Site compute the logs panels for each hour as it ends, so the last day opens from the cache. Uses some background work every 10 minutes.'
+            }
+          >
+            <Button
+              size="small"
+              icon={<RocketOutlined />}
+              aria-label={selected.keepWarm ? 'Stop keeping fast' : 'Keep fast'}
+              aria-pressed={!!selected.keepWarm}
+              className={selected.keepWarm ? 'text-accent-600 dark:text-accent-400' : ''}
+              onClick={() => handleToggleKeepWarm(selected)}
             />
           </Tooltip>
         )}

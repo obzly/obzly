@@ -9830,6 +9830,86 @@
                 }
             }
         },
+        "/projects/dashboards/{projectId}/{dashboardId}/keep-warm": {
+            "put": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "The Site computes a kept-warm dashboard's logs panels for each hour as it ends, so the last\n24 hours open from the cache",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "dashboards"
+                ],
+                "summary": "Keep a dashboard fast, or stop",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Project ID",
+                        "name": "projectId",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Dashboard ID",
+                        "name": "dashboardId",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "Keep warm state",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/dashboards_dto.SetKeepWarmRequestDTO"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/dashboards_models.Dashboard"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
         "/projects/dashboards/{projectId}/{dashboardId}/panels": {
             "post": {
                 "security": [
@@ -24692,6 +24772,14 @@
                 }
             }
         },
+        "dashboards_dto.SetKeepWarmRequestDTO": {
+            "type": "object",
+            "properties": {
+                "keepWarm": {
+                    "type": "boolean"
+                }
+            }
+        },
         "dashboards_dto.SetPinnedRequestDTO": {
             "type": "object",
             "properties": {
@@ -24753,6 +24841,10 @@
                 },
                 "isPinned": {
                     "description": "IsPinned sorts a dashboard to the top of the list; it is shared by the\nproject, not per user.",
+                    "type": "boolean"
+                },
+                "keepWarm": {
+                    "description": "KeepWarm has the Site compute its logs panels' finished hours in the\nbackground (dashboards_services.Warmer), so opening it reads the cache.",
                     "type": "boolean"
                 },
                 "projectId": {

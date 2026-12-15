@@ -52,6 +52,8 @@ const sql = (
   type,
   source: 'logs_sql',
   sql: text.replace(/\s+/g, ' ').trim(),
+  // Loads only WAF logs into the SQL's table, not the whole project.
+  query: IS_WAF,
   gridPos,
   ...(unit && { unit }),
 });

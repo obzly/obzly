@@ -201,6 +201,7 @@ export const PanelEditModalComponent = ({
         groupField: undefined,
         limit: type === 'rankedList' ? limit : undefined,
         sql: sql.trim(),
+        query,
       });
       return;
     }
@@ -407,6 +408,16 @@ export const PanelEditModalComponent = ({
                 dashboard&apos;s time range. A line needs a time column and numbers; a ranked list
                 or donut a label and a number; a single number shows the first number of the first
                 row. Dashboard variables and filters are not applied to SQL.
+              </div>
+            </div>
+            <div>
+              <label className="mb-1 block text-sm font-medium text-gray-700 dark:text-gray-200">
+                Read only logs matching (optional, faster)
+              </label>
+              <QueryBuilderComponent fields={fields} query={query} onChange={setQuery} />
+              <div className="mt-1 text-xs text-gray-500 dark:text-gray-300">
+                The <code>logs</code> table then holds only these logs, so the SQL loads less: set
+                it when the SQL reads one service or source.
               </div>
             </div>
             {type === 'rankedList' && (

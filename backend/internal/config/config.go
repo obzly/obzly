@@ -265,6 +265,9 @@ type EnvVariables struct {
 	// cache; a search that would spill past it fails instead of filling the
 	// disk.
 	QuerierSpillMaxSize string `env:"QUERIER_SPILL_MAX_SIZE"`
+	// SpillDiskBudget caps what one process's short-lived DuckDB handles
+	// (SQL sandboxes, query results) spill together (DuckDB size syntax).
+	SpillDiskBudget string `env:"SPILL_DISK_BUDGET"`
 	// QuerierWarmHoursRaw is QUERIER_WARM_HOURS as given: on start an executor caches its
 	// share of this many recent hours of segments, so the first wide search after a
 	// restart doesn't read them all from object storage. Unset means

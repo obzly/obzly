@@ -1,0 +1,180 @@
+package dashboards_services
+
+import (
+	"context"
+	"encoding/json"
+	"log/slog"
+	"strings"
+	"time"
+
+	"obzly/internal/cache"
+	"obzly/internal/config"
+	dashboards_dto "obzly/internal/features/dashboards/dto"
+	dashboards_models "obzly/internal/features/dashboards/models"
+	logs_core "obzly/internal/features/logs/core"
+	"obzly/internal/util/leaderlock"
+	"obzly/internal/util/logger"
+
+	"github.com/google/uuid"
+)
+
+const (
+	// warmEvery: a finished hour is in the cache at most this long after
+	// QUERY_CACHE_DELAY_SECONDS lets it be cached.
+	warmEvery = 10 * time.Minute
+	// warmWindow is the range warmed, the one people open most; a stat with
+	// trend also reads the window before it.
+	warmWindow = 24 * time.Hour
+	// Bucket counts the browser aims for (computeAutoBucketMs), so warmed
+	// series use the buckets it asks for.
+	seriesBuckets = 60
+	trendBuckets  = 30
+)
+
+// niceBucketsMs mirrors the browser's NICE_INTERVALS_MS (bucketInterval.ts).
+var niceBucketsMs = []int64{
+	1_000, 5_000, 10_000, 15_000, 30_000,
+	60_000, 2 * 60_000, 5 * 60_000, 10 * 60_000, 15 * 60_000, 30 * 60_000,
+	3_600_000, 2 * 3_600_000, 3 * 3_600_000, 6 * 3_600_000, 12 * 3_600_000,
+	86_400_000, 2 * 86_400_000, 7 * 86_400_000, 30 * 86_400_000,
+}
+
+// warmMeasures are the measures the query cache keeps by hour: warming a
+// distinct count or a percentile would rescan its whole range every pass.
+var warmMeasures = map[logs_core.AggregationMeasure]bool{
+	"": true, logs_core.AggregationMeasureCount: true, logs_core.AggregationMeasureSum: true,
+	logs_core.AggregationMeasureAvg: true, logs_core.AggregationMeasureMin: true, logs_core.AggregationMeasureMax: true,
+}
+
+// Warmer computes kept-warm dashboards' logs panels over the last day, every
+// warmEvery, as the browser would ask for them: each finished hour lands in
+// the query cache, so opening the dashboard reads only the current hour.
+type Warmer struct {
+	dashboards interface {
+		ListKeptWarm() ([]*dashboards_models.Dashboard, error)
+	}
+	aggregate func(context.Context, uuid.UUID, *logs_core.AggregationRequestDTO) error
+	now       func() time.Time
+	log       *slog.Logger
+}
+
+var warmer = &Warmer{
+	dashboardRepository,
+	func(ctx context.Context, projectID uuid.UUID, request *logs_core.AggregationRequestDTO) error {
+		_, err := logs_core.GetLogCoreRepository().ExecuteAggregation(ctx, projectID, request)
+		return err
+	},
+	func() time.Time { return time.Now().UTC() },
+	logger.GetLogger(),
+}
+
+func GetWarmer() *Warmer {
+	return warmer
+}
+
+// Start warms on one replica at a time. It runs where the query cache is
+// (replicas serving the API); with the cache off it does nothing.
+func (w *Warmer) Start(ctx context.Context) {
+	if config.GetEnv().QueryCacheTTL <= 0 {
+		w.log.Info("Keeping dashboards warm is off: QUERY_CACHE_TTL_HOURS is 0")
+		return
+	}
+	go func() {
+		ticker := time.NewTicker(warmEvery)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				_, err := leaderlock.RunAtMostEvery(ctx, cache.GetCache(), "dashboard-keep-warm", warmEvery,
+					2*warmEvery, w.WarmOnce)
+				if err != nil {
+					w.log.Warn("Keeping dashboards warm failed", "error", err)
+				}
+			}
+		}
+	}()
+}
+
+// WarmOnce runs every kept-warm dashboard's warmable panels once, one at a
+// time. A panel that fails is logged and skipped.
+func (w *Warmer) WarmOnce(ctx context.Context) error {
+	dashboards, err := w.dashboards.ListKeptWarm()
+	if err != nil {
+		return err
+	}
+	// Ends on the last hour the cache takes, so every hour warmed is whole.
+	to := w.now().Add(-config.GetEnv().QueryCacheDelay).Truncate(time.Hour)
+	for _, dashboard := range dashboards {
+		for _, tab := range dashboard.Tabs {
+			for _, panel := range tab.Panels {
+				for _, request := range warmRequests(panel, to) {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					if err := w.aggregate(ctx, dashboard.ProjectID, request); err != nil {
+						w.log.Debug("Warming a dashboard panel failed", "dashboard", dashboard.ID,
+							"panel", panel.ID, "error", err)
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// warmRequests are the aggregations the browser runs for panel over the
+// last day ending at to (none for a panel warming can't help).
+func warmRequests(panel dashboards_models.Panel, to time.Time) []*logs_core.AggregationRequestDTO {
+	if panel.EffectiveSource() != dashboards_models.PanelSourceLogs || !warmMeasures[panel.Measure] ||
+		usesVariables(panel.Query) {
+		return nil
+	}
+	request := func(bucketMs int64, window time.Duration) *logs_core.AggregationRequestDTO {
+		from := to.Add(-window)
+		shaped := panel
+		shaped.BucketMs = bucketMs
+		return logAggregationRequest(&dashboards_dto.PanelQueryRequestDTO{
+			Panel: shaped, TimeRange: &logs_core.TimeRangeDTO{From: &from, To: &to},
+		})
+	}
+	bucketMs := panel.BucketMs
+	switch panel.Type {
+	case dashboards_models.PanelTypeLine, dashboards_models.PanelTypeBar, dashboards_models.PanelTypeStackedBar,
+		dashboards_models.PanelTypeStatusStrip:
+		if bucketMs <= 0 {
+			bucketMs = autoBucketMs(warmWindow, seriesBuckets)
+		}
+		return []*logs_core.AggregationRequestDTO{request(bucketMs, warmWindow)}
+	case dashboards_models.PanelTypeStatTrend:
+		if bucketMs <= 0 {
+			bucketMs = autoBucketMs(warmWindow, trendBuckets)
+		}
+		// Its total over this window and the one before share hourly partitions.
+		return []*logs_core.AggregationRequestDTO{request(bucketMs, warmWindow), request(0, 2*warmWindow)}
+	default:
+		return []*logs_core.AggregationRequestDTO{request(0, warmWindow)}
+	}
+}
+
+// autoBucketMs is the browser's computeAutoBucketMs for a window.
+func autoBucketMs(window time.Duration, target int64) int64 {
+	raw := float64(window.Milliseconds()) / float64(target)
+	for _, interval := range niceBucketsMs {
+		if float64(interval) >= raw {
+			return interval
+		}
+	}
+	return niceBucketsMs[len(niceBucketsMs)-1]
+}
+
+// usesVariables: the browser fills ${key} in, so the saved query isn't what
+// anyone opens.
+func usesVariables(query *logs_core.QueryNode) bool {
+	if query == nil {
+		return false
+	}
+	encoded, err := json.Marshal(query)
+	return err != nil || strings.Contains(string(encoded), "${")
+}
