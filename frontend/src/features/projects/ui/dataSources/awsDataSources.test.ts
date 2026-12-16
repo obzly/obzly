@@ -74,6 +74,43 @@ describe('AWS data sources', () => {
     }
   });
 
+  it('Test_AwsLogGroups_WithTheirOwnKmsKey_AddDecryptForThatKeyOnly', () => {
+    const key = 'arn:aws:kms:eu-west-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab';
+    for (const source of [awsWafDataSource, awsCloudTrailDataSource, awsCloudWatchDataSource]) {
+      const values = {
+        region: 'eu-west-1',
+        delivery: 'cloudwatch',
+        logGroup: 'contoso',
+        logGroups: 'contoso',
+      };
+      const decrypt = (kmsKeys: string) =>
+        build(source, { ...values, kmsKeys }).policy.Statement.filter(
+          (s: { Action: string }) => s.Action === 'kms:Decrypt',
+        );
+      expect(decrypt(''), source.id).toEqual([]);
+      expect(decrypt(`${key}, ${key}`), source.id).toEqual([
+        {
+          Sid: 'DecryptLogGroups',
+          Effect: 'Allow',
+          Action: 'kms:Decrypt',
+          Resource: [key],
+          Condition: { StringEquals: { 'kms:ViaService': 'logs.eu-west-1.amazonaws.com' } },
+        },
+      ]);
+
+      const reminder = 'encrypted with your own KMS key';
+      expect(build(source, values).result.instructions, source.id).toContain(reminder);
+      const { result } = build(source, { ...values, kmsKeys: key });
+      expect(result.instructions, source.id).not.toContain(reminder);
+
+      const field = source.fields.find((f) => f.key === 'kmsKeys')!;
+      expect(field.validate!(`${key}, ${key}`), source.id).toBeUndefined();
+      for (const bad of ['1234abcd', key.replace(/key\/.*/, 'alias/contoso'), `${key}, x`]) {
+        expect(field.validate!(bad), bad).toContain('full ARN');
+      }
+    }
+  });
+
   it('Test_AwsPolicies_InOtherPartitions_UseTheirArns', () => {
     const { policy } = build(awsWafDataSource, {
       region: 'us-gov-west-1',

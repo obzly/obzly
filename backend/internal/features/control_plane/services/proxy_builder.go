@@ -16,6 +16,10 @@ import (
 	control_plane_models "obzly/internal/features/control_plane/models"
 )
 
+// statusClientClosedRequest (nginx's 499) is logged for a proxied request
+// whose client went away before the Site answered.
+const statusClientClosedRequest = 499
+
 // proxyTransport is shared by every proxied request (it pools per host). No overall
 // Timeout because Live Tail streams; cancellation comes from the inbound request's
 // context. Built on newHardenedTransport, so every dial is egress-checked.
@@ -91,7 +95,14 @@ func BuildReverseProxy(site *control_plane_models.Site, token, clientIP string) 
 			replaceNonJSONServerError(resp, site.ID)
 			return nil
 		},
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if r.Context().Err() != nil {
+				// The browser left (a new time range, another page): not
+				// the Site failing, so not a 502, which hid real ones.
+				slog.Default().Debug("site proxy request canceled by the client", "site", site.ID)
+				w.WriteHeader(statusClientClosedRequest)
+				return
+			}
 			slog.Default().Warn("site proxy request failed", "site", site.ID, "error", err)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadGateway)

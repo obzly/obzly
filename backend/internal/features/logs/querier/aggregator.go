@@ -129,13 +129,18 @@ func (q *LogQuerier) executeAggregation(
 
 	plan := buildAggregationPlan(request, builder)
 
-	// Partitions add their counts up, so only a count (of lines or bands)
-	// can be read by partition.
-	if request.BucketMs > 0 && request.Measure.IsCount() &&
-		(q.partitionCache != nil || q.rollupsApply(request) || emit != nil) &&
-		partitionedAggregationFits(request, from, to, tail, ordered) {
-		return q.aggregateByPartition(ctx, projectID, request, from, to, tail, ordered,
-			whereClause, whereArgs, plan, limit, emit)
+	// A measure whose partitions merge is read by partition: finished ones
+	// from the cache. A distinct count or a percentile is read whole.
+	if partitionable(request.Measure) && partitionedAggregationFits(request, from, to, tail, ordered) {
+		streamed := emit != nil && request.Measure.IsCount()
+		if request.BucketMs > 0 && (q.partitionCache != nil || q.rollupsApply(request) || streamed) {
+			return q.aggregateByPartition(ctx, projectID, request, from, to, tail, ordered,
+				whereClause, whereArgs, partitionPlan(request, builder), limit, emit)
+		}
+		if request.BucketMs <= 0 && q.partitionCache != nil {
+			return q.aggregateWholeByPartition(ctx, projectID, request, from, to, tail, ordered,
+				whereClause, whereArgs, builder, limit, emit)
+		}
 	}
 
 	// Fragments count per bucket/group without a limit (a top-N must see

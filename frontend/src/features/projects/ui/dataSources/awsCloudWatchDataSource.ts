@@ -2,6 +2,7 @@ import {
   AWS_REGION_FIELD,
   AWS_SOURCE_NAME_FIELD,
   DROP_CLOUDWATCH_EVENT_ID,
+  KMS_KEYS_FIELD,
   SERVICE_FROM_LOG_GROUP,
   awsCollectorResult,
   cloudWatchLogReceivers,
@@ -65,6 +66,7 @@ export const awsCloudWatchDataSource: DataSourceDefinition = {
       helpText:
         'Separated by commas. End a name with * to read every group that starts with it. Leave empty for metrics only.',
     },
+    KMS_KEYS_FIELD,
     {
       key: 'namespaces',
       label: 'Metric namespaces',
@@ -105,7 +107,9 @@ export const awsCloudWatchDataSource: DataSourceDefinition = {
       ctx,
       receiversYaml: [logs.yaml, ...metrics.map((m) => m.yaml)].filter(Boolean).join('\n\n'),
       policy: [
-        ...(hasLogs ? readLogGroupsStatements(region, logGroups) : []),
+        ...(hasLogs
+          ? readLogGroupsStatements(region, logGroups, listValues(fieldValues.kmsKeys))
+          : []),
         ...(hasMetrics ? [readMetricsStatement()] : []),
       ],
       processorsYaml: [hasLogs ? LOG_PROCESSORS_YAML : '', hasMetrics ? METRIC_PROCESSORS_YAML : '']

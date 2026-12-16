@@ -9261,7 +9261,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Best-effort layout-level import (title, panel titles/types/grid position) - queries are not translated; see response Warnings",
+                "description": "An Obzly export (format obzly) is imported whole, queries included. Grafana and OpenObserve imports are layout-level (title, panel titles/types/grid position) - their queries are not translated; see response Warnings",
                 "consumes": [
                     "application/json"
                 ],
@@ -9271,7 +9271,7 @@ const docTemplate = `{
                 "tags": [
                     "dashboards"
                 ],
-                "summary": "Import a Grafana or OpenObserve dashboard JSON export",
+                "summary": "Import a dashboard JSON export (Obzly, Grafana or OpenObserve)",
                 "parameters": [
                     {
                         "type": "string",
@@ -9793,6 +9793,86 @@ const docTemplate = `{
                         "required": true,
                         "schema": {
                             "$ref": "#/definitions/dashboards_dto.SetDashboardFolderRequestDTO"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/dashboards_models.Dashboard"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/projects/dashboards/{projectId}/{dashboardId}/keep-warm": {
+            "put": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "The Site computes a kept-warm dashboard's logs panels for each hour as it ends, so the last\n24 hours open from the cache",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "dashboards"
+                ],
+                "summary": "Keep a dashboard fast, or stop",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Project ID",
+                        "name": "projectId",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Dashboard ID",
+                        "name": "dashboardId",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "Keep warm state",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/dashboards_dto.SetKeepWarmRequestDTO"
                         }
                     }
                 ],
@@ -22279,6 +22359,10 @@ const docTemplate = `{
         "alerting.ChannelChoice": {
             "type": "object",
             "properties": {
+                "healthAlerts": {
+                    "description": "HealthAlerts is false for a channel set not to get Obzly health alerts.",
+                    "type": "boolean"
+                },
                 "id": {
                     "type": "string"
                 },
@@ -22478,6 +22562,10 @@ const docTemplate = `{
                 },
                 "createdBy": {
                     "type": "string"
+                },
+                "healthAlerts": {
+                    "description": "HealthAlerts: it gets alerts about Obzly's own health.",
+                    "type": "boolean"
                 },
                 "id": {
                     "type": "string"
@@ -22705,6 +22793,10 @@ const docTemplate = `{
                 "allProjects": {
                     "type": "boolean"
                 },
+                "healthAlerts": {
+                    "description": "HealthAlerts: it gets alerts about Obzly's own health.",
+                    "type": "boolean"
+                },
                 "id": {
                     "type": "string"
                 },
@@ -22765,6 +22857,10 @@ const docTemplate = `{
                 },
                 "config": {
                     "$ref": "#/definitions/alerting.ChannelConfig"
+                },
+                "healthAlerts": {
+                    "description": "HealthAlerts: nil keeps the stored choice (on for a new channel).",
+                    "type": "boolean"
                 },
                 "kind": {
                     "type": "string"
@@ -24528,6 +24624,7 @@ const docTemplate = `{
                 "format": {
                     "type": "string",
                     "enum": [
+                        "obzly",
                         "grafana",
                         "openobserve"
                     ]
@@ -24678,6 +24775,14 @@ const docTemplate = `{
                 }
             }
         },
+        "dashboards_dto.SetKeepWarmRequestDTO": {
+            "type": "object",
+            "properties": {
+                "keepWarm": {
+                    "type": "boolean"
+                }
+            }
+        },
         "dashboards_dto.SetPinnedRequestDTO": {
             "type": "object",
             "properties": {
@@ -24739,6 +24844,10 @@ const docTemplate = `{
                 },
                 "isPinned": {
                     "description": "IsPinned sorts a dashboard to the top of the list; it is shared by the\nproject, not per user.",
+                    "type": "boolean"
+                },
+                "keepWarm": {
+                    "description": "KeepWarm has the Site compute its logs panels' finished hours in the\nbackground (dashboards_services.Warmer), so opening it reads the cache.",
                     "type": "boolean"
                 },
                 "projectId": {
@@ -32536,6 +32645,10 @@ const docTemplate = `{
                 "id": {
                     "type": "string"
                 },
+                "quiet": {
+                    "description": "Quiet: a problem that went away by itself, such as a replaced replica or a short\nblip. It shows here but doesn't alert.",
+                    "type": "boolean"
+                },
                 "status": {
                     "type": "string"
                 },
@@ -32636,6 +32749,17 @@ const docTemplate = `{
                 "diskUsedBytes": {
                     "description": "The volume holding LOGS_DATA_DIR.",
                     "type": "integer"
+                },
+                "failedMinutes": {
+                    "description": "FailedMinutes are the Unix minutes of the last counterWindow in which each failure*\nhappened: a blip fills one or two, a lasting problem most of them.",
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "array",
+                        "items": {
+                            "type": "integer",
+                            "format": "int64"
+                        }
+                    }
                 },
                 "memoryLimitBytes": {
                     "type": "integer"

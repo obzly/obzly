@@ -165,6 +165,7 @@ func main() {
 	startMetricsServer(log)
 	// Before any DuckDB handle opens.
 	segments.SetMaxSpillSize(config.GetEnv().QuerierSpillMaxSize)
+	segments.SetSpillBudget(config.GetEnv().SpillDiskBudget)
 	segments.SetMetricPartials1mDays(config.GetEnv().MetricsPartials1mDays)
 
 	if mode.IsBroker() {
@@ -287,6 +288,12 @@ func main() {
 		return
 	}
 
+	// Kept-warm dashboards' finished hours, into the query cache only replicas
+	// serving the API hold (leader-locked).
+	if mode.RunsSignalStorage() {
+		dashboards_services.GetWarmer().Start(context.Background())
+	}
+
 	go generateSwaggerDocs(log)
 
 	gin.SetMode(gin.ReleaseMode)
@@ -295,6 +302,7 @@ func main() {
 	ginApp := gin.New()
 	ginApp.Use(gin.Recovery())
 	ginApp.Use(requestlog.Middleware(log))
+	ginApp.Use(requestlog.AbortRecovery(log))
 	ginApp.Use(telemetry.GinMiddleware())
 
 	// Without this Gin trusts X-Forwarded-For from anyone, so a client could spoof
@@ -604,8 +612,14 @@ func warmQuerierCache(
 		return
 	}
 	owned := query.Owned(records, registry.Executors(), affinity)
-	result := segments.WarmCache(ctx, store, filepath.Join(env.LogsDataDir, "cache"), owned,
-		env.ColdCacheMaxSizeMB<<20/2)
+	cacheDir := filepath.Join(env.LogsDataDir, "cache")
+	limit := segments.ColdCacheLimit(cacheDir, env.ColdCacheMaxSizeMB<<20)
+	// Trimmed first: the cache a restart kept plus the warm-up outgrew the
+	// volume before the periodic eviction's next pass.
+	if err := segments.EvictColdCache(cacheDir, limit/2); err != nil {
+		log.Warn("Failed to trim the query cache before warming it", "error", err)
+	}
+	result := segments.WarmCache(ctx, store, cacheDir, owned, limit/2)
 	log.Info("Query cache warmed", "hours", env.QuerierWarmHours, "segments", len(owned),
 		"downloaded", result.Downloaded, "alreadyCached", result.Cached, "failed", result.Failed,
 		"bytes", result.Bytes, "duration", time.Since(started).Round(time.Second))
@@ -1445,7 +1459,10 @@ func runPeriodicColdCacheEviction(log *slog.Logger) {
 	}
 
 	cacheDir := filepath.Join(config.GetEnv().LogsDataDir, "cache")
-	maxBytes := config.GetEnv().ColdCacheMaxSizeMB * 1024 * 1024
+	maxBytes := segments.ColdCacheLimit(cacheDir, config.GetEnv().ColdCacheMaxSizeMB*1024*1024)
+	if configured := config.GetEnv().ColdCacheMaxSizeMB * 1024 * 1024; maxBytes < configured {
+		log.Info("Cold cache capped by its volume", "configuredMB", configured>>20, "capMB", maxBytes>>20)
+	}
 
 	evictOnce := func() {
 		if err := segments.EvictColdCache(cacheDir, maxBytes); err != nil {

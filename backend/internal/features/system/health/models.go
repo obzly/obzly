@@ -38,6 +38,11 @@ type Check struct {
 	Detail string `json:"detail"`
 	// Hint is what to do about it; empty when ok.
 	Hint string `json:"hint,omitempty"`
+	// Quiet: a problem that went away by itself, such as a replaced replica or a short
+	// blip. It shows here but doesn't alert.
+	Quiet bool `json:"quiet,omitempty"`
+
+	loud bool
 }
 
 // Response is a deployment's health.
@@ -92,6 +97,9 @@ type ReplicaStats struct {
 	DBConnectionsMax int `json:"dbConnectionsMax"`
 	// Recent counts events over the last counterWindow.
 	Recent Counters `json:"recent"`
+	// FailedMinutes are the Unix minutes of the last counterWindow in which each failure*
+	// happened: a blip fills one or two, a lasting problem most of them.
+	FailedMinutes map[string][]int64 `json:"failedMinutes,omitempty"`
 	// Buffer is the ingest buffer by stream, from the replica that samples the broker.
 	Buffer map[string]BufferStats `json:"buffer,omitempty"`
 	// Compaction is when this process last finished each compaction pass; zero when it ran
@@ -109,6 +117,14 @@ type BufferStats struct {
 	Messages        float64 `json:"messages"`
 	LaggingReplicas float64 `json:"laggingReplicas"`
 }
+
+// What FailedMinutes tells apart.
+const (
+	failureValkey        = "valkey"
+	failureIngest        = "ingest"
+	failureQueries       = "queries"
+	failureObjectStorage = "object-storage"
+)
 
 // Counters are event counts, cumulative in a reading and a difference in a report.
 type Counters struct {

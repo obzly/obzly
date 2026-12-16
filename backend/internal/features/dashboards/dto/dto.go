@@ -40,6 +40,10 @@ type SetPinnedRequestDTO struct {
 	Pinned bool `json:"pinned"`
 }
 
+type SetKeepWarmRequestDTO struct {
+	KeepWarm bool `json:"keepWarm"`
+}
+
 type CreateFolderRequestDTO struct {
 	Title string `json:"title" binding:"required,min=1,max=255"`
 }
@@ -110,9 +114,10 @@ type PanelFrameDTO struct {
 	Error   string           `json:"error,omitempty"`
 }
 
-// ImportDashboardRequestDTO is a dashboard JSON export; Format picks the parser.
+// ImportDashboardRequestDTO is a dashboard JSON export; Format picks the parser
+// ("obzly" is the UI's Export, which keeps queries).
 type ImportDashboardRequestDTO struct {
-	Format string `json:"format" binding:"required,oneof=grafana openobserve"`
+	Format string `json:"format" binding:"required,oneof=obzly grafana openobserve"`
 	JSON   string `json:"json"   binding:"required"`
 }
 

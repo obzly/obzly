@@ -303,12 +303,13 @@ func apply(doc *document, now time.Time) (string, error) {
 			if err := tx.Exec(
 				`INSERT INTO notification_channels
 				(id, project_id, name, kind, config_encrypted, source, all_projects, project_ids, created_at, updated_at,
-					use_emoji, template_override, template_subject, template_body)
-				VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					use_emoji, health_alerts, template_override, template_subject, template_body)
+				VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 				ON CONFLICT (id) DO UPDATE SET project_id = NULL, name = EXCLUDED.name, kind = EXCLUDED.kind,
 					config_encrypted = EXCLUDED.config_encrypted, source = EXCLUDED.source,
 					all_projects = EXCLUDED.all_projects, project_ids = EXCLUDED.project_ids, updated_at = EXCLUDED.updated_at,
-					use_emoji = EXCLUDED.use_emoji, template_override = EXCLUDED.template_override,
+					use_emoji = EXCLUDED.use_emoji, health_alerts = EXCLUDED.health_alerts,
+					template_override = EXCLUDED.template_override,
 					template_subject = EXCLUDED.template_subject, template_body = EXCLUDED.template_body,
 					template_error = CASE WHEN notification_channels.template_override = EXCLUDED.template_override
 						AND notification_channels.template_subject = EXCLUDED.template_subject
@@ -324,6 +325,7 @@ func apply(doc *document, now time.Time) (string, error) {
 				now,
 				now,
 				channel.EmojiOn(),
+				channel.HealthAlertsOn(),
 				channel.TemplateOverride,
 				channel.TemplateSubject,
 				channel.TemplateBody,

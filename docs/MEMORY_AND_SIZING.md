@@ -120,6 +120,12 @@ Give the data volume (`emptyDir.sizeLimit` or the PVC) room for the cache plus
 - **Keep SQL windows short and aggregate.** Pick the range you need (the window is what is copied),
   return counts and groups rather than rows (results are capped at 10,000 rows), and move repeated
   questions to a dashboard panel, whose finished hours are cached (`QUERY_CACHE_TTL_HOURS`).
+- **Give SQL panels a filter.** A SQL panel's *Read only logs matching* filter loads only those logs
+  into its table, instead of the project's whole range.
+- **Mark busy dashboards Keep fast.** Their finished hours are computed every 10 minutes, so opening
+  them over the last day reads only the current hour. Each kept panel holds about a day of hourly
+  results in Valkey: a top N over a high-cardinality field (client IPs, URIs) up to 20,000 groups an
+  hour, so watch Valkey memory when many dashboards are kept fast.
 - **Give `api` replicas the memory, with requests equal to limits,** on nodes with headroom, and
   scale out with `api.autoscaling`: each replica has its own gate, so more replicas run more SQL
   queries at once.

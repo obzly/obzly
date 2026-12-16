@@ -717,8 +717,37 @@ New subsystem, not tied to one signal:
   child table — a dashboard's panel list is always read/written as one unit. A `Panel` field-for-field
   mirrors `AggregationRequestDTO` plus `{id, title, type, gridPos}` — a saved panel *is* a saved
   aggregation request.
-- **Import is genuinely best-effort, by design, not by omission.** Both importers (`import_grafana.go`,
-  `import_openobserve.go`) translate title, panel titles/types, and grid position — never queries. Grafana
+- **Obzly export and import (v1.3.3).** Export downloads `{obzlyDashboard: 1, title, description, tabs,
+  variables}` (`dashboardExport.ts`); importing it with format `obzly` (`import_obzly.go`) keeps every
+  query, and runs the same tab, panel and variable checks as a save, so a broken file is refused rather
+  than stored. An export from a newer Obzly imports with a warning: settings this version doesn't know
+  are dropped by the JSON decoder.
+- **SQL panels run two at a time (v1.3.3).** Each logs_sql panel opens its own DuckDB sandbox, which
+  loads the project's whole range before the query runs. A tab of them at once outran the memory gate
+  (it waits 10 s for room, then answers 429) and the AWS WAF preset's SQL tab failed on a busy project.
+  The browser queues them (`sqlPanelQueue.ts`, 2 at once) and retries a 429 after 2, 5 and 10 s.
+  A SQL panel's query is a pre-filter (v1.3.3): only the logs it matches are loaded into its `logs`
+  table, and segments that can't hold any are skipped (`tableShape.rawFilter` and pruning hints).
+- **Disk use is bounded per replica (v1.3.3).** The cold cache takes at most 70% of its volume
+  (`ColdCacheLimit`), and a download that would leave less than 10% free evicts the least recently
+  used files first (`makeRoom`); the periodic pass alone (every 10 minutes) let a querier's warm-up
+  fill its disk. Short-lived DuckDB handles (SQL sandboxes, query results, reconcile) draw their
+  `max_temp_directory_size` from one per-process budget (`ConfigureBudgetedMemory`,
+  `SPILL_DISK_BUDGET`); a grant is freed when its spill directory is removed on close.
+- **Every mergeable panel reads by hour (v1.3.3).** Before, only time-bucketed counts read finished
+  hours from the partition cache. Stats, top Ns and donuts (no buckets) now read hourly partitions and
+  merge them by group (`aggregateWholeByPartition`), and sum, min, max and avg are partitioned too (a
+  partition keeps how many values it merged and its partial value; avg keeps the sum). A distinct
+  count or a percentile doesn't merge and still reads its whole range. A measure is never emitted
+  progressively: the browser sums what it is sent.
+- **Keep fast (v1.3.3).** A dashboard's `keep_warm` has the Site compute its logs panels every 10
+  minutes over the last day, ending on the last hour the cache takes, with the buckets the browser
+  picks for 24 hours (`Warmer`, leader-locked, on replicas serving the API, which hold the cache).
+  Each pass computes only the hours not yet cached. Panels with variables, a distinct count or a
+  percentile are skipped. The AWS WAF preset turns it on.
+- **Grafana and OpenObserve import is best-effort, by design, not by omission.** Both importers
+  (`import_grafana.go`, `import_openobserve.go`) translate title, panel titles/types, and grid position
+  — never queries. Grafana
   uses PromQL/LogQL/etc. per-datasource and OpenObserve has its own SQL dialect; translating either
   correctly is out of scope (this doc's original plan already called this out for Grafana/Loki panels).
   Every imported panel starts with no query (matches all logs in range) and a warning tells the user to

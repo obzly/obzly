@@ -75,6 +75,19 @@ func Test_AlertingAPI_PermissionsValidationAndSecrets(t *testing.T) {
 			Kind: "slack", ProjectIDs: []string{project.ID.String()}}, http.StatusOK, &renamed)
 	assert.Equal(t, "https://hooks.example.com", renamed.Target)
 
+	// Obzly health alerts are on until turned off, which a later rename keeps.
+	assert.True(t, channel.HealthAlerts)
+	off := false
+	update := alerting.SettingsChannelRequest{Name: renamed.Name, Kind: "slack",
+		ProjectIDs: []string{project.ID.String()}, HealthAlerts: &off}
+	for range 2 {
+		var updated alerting.SettingsChannel
+		test_utils.MakePutRequestAndUnmarshal(t, router, "/api/v1/settings/channels/"+channel.ID.String(),
+			"Bearer "+globalAdmin.Token, update, http.StatusOK, &updated)
+		assert.False(t, updated.HealthAlerts)
+		update.HealthAlerts = nil
+	}
+
 	// Rules: project owners and admins; members read.
 	rule := alerting.RuleRequest{Name: "High error rate", Source: "metrics",
 		Query: alerting.RuleQuery{PromQL: "vector(1)"}, Comparison: ">", Threshold: 0.5,

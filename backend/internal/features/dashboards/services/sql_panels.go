@@ -40,13 +40,16 @@ func normalizeSQLPanel(panel *dashboards_models.Panel) error {
 		return err
 	}
 	panel.SQL = sql
-	panel.Query, panel.PromQuery, panel.GroupField, panel.BucketMs = nil, "", "", 0
+	// Query stays: it is the panel's pre-filter (executeSQLPanelQuery).
+	panel.PromQuery, panel.GroupField, panel.BucketMs = "", "", 0
 	panel.ServiceName, panel.OperationName, panel.RootSpansOnly, panel.Metric = "", "", false, ""
 	return nil
 }
 
 // executeSQLPanelQuery runs the panel's SQL through SQL mode's executor (its
-// sandbox, timeouts and row cap) over the request's window.
+// sandbox, timeouts and row cap) over the request's window. The panel's query
+// is a pre-filter: its "logs" table holds only the logs it matches, so a
+// panel over one service doesn't load the whole project.
 func (s *DashboardService) executeSQLPanelQuery(
 	ctx context.Context,
 	projectID uuid.UUID,
@@ -57,6 +60,7 @@ func (s *DashboardService) executeSQLPanelQuery(
 			SQL:        request.Panel.SQL,
 			TimeRange:  request.TimeRange,
 			ScanBudget: config.GetEnv().QueryMaxScanBytes,
+			Filter:     request.Panel.Query,
 		})
 	if err != nil {
 		return nil, panelQueryError(err)

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -18,6 +19,14 @@ import (
 	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+// maxFailureReason caps a failed tool call's logged reason.
+const maxFailureReason = 160
+
+var (
+	quotedText = regexp.MustCompile(`"[^"]*"|'[^']*'|` + "`[^`]*`")
+	longNumber = regexp.MustCompile(`[0-9]{4,}`)
 )
 
 const (
@@ -240,9 +249,12 @@ func wrap[In any](
 
 		started := time.Now()
 		output, err := fn(ctx, user, input)
-		logger.GetLogger().Info("mcp tool call",
-			"tool", name, "userId", user.ID, "tokenId", tokenID, "clientId", clientID,
-			"ms", time.Since(started).Milliseconds(), "ok", err == nil)
+		attrs := []any{"tool", name, "userId", user.ID, "tokenId", tokenID, "clientId", clientID,
+			"ms", time.Since(started).Milliseconds(), "ok", err == nil}
+		if err != nil {
+			attrs = append(attrs, "failure", failureKind(err), "reason", failureReason(err))
+		}
+		logger.GetLogger().Info("mcp tool call", attrs...)
 		if err != nil {
 			auditToolCall("tool", name, user.ID, request.Extra.TokenInfo, input, 0, err)
 			return nil, nil, markUntrustedError(err)
@@ -254,6 +266,35 @@ func wrap[In any](
 		auditToolCall("tool", name, user.ID, request.Extra.TokenInfo, input, len(text), nil)
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}, json.RawMessage(text), nil
 	}
+}
+
+// failureKind is why a tool call failed, as a class: a Site's answer
+// (site_<status>), the client leaving, the tool's time limit, or the tool
+// turning the call down (bad arguments, limits).
+func failureKind(err error) string {
+	var api *apiError
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.As(err, &api):
+		return fmt.Sprintf("site_%d", api.status)
+	default:
+		return "refused"
+	}
+}
+
+// failureReason is err's text for the log with quoted parts and long
+// numbers left out, and cut short: an error can quote what the user asked
+// for (a value, SQL) or what the logs hold.
+func failureReason(err error) string {
+	reason := quotedText.ReplaceAllString(err.Error(), "…")
+	reason = longNumber.ReplaceAllString(reason, "N")
+	if len(reason) > maxFailureReason {
+		reason = strings.ToValidUTF8(reason[:maxFailureReason], "") + "…"
+	}
+	return reason
 }
 
 // checkRateLimits applies the per-token limit (when the token is known),

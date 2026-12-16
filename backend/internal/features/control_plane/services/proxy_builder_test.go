@@ -1,6 +1,7 @@
 package control_plane_services
 
 import (
+	"context"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -76,6 +77,27 @@ func Test_BuildReverseProxy_UnreachableSite_ReturnsGenericBadGateway(t *testing.
 
 	assert.Equal(t, http.StatusBadGateway, recorder.Code)
 	assert.Contains(t, recorder.Body.String(), "site unreachable")
+}
+
+// A browser that leaves before the Site answers is logged as 499, not as
+// the Site failing.
+func Test_BuildReverseProxy_ClientLeavesBeforeTheSiteAnswers_Returns499(t *testing.T) {
+	t.Cleanup(SetEgressPolicyForTests(func(net.IP) error { return nil }))
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer site.Close()
+	proxy, err := BuildReverseProxy(&control_plane_models.Site{ID: "site-a", ApiURL: site.URL}, "token", "")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://control-plane.local/api/v1/echo", nil)
+	req.URL.Path = "/api/v1/echo"
+	time.AfterFunc(50*time.Millisecond, cancel)
+	recorder := httptest.NewRecorder()
+	proxy.ServeHTTP(recorder, req)
+
+	assert.Equal(t, statusClientClosedRequest, recorder.Code)
 }
 
 // A Site behind an ingress answers 503 with an HTML page while down; the client must get

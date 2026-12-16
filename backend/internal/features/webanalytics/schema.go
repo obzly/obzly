@@ -326,12 +326,13 @@ func tableSQL(opts scanOptions) (string, []any) {
 	fieldList := sqlStringList(layout.fieldPaths)
 	messageList := sqlStringList(layout.messagePaths)
 
-	// DuckDB may evaluate a CASE branch on rows the condition excludes (seen
-	// over thousands of non-JSON lines), so the JSON argument itself is
-	// guarded too: json_extract_string fails on anything that isn't JSON.
-	jsonMessage := "CASE WHEN starts_with(message, '{') AND json_valid(message) THEN message END"
+	// json_extract_string fails a whole scan on one value that isn't JSON,
+	// and a CASE WHEN json_valid(...) guard didn't stop it in every plan
+	// DuckDB picks (plain-text lines failed hours in production), so values
+	// go through TRY_CAST, which is NULL for anything that isn't JSON.
+	jsonMessage := "TRY_CAST(CASE WHEN starts_with(message, '{') THEN message END AS JSON)"
 	level1 := "SELECT CAST(timestamp AS TIMESTAMP) AS ts, message, " +
-		"json_extract_string(CASE WHEN json_valid(fields) THEN fields END, " + fieldList + ") AS fv, " +
+		"json_extract_string(TRY_CAST(fields AS JSON), " + fieldList + ") AS fv, " +
 		"json_extract_string(" + jsonMessage + ", " + messageList + ") AS mv FROM raw"
 
 	statusKnown := []string{}

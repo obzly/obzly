@@ -46,7 +46,7 @@ func createChannel(t *testing.T, allProjects bool) uuid.UUID {
 	now := time.Now().UTC()
 	channel := &alerting.NotificationChannel{
 		ID: uuid.New(), Name: "health-" + uuid.NewString()[:8], Kind: alerting.ChannelWebhook, Source: "local",
-		AllProjects: allProjects, CreatedAt: now, UpdatedAt: now,
+		AllProjects: allProjects, HealthAlerts: true, CreatedAt: now, UpdatedAt: now,
 	}
 	require.NoError(t, storage.GetDb().Create(channel).Error)
 	t.Cleanup(func() { storage.GetDb().Delete(&alerting.NotificationChannel{}, "id = ?", channel.ID) })
@@ -142,6 +142,55 @@ func Test_SaveAlertSettings_EachMode_SetsTheRulesChannels(t *testing.T) {
 	save(http.StatusBadRequest, AlertSettingsRequest{Mode: AlertModeCustom})
 }
 
+func Test_SyncRule_WhenAChannelRefusesHealthAlerts_LeavesItOut(t *testing.T) {
+	resetAlertSettings(t)
+	first, second := createChannel(t, true), createChannel(t, true)
+	router := createTestRouter()
+	admin := "Bearer " + users_testing.CreateTestUser(users_enums.UserRoleAdmin).Token
+	setHealthAlerts := func(id uuid.UUID, on bool) {
+		t.Helper()
+		require.NoError(t, storage.GetDb().Model(&alerting.NotificationChannel{}).Where("id = ?", id).
+			Update("health_alerts", on).Error)
+		require.NoError(t, GetService().SyncRule())
+	}
+	channels := func() []uuid.UUID {
+		t.Helper()
+		rule, err := alerting.ManagedRuleByKey(alerting.ManagedBySiteHealth)
+		require.NoError(t, err)
+		require.NotNil(t, rule)
+		return rule.ChannelIDs
+	}
+
+	setHealthAlerts(first, false)
+	assert.NotContains(t, channels(), first)
+	assert.Contains(t, channels(), second)
+
+	test_utils.MakePutRequest(t, router, "/api/v1/system/site-health/alerts", admin,
+		AlertSettingsRequest{Mode: AlertModeCustom, ChannelIDs: []uuid.UUID{first}}, http.StatusBadRequest)
+
+	// One chosen earlier stops too, and returns with the checkbox.
+	test_utils.MakePutRequest(t, router, "/api/v1/system/site-health/alerts", admin,
+		AlertSettingsRequest{Mode: AlertModeCustom, ChannelIDs: []uuid.UUID{second}}, http.StatusOK)
+	setHealthAlerts(second, false)
+	assert.Empty(t, channels())
+	setHealthAlerts(second, true)
+	assert.Equal(t, []uuid.UUID{second}, channels())
+}
+
+func Test_EvaluateRule_WhenACheckIsQuiet_StaysBelowTheThreshold(t *testing.T) {
+	service := &Service{checked: time.Now().UTC(), checks: []Check{
+		{Title: "Valkey", Status: StatusWarning, Quiet: true},
+		{Title: "Ingest", Status: StatusCritical},
+	}}
+
+	samples, err := service.EvaluateRule(context.Background(), nil, service.checked)
+
+	require.NoError(t, err)
+	require.Len(t, samples, 2)
+	assert.Zero(t, samples[0].Value)
+	assert.InDelta(t, 2, samples[1].Value, 0)
+}
+
 func Test_EvaluateRule_GivesASeriesPerCheckWithItsSeverityAsANote(t *testing.T) {
 	samples, err := GetService().EvaluateRule(context.Background(), nil, time.Now().UTC())
 	require.NoError(t, err)
@@ -190,4 +239,18 @@ func Test_Reporter_RecentCounters_CoverOnlyTheWindow(t *testing.T) {
 	stats := r.measure(start)
 
 	assert.InDelta(t, 7, stats.Recent.Queries, 0.001)
+}
+
+func Test_Reporter_FailedMinutes_KeepsEachFailingMinuteOfTheWindow(t *testing.T) {
+	r := newReporter("unused", "worker", "1.3.3", logger.GetLogger())
+	start := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	minute := start.Unix() / 60
+	failed := Counters{ValkeyUnreachable: 1}
+
+	assert.Equal(t, []int64{minute}, r.failedMinutes(start, failed)[failureValkey])
+	assert.Equal(t, []int64{minute}, r.failedMinutes(start.Add(30*time.Second), failed)[failureValkey])
+	assert.Equal(t, []int64{minute}, r.failedMinutes(start.Add(45*time.Second), Counters{})[failureValkey])
+	assert.Equal(t, []int64{minute, minute + 4}, r.failedMinutes(start.Add(4*time.Minute), failed)[failureValkey])
+	assert.Equal(t, []int64{minute + 4}, r.failedMinutes(start.Add(counterWindow), Counters{})[failureValkey])
+	assert.Empty(t, r.failedMinutes(start.Add(time.Hour), Counters{}))
 }

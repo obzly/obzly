@@ -87,6 +87,8 @@ type NotificationChannel struct {
 	Target string `json:"target" gorm:"-"`
 	// UseEmoji: .Emoji is empty in its messages when false.
 	UseEmoji bool `json:"useEmoji" gorm:"column:use_emoji"`
+	// HealthAlerts: it gets alerts about Obzly's own health.
+	HealthAlerts bool `json:"healthAlerts" gorm:"column:health_alerts"`
 	// TemplateOverride: its own template (TemplateSubject/TemplateBody)
 	// instead of the organisation default for its kind.
 	TemplateOverride bool   `json:"templateOverride" gorm:"column:template_override"`

@@ -305,8 +305,12 @@ func Test_Scan_WhenMostLinesAreNotJSON_StillCountsTheAccessLogs(t *testing.T) {
 		case 4:
 			// Past the raw pre-filter (a "{" and the keys, or `] "`), but not JSON or a log line.
 			message := `{"status":200,"path":"/x" broken`
-			if i%12 == 4 {
+			switch i % 18 {
+			case 4:
 				message = `[worker] "GET is not a request line`
+			case 10:
+				// Plain text: once failed whole hours with "Malformed JSON".
+				message = `Contoso order accepted.queued ] "no request here`
 			}
 			items = append(items, accessLog(at, message, map[string]any{"service_name": "web"}))
 		default:

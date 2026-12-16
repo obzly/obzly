@@ -55,6 +55,9 @@ type ExecuteSQLQueryRequestDTO struct {
 	MaxRows      int           `json:"-"`
 	// MaxBytes replaces the querier's MaxSQLResultBytes (a query job's budget).
 	MaxBytes int64 `json:"-"`
+	// Filter keeps only the logs it matches in the "logs" table, and skips
+	// segments that can't hold any (a dashboard SQL panel's pre-filter).
+	Filter *QueryNode `json:"-"`
 }
 
 // InteractiveSQLStatementTimeout is the statement limit for SQL someone runs

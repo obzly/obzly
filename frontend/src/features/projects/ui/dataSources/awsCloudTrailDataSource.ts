@@ -7,6 +7,7 @@ import {
   cloudWatchLogReceivers,
   copyField,
   deliveryFields,
+  listValues,
   readLogGroupsStatements,
   s3Location,
   s3Receiver,
@@ -169,7 +170,7 @@ export const awsCloudTrailDataSource: DataSourceDefinition = {
       ctx,
       receiversYaml: fromS3 ? s3Receiver(region, location, TRAIL_FILES) : cloudWatch.yaml,
       s3: fromS3 ? { region, location, format: TRAIL_FILES } : undefined,
-      policy: readLogGroupsStatements(region, logGroups),
+      policy: readLogGroupsStatements(region, logGroups, listValues(fieldValues.kmsKeys)),
       processorsYaml: (fromS3 ? REBUILD_PROCESSORS_YAML : '') + CLOUDTRAIL_PROCESSOR_YAML,
       // The decoded events have no message yet, so blank lines aren't filtered.
       keepsBlankLines: fromS3,

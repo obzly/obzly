@@ -866,6 +866,58 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
   - **The Compaction health check no longer raises a false alarm on JetStream.** In v1.3.1 it turned
     to a warning after 1 hour and critical after 6 although compaction ran. It clears once the workers
     are upgraded, and now names the worker whose passes fail.
+- **v1.3.3** - Fewer alerts about Obzly's own health, faster dashboards and steadier disks. Upgrade
+  Sites, then the control plane (both run a migration); nothing to configure.
+  - **The Site health alert skips problems that went away by themselves**, such as a lost Spot
+    instance or a short blip. Settings → Health still shows them, marked *Not alerting*. It no longer
+    alerts on a replica killed without shutting down when another of its role takes over within about
+    10 minutes, or on a single restart. Valkey, failed queries, refused ingest and object storage
+    errors alert only when they happened in at least 3 of the last 10 minutes, so a real outage
+    alerts about 2 minutes later than before. Unchanged: no worker running, a replica restarting
+    twice in an hour, three restarts in an hour over all replicas, lost rows, stuck uploads, and the
+    disk, memory, compaction and other checks.
+  - **Send Obzly health alerts**, a new checkbox on each notification channel, on for every channel.
+    Clear it and no Site sends its health alert there, even if Settings → Health picks that channel.
+    Set it on the control plane for all Sites, after they run v1.3.3; it takes up to 10 minutes.
+  - **CloudWatch log groups encrypted with your own KMS key**: the AWS WAF, CloudTrail and CloudWatch
+    data sources now take the key's ARN and add `kms:Decrypt` for it to the generated IAM policy. If a
+    collector from v1.3.2 logs `AccessDenied` for such a group, regenerate and attach the policy.
+  - **AWS WAF dashboard preset** (Dashboards → Dashboard Presets → AWS WAF): requests, blocks,
+    rules, client IPs, countries, URIs, fingerprints, labels and count-mode matches. Its charts read
+    fields the collector copies from each WAF record; v1.3.3 copies six more (`httpRequest_httpVersion`,
+    `httpRequest_scheme`, `ja3Fingerprint`, `ja4Fingerprint`, `requestBodySize`, `oversizeFields`).
+    Regenerate the AWS WAF collector config to fill those charts; the rest work with a v1.3.2
+    collector. Its *Rule details* tab reads the full record with SQL: keep it to short ranges.
+  - **Export and import Obzly dashboards**: Export downloads a dashboard as JSON, and Import with
+    Source *Obzly dashboard JSON* brings it into any project with its queries. Grafana and
+    OpenObserve imports still bring the layout only.
+  - **Dashboards with several SQL panels no longer fail with "too little memory is free"**: the
+    browser runs two SQL panels at a time and retries one the Site turns away for lack of memory.
+  - **Faster dashboards**: stats, top N lists and donuts, and sums, minimums, maximums and averages,
+    now reuse each finished hour from the query cache, as charts over time already did. Distinct
+    counts and percentiles still read their whole range.
+  - **Keep fast**, a new button on each dashboard: the Site computes its logs panels for each hour
+    as it ends, so the last day opens from the cache. It costs a little background work every 10
+    minutes and some Valkey memory per panel; the AWS WAF preset turns it on.
+  - **SQL panels take a filter** (*Read only logs matching*): the SQL then loads only those logs, not
+    the whole project. The AWS WAF preset's SQL panels set it. An AWS WAF dashboard created before
+    v1.3.3 doesn't have it: create the preset again, or add `service_name = aws-waf` to each SQL
+    panel's filter.
+  - **Queriers no longer run out of disk**: the query cache takes at most 70% of its volume, whatever
+    `COLD_CACHE_MAX_SIZE_MB` says, a download that would leave less than 10% free evicts older
+    files first, and a querier trims its cache before warming it after a restart. With a 32 GiB
+    cache on a 40 GiB volume, searches failed with "no space left on device".
+  - **API pods are no longer evicted for scratch disk**: SQL-mode queries, SQL panels and MCP query
+    results now share one spill budget per pod (`SPILL_DISK_BUDGET`, 12 GB), where each could spill
+    8 GB before. Keep the `api` scratch volume above the budget plus `COLD_CACHE_MAX_SIZE_MB`.
+  - **The newest log lines load again under load**: merging the last minutes ran out of its fixed
+    256 MB about 80 times a day on a busy Site. It now gets an eighth of the container (256 MB to
+    1 GB).
+  - **Web analytics no longer fails an hour on a plain-text line** ("Malformed JSON").
+  - **Quieter, clearer logs**: the control plane logs a request the browser cancelled as 499, not
+    502, so a 502 is a Site failing; a log stream the browser leaves no longer logs a crash with its
+    request headers; load balancer checks of `/` log at Debug; a failed MCP tool call logs why
+    (`failure`, `reason`), without the values it was given.
 
 ## Order
 

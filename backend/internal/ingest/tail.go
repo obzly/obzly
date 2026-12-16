@@ -173,7 +173,8 @@ func NewTail(signal, dir string, newWriter func() (DeltaWriter, error), log *slo
 	if err != nil {
 		return nil, fmt.Errorf("failed to open tail merge handle: %w", err)
 	}
-	if _, err := segments.ConfigureMemory(merger, segments.TailMergerMemoryLimit,
+	mergerLimit := segments.TailMergerMemoryLimit()
+	if _, err := segments.ConfigureMemory(merger, mergerLimit,
 		filepath.Join(dir, "spill")); err != nil {
 		_ = merger.Close()
 		return nil, err
@@ -182,7 +183,7 @@ func NewTail(signal, dir string, newWriter func() (DeltaWriter, error), log *slo
 		_ = merger.Close()
 		return nil, err
 	}
-	telemetry.RegisterDuckDB("tail_merger_"+signal, merger, segments.MemoryLimitBytes(segments.TailMergerMemoryLimit))
+	telemetry.RegisterDuckDB("tail_merger_"+signal, merger, segments.MemoryLimitBytes(mergerLimit))
 	return &Tail{signal: signal, dir: dir, log: log.With("signal", signal), writers: writers, merger: merger,
 		wait: TailWaitForRefresh, maxWait: TailMaxWaitForRefresh, minChunk: tailMinChunkBytes,
 		maxChunk: tailMaxChunkBytes, page: tailPageBytes, maxBytes: tailMaxBytes,
@@ -687,7 +688,10 @@ func (t *Tail) merge(projectID uuid.UUID, deltas []tailDelta) (tailDelta, error)
 		}
 		file.Path = filepath.Join(t.dir, stream, projectID.String(),
 			fmt.Sprintf("merged_%d_%s.parquet", time.Now().UnixNano(), uuid.NewString()[:8]))
-		query := fmt.Sprintf("COPY (SELECT * FROM read_parquet([%s], union_by_name=true)) TO '%s' (FORMAT PARQUET)",
+		// Small row groups: the Parquet writer holds a whole row group in
+		// memory and can't spill it, and long messages made one outgrow the cap.
+		query := fmt.Sprintf("COPY (SELECT * FROM read_parquet([%s], union_by_name=true)) TO '%s' "+
+			"(FORMAT PARQUET, ROW_GROUP_SIZE 16384)",
 			strings.Join(paths, ","), strings.ReplaceAll(file.Path, "'", "''"))
 		if _, err := t.merger.Exec(query); err != nil {
 			return tailDelta{}, fmt.Errorf("failed to merge tail files: %w", err)

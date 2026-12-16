@@ -110,7 +110,7 @@ func Test_Apply_UpsertsCentralChannelsAndRemovesDroppedOnes(t *testing.T) {
 func Test_Adopt_StoresTheSitesChannelsCentrallyUnderTheSameIDs(t *testing.T) {
 	require.NoError(t, storage.GetDb().Exec("DELETE FROM shared_channels").Error)
 	t.Cleanup(func() { storage.GetDb().Exec("DELETE FROM shared_channels") })
-	everywhere, someProjects := uuid.New(), uuid.New()
+	everywhere, someProjects, off := uuid.New(), uuid.New(), false
 	key, err := PublicKey()
 	require.NoError(t, err)
 	plain, err := json.Marshal(payload{Channels: []SyncedChannel{
@@ -122,11 +122,12 @@ func Test_Adopt_StoresTheSitesChannelsCentrallyUnderTheSameIDs(t *testing.T) {
 			AllProjects: true,
 		},
 		{
-			ID:         someProjects,
-			Name:       "mail",
-			Kind:       "email",
-			Config:     json.RawMessage(`{"to":["a@example.com"]}`),
-			ProjectIDs: []string{"p1"},
+			ID:           someProjects,
+			Name:         "mail",
+			Kind:         "email",
+			Config:       json.RawMessage(`{"to":["a@example.com"]}`),
+			ProjectIDs:   []string{"p1"},
+			HealthAlerts: &off,
 		},
 	}})
 	require.NoError(t, err)
@@ -148,6 +149,8 @@ func Test_Adopt_StoresTheSitesChannelsCentrallyUnderTheSameIDs(t *testing.T) {
 		byID[channel.ID] = channel
 	}
 	require.Equal(t, Scope{Sites: []string{siteID}}, byID[everywhere].Scope)
+	require.True(t, byID[everywhere].HealthAlerts)
+	require.False(t, byID[someProjects].HealthAlerts)
 	require.Equal(t, Scope{Projects: []ProjectRef{{SiteID: siteID, ProjectID: "p1"}}}, byID[someProjects].Scope)
 	_, version, err := (&payloadSource{}).payloadFor(siteID)
 	require.NoError(t, err)

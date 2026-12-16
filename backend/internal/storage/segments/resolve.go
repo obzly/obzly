@@ -287,6 +287,7 @@ func resolveFile(
 		_ = os.Remove(cachePath)
 	}
 
+	makeRoom(cacheDir, record.SizeBytes)
 	if err := store.Download(ctx, record.ObjectKey, cachePath); err != nil {
 		if IsNotFound(err) {
 			err = fmt.Errorf("%w: %w", errFileMissing, err)

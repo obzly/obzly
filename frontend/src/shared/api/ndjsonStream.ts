@@ -20,9 +20,25 @@ export class StreamStalledError extends Error {
   }
 }
 
+/** An error frame: the query failed after the stream opened; status is the HTTP status it means. */
+export class StreamFrameError extends Error {
+  constructor(
+    message: string,
+    readonly status?: number,
+  ) {
+    super(message);
+  }
+}
+
+/** The Site turned the query away for now (its memory or query limit): worth retrying. */
+export const isBusyError = (error: unknown): boolean =>
+  (error instanceof StreamFrameError || error instanceof StreamUnavailableError) &&
+  error.status === 429;
+
 interface Frame {
   type: string;
   error?: string;
+  status?: number;
 }
 
 /**
@@ -85,7 +101,7 @@ export async function streamNdjson<F extends Frame, R>(
           continue;
         }
         if (frame.type === 'error') {
-          throw new Error(frame.error || 'Query execution failed');
+          throw new StreamFrameError(frame.error || 'Query execution failed', frame.status);
         }
         const result = onFrame(frame);
         if (result !== undefined) return result;

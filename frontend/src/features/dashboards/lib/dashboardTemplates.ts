@@ -1,5 +1,6 @@
 import type { Panel, Tab, Variable } from '../../../entity/dashboards';
 import type { QueryNode } from '../../../entity/query';
+import { awsWafTabs } from './awsWafTemplate';
 import { claudeCodeUsageTabs, claudeCodeUsageVariables } from './claudeCodeUsageTemplate';
 import { kubernetesClusterTabs, kubernetesClusterVariables } from './kubernetesClusterTemplate';
 
@@ -355,6 +356,8 @@ export interface DashboardTemplate {
   description: string;
   buildTabs: () => Tab[];
   variables?: Variable[];
+  /** Created with Keep fast on: for presets people open over a day on busy projects. */
+  keepWarm?: boolean;
 }
 
 const singleTab = (buildPanels: () => Panel[]) => (): Tab[] => [
@@ -410,5 +413,13 @@ export const dashboardTemplates: DashboardTemplate[] = [
       "Cost, tokens, cache hits, sessions, active time, lines of code, commits and edit acceptance from Claude Code's metrics, with user, model, terminal and version variables. Needs Claude Code's metrics exporter (Data Sources, Claude Code).",
     buildTabs: claudeCodeUsageTabs,
     variables: claudeCodeUsageVariables,
+  },
+  {
+    key: 'aws-waf',
+    title: 'AWS WAF',
+    description:
+      'Requests, blocks, rules, client IPs, countries, URIs, fingerprints, labels and count-mode matches from AWS WAF logs (Data Sources, AWS WAF). The Rule details tab reads the full WAF record with SQL: keep it to short time ranges on busy projects.',
+    buildTabs: awsWafTabs,
+    keepWarm: true,
   },
 ];

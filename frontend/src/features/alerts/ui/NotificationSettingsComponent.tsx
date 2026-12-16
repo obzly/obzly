@@ -13,6 +13,7 @@ import {
   Alert,
   App,
   Button,
+  Checkbox,
   Input,
   InputNumber,
   Modal,
@@ -52,6 +53,7 @@ interface ChannelDraft extends Draft {
   sites: string[];
   /** "siteId/projectId" on a control plane, projectId on a Site. */
   projects: string[];
+  healthAlerts: boolean;
 }
 
 const emptySMTP: SMTPRequest = {
@@ -160,6 +162,7 @@ export const NotificationSettingsComponent = () => {
       name: draft.name,
       kind: draft.kind,
       config: configOf(draft),
+      healthAlerts: draft.healthAlerts,
       ...(IS_CONTROL_PLANE
         ? { scope: scopeOf(draft) }
         : {
@@ -198,6 +201,7 @@ export const NotificationSettingsComponent = () => {
       projects: IS_CONTROL_PLANE
         ? (scope?.projects ?? []).map((project) => `${project.siteId}/${project.projectId}`)
         : channel.projectIds,
+      healthAlerts: channel.healthAlerts !== false,
     });
   };
 
@@ -348,7 +352,15 @@ export const NotificationSettingsComponent = () => {
             <Button
               type="primary"
               icon={<PlusOutlined />}
-              onClick={() => setDraft({ ...emptyDraft, scopeMode: 'all', sites: [], projects: [] })}
+              onClick={() =>
+                setDraft({
+                  ...emptyDraft,
+                  scopeMode: 'all',
+                  sites: [],
+                  projects: [],
+                  healthAlerts: true,
+                })
+              }
             >
               New channel
             </Button>
@@ -392,7 +404,20 @@ export const NotificationSettingsComponent = () => {
               dataIndex: 'target',
               render: (target: string) => <span className="font-mono text-xs">{target}</span>,
             },
-            { title: 'Available to', key: 'scope', render: (_, channel) => scopeText(channel) },
+            {
+              title: 'Available to',
+              key: 'scope',
+              render: (_, channel) => (
+                <>
+                  {scopeText(channel)}
+                  {channel.healthAlerts === false && (
+                    <span className="block text-xs text-gray-500 dark:text-gray-400">
+                      No health alerts
+                    </span>
+                  )}
+                </>
+              ),
+            },
             ...(IS_CONTROL_PLANE
               ? []
               : [
@@ -740,6 +765,19 @@ export const NotificationSettingsComponent = () => {
                 onChange={(next: string[]) => set({ projects: next })}
               />
             )}
+            <div className="border-t border-gray-200 pt-3 dark:border-gray-700">
+              <Checkbox
+                checked={draft.healthAlerts}
+                onChange={(event) => set({ healthAlerts: event.target.checked })}
+              >
+                Send Obzly health alerts
+              </Checkbox>
+              <p className="m-0 mt-1 pl-6 text-xs text-gray-500 dark:text-gray-400">
+                {draft.scopeMode === 'projects'
+                  ? 'Only channels open to all projects get these.'
+                  : 'When Obzly itself needs attention, such as a lost replica or stuck uploads. Settings → Health shows its state either way.'}
+              </p>
+            </div>
           </div>
         )}
       </Modal>

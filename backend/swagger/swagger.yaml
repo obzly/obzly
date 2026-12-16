@@ -806,6 +806,10 @@ definitions:
     type: object
   alerting.ChannelChoice:
     properties:
+      healthAlerts:
+        description: HealthAlerts is false for a channel set not to get Obzly health
+          alerts.
+        type: boolean
       id:
         type: string
       kind:
@@ -939,6 +943,9 @@ definitions:
         type: string
       createdBy:
         type: string
+      healthAlerts:
+        description: 'HealthAlerts: it gets alerts about Obzly''s own health.'
+        type: boolean
       id:
         type: string
       kind:
@@ -1111,6 +1118,9 @@ definitions:
     properties:
       allProjects:
         type: boolean
+      healthAlerts:
+        description: 'HealthAlerts: it gets alerts about Obzly''s own health.'
+        type: boolean
       id:
         type: string
       kind:
@@ -1154,6 +1164,9 @@ definitions:
         type: boolean
       config:
         $ref: '#/definitions/alerting.ChannelConfig'
+      healthAlerts:
+        description: 'HealthAlerts: nil keeps the stored choice (on for a new channel).'
+        type: boolean
       kind:
         type: string
       name:
@@ -2334,6 +2347,7 @@ definitions:
     properties:
       format:
         enum:
+        - obzly
         - grafana
         - openobserve
         type: string
@@ -2437,6 +2451,11 @@ definitions:
       folderId:
         type: string
     type: object
+  dashboards_dto.SetKeepWarmRequestDTO:
+    properties:
+      keepWarm:
+        type: boolean
+    type: object
   dashboards_dto.SetPinnedRequestDTO:
     properties:
       pinned:
@@ -2485,6 +2504,11 @@ definitions:
         description: |-
           IsPinned sorts a dashboard to the top of the list; it is shared by the
           project, not per user.
+        type: boolean
+      keepWarm:
+        description: |-
+          KeepWarm has the Site compute its logs panels' finished hours in the
+          background (dashboards_services.Warmer), so opening it reads the cache.
         type: boolean
       projectId:
         type: string
@@ -7946,6 +7970,11 @@ definitions:
         type: string
       id:
         type: string
+      quiet:
+        description: |-
+          Quiet: a problem that went away by itself, such as a replaced replica or a short
+          blip. It shows here but doesn't alert.
+        type: boolean
       status:
         type: string
       title:
@@ -8019,6 +8048,16 @@ definitions:
       diskUsedBytes:
         description: The volume holding LOGS_DATA_DIR.
         type: integer
+      failedMinutes:
+        additionalProperties:
+          items:
+            format: int64
+            type: integer
+          type: array
+        description: |-
+          FailedMinutes are the Unix minutes of the last counterWindow in which each failure*
+          happened: a blip fills one or two, a lasting problem most of them.
+        type: object
       memoryLimitBytes:
         type: integer
       memoryUsedBytes:
@@ -17727,6 +17766,60 @@ paths:
       summary: 'Move a dashboard into a folder, or un-file it (folderId: null)'
       tags:
       - dashboards
+  /projects/dashboards/{projectId}/{dashboardId}/keep-warm:
+    put:
+      consumes:
+      - application/json
+      description: |-
+        The Site computes a kept-warm dashboard's logs panels for each hour as it ends, so the last
+        24 hours open from the cache
+      parameters:
+      - description: Project ID
+        in: path
+        name: projectId
+        required: true
+        type: string
+      - description: Dashboard ID
+        in: path
+        name: dashboardId
+        required: true
+        type: string
+      - description: Keep warm state
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/dashboards_dto.SetKeepWarmRequestDTO'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dashboards_models.Dashboard'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Keep a dashboard fast, or stop
+      tags:
+      - dashboards
   /projects/dashboards/{projectId}/{dashboardId}/panels:
     post:
       consumes:
@@ -18015,8 +18108,9 @@ paths:
     post:
       consumes:
       - application/json
-      description: Best-effort layout-level import (title, panel titles/types/grid
-        position) - queries are not translated; see response Warnings
+      description: An Obzly export (format obzly) is imported whole, queries included.
+        Grafana and OpenObserve imports are layout-level (title, panel titles/types/grid
+        position) - their queries are not translated; see response Warnings
       parameters:
       - description: Project ID
         in: path
@@ -18056,7 +18150,7 @@ paths:
             type: object
       security:
       - BearerAuth: []
-      summary: Import a Grafana or OpenObserve dashboard JSON export
+      summary: Import a dashboard JSON export (Obzly, Grafana or OpenObserve)
       tags:
       - dashboards
   /projects/dashboards/{projectId}/overview:

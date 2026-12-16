@@ -309,7 +309,7 @@ func (r *resultStore) query(ctx context.Context, job *Job, statement string) (*P
 	}
 	defer func() { _ = db.Close() }()
 	db.SetMaxOpenConns(1)
-	spillDir, err := segments.ConfigureMemory(db, limit, filepath.Join(r.dir, "spill"))
+	spillDir, err := segments.ConfigureBudgetedMemory(db, limit, filepath.Join(r.dir, "spill"))
 	if spillDir != "" {
 		defer func() { _ = os.RemoveAll(spillDir) }()
 	}

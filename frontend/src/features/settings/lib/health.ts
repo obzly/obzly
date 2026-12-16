@@ -1,6 +1,12 @@
 import dayjs from 'dayjs';
 
-import type { CheckStatus, HealthCheck, HealthReplica, SiteHealth } from '../../../entity/system';
+import type {
+  CheckStatus,
+  HealthAlertSettings,
+  HealthCheck,
+  HealthReplica,
+  SiteHealth,
+} from '../../../entity/system';
 
 export const CHECK_PILL: Record<CheckStatus, { label: string; cls: string }> = {
   ok: { label: 'OK', cls: 'bg-[var(--v2-ok-soft)] text-[var(--v2-accent)]' },
@@ -37,3 +43,17 @@ export const formatShare = (used: number, total: number): string =>
 /** When the replica was killed over the last day, oldest first. */
 export const recentCrashes = (replica: HealthReplica, now = dayjs()): string[] =>
   (replica.crashes ?? []).filter((at) => now.diff(dayjs(at), 'hour') < 24).sort();
+
+/** Who the Site health alert reaches now. */
+export const healthAlertsNote = ({ mode, channelIds, channels }: HealthAlertSettings): string => {
+  if (channels.length === 0)
+    return 'No channel is open to all projects yet, so nobody is notified. Add one in Notifications & alerting.';
+  const on = channels.filter((channel) => channel.healthAlerts !== false);
+  if (on.length === 0)
+    return 'Every channel has Obzly health alerts turned off, so nobody is notified. Change that in Notifications & alerting.';
+  if (mode === 'all')
+    return `Now ${on.map((channel) => channel.name).join(', ')}; channels added later join by themselves`;
+  if (mode === 'custom' && channelIds.length > 0 && !on.some((c) => channelIds.includes(c.id)))
+    return 'The chosen channels have Obzly health alerts turned off, so nobody is notified.';
+  return 'The alert also shows in the Obzly (system) project';
+};

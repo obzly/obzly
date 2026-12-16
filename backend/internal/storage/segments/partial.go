@@ -132,6 +132,7 @@ func resolvePartial(
 		telemetry.QueryPartialReads.WithLabelValues(record.Stream, "cached").Inc()
 		return path, nil
 	}
+	makeRoom(cacheDir, record.SizeBytes)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return "", err
 	}

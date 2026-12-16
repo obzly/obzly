@@ -34,6 +34,7 @@ func (c *DashboardController) RegisterRoutes(router *gin.RouterGroup) {
 	dashboardRoutes.GET("/:dashboardId", c.GetDashboard)
 	dashboardRoutes.PUT("/:dashboardId", c.UpdateDashboard)
 	dashboardRoutes.PUT("/:dashboardId/pin", c.SetPinned)
+	dashboardRoutes.PUT("/:dashboardId/keep-warm", c.SetKeepWarm)
 	dashboardRoutes.PUT("/:dashboardId/folder", c.SetDashboardFolder)
 	dashboardRoutes.POST("/:dashboardId/panels", c.AppendPanel)
 	dashboardRoutes.DELETE("/:dashboardId", c.DeleteDashboard)
@@ -317,6 +318,49 @@ func (c *DashboardController) SetPinned(ctx *gin.Context) {
 	}
 
 	dashboard, err := c.dashboardService.SetPinned(projectID, dashboardID, request.Pinned, user)
+	if err != nil {
+		c.handleError(ctx, err)
+		return
+	}
+
+	ctx.JSON(http.StatusOK, dashboard)
+}
+
+// SetKeepWarm
+// @Summary Keep a dashboard fast, or stop
+// @Description The Site computes a kept-warm dashboard's logs panels for each hour as it ends, so the last
+// @Description 24 hours open from the cache
+// @Tags dashboards
+// @Accept json
+// @Produce json
+// @Security BearerAuth
+// @Param projectId path string true "Project ID"
+// @Param dashboardId path string true "Dashboard ID"
+// @Param request body dashboards_dto.SetKeepWarmRequestDTO true "Keep warm state"
+// @Success 200 {object} dashboards_models.Dashboard
+// @Failure 400 {object} map[string]string
+// @Failure 401 {object} map[string]string
+// @Failure 403 {object} map[string]string
+// @Router /projects/dashboards/{projectId}/{dashboardId}/keep-warm [put]
+func (c *DashboardController) SetKeepWarm(ctx *gin.Context) {
+	user, ok := users_middleware.GetUserFromContext(ctx)
+	if !ok {
+		ctx.JSON(http.StatusUnauthorized, gin.H{"error": "User not authenticated"})
+		return
+	}
+
+	projectID, dashboardID, ok := parseProjectAndDashboardID(ctx)
+	if !ok {
+		return
+	}
+
+	var request dashboards_dto.SetKeepWarmRequestDTO
+	if err := ctx.ShouldBindJSON(&request); err != nil {
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request format"})
+		return
+	}
+
+	dashboard, err := c.dashboardService.SetKeepWarm(projectID, dashboardID, request.KeepWarm, user)
 	if err != nil {
 		c.handleError(ctx, err)
 		return
@@ -682,8 +726,8 @@ func (c *DashboardController) GenerateOverview(ctx *gin.Context) {
 }
 
 // ImportDashboard
-// @Summary Import a Grafana or OpenObserve dashboard JSON export
-// @Description Best-effort layout-level import (title, panel titles/types/grid position) - queries are not translated; see response Warnings
+// @Summary Import a dashboard JSON export (Obzly, Grafana or OpenObserve)
+// @Description An Obzly export (format obzly) is imported whole, queries included. Grafana and OpenObserve imports are layout-level (title, panel titles/types/grid position) - their queries are not translated; see response Warnings
 // @Tags dashboards
 // @Accept json
 // @Produce json

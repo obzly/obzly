@@ -4,6 +4,7 @@ import {
   DownOutlined,
   DownloadOutlined,
   EditOutlined,
+  ExportOutlined,
   FolderOutlined,
   FullscreenExitOutlined,
   FullscreenOutlined,
@@ -14,6 +15,7 @@ import {
   PushpinFilled,
   PushpinOutlined,
   ReloadOutlined,
+  RocketOutlined,
   SettingOutlined,
   ThunderboltOutlined,
 } from '@ant-design/icons';
@@ -44,8 +46,10 @@ import {
   dashboardApi,
 } from '../../../entity/dashboards';
 import { ProjectRole } from '../../../entity/users';
+import { downloadText } from '../../../shared/lib';
 import { Card } from '../../../shared/ui/v2';
 import { type TimeRange, TimeRangePickerComponent } from '../../query';
+import { dashboardExportFileName, dashboardExportJSON } from '../lib/dashboardExport';
 import { type DashboardFilters, EMPTY_FILTERS } from '../lib/dashboardFilters';
 import { dashboardTemplates } from '../lib/dashboardTemplates';
 import { PANEL_TYPE_OPTIONS } from '../lib/panelDescription';
@@ -156,6 +160,23 @@ export const DashboardsComponent = ({
     );
     try {
       await dashboardApi.setPinned(projectId, dashboard.id, nextPinned);
+      loadDashboards(dashboard.id);
+    } catch (e) {
+      message.error((e as Error).message);
+      loadDashboards(dashboard.id);
+    }
+  };
+
+  const handleToggleKeepWarm = async (dashboard: Dashboard) => {
+    const keepWarm = !dashboard.keepWarm;
+    setDashboards((prev) => prev.map((d) => (d.id === dashboard.id ? { ...d, keepWarm } : d)));
+    try {
+      await dashboardApi.setKeepWarm(projectId, dashboard.id, keepWarm);
+      message.success(
+        keepWarm
+          ? 'Kept fast: each hour of the last day is computed as it ends'
+          : 'No longer kept fast',
+      );
       loadDashboards(dashboard.id);
     } catch (e) {
       message.error((e as Error).message);
@@ -298,11 +319,22 @@ export const DashboardsComponent = ({
         tabs: template.buildTabs(),
         variables: template.variables,
       });
+      if (template.keepWarm) {
+        await dashboardApi.setKeepWarm(projectId, dashboard.id, true);
+      }
       await loadDashboards(dashboard.id);
       message.success(`"${template.title}" dashboard created`);
     } catch (e) {
       message.error((e as Error).message);
     }
+  };
+
+  const handleExport = (dashboard: Dashboard) => {
+    downloadText(
+      dashboardExportFileName(dashboard.title),
+      dashboardExportJSON(dashboard),
+      'application/json',
+    );
   };
 
   const handleDeleteDashboard = async () => {
@@ -480,6 +512,34 @@ export const DashboardsComponent = ({
             />
           </Tooltip>
         )}
+        {selected && canWrite && (
+          <Tooltip
+            title={
+              selected.keepWarm
+                ? 'Kept fast: the Site computes the logs panels for each hour as it ends, so the last day opens from the cache. Click to stop.'
+                : 'Keep fast: have the Site compute the logs panels for each hour as it ends, so the last day opens from the cache. Uses some background work every 10 minutes.'
+            }
+          >
+            <Button
+              size="small"
+              icon={<RocketOutlined />}
+              aria-label={selected.keepWarm ? 'Stop keeping fast' : 'Keep fast'}
+              aria-pressed={!!selected.keepWarm}
+              className={selected.keepWarm ? 'text-accent-600 dark:text-accent-400' : ''}
+              onClick={() => handleToggleKeepWarm(selected)}
+            />
+          </Tooltip>
+        )}
+        {selected && (
+          <Tooltip title="Export: download as JSON, to import into another project or Obzly">
+            <Button
+              size="small"
+              icon={<ExportOutlined />}
+              aria-label="Export"
+              onClick={() => handleExport(selected)}
+            />
+          </Tooltip>
+        )}
         {selected && (
           <Tooltip title="View as JSON">
             <Button
@@ -551,7 +611,7 @@ export const DashboardsComponent = ({
 
       {!selected && (
         <Card className="items-center py-10 text-center">
-          <Empty description="No dashboards yet - create a blank one, generate the auto Overview, or import an existing Grafana/OpenObserve dashboard." />
+          <Empty description="No dashboards yet - create a blank one, generate the auto Overview, or import a dashboard exported from Obzly, Grafana or OpenObserve." />
         </Card>
       )}
 
@@ -726,19 +786,33 @@ export const DashboardsComponent = ({
           open
           onCancel={() => setShowJsonModal(false)}
           footer={
-            <Button
-              onClick={() => {
-                navigator.clipboard.writeText(JSON.stringify(selected, null, 2));
-                message.success('Copied to clipboard');
-              }}
-            >
-              Copy
-            </Button>
+            <>
+              <Button
+                onClick={() => {
+                  navigator.clipboard
+                    .writeText(dashboardExportJSON(selected))
+                    .then(() => message.success('Copied to clipboard'))
+                    .catch(() => message.error("Couldn't copy: select the JSON and copy it"));
+                }}
+              >
+                Copy
+              </Button>
+              <Button
+                type="primary"
+                icon={<ExportOutlined />}
+                onClick={() => handleExport(selected)}
+              >
+                Download
+              </Button>
+            </>
           }
           width={720}
         >
+          <p className="mt-0 text-sm text-gray-600 dark:text-gray-300">
+            What Export writes. Import it in any project with Source set to Obzly dashboard JSON.
+          </p>
           <pre className="max-h-[60vh] overflow-auto rounded bg-gray-50 p-3 text-xs dark:bg-gray-900">
-            {JSON.stringify(selected, null, 2)}
+            {dashboardExportJSON(selected)}
           </pre>
         </Modal>
       )}

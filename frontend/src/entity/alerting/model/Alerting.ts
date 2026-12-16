@@ -165,6 +165,8 @@ export interface SettingsChannel {
   projectIds: string[];
   usedBy: number;
   updatedAt: string;
+  /** It gets alerts about Obzly's own health; absent means yes. */
+  healthAlerts?: boolean;
   useEmoji: boolean;
   templateOverride: boolean;
   templateSubject: string;
@@ -182,6 +184,7 @@ export interface SettingsChannelRequest {
   scope?: ChannelScope;
   allProjects?: boolean;
   projectIds?: string[];
+  healthAlerts?: boolean;
 }
 
 export interface SMTPSettings {
