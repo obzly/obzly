@@ -919,6 +919,11 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
     request headers; load balancer checks of `/` log at Debug; a failed MCP tool call logs why
     (`failure`, `reason`), without the values it was given.
 
+- **v1.3.4** - Nothing to configure.
+  - **SQL mode, SQL panels, SQL alert rules and the MCP SQL tools accept `WITH` queries (CTEs).**
+    Before, any query not starting with `SELECT` was refused with "query must be a single SELECT
+    statement"; a query that starts with anything else now says it must start with SELECT or WITH.
+
 ## Order
 
 1. **Each Site first**, then the control plane last: the control plane ships the UI and must not

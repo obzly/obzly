@@ -199,8 +199,9 @@ replacement of the structured builder, which stays available as an "Advanced fil
      `WHERE message = 'delete the cache'` for containing the word "delete" inside quoted data; caught in
      review before shipping. The scanner knows only `'...'` and `"..."`, so the string forms DuckDB ends
      elsewhere (`E'...'` with backslash escapes, `$$...$$`/`$tag$...$tag$`), any `$` outside a string, an
-     unterminated quote and comments are refused. DuckDB's own parser (`json_serialize_sql`) then has to
-     see exactly one SELECT.
+     unterminated quote and comments are refused. The statement must start with `SELECT` or `WITH`
+     (CTEs); DuckDB's own parser (`json_serialize_sql`) then has to see exactly one SELECT, reading only
+     `logs` and its own CTEs.
   2. The `logs` table is materialized from the project's own segments — the user's SQL only ever
      references it by name, never a file path or another project's data.
   3. `SET enable_external_access=false` on the (fresh, single-use, thrown-away-after) connection before

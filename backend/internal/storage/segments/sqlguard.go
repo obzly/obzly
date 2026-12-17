@@ -4,7 +4,7 @@
 //     statement in one call ("SELECT 1; DROP TABLE logs" drops the table).
 //     A quote-aware scanner splits on top-level ';'; one trailing ';' is
 //     trimmed.
-//  2. Must be a SELECT.
+//  2. Must be a SELECT, or a WITH (CTEs) ending in one.
 //  3. A keyword blocklist (PRAGMA, SET, ATTACH, COPY, ...) and a function
 //     blocklist (settings, secrets, files, query()) as defense in depth.
 //  4. The caller runs it with enable_external_access=false (blocks file
@@ -62,6 +62,12 @@ var blockedFunctionName = regexp.MustCompile(`(?i)^(?:` + blockedFunctionNames +
 
 var errNotSelect = errors.New("query must be a single SELECT statement")
 
+var errNotSelectStart = errors.New("query must start with SELECT or WITH")
+
+// selectStart: a CTE query is still one SELECT; DuckDB's parser
+// (ParsesAsSingleSelect) confirms what follows the WITH.
+var selectStart = regexp.MustCompile(`(?i)^(select|with)\b`)
+
 // scannedStatement is one ';'-separated statement, plus a copy with every
 // quoted string and identifier blanked out for the keyword scan, and one
 // with only '...' strings blanked for the function scan.
@@ -71,8 +77,9 @@ type scannedStatement struct {
 	code     string
 }
 
-// ValidateSingleStatementSelect checks sqlText is exactly one SELECT with no
-// blockedKeywords and returns the trimmed statement, ready to execute.
+// ValidateSingleStatementSelect checks sqlText is exactly one SELECT (CTEs
+// allowed) with no blockedKeywords and returns the trimmed statement, ready
+// to execute.
 func ValidateSingleStatementSelect(sqlText string) (string, error) {
 	statements, err := scanStatements(sqlText)
 	if err != nil {
@@ -95,8 +102,8 @@ func ValidateSingleStatementSelect(sqlText string) (string, error) {
 
 	statement := strings.TrimSpace(nonEmpty[0].text)
 
-	if !strings.HasPrefix(strings.ToLower(statement), "select") {
-		return "", errNotSelect
+	if !selectStart.MatchString(statement) {
+		return "", errNotSelectStart
 	}
 
 	// Scan the redacted copy so string literals like 'delete the cache' don't

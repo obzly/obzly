@@ -133,7 +133,7 @@ type logContextArgs struct {
 type logsSQLArgs struct {
 	projectArgs
 	windowArgs
-	SQL string `json:"sql" jsonschema:"One DuckDB SELECT over table logs(timestamp, level, message, client_ip, trace_id, span_id, fields JSON), already limited to the project and window. level is stored lowercase: compare with 'error', 'warn', 'info', 'debug', 'fatal'. Custom fields live in the JSON column fields under underscore names (k8s_pod_name, service_name, http_status_code): json_extract_string(fields, '$.k8s_pod_name'); cast numbers, e.g. CAST(json_extract_string(fields, '$.duration_ms') AS DOUBLE). Up to 200 rows are returned; add ORDER BY and LIMIT."`
+	SQL string `json:"sql" jsonschema:"One DuckDB SELECT (WITH ... SELECT is fine) over table logs(timestamp, level, message, client_ip, trace_id, span_id, fields JSON), already limited to the project and window. level is stored lowercase: compare with 'error', 'warn', 'info', 'debug', 'fatal'. Custom fields live in the JSON column fields under underscore names (k8s_pod_name, service_name, http_status_code): json_extract_string(fields, '$.k8s_pod_name'); cast numbers, e.g. CAST(json_extract_string(fields, '$.duration_ms') AS DOUBLE). Up to 200 rows are returned; add ORDER BY and LIMIT."`
 }
 
 type patternsArgs struct {

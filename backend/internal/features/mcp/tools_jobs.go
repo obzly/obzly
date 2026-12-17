@@ -80,7 +80,7 @@ type getQueryResultArgs struct {
 
 type queryResultSQLArgs struct {
 	queryIDArgs
-	SQL string `json:"sql" jsonschema:"One DuckDB SELECT over table result - the finished query's rows. A search's rows have columns timestamp, level, message, fields (JSON), trace_id, span_id, client_ip, id; a SQL query's rows have its own columns. Up to 200 rows are returned; add ORDER BY and LIMIT."`
+	SQL string `json:"sql" jsonschema:"One DuckDB SELECT (WITH ... SELECT is fine) over table result - the finished query's rows. A search's rows have columns timestamp, level, message, fields (JSON), trace_id, span_id, client_ip, id; a SQL query's rows have its own columns. Up to 200 rows are returned; add ORDER BY and LIMIT."`
 }
 
 // jobIDPattern is the Site's job id (logs_queryjobs).

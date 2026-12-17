@@ -81,6 +81,38 @@ func Test_ExecuteSQLQuery_ReturnsSeededLogs(t *testing.T) {
 	assert.Equal(t, "second message", response.Rows[1][0])
 }
 
+func Test_ExecuteSQLQuery_WithQuery_ReturnsRows(t *testing.T) {
+	router := CreateLogQueryTestRouter()
+	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
+	uniqueID := uuid.New().String()
+	project, _ := projects_testing.CreateTestProjectWithToken(
+		fmt.Sprintf("SQL WITH Test %s", uniqueID[:8]), owner.Token, router,
+	)
+
+	logItems := CreateLogItemsWithMessages(
+		uniqueID, []string{"GET /admin/list;", "GET /admin/list;x", "GET /admin/list"}, logs_core.LogLevelInfo, nil,
+	)
+	SubmitLogsAndProcess(t, router, project.ID, logItems)
+	WaitForLogsToBeIndexed(t, router, project.ID, len(logItems), uniqueID, "Bearer "+owner.Token)
+
+	response := executeSQLQuery(
+		t, project.ID, owner.Token,
+		fmt.Sprintf(
+			`WITH mine AS (SELECT message FROM logs WHERE json_extract_string(fields, '$.test_id') = '%s')
+			SELECT count(*) FILTER (WHERE contains(message, ';')) AS has_semicolon,
+				count(*) FILTER (WHERE ends_with(message, ';')) AS ends_semicolon
+			FROM mine`,
+			uniqueID,
+		),
+		http.StatusOK,
+	)
+
+	require.NotNil(t, response)
+	require.Len(t, response.Rows, 1)
+	assert.EqualValues(t, 2, response.Rows[0][0])
+	assert.EqualValues(t, 1, response.Rows[0][1])
+}
+
 func Test_ExecuteSQLQuery_DisallowedStatement_ReturnsBadRequest(t *testing.T) {
 	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	router := CreateLogQueryTestRouter()
