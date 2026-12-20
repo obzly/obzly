@@ -63,6 +63,17 @@ const (
 
 var errTransferStalled = errors.New("object storage transfer stalled")
 
+// readOptions keep the AWS SDK from logging "Skipped validation of multipart
+// checksum" on every read of a multipart upload (its parts' checksums can't
+// be checked whole); S3 still verifies the parts on upload.
+var readOptions = &blob.ReaderOptions{BeforeRead: func(as func(any) bool) error {
+	var options *[]func(*s3.Options)
+	if as(&options) {
+		*options = append(*options, func(o *s3.Options) { o.DisableLogOutputChecksumValidationSkipped = true })
+	}
+	return nil
+}}
+
 // ObjectStore wraps a gocloud.dev/blob.Bucket for the cold tier: segment
 // uploads and on-demand downloads. The provider comes from NewObjectStore's
 // URL ("s3://bucket", "gs://bucket", "azblob://container", "file:///path",
@@ -146,7 +157,7 @@ func (o *ObjectStore) Download(ctx context.Context, key, localPath string) (err 
 
 	ctx, progress, stop := watchTransfer(ctx, transferStallTimeout)
 	defer stop()
-	reader, err := o.bucket.NewReader(ctx, key, nil)
+	reader, err := o.bucket.NewReader(ctx, key, readOptions)
 	if err != nil {
 		return fmt.Errorf("failed to open object storage reader for %q: %w", key, err)
 	}
@@ -204,7 +215,7 @@ func (o *ObjectStore) CopyRange(ctx context.Context, key string, offset, length 
 	defer observeObjectStoreOp(opDownload, time.Now(), &err)
 	ctx, progress, stop := watchTransfer(ctx, transferStallTimeout)
 	defer stop()
-	reader, err := o.bucket.NewRangeReader(ctx, key, offset, length, nil)
+	reader, err := o.bucket.NewRangeReader(ctx, key, offset, length, readOptions)
 	if err != nil {
 		return fmt.Errorf("failed to open a range of %q: %w", key, err)
 	}
@@ -224,7 +235,7 @@ func (o *ObjectStore) CopyRange(ctx context.Context, key string, offset, length 
 // partially downloaded segment (partial.go).
 func (o *ObjectStore) ReadRange(ctx context.Context, key string, offset, length int64) (data []byte, err error) {
 	defer observeObjectStoreOp(opDownload, time.Now(), &err)
-	reader, err := o.bucket.NewRangeReader(ctx, key, offset, length, nil)
+	reader, err := o.bucket.NewRangeReader(ctx, key, offset, length, readOptions)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open a range of %q: %w", key, err)
 	}

@@ -266,6 +266,16 @@ func Test_Window_AcceptsDatesAndRFC3339(t *testing.T) {
 	assert.Equal(t, "2026-09-25", day)
 }
 
+func Test_Window_WhenTheStartIsNotBeforeTheEnd_NamesBothTimes(t *testing.T) {
+	_, err := windowArgs{From: "2026-09-24T08:00:00Z", To: "2026-09-24T06:00:00Z"}.window()
+	assert.EqualError(t, err,
+		"the window start (2026-09-24T08:00:00Z) must be before its end (2026-09-24T06:00:00Z)")
+
+	future := time.Now().UTC().Add(2 * time.Hour).Format(time.RFC3339)
+	_, err = windowArgs{From: future}.window()
+	assert.ErrorContains(t, err, "the start is in the future - times without an offset are UTC")
+}
+
 func Test_MarkUntrusted_AddsTheNotice(t *testing.T) {
 	marked := markUntrusted(map[string]any{"logs": []any{}})
 	assert.Equal(t, untrustedDataNotice, marked[untrustedDataKey])

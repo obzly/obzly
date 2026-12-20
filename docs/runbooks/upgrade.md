@@ -947,6 +947,18 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
   - **Data Sources**: Codex CLI, Gemini CLI, LiteLLM proxy, Amazon Bedrock and Azure OpenAI. The
     Bedrock and Azure collectors use the same collector image (0.166.0); Azure needs a service
     principal or managed identity with Monitoring Reader.
+  - **Web analytics builds the hours of very busy projects.** An hour whose whole read timed out (2
+    minutes, `web analytics hour failed ... context deadline exceeded` every few minutes) is now read
+    in halves down to 5 minutes, as one that ran out of memory already was, and the project's next
+    hours start at that slice for a day. An hour gets 20 minutes in all. Missing hours of the last 7
+    days fill in over the following passes.
+  - **Workers no longer deadlock on the log source index** (`failed to update the log source index:
+    deadlock detected`): workers flushing the same project write its sources in one order.
+  - **No more `Skipped validation of multipart checksum` warnings** from the AWS SDK on cold-tier
+    reads of segments uploaded in parts.
+  - **MCP and SQL errors say more**: a window whose start isn't before its end names both times (and
+    says when the start is in the future), and DuckDB's `Malformed JSON` error suggests
+    `json_valid(...)` or `TRY_CAST(... AS JSON)`.
 
 ## Order
 

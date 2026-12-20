@@ -1429,7 +1429,14 @@ func (w windowArgs) windowWithin(limit time.Duration) (*logs_core.TimeRangeDTO, 
 		from = to.Add(-defaultSince)
 	}
 	if !from.Before(to) {
-		return nil, fmt.Errorf("the window start must be before its end")
+		// The times as read, so a caller can see a swapped pair or a local
+		// time taken as UTC.
+		message := fmt.Sprintf("the window start (%s) must be before its end (%s)",
+			from.Format(time.RFC3339), to.Format(time.RFC3339))
+		if from.After(time.Now().UTC()) {
+			message += "; the start is in the future - times without an offset are UTC"
+		}
+		return nil, errors.New(message)
 	}
 	if limit > 0 && to.Sub(from) > limit {
 		return nil, fmt.Errorf("the window is %s; this tool allows at most %s - narrow since or from/to",

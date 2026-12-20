@@ -32,6 +32,12 @@ var userSQLErrorTypes = map[duckdb.ErrorType]bool{
 	duckdb.ErrorTypeParameterNotResolved: true, duckdb.ErrorTypeParameterNotAllowed: true,
 }
 
+// malformedJSONHint follows DuckDB's "Malformed JSON" error: a JSON
+// function was given a value that isn't JSON, most often a plain-text
+// message.
+const malformedJSONHint = " (a value given to a JSON function isn't JSON - message is often plain text: " +
+	"keep those rows out with json_valid(message), or read it as TRY_CAST(message AS JSON))"
+
 // maxSQLResultRows caps rows read and returned by ExecuteSQLQuery: a guard
 // against a query without its own LIMIT. SQL mode is not for bulk export.
 const maxSQLResultRows = 10_000
@@ -617,6 +623,9 @@ func userSQLError(err error) error {
 		message := duckErr.Msg
 		if len(message) > maxSQLErrorBytes {
 			message = cutUTF8(message, maxSQLErrorBytes) + "..."
+		}
+		if strings.Contains(duckErr.Msg, "Malformed JSON") {
+			message += malformedJSONHint
 		}
 		return fmt.Errorf("invalid query: %s", message)
 	}
