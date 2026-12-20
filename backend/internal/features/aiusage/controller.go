@@ -27,6 +27,105 @@ func (c *AIUsageController) RegisterRoutes(router *gin.RouterGroup) {
 	routes.GET("/events/:projectId", c.GetEvents)
 	routes.GET("/llm/overview/:projectId", c.GetLLMOverview)
 	routes.GET("/llm/calls/:projectId", c.GetLLMCalls)
+	routes.GET("/llm/agents/:projectId", c.GetLLMAgents)
+	routes.GET("/llm/evaluations/:projectId", c.GetLLMEvaluations)
+	routes.GET("/coding-agents/:projectId", c.GetCodingAgents)
+}
+
+// GetCodingAgents
+// @Summary Codex CLI and Gemini CLI usage
+// @Description Requests, tokens, cost (Codex's own estimate; Gemini CLI's from model prices), tools and errors per agent, with users, models and tools.
+// @Tags ai-usage
+// @Produce json
+// @Security BearerAuth
+// @Param projectId path string true "Project ID"
+// @Param from query string true "Range start, RFC3339"
+// @Param to query string true "Range end, RFC3339"
+// @Success 200 {object} aiusage.CodingAgentsResponseDTO
+// @Failure 400 {object} map[string]string
+// @Failure 401 {object} map[string]string
+// @Failure 403 {object} map[string]string
+// @Router /ai-usage/coding-agents/{projectId} [get]
+func (c *AIUsageController) GetCodingAgents(ctx *gin.Context) {
+	user, ok := users_middleware.GetUserFromContext(ctx)
+	if !ok {
+		ctx.JSON(http.StatusUnauthorized, gin.H{"error": "User not authenticated"})
+		return
+	}
+	projectID, filter, ok := parseCommon(ctx)
+	if !ok {
+		return
+	}
+	response, err := c.service.GetCodingAgents(ctx.Request.Context(), projectID, &filter, user)
+	if err != nil {
+		c.handleError(ctx, err)
+		return
+	}
+	ctx.JSON(http.StatusOK, response)
+}
+
+// GetLLMEvaluations
+// @Summary Evaluation scores
+// @Description Results of gen_ai.evaluation.result events per evaluation: count, average, min and max score, top labels.
+// @Tags ai-usage
+// @Produce json
+// @Security BearerAuth
+// @Param projectId path string true "Project ID"
+// @Param from query string true "Range start, RFC3339"
+// @Param to query string true "Range end, RFC3339"
+// @Success 200 {object} aiusage.EvaluationsResponseDTO
+// @Failure 400 {object} map[string]string
+// @Failure 401 {object} map[string]string
+// @Failure 403 {object} map[string]string
+// @Router /ai-usage/llm/evaluations/{projectId} [get]
+func (c *AIUsageController) GetLLMEvaluations(ctx *gin.Context) {
+	user, ok := users_middleware.GetUserFromContext(ctx)
+	if !ok {
+		ctx.JSON(http.StatusUnauthorized, gin.H{"error": "User not authenticated"})
+		return
+	}
+	projectID, filter, ok := parseCommon(ctx)
+	if !ok {
+		return
+	}
+	response, err := c.service.GetEvaluations(projectID, &filter, user)
+	if err != nil {
+		c.handleError(ctx, err)
+		return
+	}
+	ctx.JSON(http.StatusOK, response)
+}
+
+// GetLLMAgents
+// @Summary Agent runs
+// @Description Agents (traces with an invoke_agent span), their tools, the failed and slowest runs, possible loops and the costliest conversations. Never returns message content.
+// @Tags ai-usage
+// @Produce json
+// @Security BearerAuth
+// @Param projectId path string true "Project ID"
+// @Param from query string true "Range start, RFC3339"
+// @Param to query string true "Range end, RFC3339"
+// @Success 200 {object} aiusage.AgentsResponseDTO
+// @Failure 400 {object} map[string]string
+// @Failure 401 {object} map[string]string
+// @Failure 403 {object} map[string]string
+// @Router /ai-usage/llm/agents/{projectId} [get]
+func (c *AIUsageController) GetLLMAgents(ctx *gin.Context) {
+	user, ok := users_middleware.GetUserFromContext(ctx)
+	if !ok {
+		ctx.JSON(http.StatusUnauthorized, gin.H{"error": "User not authenticated"})
+		return
+	}
+	projectID, filter, ok := parseCommon(ctx)
+	if !ok {
+		return
+	}
+	response, err := c.service.GetLLMAgents(ctx.Request.Context(), projectID, &filter, user)
+	if err != nil {
+		c.handleError(ctx, err)
+		return
+	}
+	ctx.JSON(http.StatusOK, response)
 }
 
 // GetLLMOverview
@@ -38,7 +137,7 @@ func (c *AIUsageController) RegisterRoutes(router *gin.RouterGroup) {
 // @Param projectId path string true "Project ID"
 // @Param from query string true "Range start, RFC3339"
 // @Param to query string true "Range end, RFC3339"
-// @Param groupBy query string false "Breakdown: service (default), model, provider or operation"
+// @Param groupBy query string false "Breakdown: service (default), model, provider, operation, agent, user, customer or feature"
 // @Param bucketSeconds query int false "Timeseries bucket size; picked from the range when omitted"
 // @Param compare query string false "previous: add the summary of the equally long window before the range"
 // @Success 200 {object} aiusage.LLMOverviewResponseDTO

@@ -147,6 +147,143 @@ definitions:
           type: string
         type: array
     type: object
+  aicontent.Settings:
+    properties:
+      captureContent:
+        type: boolean
+      contentRetentionDays:
+        type: integer
+      contentSamplePercent:
+        type: integer
+      customerAttribute:
+        type: string
+      featureAttribute:
+        type: string
+      projectId:
+        type: string
+      redactContent:
+        type: boolean
+      updatedAt:
+        type: string
+      updatedBy:
+        type: string
+    type: object
+  aicontent.SettingsRequest:
+    properties:
+      captureContent:
+        type: boolean
+      contentRetentionDays:
+        type: integer
+      contentSamplePercent:
+        type: integer
+      customerAttribute:
+        type: string
+      featureAttribute:
+        type: string
+      redactContent:
+        type: boolean
+    type: object
+  aiusage.AgentRowDTO:
+    properties:
+      costUsd:
+        type: number
+      failed:
+        type: integer
+      inputTokens:
+        type: integer
+      lastRun:
+        type: integer
+      llmCalls:
+        type: integer
+      loops:
+        description: 'Loops: runs that called one tool loopToolRepeats times or more.'
+        type: integer
+      name:
+        type: string
+      outputTokens:
+        type: integer
+      p50Ms:
+        type: number
+      p95Ms:
+        type: number
+      runs:
+        type: integer
+      toolCalls:
+        type: integer
+      toolErrors:
+        type: integer
+      unpriced:
+        type: boolean
+    type: object
+  aiusage.AgentRunDTO:
+    properties:
+      agent:
+        type: string
+      conversationId:
+        type: string
+      costUsd:
+        type: number
+      durationMs:
+        type: number
+      failed:
+        type: boolean
+      inputTokens:
+        type: integer
+      llmCalls:
+        type: integer
+      loop:
+        type: boolean
+      mostToolRepeats:
+        type: integer
+      outputTokens:
+        type: integer
+      service:
+        type: string
+      started:
+        type: integer
+      toolCalls:
+        type: integer
+      toolErrors:
+        type: integer
+      traceId:
+        type: string
+      unpricedTokens:
+        type: boolean
+    type: object
+  aiusage.AgentToolDTO:
+    properties:
+      calls:
+        type: integer
+      errors:
+        type: integer
+      name:
+        type: string
+      p95Ms:
+        type: number
+      runs:
+        type: integer
+    type: object
+  aiusage.AgentsResponseDTO:
+    properties:
+      agents:
+        items:
+          $ref: '#/definitions/aiusage.AgentRowDTO'
+        type: array
+      conversations:
+        items:
+          $ref: '#/definitions/aiusage.ConversationDTO'
+        type: array
+      loopRepeats:
+        type: integer
+      runs:
+        items:
+          $ref: '#/definitions/aiusage.AgentRunDTO'
+        type: array
+      tools:
+        items:
+          $ref: '#/definitions/aiusage.AgentToolDTO'
+        type: array
+    type: object
   aiusage.BreakdownRowDTO:
     properties:
       cacheCreationTokens:
@@ -170,6 +307,13 @@ definitions:
     type: object
   aiusage.Budget:
     properties:
+      alertOnAnomaly:
+        type: boolean
+      alertOnForecast:
+        description: |-
+          AlertOnForecast: alert once the period is on course to pass the
+          budget. AlertOnAnomaly: alert on a day well above the usual.
+        type: boolean
       amountUsd:
         type: number
       channelIds:
@@ -220,6 +364,10 @@ definitions:
     type: object
   aiusage.BudgetRequest:
     properties:
+      alertOnAnomaly:
+        type: boolean
+      alertOnForecast:
+        type: boolean
       amountUsd:
         type: number
       channelIds:
@@ -282,6 +430,130 @@ definitions:
           $ref: '#/definitions/aiusage.BudgetGroupDTO'
         type: array
     type: object
+  aiusage.CodingAgentBreakdownDTO:
+    properties:
+      agent:
+        type: string
+      costUsd:
+        type: number
+      failures:
+        type: integer
+      key:
+        type: string
+      requests:
+        type: integer
+      tokens:
+        type: integer
+    type: object
+  aiusage.CodingAgentRowDTO:
+    properties:
+      agent:
+        type: string
+      cachedTokens:
+        type: integer
+      costSource:
+        description: 'CostSource: "reported" (the agent''s estimate) or "prices".'
+        type: string
+      costUsd:
+        type: number
+      errors:
+        type: integer
+      inputTokens:
+        type: integer
+      lastSeen:
+        type: integer
+      outputTokens:
+        type: integer
+      p95Ms:
+        type: number
+      prompts:
+        type: integer
+      reasoningTokens:
+        type: integer
+      requests:
+        type: integer
+      sessions:
+        type: integer
+      toolCalls:
+        type: integer
+      toolFailures:
+        type: integer
+      unpricedModels:
+        items:
+          type: string
+        type: array
+      users:
+        type: integer
+    type: object
+  aiusage.CodingAgentsResponseDTO:
+    properties:
+      agents:
+        items:
+          $ref: '#/definitions/aiusage.CodingAgentRowDTO'
+        type: array
+      models:
+        items:
+          $ref: '#/definitions/aiusage.CodingAgentBreakdownDTO'
+        type: array
+      tools:
+        items:
+          $ref: '#/definitions/aiusage.CodingAgentBreakdownDTO'
+        type: array
+      users:
+        items:
+          $ref: '#/definitions/aiusage.CodingAgentBreakdownDTO'
+        type: array
+    type: object
+  aiusage.ContentItemDTO:
+    properties:
+      agent:
+        type: string
+      eventName:
+        type: string
+      fields:
+        additionalProperties:
+          type: string
+        description: 'Fields: content field (aicontent.ContentFields) to its text.'
+        type: object
+      model:
+        type: string
+      operation:
+        type: string
+      redacted:
+        type: boolean
+      service:
+        type: string
+      source:
+        type: string
+      spanId:
+        type: string
+      timestamp:
+        type: integer
+      traceId:
+        type: string
+    type: object
+  aiusage.ContentResponseDTO:
+    properties:
+      items:
+        items:
+          $ref: '#/definitions/aiusage.ContentItemDTO'
+        type: array
+    type: object
+  aiusage.ConversationDTO:
+    properties:
+      costUsd:
+        type: number
+      id:
+        type: string
+      inputTokens:
+        type: integer
+      outputTokens:
+        type: integer
+      runs:
+        type: integer
+      unpriced:
+        type: boolean
+    type: object
   aiusage.ErrorRowDTO:
     properties:
       count:
@@ -294,6 +566,44 @@ definitions:
         type: string
       statusCode:
         type: string
+    type: object
+  aiusage.EvaluationLabelDTO:
+    properties:
+      count:
+        type: integer
+      label:
+        type: string
+    type: object
+  aiusage.EvaluationRowDTO:
+    properties:
+      average:
+        description: Average, Min and Max of gen_ai.evaluation.score.value (when scored).
+        type: number
+      errors:
+        type: integer
+      labels:
+        items:
+          $ref: '#/definitions/aiusage.EvaluationLabelDTO'
+        type: array
+      last:
+        type: integer
+      max:
+        type: number
+      min:
+        type: number
+      name:
+        type: string
+      results:
+        type: integer
+      scored:
+        type: integer
+    type: object
+  aiusage.EvaluationsResponseDTO:
+    properties:
+      evaluations:
+        items:
+          $ref: '#/definitions/aiusage.EvaluationRowDTO'
+        type: array
     type: object
   aiusage.EventsResponseDTO:
     properties:
@@ -311,6 +621,15 @@ definitions:
       total:
         type: integer
     type: object
+  aiusage.FillCommonPricesRequest:
+    properties:
+      models:
+        items:
+          type: string
+        type: array
+      update:
+        type: boolean
+    type: object
   aiusage.FillCommonPricesResponseDTO:
     properties:
       added:
@@ -321,6 +640,8 @@ definitions:
         items:
           type: string
         type: array
+      updated:
+        type: integer
     type: object
   aiusage.FilterOptionsDTO:
     properties:
@@ -364,6 +685,8 @@ definitions:
     type: object
   aiusage.LLMCallDTO:
     properties:
+      agentName:
+        type: string
       durationMs:
         type: number
       errorType:
@@ -397,6 +720,8 @@ definitions:
         type: integer
       traceId:
         type: string
+      ttftMs:
+        type: number
     type: object
   aiusage.LLMCallsResponseDTO:
     properties:
@@ -408,6 +733,14 @@ definitions:
         items:
           $ref: '#/definitions/aiusage.LLMCallDTO'
         type: array
+    type: object
+  aiusage.LLMFinishReasonDTO:
+    properties:
+      calls:
+        type: integer
+      reason:
+        description: Reason is the first finish reason ("" when none was reported).
+        type: string
     type: object
   aiusage.LLMOverviewResponseDTO:
     properties:
@@ -436,6 +769,13 @@ definitions:
     type: object
   aiusage.LLMSummaryDTO:
     properties:
+      cacheSavingsUsd:
+        description: |-
+          CacheSavingsUSD: what cache reads saved against the input price, less
+          what cache writes cost above it (priced models only).
+        type: number
+      cacheWriteTokens:
+        type: integer
       cachedTokens:
         type: integer
       calls:
@@ -445,16 +785,34 @@ definitions:
         type: number
       errors:
         type: integer
+      finishReasons:
+        items:
+          $ref: '#/definitions/aiusage.LLMFinishReasonDTO'
+        type: array
       inputTokens:
         type: integer
       outputTokens:
         type: integer
+      outputTokensPerSecond:
+        description: 'OutputTokensPerSecond: output tokens over generation time (after
+          the first token).'
+        type: number
       p50Ms:
         type: number
       p95Ms:
         type: number
+      rateLimited:
+        description: 'RateLimited: failed calls whose error.type is a rate limit or
+          quota.'
+        type: integer
       services:
         type: integer
+      ttftP50Ms:
+        description: TTFT (gen_ai.response.time_to_first_chunk) of streamed calls;
+          0 when none report it.
+        type: number
+      ttftP95Ms:
+        type: number
       unpricedModels:
         description: UnpricedModels used tokens but have no price.
         items:
@@ -477,6 +835,11 @@ definitions:
     type: object
   aiusage.ModelPrice:
     properties:
+      cacheWritePerMillion:
+        description: |-
+          CacheWritePerMillion prices tokens written to the prompt cache; the
+          input price when nil.
+        type: number
       cachedInputPerMillion:
         type: number
       createdAt:
@@ -496,6 +859,8 @@ definitions:
     type: object
   aiusage.ModelPriceRequest:
     properties:
+      cacheWritePerMillion:
+        type: number
       cachedInputPerMillion:
         type: number
       inputPerMillion:
@@ -507,6 +872,11 @@ definitions:
     type: object
   aiusage.ModelPriceRowDTO:
     properties:
+      cacheWritePerMillion:
+        description: |-
+          CacheWritePerMillion prices tokens written to the prompt cache; the
+          input price when nil.
+        type: number
       cachedInputPerMillion:
         type: number
       createdAt:
@@ -648,6 +1018,32 @@ definitions:
         type: array
       total:
         type: integer
+    type: object
+  aiusage.SuggestedPriceDTO:
+    properties:
+      cacheWritePerMillion:
+        type: number
+      cachedInputPerMillion:
+        type: number
+      current:
+        $ref: '#/definitions/aiusage.ModelPriceRequest'
+      inputPerMillion:
+        type: number
+      model:
+        type: string
+      outputPerMillion:
+        type: number
+      status:
+        type: string
+    type: object
+  aiusage.SuggestedPricesResponseDTO:
+    properties:
+      asOf:
+        type: string
+      prices:
+        items:
+          $ref: '#/definitions/aiusage.SuggestedPriceDTO'
+        type: array
     type: object
   aiusage.TimeseriesPointDTO:
     properties:
@@ -1440,11 +1836,107 @@ definitions:
       total:
         type: integer
     type: object
+  audit_logs.MCPUsagePointDTO:
+    properties:
+      bucket:
+        description: Bucket start, Unix milliseconds.
+        type: integer
+      calls:
+        type: integer
+      failed:
+        type: integer
+    type: object
+  audit_logs.MCPUsageResponseDTO:
+    properties:
+      all:
+        description: 'All: the response covers every user''s calls.'
+        type: boolean
+      bucketSeconds:
+        type: integer
+      clients:
+        items:
+          $ref: '#/definitions/audit_logs.MCPUsageRowDTO'
+        type: array
+      failures:
+        description: |-
+          Failures: Key is the failure kind (timeout, site_502, ...) or the outcome
+          for entries older than v1.3.4.
+        items:
+          $ref: '#/definitions/audit_logs.MCPUsageRowDTO'
+        type: array
+      projects:
+        items:
+          $ref: '#/definitions/audit_logs.MCPUsageRowDTO'
+        type: array
+      summary:
+        $ref: '#/definitions/audit_logs.MCPUsageSummaryDTO'
+      timeseries:
+        items:
+          $ref: '#/definitions/audit_logs.MCPUsagePointDTO'
+        type: array
+      tools:
+        items:
+          $ref: '#/definitions/audit_logs.MCPUsageRowDTO'
+        type: array
+      users:
+        items:
+          $ref: '#/definitions/audit_logs.MCPUsageRowDTO'
+        type: array
+    type: object
+  audit_logs.MCPUsageRowDTO:
+    properties:
+      bytes:
+        type: integer
+      calls:
+        type: integer
+      failed:
+        type: integer
+      key:
+        type: string
+      lastSeen:
+        type: integer
+      p95Ms:
+        type: number
+      refused:
+        type: integer
+      users:
+        type: integer
+    type: object
+  audit_logs.MCPUsageSummaryDTO:
+    properties:
+      bytes:
+        type: integer
+      calls:
+        type: integer
+      failed:
+        type: integer
+      p50Ms:
+        description: Durations are known for calls recorded since v1.3.4 only.
+        type: number
+      p95Ms:
+        type: number
+      refused:
+        type: integer
+      tokens:
+        type: integer
+      users:
+        type: integer
+    type: object
   audit_logs.TokenCall:
     properties:
       bytes:
         type: integer
+      client:
+        type: string
       createdAt:
+        type: string
+      durationMs:
+        description: |-
+          DurationMs, Client (the MCP client's own name, e.g. claude-code) and
+          Failure (canceled, timeout, site_<status>, refused) are recorded since
+          v1.3.4; older entries lack them.
+        type: integer
+      failure:
         type: string
       kind:
         description: tool, resource or write
@@ -9611,6 +10103,56 @@ paths:
         or connected apps
       tags:
       - access-tokens
+  /ai-usage/coding-agents/{projectId}:
+    get:
+      description: Requests, tokens, cost (Codex's own estimate; Gemini CLI's from
+        model prices), tools and errors per agent, with users, models and tools.
+      parameters:
+      - description: Project ID
+        in: path
+        name: projectId
+        required: true
+        type: string
+      - description: Range start, RFC3339
+        in: query
+        name: from
+        required: true
+        type: string
+      - description: Range end, RFC3339
+        in: query
+        name: to
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/aiusage.CodingAgentsResponseDTO'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Codex CLI and Gemini CLI usage
+      tags:
+      - ai-usage
   /ai-usage/events/{projectId}:
     get:
       description: Raw Claude Code events in the range, newest first, with their fields.
@@ -9692,6 +10234,57 @@ paths:
       summary: Claude Code events
       tags:
       - ai-usage
+  /ai-usage/llm/agents/{projectId}:
+    get:
+      description: Agents (traces with an invoke_agent span), their tools, the failed
+        and slowest runs, possible loops and the costliest conversations. Never returns
+        message content.
+      parameters:
+      - description: Project ID
+        in: path
+        name: projectId
+        required: true
+        type: string
+      - description: Range start, RFC3339
+        in: query
+        name: from
+        required: true
+        type: string
+      - description: Range end, RFC3339
+        in: query
+        name: to
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/aiusage.AgentsResponseDTO'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Agent runs
+      tags:
+      - ai-usage
   /ai-usage/llm/calls/{projectId}:
     get:
       description: The slowest calls and the latest failed calls in the range, with
@@ -9746,6 +10339,56 @@ paths:
       summary: Slowest and failed LLM calls
       tags:
       - ai-usage
+  /ai-usage/llm/evaluations/{projectId}:
+    get:
+      description: 'Results of gen_ai.evaluation.result events per evaluation: count,
+        average, min and max score, top labels.'
+      parameters:
+      - description: Project ID
+        in: path
+        name: projectId
+        required: true
+        type: string
+      - description: Range start, RFC3339
+        in: query
+        name: from
+        required: true
+        type: string
+      - description: Range end, RFC3339
+        in: query
+        name: to
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/aiusage.EvaluationsResponseDTO'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Evaluation scores
+      tags:
+      - ai-usage
   /ai-usage/llm/overview/{projectId}:
     get:
       description: Calls, tokens, errors, latency and estimated cost of OpenTelemetry
@@ -9767,7 +10410,8 @@ paths:
         name: to
         required: true
         type: string
-      - description: 'Breakdown: service (default), model, provider or operation'
+      - description: 'Breakdown: service (default), model, provider, operation, agent,
+          user, customer or feature'
         in: query
         name: groupBy
         type: string
@@ -10098,6 +10742,57 @@ paths:
       security:
       - BearerAuth: []
       summary: Get global audit logs (ADMIN only)
+      tags:
+      - audit-logs
+  /audit-logs/mcp-usage:
+    get:
+      description: 'Sums MCP tool calls, resource reads and writes from the audit
+        log: calls, users, tokens, outcomes, durations (recorded since v1.3.4), and
+        breakdowns by tool, user, client, project and failure. The caller''s own calls,
+        or everyone''s with all=true (administrators only).'
+      parameters:
+      - description: Range start (RFC3339), default 7 days before to
+        format: date-time
+        in: query
+        name: from
+        type: string
+      - description: Range end (RFC3339), default now; at most 92 days after from
+        format: date-time
+        in: query
+        name: to
+        type: string
+      - description: Every user's calls (administrators only)
+        in: query
+        name: all
+        type: boolean
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/audit_logs.MCPUsageResponseDTO'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: MCP usage
       tags:
       - audit-logs
   /audit-logs/users/{userId}:
@@ -15315,6 +16010,96 @@ paths:
       summary: AI budget status
       tags:
       - ai-usage
+  /projects/{id}/ai-content:
+    delete:
+      description: Project owners and admins. Deletes every kept prompt and response
+        of the project now.
+      parameters:
+      - description: Project ID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Delete kept prompts and responses
+      tags:
+      - ai-usage
+    get:
+      description: Project owners and admins; every read is audited. Only calls captured
+        while capture was on, within the retention.
+      parameters:
+      - description: Project ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Trace ID (hex)
+        in: query
+        name: traceId
+        required: true
+        type: string
+      - description: Range start, RFC3339
+        in: query
+        name: from
+        required: true
+        type: string
+      - description: Range end, RFC3339
+        in: query
+        name: to
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/aiusage.ContentResponseDTO'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Kept prompts and responses of a trace
+      tags:
+      - ai-usage
   /projects/{id}/ai-model-prices:
     get:
       description: USD per million tokens for LLM apps' cost estimates, with the calls
@@ -15514,14 +16299,22 @@ paths:
       - ai-usage
   /projects/{id}/ai-model-prices/fill-common:
     post:
-      description: Project owners and admins. Adds a short, dated starting list of
-        list prices for models without a price; review each one.
+      consumes:
+      - application/json
+      description: Project owners and admins. Adds the chosen models of the dated
+        starting list (all without a price when no body is sent); with update, also
+        replaces the chosen prices that differ.
       parameters:
       - description: Project ID
         in: path
         name: id
         required: true
         type: string
+      - description: Models to add or update
+        in: body
+        name: request
+        schema:
+          $ref: '#/definitions/aiusage.FillCommonPricesRequest'
       produces:
       - application/json
       responses:
@@ -15550,6 +16343,135 @@ paths:
       security:
       - BearerAuth: []
       summary: Add common model prices
+      tags:
+      - ai-usage
+  /projects/{id}/ai-model-prices/suggested:
+    get:
+      description: 'A dated starting list of list prices beside the project''s own:
+        missing, same or different (any member)'
+      parameters:
+      - description: Project ID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/aiusage.SuggestedPricesResponseDTO'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Suggested model prices
+      tags:
+      - ai-usage
+  /projects/{id}/ai-settings:
+    get:
+      description: Prompt and response capture (off by default), its sample, retention
+        and redaction, and the span attributes that name a call's customer and feature
+        (any member)
+      parameters:
+      - description: Project ID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/aicontent.Settings'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: AI observability settings
+      tags:
+      - ai-usage
+    put:
+      consumes:
+      - application/json
+      description: 'Project owners and admins. Prompts and responses are kept only
+        when capture is on: sampled per trace, redacted unless turned off, and deleted
+        after the retention (1-30 days).'
+      parameters:
+      - description: Project ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Settings
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/aicontent.SettingsRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/aicontent.Settings'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Save AI observability settings
       tags:
       - ai-usage
   /projects/{id}/alert-rules:

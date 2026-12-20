@@ -25,9 +25,10 @@ const (
 const (
 	// dayCloseLag: a day is closed (its spend cached for good) this long
 	// after it ends, so normal ingest lag still lands in it.
-	dayCloseLag      = time.Hour
-	dayCacheTTL      = 40 * 24 * time.Hour
-	dayCachePrefix   = "ai-budget-spend:v1:"
+	dayCloseLag = time.Hour
+	dayCacheTTL = 40 * 24 * time.Hour
+	// v2: LLM rows count model calls only (v1 also had agent spans) and cache writes.
+	dayCachePrefix   = "ai-budget-spend:v2:"
 	spendCacheTimout = 2 * time.Second
 )
 
@@ -41,6 +42,8 @@ type dayRow struct {
 	Input  float64 `json:"i,omitempty"`
 	Output float64 `json:"o,omitempty"`
 	Cached float64 `json:"k,omitempty"`
+	// CacheWrite since v1.3.4 (cache key v2).
+	CacheWrite float64 `json:"w,omitempty"`
 }
 
 // spendCache keeps closed days' rows; a nil entry from get is a miss.
@@ -69,7 +72,40 @@ func (s *AIUsageService) periodSpend(
 	ctx context.Context, budget *Budget, prices []*ModelPrice, periodStart, now time.Time,
 ) (*budgetSpend, error) {
 	spend := &budgetSpend{byKey: map[string]float64{}, byModel: map[string]float64{}}
-	days := dayStarts(periodStart, now, budget.location())
+	err := s.eachCostRow(ctx, budget, prices, dayStarts(periodStart, now, budget.location()), now,
+		func(_ int, key, model string, cost float64) {
+			spend.byKey[key] += cost
+			spend.byModel[model] += cost
+		})
+	if err != nil {
+		return nil, err
+	}
+	return spend, nil
+}
+
+// dailySpend is the budget's spend by group key for each of days.
+func (s *AIUsageService) dailySpend(
+	ctx context.Context, budget *Budget, prices []*ModelPrice, days []time.Time, now time.Time,
+) ([]map[string]float64, error) {
+	byDay := make([]map[string]float64, len(days))
+	for i := range byDay {
+		byDay[i] = map[string]float64{}
+	}
+	err := s.eachCostRow(ctx, budget, prices, days, now, func(day int, key, _ string, cost float64) {
+		byDay[day][key] += cost
+	})
+	if err != nil {
+		return nil, err
+	}
+	return byDay, nil
+}
+
+// eachCostRow calls add with every row the budget counts and its cost, by
+// day index, group key and model.
+func (s *AIUsageService) eachCostRow(
+	ctx context.Context, budget *Budget, prices []*ModelPrice, days []time.Time, now time.Time,
+	add func(day int, key, model string, cost float64),
+) error {
 	sources := []string{}
 	if budget.IncludeClaudeCode {
 		sources = append(sources, sourceClaudeCode)
@@ -80,9 +116,9 @@ func (s *AIUsageService) periodSpend(
 	for _, source := range sources {
 		byDay, err := s.sourceDays(ctx, source, budget, days, now)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		for _, rows := range byDay {
+		for day, rows := range byDay {
 			for _, row := range rows {
 				key, ok := budget.groupOf(row)
 				if !ok {
@@ -94,17 +130,15 @@ func (s *AIUsageService) periodSpend(
 					if price == nil {
 						continue
 					}
-					cost = price.cost(row.Input, row.Output, row.Cached)
+					cost = price.cost(row.Input, row.Output, row.Cached, row.CacheWrite)
 				}
-				if cost <= 0 {
-					continue
+				if cost > 0 {
+					add(day, key, row.Model, cost)
 				}
-				spend.byKey[key] += cost
-				spend.byModel[row.Model] += cost
 			}
 		}
 	}
-	return spend, nil
+	return nil
 }
 
 // sourceDays is one source's rows for each of days. Closed days come from
@@ -226,7 +260,7 @@ func (storedSpend) dayRows(
 	if source == sourceLLMApps {
 		statement := `SELECT ` + dayIndexSQL("epoch_ms(ts::TIMESTAMP)", days) + `, user_id, model,
 	coalesce(sum(input_tokens), 0)::DOUBLE, coalesce(sum(output_tokens), 0)::DOUBLE,
-	coalesce(sum(cached_tokens), 0)::DOUBLE
+	coalesce(sum(cached_tokens), 0)::DOUBLE, coalesce(sum(cache_write_tokens), 0)::DOUBLE
 FROM llm GROUP BY 1, 2, 3`
 		rows, err := queryLLM(ctx, projectID, days[0], to, scanBudget, statement)
 		if err != nil {
@@ -238,7 +272,7 @@ FROM llm GROUP BY 1, 2, 3`
 				continue
 			}
 			result[day] = append(result[day], dayRow{User: toString(r[1]), Model: toString(r[2]),
-				Input: toFloat(r[3]), Output: toFloat(r[4]), Cached: toFloat(r[5])})
+				Input: toFloat(r[3]), Output: toFloat(r[4]), Cached: toFloat(r[5]), CacheWrite: toFloat(r[6])})
 		}
 		return result, nil
 	}

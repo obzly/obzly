@@ -1,5 +1,6 @@
 export { aiUsageApi } from './api/aiUsageApi';
 export { aiBudgetsApi } from './api/aiBudgetsApi';
+export { mcpUsageApi } from './api/mcpUsageApi';
 
 export type {
   AiUsageBreakdownRow,
@@ -20,6 +21,15 @@ export type {
 } from './model/AiUsage';
 
 export type {
+  LlmAgentRow,
+  LlmAgentRun,
+  LlmAgentTool,
+  LlmAgentsResponse,
+  LlmConversation,
+  LlmEvaluation,
+  LlmEvaluationLabel,
+  LlmEvaluationsResponse,
+  LlmFinishReason,
   LlmBreakdownRow,
   LlmCall,
   LlmCallsResponse,
@@ -40,5 +50,31 @@ export type {
   AiModelPricesResponse,
   BudgetPeriod,
   BudgetScope,
+  FillCommonPricesRequest,
   FillCommonPricesResponse,
+  SuggestedPrice,
+  SuggestedPricesResponse,
 } from './model/Budgets';
+
+export type {
+  CodingAgentBreakdown,
+  CodingAgentName,
+  CodingAgentRow,
+  CodingAgentsResponse,
+} from './model/CodingAgents';
+
+export type {
+  AiContentField,
+  AiContentItem,
+  AiContentResponse,
+  AiSettings,
+  AiSettingsRequest,
+} from './model/AiSettings';
+
+export type {
+  McpUsage,
+  McpUsageParams,
+  McpUsagePoint,
+  McpUsageRow,
+  McpUsageSummary,
+} from './model/McpUsage';

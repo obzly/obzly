@@ -23,6 +23,8 @@ const budget = (overrides: Partial<AiBudget> = {}): AiBudget => ({
   channelIds: [],
   includeClaudeCode: true,
   includeLlmApps: false,
+  alertOnForecast: false,
+  alertOnAnomaly: false,
   createdAt: '',
   updatedAt: '',
   ...overrides,

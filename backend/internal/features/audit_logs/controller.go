@@ -19,7 +19,50 @@ func (c *AuditLogController) RegisterRoutes(router *gin.RouterGroup) {
 	auditRoutes := router.Group("/audit-logs")
 
 	auditRoutes.GET("/global", c.GetGlobalAuditLogs)
+	auditRoutes.GET("/mcp-usage", c.GetMCPUsage)
 	auditRoutes.GET("/users/:userId", c.GetUserAuditLogs)
+}
+
+// GetMCPUsage
+// @Summary MCP usage
+// @Description Sums MCP tool calls, resource reads and writes from the audit log: calls, users, tokens, outcomes, durations (recorded since v1.3.4), and breakdowns by tool, user, client, project and failure. The caller's own calls, or everyone's with all=true (administrators only).
+// @Tags audit-logs
+// @Produce json
+// @Security BearerAuth
+// @Param from query string false "Range start (RFC3339), default 7 days before to" format(date-time)
+// @Param to query string false "Range end (RFC3339), default now; at most 92 days after from" format(date-time)
+// @Param all query bool false "Every user's calls (administrators only)"
+// @Success 200 {object} MCPUsageResponseDTO
+// @Failure 400 {object} map[string]string
+// @Failure 401 {object} map[string]string
+// @Failure 403 {object} map[string]string
+// @Router /audit-logs/mcp-usage [get]
+func (c *AuditLogController) GetMCPUsage(ctx *gin.Context) {
+	user, isOk := ctx.MustGet("user").(*user_models.User)
+	if !isOk {
+		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "Invalid user type in context"})
+		return
+	}
+
+	request := &MCPUsageRequest{}
+	if err := ctx.ShouldBindQuery(request); err != nil {
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": "Invalid query parameters"})
+		return
+	}
+
+	response, err := c.auditLogService.GetMCPUsage(user, request)
+	switch {
+	case errors.Is(err, ErrInvalidMCPUsageRequest):
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	case err != nil && request.All:
+		ctx.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+		return
+	case err != nil:
+		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to sum MCP usage"})
+		return
+	}
+	ctx.JSON(http.StatusOK, response)
 }
 
 // GetGlobalAuditLogs

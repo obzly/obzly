@@ -245,9 +245,12 @@ func Test_RunTask_EveryScheduledSlotBusy_TheTestStillRuns(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = listener.Close() }()
 
-	go agent.runTask(context.Background(), spec.Task{ID: "t1", Check: spec.ProbeCheck{ID: "c1", Definition: spec.Definition{
-		Type: spec.TypeTCP, Target: listener.Addr().String(), TimeoutSeconds: 2,
-	}}})
+	go agent.runTask(
+		context.Background(),
+		spec.Task{ID: "t1", Check: spec.ProbeCheck{ID: "c1", Definition: spec.Definition{
+			Type: spec.TypeTCP, Target: listener.Addr().String(), TimeoutSeconds: 2,
+		}}},
+	)
 
 	select {
 	case result := <-posted:

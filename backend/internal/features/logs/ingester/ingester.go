@@ -123,7 +123,7 @@ var LogPatternRollupSchema = segments.Schema{
 }
 
 func init() {
-	for _, stream := range []string{logs_core.StreamLogs, logs_core.StreamAILogs} {
+	for _, stream := range logs_core.LogSchemaStreams {
 		schema := LogSchema
 		schema.Stream = stream
 		segments.RegisterSchemaAnchor(schema)

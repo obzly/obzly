@@ -112,6 +112,12 @@ func Test_MCP_AIUsageTools_ReadUsageAndBudgets(t *testing.T) {
 	assert.NotContains(t, overview, "filterOptions")
 	llm := call(t, e.session, "ai_usage_overview", map[string]any{"project": project, "kind": "llm"})
 	assert.Equal(t, "service", llm["groupBy"])
+	for _, kind := range []string{"agents", "coding_agents", "evaluations"} {
+		result := call(t, e.session, "ai_usage_overview", map[string]any{"project": project, "kind": kind})
+		assert.Equal(t, kind, result["kind"], result)
+	}
+	assert.Contains(t, callError(t, e.session, "ai_usage_overview", map[string]any{"project": project, "kind": "x"}),
+		"kind must be")
 	assert.Contains(t, callError(t, e.session, "ai_usage_overview", map[string]any{"project": project, "since": "40d"}),
 		"31 days")
 
@@ -119,6 +125,7 @@ func Test_MCP_AIUsageTools_ReadUsageAndBudgets(t *testing.T) {
 	require.Len(t, list(t, budgets, "budgets"), 1)
 	budget := list(t, budgets, "budgets")[0].(map[string]any)
 	assert.Equal(t, "Monthly team budget", budget["name"])
+	assert.Equal(t, false, budget["alertOnForecast"])
 	assert.NotContains(t, budget, "channelIds")
 	status, ok := budget["status"].(map[string]any)
 	require.True(t, ok, budget)

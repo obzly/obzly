@@ -7,6 +7,7 @@ import { type AiModelPricesResponse, aiBudgetsApi } from '../../../entity/aiUsag
 import { Card } from '../../../shared/ui/v2';
 import { formatCount } from '../lib/format';
 import { parsePrice } from '../lib/llmApps';
+import { SuggestedPricesModal } from './SuggestedPricesModal';
 
 interface Props {
   projectId: string;
@@ -21,6 +22,7 @@ interface PriceRow {
   input: string;
   output: string;
   cached: string;
+  cacheWrite: string;
   /** -1 unknown, null for a row being added. */
   seenCalls: number | null;
   isDirty: boolean;
@@ -36,6 +38,7 @@ const toRows = (response: AiModelPricesResponse): PriceRow[] => [
     input: toText(price.inputPerMillion),
     output: toText(price.outputPerMillion),
     cached: toText(price.cachedInputPerMillion),
+    cacheWrite: toText(price.cacheWritePerMillion),
     seenCalls: price.seenCalls,
     isDirty: false,
   })),
@@ -45,6 +48,7 @@ const toRows = (response: AiModelPricesResponse): PriceRow[] => [
     input: '',
     output: '',
     cached: '',
+    cacheWrite: '',
     seenCalls: seen.calls,
     isDirty: false,
   })),
@@ -63,6 +67,7 @@ export const ModelPricesComponent = ({ projectId, canManage }: Props): React.JSX
   const [seenError, setSeenError] = useState<string>();
   const [isLoading, setIsLoading] = useState(true);
   const [filledAsOf, setFilledAsOf] = useState<string | null>(null);
+  const [isSuggestedOpen, setIsSuggestedOpen] = useState(false);
   const [savingKey, setSavingKey] = useState<string | null>(null);
 
   const load = async () => {
@@ -86,6 +91,7 @@ export const ModelPricesComponent = ({ projectId, canManage }: Props): React.JSX
     const input = parsePrice(row.input);
     const output = parsePrice(row.output);
     const cached = parsePrice(row.cached);
+    const cacheWrite = parsePrice(row.cacheWrite);
     if (input === null || output === null || input === 'invalid' || output === 'invalid') {
       message.error('Set the input and output price (USD per million tokens)');
       return;
@@ -94,11 +100,16 @@ export const ModelPricesComponent = ({ projectId, canManage }: Props): React.JSX
       message.error('The cached input price must be a number, or empty to use the input price');
       return;
     }
+    if (cacheWrite === 'invalid') {
+      message.error('The cache write price must be a number, or empty to use the input price');
+      return;
+    }
     const request = {
       model: row.model.trim(),
       inputPerMillion: input,
       outputPerMillion: output,
       cachedInputPerMillion: cached,
+      cacheWritePerMillion: cacheWrite,
     };
     setSavingKey(row.key);
     try {
@@ -130,21 +141,6 @@ export const ModelPricesComponent = ({ projectId, canManage }: Props): React.JSX
     }
   };
 
-  const fillCommon = async () => {
-    try {
-      const response = await aiBudgetsApi.fillCommonPrices(projectId);
-      setFilledAsOf(response.asOf);
-      message.success(
-        response.added
-          ? `Added ${response.added} models`
-          : 'Every common model already has a price',
-      );
-      await load();
-    } catch (error: unknown) {
-      message.error(error instanceof Error ? error.message : 'Failed to add common models');
-    }
-  };
-
   const addRow = () =>
     setRows((prev) => [
       ...prev,
@@ -154,6 +150,7 @@ export const ModelPricesComponent = ({ projectId, canManage }: Props): React.JSX
         input: '',
         output: '',
         cached: '',
+        cacheWrite: '',
         seenCalls: null,
         isDirty: true,
       },
@@ -164,13 +161,17 @@ export const ModelPricesComponent = ({ projectId, canManage }: Props): React.JSX
     void load();
   }, [projectId]);
 
-  const priceInput = (row: PriceRow, field: 'input' | 'output' | 'cached', label: string) => (
+  const priceInput = (
+    row: PriceRow,
+    field: 'input' | 'output' | 'cached' | 'cacheWrite',
+    label: string,
+  ) => (
     <Input
       size="small"
       className="!w-28 font-mono"
       aria-label={label}
       value={row[field]}
-      placeholder={field === 'cached' ? 'as input' : 'not set'}
+      placeholder={field === 'cached' || field === 'cacheWrite' ? 'as input' : 'not set'}
       disabled={!canManage}
       onChange={(e) => edit(row.key, { [field]: e.target.value })}
     />
@@ -204,6 +205,15 @@ export const ModelPricesComponent = ({ projectId, canManage }: Props): React.JSX
       title: 'Cached input',
       key: 'cached',
       render: (_, row) => priceInput(row, 'cached', 'Cached input price'),
+    },
+    {
+      title: (
+        <Tooltip title="Writing a prompt to the cache (Anthropic, Bedrock). Empty: billed as input.">
+          Cache write
+        </Tooltip>
+      ),
+      key: 'cacheWrite',
+      render: (_, row) => priceInput(row, 'cacheWrite', 'Cache write price'),
     },
     {
       title: 'Seen in 24 h',
@@ -274,7 +284,7 @@ export const ModelPricesComponent = ({ projectId, canManage }: Props): React.JSX
       extra={
         canManage && (
           <>
-            <Button onClick={fillCommon}>Fill in common models</Button>
+            <Button onClick={() => setIsSuggestedOpen(true)}>Suggested prices</Button>
             <Button type="primary" icon={<PlusOutlined />} onClick={addRow}>
               Add model
             </Button>
@@ -287,10 +297,21 @@ export const ModelPricesComponent = ({ projectId, canManage }: Props): React.JSX
         <Alert
           type="warning"
           showIcon
-          title={`Added a starting list dated ${filledAsOf}. Prices change: review each one before relying on budgets.`}
+          title={`Applied list prices dated ${filledAsOf}. Prices change and discounts differ: check them against your provider before relying on budgets.`}
         />
       )}
       {seenError && <Alert type="info" showIcon title={seenError} />}
+      {isSuggestedOpen && (
+        <SuggestedPricesModal
+          projectId={projectId}
+          onClose={() => setIsSuggestedOpen(false)}
+          onApplied={(asOf) => {
+            setIsSuggestedOpen(false);
+            setFilledAsOf(asOf);
+            void load();
+          }}
+        />
+      )}
       {isLoading ? (
         <div className="flex justify-center p-8">
           <Spin indicator={<LoadingOutlined spin />} />

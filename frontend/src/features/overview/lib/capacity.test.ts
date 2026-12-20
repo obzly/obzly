@@ -129,6 +129,8 @@ describe('aiBudgetGauge', () => {
     channelIds: [],
     includeClaudeCode: true,
     includeLlmApps: true,
+    alertOnForecast: false,
+    alertOnAnomaly: false,
     createdAt: '',
     updatedAt: '',
   });

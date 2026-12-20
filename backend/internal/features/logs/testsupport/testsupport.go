@@ -35,4 +35,11 @@ func SetupRepository() {
 	}
 
 	logs_core.SetAIRepository(aiRepository)
+
+	contentRepository, err := logs_parquetstore.New(dataDir, logs_parquetstore.WithStream(logs_core.StreamAIContent))
+	if err != nil {
+		panic(fmt.Sprintf("logs_testsupport: failed to create AI content repository: %v", err))
+	}
+
+	logs_core.SetAIContentRepository(contentRepository)
 }

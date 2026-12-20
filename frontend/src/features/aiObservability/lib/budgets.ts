@@ -99,6 +99,8 @@ export const emptyBudgetRequest = (): AiBudgetRequest => ({
   channelIds: [],
   includeClaudeCode: true,
   includeLlmApps: false,
+  alertOnForecast: false,
+  alertOnAnomaly: false,
 });
 
 export const toBudgetRequest = (budget: AiBudget): AiBudgetRequest => ({
@@ -112,4 +114,6 @@ export const toBudgetRequest = (budget: AiBudget): AiBudgetRequest => ({
   channelIds: budget.channelIds,
   includeClaudeCode: budget.includeClaudeCode,
   includeLlmApps: budget.includeLlmApps,
+  alertOnForecast: budget.alertOnForecast,
+  alertOnAnomaly: budget.alertOnAnomaly,
 });

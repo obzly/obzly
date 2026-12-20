@@ -1,14 +1,17 @@
 import { apacheDataSource } from './apacheDataSource';
 import { awsAlbDataSource } from './awsAlbDataSource';
+import { awsBedrockDataSource } from './awsBedrockDataSource';
 import { awsCloudTrailDataSource } from './awsCloudTrailDataSource';
 import { awsCloudWatchDataSource } from './awsCloudWatchDataSource';
 import { awsFirehoseDataSource } from './awsFirehoseDataSource';
 import { awsS3AccessDataSource } from './awsS3AccessDataSource';
 import { awsS3FilesDataSource } from './awsS3FilesDataSource';
 import { awsWafDataSource } from './awsWafDataSource';
+import { azureOpenAiDataSource } from './azureOpenAiDataSource';
 import { browserJsSdkDataSource } from './browserJsSdkDataSource';
 import { cassandraDataSource } from './cassandraDataSource';
 import { claudeCodeDataSource } from './claudeCodeDataSource';
+import { codexCliDataSource } from './codexCliDataSource';
 import { consulDataSource } from './consulDataSource';
 import { couchdbDataSource } from './couchdbDataSource';
 import { cppSdkDataSource } from './cppSdkDataSource';
@@ -21,6 +24,7 @@ import { erlangSdkDataSource } from './erlangSdkDataSource';
 import { etcdDataSource } from './etcdDataSource';
 import { flinkDataSource } from './flinkDataSource';
 import { fluentbitDataSource } from './fluentbitDataSource';
+import { geminiCliDataSource } from './geminiCliDataSource';
 import { goSdkDataSource } from './goSdkDataSource';
 import { haproxyDataSource } from './haproxyDataSource';
 import { httpCheckDataSource } from './httpCheckDataSource';
@@ -31,6 +35,7 @@ import { kafkaDataSource } from './kafkaDataSource';
 import { kotlinSdkDataSource } from './kotlinSdkDataSource';
 import { kubernetesDataSource } from './kubernetesDataSource';
 import { linuxDataSource } from './linuxDataSource';
+import { litellmDataSource } from './litellmDataSource';
 import { llmAppDataSource } from './llmAppDataSource';
 import { memcachedDataSource } from './memcachedDataSource';
 import { mongodbDataSource } from './mongodbDataSource';
@@ -118,7 +123,12 @@ export const dataSourceCatalog: DataSourceDefinition[] = [
   flinkDataSource,
   sparkDataSource,
   claudeCodeDataSource,
+  codexCliDataSource,
+  geminiCliDataSource,
   llmAppDataSource,
+  litellmDataSource,
+  awsBedrockDataSource,
+  azureOpenAiDataSource,
   customOtlpDataSource,
   prometheusDataSource,
   statsdDataSource,

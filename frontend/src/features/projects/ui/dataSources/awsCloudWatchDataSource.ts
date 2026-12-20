@@ -6,10 +6,10 @@ import {
   SERVICE_FROM_LOG_GROUP,
   awsCollectorResult,
   cloudWatchLogReceivers,
+  cloudWatchMetricsReceiver,
   listValues,
   readLogGroupsStatements,
   readMetricsStatement,
-  yamlString,
 } from './awsCommon';
 import type { DataSourceDefinition } from './types';
 
@@ -23,7 +23,7 @@ const LOG_PROCESSORS_YAML = `  # The service is the log group's name without AWS
 ${SERVICE_FROM_LOG_GROUP}
 ${DROP_CLOUDWATCH_EVENT_ID}`;
 
-const METRIC_PROCESSORS_YAML = `  # AWS/EC2's CPUUtilization becomes AWS_EC2_CPUUtilization, with a label per
+export const METRIC_PROCESSORS_YAML = `  # AWS/EC2's CPUUtilization becomes AWS_EC2_CPUUtilization, with a label per
   # dimension (InstanceId) and stat.
   transform/cloudwatch_metrics:
     error_mode: ignore
@@ -34,22 +34,6 @@ const METRIC_PROCESSORS_YAML = `  # AWS/EC2's CPUUtilization becomes AWS_EC2_CPU
       - delete_key(datapoint.attributes, "MetricName")
       - delete_key(datapoint.attributes, "Namespace")
       - set(resource.attributes["service.name"], "aws-cloudwatch") where resource.attributes["service.name"] == nil`;
-
-// Named statistics: without them the receiver sends Summary metrics, which
-// Obzly doesn't store.
-function metricsReceiver(id: string, region: string, namespace: string, limit: number): string {
-  return `  ${id}:
-    region: ${yamlString(region)}
-    metrics:
-      collection_interval: 5m
-      period: 5m
-      delay: 10m
-      discovery:
-        limit: ${limit}
-        filters:
-          namespace: ${yamlString(namespace)}
-        stats: [Average, Maximum, Sum]`;
-}
 
 export const awsCloudWatchDataSource: DataSourceDefinition = {
   id: 'aws-cloudwatch',
@@ -96,7 +80,7 @@ export const awsCloudWatchDataSource: DataSourceDefinition = {
     const logs = cloudWatchLogReceivers(region, logGroups, '2m');
     const metrics = namespaces.map((namespace, index) => {
       const id = `aws_cloudwatch/metrics_${index + 1}`;
-      return { id, yaml: metricsReceiver(id, region, namespace, limit) };
+      return { id, yaml: cloudWatchMetricsReceiver(id, region, namespace, limit) };
     });
     const hasLogs = logs.ids.length > 0;
     const hasMetrics = metrics.length > 0;

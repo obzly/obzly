@@ -269,21 +269,27 @@ func Test_Whoami_ReportsTheUserScopeLimitsAndVersion(t *testing.T) {
 	assert.NotContains(t, resultText(result), "obz_pat_")
 }
 
-func Test_CallDetails_RecordSiteProjectAndOutcome_NeverArguments(t *testing.T) {
+func Test_CallDetails_RecordSiteProjectOutcomeDurationAndClient_NeverArguments(t *testing.T) {
 	project := uuid.NewString()
+	meta := callMeta{duration: 1500 * time.Millisecond, client: " claude-code "}
 	ok := callDetails("tool", "search_logs", map[string]any{"site": "eu-1", "project": project,
-		"query": "secret"}, 120, nil)
+		"query": "secret"}, 120, nil, meta)
 	assert.Equal(t, audit_logs.MCPCallDetails{Kind: "tool", Name: "search_logs", Site: "eu-1", Project: project,
-		Outcome: "ok", Bytes: 120}, ok)
+		Outcome: "ok", Bytes: 120, DurationMs: 1500, Client: "claude-code"}, ok)
 
 	resource := callDetails("resource", "dashboards", map[string]any{"uri": "obzly://sites/eu-1/projects/" +
-		project + "/dashboards", "site": "eu-1"}, 10, nil)
+		project + "/dashboards", "site": "eu-1"}, 10, nil, callMeta{})
 	assert.Equal(t, project, resource.Project)
 
-	assert.Equal(t, "refused", callDetails("tool", "x", nil, 0, &scopeError{"no"}).Outcome)
-	failed := callDetails("tool", "x", nil, 0, &apiError{status: http.StatusForbidden, message: "access denied"})
+	refused := callDetails("tool", "x", nil, 0, &scopeError{"no"}, callMeta{})
+	assert.Equal(t, "refused", refused.Outcome)
+	failed := callDetails("tool", "x", nil, 0, &apiError{status: http.StatusForbidden, message: "access denied"},
+		callMeta{})
 	assert.Equal(t, "failed", failed.Outcome)
 	assert.Equal(t, http.StatusForbidden, failed.Status)
+	assert.Equal(t, "site_403", failed.Failure)
+	timedOut := callDetails("tool", "x", nil, 0, context.DeadlineExceeded, callMeta{})
+	assert.Equal(t, "timeout", timedOut.Failure)
 }
 
 // grantFor is a personal token's grant with scope (toolsets as stored).

@@ -110,6 +110,24 @@ func Test_ConvertResourceLogs_WithoutSeverity_LeavesLevelEmpty(t *testing.T) {
 		ConvertResourceLogs(record(logsv1.SeverityNumber_SEVERITY_NUMBER_INFO))[0].Level)
 }
 
+func Test_ConvertResourceLogs_WithEventWithoutBody_UsesEventNameAsMessage(t *testing.T) {
+	records := []*logsv1.ResourceLogs{{ScopeLogs: []*logsv1.ScopeLogs{{LogRecords: []*logsv1.LogRecord{
+		{EventName: "gen_ai.evaluation.result"},
+		{EventName: "codex.turn_cost", Body: stringValue("turn cost")},
+		{Attributes: []*commonv1.KeyValue{{Key: "event.name", Value: stringValue("gemini_cli.api_error")}}},
+		{},
+	}}}}}
+
+	items := ConvertResourceLogs(records)
+
+	require.Len(t, items, 4)
+	assert.Equal(t, "gen_ai.evaluation.result", items[0].Message)
+	assert.Equal(t, "gen_ai.evaluation.result", items[0].Fields["event_name"])
+	assert.Equal(t, "turn cost", items[1].Message, "a body is kept")
+	assert.Equal(t, "gemini_cli.api_error", items[2].Message)
+	assert.Empty(t, items[3].Message, "a record that isn't an event stays empty")
+}
+
 func Test_ConvertResourceLogs_WithNoTimestamp_FallsBackToObservedTime(t *testing.T) {
 	observed := time.Date(2026, 5, 6, 7, 8, 9, 0, time.UTC)
 

@@ -164,6 +164,57 @@ OpenAI, Anthropic, Bedrock and Vertex AI, LangChain, LlamaIndex, and others.
 - **Data Sources → LLM app (OpenTelemetry):** an env file plus Python
   (`opentelemetry-instrumentation-openai-v2`) and Node.js snippets, with content capture off.
 
+## Added in v1.3.4
+
+AI Observability has seven views: Claude Code, Codex & Gemini, LLM apps, Agents, Obzly MCP, Budgets
+and Settings.
+
+- **Model calls and agents are apart.** A `genai` view holds every GenAI span with a `kind`
+  (inference, agent, tool, retrieval, other); LLM apps reads `kind = 'inference'` only, because
+  `invoke_agent` spans repeat their children's token usage. **Agents** groups `invoke_agent` runs by
+  `gen_ai.agent.name`: runs, failures, p50/p95, model and tool calls per run, tool errors, cost per
+  run, and loops (a run calling one tool 10 or more times). It also lists tools, the costliest
+  `gen_ai.conversation.id`s, and failed then slowest runs with a link to the trace.
+- **LLM apps** adds time to first token (`gen_ai.response.time_to_first_chunk`), output tokens per
+  second, rate-limited calls (429 or a rate-limit error type), cache-write tokens, what cached input
+  saved, finish reasons, and groupings by agent, user, customer and feature. Customer and feature
+  are span attributes a project names in Settings (for example `tenant.id`, `app.feature`).
+- **Codex & Gemini** reads Codex CLI and Gemini CLI events (`codex.*`, `gemini_cli.*`), which go to
+  `ai_logs` like Claude Code's. Codex's cost is its own estimate (`codex.turn_cost`); Gemini's is
+  priced from the model prices.
+- **Obzly MCP**: calls, failures, latency and clients of the MCP server, from the audit log, for
+  the caller (everyone's for Obzly admins). Arguments are never recorded.
+- **Prices**: a cache-write price per model; a dated list of public list prices to review and apply
+  by model (Anthropic, OpenAI, Gemini, Bedrock, Mistral), which also shows where a project's price
+  differs. A Bedrock cross-region model id (`us.anthropic...`) falls back to the price of the model
+  id without the region.
+- **Budgets** can also alert when the period's forecast passes the amount, and on a day that spends
+  over 3x the median of the last 14 days (at least 7 days of history and $1).
+- **Evaluation scores**: `gen_ai.evaluation.result` events, per evaluation name: count, average,
+  min and max score, top labels.
+- **Content capture** (Settings, project owners and admins):
+  - Off by default. Ingest then removes prompts, responses, system instructions, tool definitions
+    and tool call arguments and results from GenAI spans (OTel, OpenLLMetry, OpenInference names),
+    drops `gen_ai.*.message` and `gen_ai.choice` events, and removes the prompt fields of Codex CLI
+    and Gemini CLI events. Only spans with GenAI attributes are touched.
+  - On: those values go to the `ai_content` logs-schema stream (scope `obzly.ai_content`) instead,
+    one record per call, each field cut to 32 KB. Redaction (on by default) replaces emails, phone
+    and card numbers (Luhn-checked), API keys and tokens, JWTs, private keys and password or secret
+    assignments. A share of traces (1-100%) is kept, decided by trace id, so a trace is kept whole.
+    Retention is 1-30 days (default 7) by its own cleanup pass. Only owners and admins can read it
+    (from a call in LLM apps); every read and the "Delete kept prompts and responses" action are
+    audited. MCP tools never return content.
+  - Claude Code events are not changed: they carry prompts only when the user sets
+    `OTEL_LOG_USER_PROMPTS=1`.
+- **Data Sources**: Codex CLI, Gemini CLI, LiteLLM proxy, Amazon Bedrock (CloudWatch `AWS/Bedrock`
+  metrics, and model invocation logs with the request and response bodies removed in the
+  collector) and Azure OpenAI (the collector's `azure_monitor` receiver).
+- **Dashboard templates**: Codex & Gemini CLI, LLM apps (gen_ai metrics, with LiteLLM cost),
+  Amazon Bedrock and Azure OpenAI. **Alert presets** in LLM apps → Create alert: error rate, p95
+  latency, a token spike against the same hour yesterday, Bedrock throttling and Azure OpenAI 429s.
+- **MCP**: `ai_usage_overview` takes `kind` `coding_agents`, `agents` and `evaluations`, and the
+  new LLM groupings.
+
 ## Private Sites: sending through the control plane
 
 Claude Code, LLM apps and an AI provider's own OTLP export (for example, Claude's) send from

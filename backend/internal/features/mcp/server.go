@@ -255,15 +255,16 @@ func wrap[In any](
 			attrs = append(attrs, "failure", failureKind(err), "reason", failureReason(err))
 		}
 		logger.GetLogger().Info("mcp tool call", attrs...)
+		meta := callMeta{duration: time.Since(started), client: clientName(request.Session)}
 		if err != nil {
-			auditToolCall("tool", name, user.ID, request.Extra.TokenInfo, input, 0, err)
+			auditToolCall("tool", name, user.ID, request.Extra.TokenInfo, input, 0, err, meta)
 			return nil, nil, markUntrustedError(err)
 		}
 
 		// The same (trimmed) JSON goes out as text and as structuredContent,
 		// which the SDK checks against the tool's output schema.
 		text := encodeResult(output)
-		auditToolCall("tool", name, user.ID, request.Extra.TokenInfo, input, len(text), nil)
+		auditToolCall("tool", name, user.ID, request.Extra.TokenInfo, input, len(text), nil, meta)
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}, json.RawMessage(text), nil
 	}
 }

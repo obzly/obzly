@@ -10,12 +10,14 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	audit_logs "obzly/internal/features/audit_logs"
 	"obzly/internal/util/logger"
 
 	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/auth"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // Every read tool call and resource read gets an audit log entry, so what a
@@ -23,6 +25,12 @@ import (
 // name the tool, site, project, token and outcome, and carry a digest of the
 // arguments, never their values: those can hold queries quoting sensitive
 // text. Writes are queued and written by one goroutine, off the call's path.
+
+// callMeta is what the wrapper knows about a call beyond its arguments.
+type callMeta struct {
+	duration time.Duration
+	client   string
+}
 
 // toolCallAudit is one call to record; tokenID is the token or OAuth grant.
 type toolCallAudit struct {
@@ -36,7 +44,7 @@ const (
 	// auditQueueSize bounds entries waiting for the database; past it an
 	// entry is dropped (and counted in the app log) rather than slowing calls.
 	auditQueueSize = 4096
-	// maxAuditedName caps a site or project argument in an entry.
+	// maxAuditedName caps a site or project argument (and the client name) in an entry.
 	maxAuditedName = 100
 )
 
@@ -53,12 +61,12 @@ var (
 // auditToolCall queues an audit entry for a tool call (kind "tool") or a
 // resource read (kind "resource").
 func auditToolCall(
-	kind, name string, userID uuid.UUID, info *auth.TokenInfo, input any, resultBytes int, err error,
+	kind, name string, userID uuid.UUID, info *auth.TokenInfo, input any, resultBytes int, err error, meta callMeta,
 ) {
 	auditStarted.Do(func() { go drainAuditQueue() })
 	entry := toolCallAudit{
 		userID: userID, tokenID: grantIDOf(info), message: toolCallMessage(kind, name, info, input, resultBytes, err),
-		details: callDetails(kind, name, input, resultBytes, err),
+		details: callDetails(kind, name, input, resultBytes, err, meta),
 	}
 	select {
 	case auditQueue <- entry:
@@ -123,8 +131,11 @@ func argumentFields(input any) map[string]any {
 }
 
 // callDetails is the structured part of an entry, listed per token.
-func callDetails(kind, name string, input any, resultBytes int, err error) audit_logs.MCPCallDetails {
-	details := audit_logs.MCPCallDetails{Kind: kind, Name: name, Outcome: "ok", Bytes: resultBytes}
+func callDetails(kind, name string, input any, resultBytes int, err error, meta callMeta) audit_logs.MCPCallDetails {
+	details := audit_logs.MCPCallDetails{
+		Kind: kind, Name: name, Outcome: "ok", Bytes: resultBytes, DurationMs: meta.duration.Milliseconds(),
+	}
+	details.Client, _ = truncateUTF8(strings.TrimSpace(meta.client), maxAuditedName)
 	if fields := argumentFields(input); fields != nil {
 		site, _ := fields["site"].(string)
 		project, _ := fields["project"].(string)
@@ -135,7 +146,7 @@ func callDetails(kind, name string, input any, resultBytes int, err error) audit
 		details.Project, _ = truncateUTF8(strings.TrimSpace(project), maxAuditedName)
 	}
 	if err != nil {
-		details.Outcome = "failed"
+		details.Outcome, details.Failure = "failed", failureKind(err)
 		var api *apiError
 		switch {
 		case isScopeError(err):
@@ -145,6 +156,18 @@ func callDetails(kind, name string, input any, resultBytes int, err error) audit
 		}
 	}
 	return details
+}
+
+// clientName is the name the MCP client gave when it connected (its
+// clientInfo), "" when unknown.
+func clientName(session *mcp.ServerSession) string {
+	if session == nil {
+		return ""
+	}
+	if params := session.InitializeParams(); params != nil && params.ClientInfo != nil {
+		return params.ClientInfo.Name
+	}
+	return ""
 }
 
 // grantIDOf is the token (or OAuth grant) an entry is listed under.

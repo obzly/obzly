@@ -31,6 +31,11 @@ const GENERIC_ICON: Record<string, GenericIcon> = {
   'obi-network': 'network',
   'claude-code': 'spark',
   'llm-app-otel': 'spark',
+  'codex-cli': 'spark',
+  'gemini-cli': 'spark',
+  litellm: 'spark',
+  'aws-bedrock': 'spark',
+  'azure-openai': 'spark',
   haproxy: 'loadBalancer',
 };
 

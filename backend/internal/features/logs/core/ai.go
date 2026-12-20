@@ -21,32 +21,77 @@ const (
 	StreamLogsPodRollup     = "logs_1m_pods"
 	StreamLogsPatternRollup = "logs_1h_patterns"
 
+	// StreamAIContent holds LLM prompts and responses a project chose to
+	// keep (aicontent), with their own short retention.
+	StreamAIContent = "ai_content"
+	// AIContentScope marks the items aicontent builds for StreamAIContent.
+	AIContentScope = "obzly.ai_content"
+
 	// Claude Code's OTel instrumentation scope, flattened into fields at ingest.
 	claudeCodeScope = "com.anthropic.claude_code"
 )
+
+// LogSchemaStreams are the streams stored with the logs schema.
+var LogSchemaStreams = []string{StreamLogs, StreamAILogs, StreamAIContent}
+
+// aiEventPrefixes: event names routed to StreamAILogs.
+var aiEventPrefixes = []string{"codex.", "gemini_cli.", "gen_ai.evaluation."}
 
 // LogRollupStreams are the logs stream's rollup streams: built by its
 // compactor, uploaded and deleted with it.
 var LogRollupStreams = []string{StreamLogsRollup, StreamLogsPodRollup, StreamLogsPatternRollup}
 
-// IsAIEvent reports whether a log item belongs in StreamAILogs.
-func IsAIEvent(item *LogItem) bool {
+// StreamOf is the logs-schema stream a log item belongs in.
+func StreamOf(item *LogItem) string {
 	scope, _ := item.Fields["scope_name"].(string)
-	return strings.HasPrefix(scope, claudeCodeScope)
+	if scope == AIContentScope {
+		return StreamAIContent
+	}
+	if IsAIEvent(item) {
+		return StreamAILogs
+	}
+	return StreamLogs
 }
 
-// SplitAIEvents separates AI events from ordinary logs, keeping per-project grouping.
-func SplitAIEvents(batch map[uuid.UUID][]*LogItem) (logs, ai map[uuid.UUID][]*LogItem) {
-	logs = make(map[uuid.UUID][]*LogItem, len(batch))
-	ai = map[uuid.UUID][]*LogItem{}
-	for projectID, items := range batch {
-		for _, item := range items {
-			if IsAIEvent(item) {
-				ai[projectID] = append(ai[projectID], item)
-			} else {
-				logs[projectID] = append(logs[projectID], item)
-			}
+// IsAIEvent reports whether a log item belongs in StreamAILogs: Claude
+// Code's events by scope, Codex CLI, Gemini CLI and GenAI evaluation
+// events by event name.
+func IsAIEvent(item *LogItem) bool {
+	scope, _ := item.Fields["scope_name"].(string)
+	if strings.HasPrefix(scope, claudeCodeScope) {
+		return true
+	}
+	return IsAIEventName(EventName(item))
+}
+
+// IsAIEventName: an event name of a coding agent or a GenAI evaluation.
+func IsAIEventName(name string) bool {
+	for _, prefix := range aiEventPrefixes {
+		if strings.HasPrefix(name, prefix) {
+			return true
 		}
 	}
-	return logs, ai
+	return false
+}
+
+// EventName is the item's OTel event name (event.name, stored event_name).
+func EventName(item *LogItem) string {
+	name, _ := item.Fields["event_name"].(string)
+	return name
+}
+
+// SplitStreams groups a batch by stream (StreamOf), keeping per-project
+// grouping; streams without items are left out.
+func SplitStreams(batch map[uuid.UUID][]*LogItem) map[string]map[uuid.UUID][]*LogItem {
+	split := map[string]map[uuid.UUID][]*LogItem{}
+	for projectID, items := range batch {
+		for _, item := range items {
+			stream := StreamOf(item)
+			if split[stream] == nil {
+				split[stream] = map[uuid.UUID][]*LogItem{}
+			}
+			split[stream][projectID] = append(split[stream][projectID], item)
+		}
+	}
+	return split
 }

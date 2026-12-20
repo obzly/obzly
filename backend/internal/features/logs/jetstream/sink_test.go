@@ -38,7 +38,7 @@ func Test_Sink_WhenUploadFails_HoldsTheBatchUntilARetrySucceeds(t *testing.T) {
 	client, consumer := startStream(t)
 	logs, ai := newFakeWriter(logs_core.StreamLogs), newFakeWriter(logs_core.StreamAILogs)
 	logs.failUploads = true
-	sink := NewSink(logs, ai, 1<<30, time.Nanosecond, discardLogger())
+	sink := NewSink(map[string]Writer{logs_core.StreamLogs: logs, logs_core.StreamAILogs: ai}, 1<<30, time.Nanosecond, discardLogger())
 	projectID := uuid.New()
 	publish(t, client, projectID, 3)
 
@@ -61,7 +61,7 @@ func Test_Sink_WhenUploadFails_HoldsTheBatchUntilARetrySucceeds(t *testing.T) {
 func Test_Sink_WhenTargetBytesReached_FlushesWithoutWaitingForMaxAge(t *testing.T) {
 	client, consumer := startStream(t)
 	logs, ai := newFakeWriter(logs_core.StreamLogs), newFakeWriter(logs_core.StreamAILogs)
-	sink := NewSink(logs, ai, 1, time.Hour, discardLogger())
+	sink := NewSink(map[string]Writer{logs_core.StreamLogs: logs, logs_core.StreamAILogs: ai}, 1, time.Hour, discardLogger())
 	projectID := uuid.New()
 	publish(t, client, projectID, 2)
 
@@ -76,7 +76,7 @@ func Test_Sink_WhenTargetBytesReached_FlushesWithoutWaitingForMaxAge(t *testing.
 func Test_Sink_BeforeMaxAge_KeepsRowsBufferedAndTheBatchUnacked(t *testing.T) {
 	client, consumer := startStream(t)
 	logs, ai := newFakeWriter(logs_core.StreamLogs), newFakeWriter(logs_core.StreamAILogs)
-	sink := NewSink(logs, ai, 1<<30, time.Hour, discardLogger())
+	sink := NewSink(map[string]Writer{logs_core.StreamLogs: logs, logs_core.StreamAILogs: ai}, 1<<30, time.Hour, discardLogger())
 	projectID := uuid.New()
 	publish(t, client, projectID, 2)
 
@@ -99,7 +99,7 @@ func Test_Sink_BeforeMaxAge_KeepsRowsBufferedAndTheBatchUnacked(t *testing.T) {
 func Test_Sink_ProjectOnTwoShards_ReleasingOneAcksBothAndTheOtherKeepsServing(t *testing.T) {
 	client, consumer := startStream(t)
 	logs, ai := newFakeWriter(logs_core.StreamLogs), newFakeWriter(logs_core.StreamAILogs)
-	sink := NewSink(logs, ai, 1<<30, time.Hour, discardLogger())
+	sink := NewSink(map[string]Writer{logs_core.StreamLogs: logs, logs_core.StreamAILogs: ai}, 1<<30, time.Hour, discardLogger())
 	projectID := uuid.New()
 	laneA, laneB := broker.LaneShard(projectID, 0), broker.LaneShard(projectID, 1)
 	publish(t, client, projectID, 2)
@@ -127,7 +127,7 @@ func Test_Sink_ProjectOnTwoShards_ReleasingOneAcksBothAndTheOtherKeepsServing(t 
 func Test_Sink_ProjectOnTwoShardsConcurrently_AcksEveryBatchWithItsRows(t *testing.T) {
 	client, consumer := startStream(t)
 	logs, ai := newFakeWriter(logs_core.StreamLogs), newFakeWriter(logs_core.StreamAILogs)
-	sink := NewSink(logs, ai, 4<<10, time.Hour, discardLogger())
+	sink := NewSink(map[string]Writer{logs_core.StreamLogs: logs, logs_core.StreamAILogs: ai}, 4<<10, time.Hour, discardLogger())
 	projectID := uuid.New()
 	const batches = 100
 	for range batches {
@@ -160,7 +160,7 @@ func Test_Sink_ProjectOnTwoShardsWithFailingFlushes_AcksOnlyBatchesWhoseRowsWere
 	client, consumer := startStream(t)
 	logs, ai := newFakeWriter(logs_core.StreamLogs), newFakeWriter(logs_core.StreamAILogs)
 	logs.failFlushEvery = 3
-	sink := NewSink(logs, ai, 2<<10, time.Hour, discardLogger())
+	sink := NewSink(map[string]Writer{logs_core.StreamLogs: logs, logs_core.StreamAILogs: ai}, 2<<10, time.Hour, discardLogger())
 	projectID := uuid.New()
 	const batches = 200
 	for range batches {
@@ -189,8 +189,9 @@ func Test_Sink_ProjectOnTwoShardsWithFailingFlushes_AcksOnlyBatchesWhoseRowsWere
 
 func Test_Sink_UndecodableBatch_IsTerminatedNotRedelivered(t *testing.T) {
 	client, consumer := startStream(t)
-	sink := NewSink(newFakeWriter(logs_core.StreamLogs), newFakeWriter(logs_core.StreamAILogs),
-		1<<30, time.Hour, discardLogger())
+	sink := NewSink(map[string]Writer{
+		logs_core.StreamLogs: newFakeWriter(logs_core.StreamLogs), logs_core.StreamAILogs: newFakeWriter(logs_core.StreamAILogs),
+	}, 1<<30, time.Hour, discardLogger())
 	projectID := uuid.New()
 	require.NoError(t, client.PublishIngest(context.Background(), broker.SignalLogs, projectID,
 		[][]byte{[]byte("not json")}))

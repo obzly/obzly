@@ -78,8 +78,8 @@ type assetChangesArgs struct {
 type aiUsageArgs struct {
 	projectArgs
 	windowArgs
-	Kind    string `json:"kind,omitempty"    jsonschema:"claude_code (Claude Code telemetry, default) or llm (OpenTelemetry gen_ai spans of your apps)"`
-	GroupBy string `json:"groupBy,omitempty" jsonschema:"llm only: service (default), model, provider or operation"`
+	Kind    string `json:"kind,omitempty"    jsonschema:"claude_code (default), coding_agents (Codex CLI, Gemini CLI), llm (gen_ai spans of your apps), agents (agent runs, tools, loops) or evaluations (gen_ai evaluation scores)"`
+	GroupBy string `json:"groupBy,omitempty" jsonschema:"llm only: service (default), model, provider, operation, agent, user, customer or feature"`
 	Limit   int    `json:"limit,omitempty"   jsonschema:"Max rows per breakdown list (default 10, max 50)"`
 }
 
@@ -152,7 +152,8 @@ func init() {
 	allowSiteCalls(http.MethodGet,
 		"/projects/{project}/ingestion-status",
 		"/inventory/summary", "/inventory/assets", "/inventory/assets/{asset}", "/inventory/changes",
-		"/ai-usage/overview/{project}", "/ai-usage/llm/overview/{project}",
+		"/ai-usage/overview/{project}", "/ai-usage/llm/overview/{project}", "/ai-usage/llm/agents/{project}",
+		"/ai-usage/llm/evaluations/{project}", "/ai-usage/coding-agents/{project}",
 		"/projects/{project}/ai-budgets", "/projects/{project}/ai-budgets/status",
 		"/projects/{project}/web-analytics/report",
 	)
@@ -183,9 +184,12 @@ func (t *toolSet) registerOps(server *mcp.Server, add func(name, description str
 			"last 24 h, max 7 days)."+notPaged+untrustedNote),
 		wrap("asset_changes", untrusted(t.assetChanges)))
 	mcp.AddTool(server, add("ai_usage_overview",
-		"AI usage for a window against the window before it: Claude Code cost, tokens, sessions, users, models, "+
-			"tools and API errors, or (kind llm) your apps' gen_ai calls, tokens, errors, latency and cost by "+
-			"service/model/provider/operation. Never message content. Window default 24h, at most 31 days. "+
+		"AI usage for a window: Claude Code cost, tokens, sessions, users, models, tools and API errors against "+
+			"the window before (default); Codex CLI and Gemini CLI use (kind coding_agents); your apps' gen_ai "+
+			"calls, tokens, errors, latency, time to first token, finish reasons and cost by service, model, "+
+			"provider, operation, agent, user, customer or feature (kind llm); agent runs, tools, loops and "+
+			"costliest conversations (kind agents); or evaluation scores (kind evaluations). Never message "+
+			"content. Window default 24h, at most 31 days. "+
 			"Error text and tool names come from the monitored systems."+untrustedNote),
 		wrap("ai_usage_overview", untrusted(t.aiUsageOverview)))
 	mcp.AddTool(server, add("ai_budget_status",
@@ -430,8 +434,44 @@ func (t *toolSet) aiUsageOverview(ctx context.Context, user *users_models.User, 
 		return map[string]any{"window": windowSummary(window), "kind": "llm", "groupBy": response["groupBy"],
 			"summary": response["summary"], "previous": response["previous"], "latestCallAt": response["latestCallAt"],
 			"breakdown": topOf(response["breakdown"], limit)}, nil
+	case "agents":
+		query.Del("compare")
+		var response map[string]any
+		if err := t.exec.siteCall(ctx, user, args.Site, http.MethodGet, "/ai-usage/llm/agents/"+projectID, query,
+			nil, &response); err != nil {
+			return nil, err
+		}
+		result := map[string]any{"window": windowSummary(window), "kind": "agents",
+			"loopRepeats": response["loopRepeats"]}
+		for _, key := range []string{"agents", "tools", "runs", "conversations"} {
+			result[key] = topOf(response[key], limit)
+		}
+		return result, nil
+	case "coding_agents":
+		query.Del("compare")
+		var response map[string]any
+		if err := t.exec.siteCall(ctx, user, args.Site, http.MethodGet, "/ai-usage/coding-agents/"+projectID, query,
+			nil, &response); err != nil {
+			return nil, err
+		}
+		result := map[string]any{"window": windowSummary(window), "kind": "coding_agents",
+			"codingAgents": response["agents"],
+			"note":         "costSource reported is Codex's own estimate; prices is from the project's model prices"}
+		for _, key := range []string{"users", "models", "tools"} {
+			result[key] = topOf(response[key], limit)
+		}
+		return result, nil
+	case "evaluations":
+		query.Del("compare")
+		var response map[string]any
+		if err := t.exec.siteCall(ctx, user, args.Site, http.MethodGet, "/ai-usage/llm/evaluations/"+projectID,
+			query, nil, &response); err != nil {
+			return nil, err
+		}
+		return map[string]any{"window": windowSummary(window), "kind": "evaluations",
+			"evaluations": topOf(response["evaluations"], limit)}, nil
 	default:
-		return nil, errors.New("kind must be claude_code or llm")
+		return nil, errors.New("kind must be claude_code, coding_agents, llm, agents or evaluations")
 	}
 }
 
@@ -460,7 +500,8 @@ func (t *toolSet) aiBudgetStatus(ctx context.Context, user *users_models.User, a
 			"id": budget["id"], "name": budget["name"], "amountUsd": budget["amountUsd"], "period": budget["period"],
 			"timeZone": budget["timeZone"], "scope": budget["scope"], "scopeValue": budget["scopeValue"],
 			"thresholds": budget["thresholds"], "includeClaudeCode": budget["includeClaudeCode"],
-			"includeLlmApps": budget["includeLlmApps"],
+			"includeLlmApps": budget["includeLlmApps"], "alertOnForecast": budget["alertOnForecast"],
+			"alertOnAnomaly": budget["alertOnAnomaly"],
 		}
 		if status, ok := byID[budget["id"]]; ok {
 			delete(status, "budgetId")

@@ -48,6 +48,13 @@ const (
 	// forecastMinElapsed keeps the first minutes of a period from
 	// extrapolating one request into a huge forecast.
 	forecastMinElapsed = time.Hour
+	// Unusual spend: a day past anomalyFactor times the median of the
+	// anomalyHistoryDays before it, and at least anomalyMinUSD; a user or
+	// model with spend on fewer than anomalyMinDays of them has no usual yet.
+	anomalyHistoryDays = 14
+	anomalyMinDays     = 7
+	anomalyFactor      = 3.0
+	anomalyMinUSD      = 1.0
 )
 
 var defaultThresholds = []float64{80, 100}
@@ -68,9 +75,13 @@ type Budget struct {
 	ChannelIDs        ChannelIDs `json:"channelIds"        gorm:"column:channel_ids"`
 	IncludeClaudeCode bool       `json:"includeClaudeCode" gorm:"column:include_claude_code"`
 	IncludeLLMApps    bool       `json:"includeLlmApps"    gorm:"column:include_llm_apps"`
-	CreatedBy         *uuid.UUID `json:"createdBy"         gorm:"column:created_by"`
-	CreatedAt         time.Time  `json:"createdAt"         gorm:"column:created_at"`
-	UpdatedAt         time.Time  `json:"updatedAt"         gorm:"column:updated_at"`
+	// AlertOnForecast: alert once the period is on course to pass the
+	// budget. AlertOnAnomaly: alert on a day well above the usual.
+	AlertOnForecast bool       `json:"alertOnForecast" gorm:"column:alert_on_forecast"`
+	AlertOnAnomaly  bool       `json:"alertOnAnomaly"  gorm:"column:alert_on_anomaly"`
+	CreatedBy       *uuid.UUID `json:"createdBy"       gorm:"column:created_by"`
+	CreatedAt       time.Time  `json:"createdAt"       gorm:"column:created_at"`
+	UpdatedAt       time.Time  `json:"updatedAt"       gorm:"column:updated_at"`
 }
 
 func (Budget) TableName() string { return "ai_budgets" }
@@ -110,6 +121,8 @@ type BudgetRequest struct {
 	// IncludeClaudeCode defaults to true.
 	IncludeClaudeCode *bool `json:"includeClaudeCode"`
 	IncludeLLMApps    bool  `json:"includeLlmApps"`
+	AlertOnForecast   bool  `json:"alertOnForecast"`
+	AlertOnAnomaly    bool  `json:"alertOnAnomaly"`
 }
 
 type BudgetGroupDTO struct {
@@ -305,12 +318,26 @@ func (s *AIUsageService) EvaluateBudgetRule(
 	if err != nil {
 		return nil, err
 	}
-	start, _ := periodBounds(budget.Period, budget.location(), now)
+	start, end := periodBounds(budget.Period, budget.location(), now)
 	spend, err := s.periodSpend(ctx, budget, prices, start, now)
 	if err != nil {
 		return nil, err
 	}
-	return budgetSamples(budget, spend, start), nil
+	samples := budgetSamples(budget, spend, start)
+	if budget.AlertOnForecast {
+		samples = append(samples, forecastSamples(budget, spend, start, end, now)...)
+	}
+	if budget.AlertOnAnomaly {
+		days := dayStarts(now.AddDate(0, 0, -anomalyHistoryDays), now, budget.location())
+		byDay, err := s.dailySpend(ctx, budget, prices, days, now)
+		if err != nil {
+			// The threshold alerts still count; unusual spend waits for the next run.
+			logger.GetLogger().Warn("AI budget: daily spend unavailable", "budget", budget.ID, "error", err)
+		} else {
+			samples = append(samples, anomalySamples(budget, days, byDay)...)
+		}
+	}
+	return samples, nil
 }
 
 // periodBounds is the calendar day, ISO week (from Monday) or month
@@ -345,13 +372,8 @@ func forecast(spent float64, start, end, now time.Time) float64 {
 
 func budgetSamples(budget *Budget, spend *budgetSpend, periodStart time.Time) []alerting.SourceSample {
 	period := periodStart.In(budget.location()).Format("2006-01-02")
-	keys := make([]string, 0, len(spend.byKey))
-	for key := range spend.byKey {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
 	samples := []alerting.SourceSample{}
-	for _, key := range keys {
+	for _, key := range sortedKeys(spend.byKey) {
 		percent := spend.byKey[key] / budget.AmountUSD * 100
 		for _, threshold := range budget.Thresholds {
 			if percent < threshold {
@@ -365,6 +387,64 @@ func budgetSamples(budget *Budget, spend *budgetSpend, periodStart time.Time) []
 			}
 			samples = append(samples, alerting.SourceSample{Labels: labels, Value: math.Round(percent*10) / 10})
 		}
+	}
+	return samples
+}
+
+// forecastSamples: a series per user or model on course to pass the budget
+// this period while still under it.
+func forecastSamples(budget *Budget, spend *budgetSpend, start, end, now time.Time) []alerting.SourceSample {
+	period := start.In(budget.location()).Format("2006-01-02")
+	samples := []alerting.SourceSample{}
+	for _, key := range sortedKeys(spend.byKey) {
+		spent := spend.byKey[key]
+		projected := forecast(spent, start, end, now) / budget.AmountUSD * 100
+		if spent >= budget.AmountUSD || projected < 100 {
+			continue
+		}
+		labels := alerting.Labels{"period": period, "kind": "forecast", "severity": "warning"}
+		if name, value := budget.groupLabel(key); name != "" {
+			labels[name] = value
+		}
+		samples = append(samples, alerting.SourceSample{
+			Labels: labels, Value: ruleValue(budget, projected),
+			Notes: alerting.Labels{"forecast_usd": formatUSD(projected * budget.AmountUSD / 100)},
+		})
+	}
+	return samples
+}
+
+// anomalySamples: a series per user or model whose spend on the last of
+// days is well above its median of the days before.
+func anomalySamples(budget *Budget, days []time.Time, byDay []map[string]float64) []alerting.SourceSample {
+	if len(days) < 2 {
+		return nil
+	}
+	today := byDay[len(byDay)-1]
+	day := days[len(days)-1].In(budget.location()).Format("2006-01-02")
+	samples := []alerting.SourceSample{}
+	for _, key := range sortedKeys(today) {
+		history := make([]float64, 0, len(byDay)-1)
+		active := 0
+		for _, spend := range byDay[:len(byDay)-1] {
+			history = append(history, spend[key])
+			if spend[key] > 0 {
+				active++
+			}
+		}
+		usual := median(history)
+		spent := today[key]
+		if active < anomalyMinDays || usual <= 0 || spent < anomalyMinUSD || spent < anomalyFactor*usual {
+			continue
+		}
+		labels := alerting.Labels{"day": day, "kind": "anomaly", "severity": "warning"}
+		if name, value := budget.groupLabel(key); name != "" {
+			labels[name] = value
+		}
+		samples = append(samples, alerting.SourceSample{
+			Labels: labels, Value: ruleValue(budget, spent/usual*100),
+			Notes: alerting.Labels{"spent_usd": formatUSD(spent), "usual_usd": formatUSD(usual)},
+		})
 	}
 	return samples
 }
@@ -415,6 +495,38 @@ func fillStatus(status *BudgetStatusDTO, budget *Budget, spend *budgetSpend, sta
 		top = top[:topGroups]
 	}
 	status.Top = top
+}
+
+// ruleValue: forecast and unusual-spend series fire on their own condition;
+// their value is raised to the rule's threshold so its comparison passes.
+func ruleValue(budget *Budget, value float64) float64 {
+	value = math.Round(value*10) / 10
+	if len(budget.Thresholds) > 0 {
+		return math.Max(value, budget.Thresholds[0])
+	}
+	return value
+}
+
+func median(values []float64) float64 {
+	if len(values) == 0 {
+		return 0
+	}
+	sorted := slices.Clone(values)
+	slices.Sort(sorted)
+	middle := len(sorted) / 2
+	if len(sorted)%2 == 1 {
+		return sorted[middle]
+	}
+	return (sorted[middle-1] + sorted[middle]) / 2
+}
+
+func sortedKeys(values map[string]float64) []string {
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func (b *Budget) perGroup() bool {
@@ -501,6 +613,7 @@ func applyBudget(budget *Budget, request BudgetRequest) error {
 	budget.Name, budget.AmountUSD, budget.Period, budget.TimeZone = request.Name, request.AmountUSD, request.Period, request.TimeZone
 	budget.Scope, budget.ScopeValue, budget.Thresholds = request.Scope, request.ScopeValue, thresholds
 	budget.ChannelIDs, budget.IncludeClaudeCode, budget.IncludeLLMApps = channels, includeClaudeCode, request.IncludeLLMApps
+	budget.AlertOnForecast, budget.AlertOnAnomaly = request.AlertOnForecast, request.AlertOnAnomaly
 	return nil
 }
 
@@ -522,10 +635,25 @@ func budgetRule(budget *Budget) *alerting.ManagedRule {
 		RepeatSeconds:   0,
 		Labels:          alerting.Labels{"source": "ai_budget"},
 		Severity:        alerting.SeverityHigh,
-		Summary: fmt.Sprintf("%s per %s for %s (%s). Spend past a threshold notifies once per period; "+
-			"budgets alert, they can't stop spending.", formatUSD(budget.AmountUSD), budget.Period, scope, budget.TimeZone),
+		Summary: fmt.Sprintf("%s per %s for %s (%s). Spend past a threshold notifies once per period%s; "+
+			"budgets alert, they can't stop spending.", formatUSD(budget.AmountUSD), budget.Period, scope, budget.TimeZone,
+			budgetExtras(budget)),
 		ChannelIDs: budget.ChannelIDs,
 	}
+}
+
+func budgetExtras(budget *Budget) string {
+	extras := []string{}
+	if budget.AlertOnForecast {
+		extras = append(extras, "once the period is on course to pass the budget")
+	}
+	if budget.AlertOnAnomaly {
+		extras = append(extras, fmt.Sprintf("on a day past %.0f times the usual", anomalyFactor))
+	}
+	if len(extras) == 0 {
+		return ""
+	}
+	return ", and also " + strings.Join(extras, " and ")
 }
 
 func budgetRuleKey(id uuid.UUID) string {

@@ -260,6 +260,27 @@ interface LogGroupReceivers {
 }
 
 /** One receiver for the named groups, and one per name ending in `*` (a prefix). */
+// Named statistics: without them the receiver sends Summary metrics, which
+// Obzly doesn't store.
+export function cloudWatchMetricsReceiver(
+  id: string,
+  region: string,
+  namespace: string,
+  limit: number,
+): string {
+  return `  ${id}:
+    region: ${yamlString(region)}
+    metrics:
+      collection_interval: 5m
+      period: 5m
+      delay: 10m
+      discovery:
+        limit: ${limit}
+        filters:
+          namespace: ${yamlString(namespace)}
+        stats: [Average, Maximum, Sum]`;
+}
+
 export function cloudWatchLogReceivers(
   region: string,
   logGroups: string[],

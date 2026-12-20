@@ -45,12 +45,47 @@ func GetAIRepository() LogRepository {
 	return activeAIRepository
 }
 
+// activeAIContentRepository stores StreamAIContent; nil until wired.
+var activeAIContentRepository LogRepository
+
+func SetAIContentRepository(repo LogRepository) {
+	activeAIContentRepository = repo
+}
+
+// GetAIContentRepository returns the repository for kept LLM prompts and
+// responses (StreamAIContent).
+func GetAIContentRepository() LogRepository {
+	if activeAIContentRepository == nil {
+		panic("logs_core: AI content LogRepository accessed before SetAIContentRepository was called")
+	}
+	return activeAIContentRepository
+}
+
+// LookupAIContentRepository is the StreamAIContent repository, if wired.
+func LookupAIContentRepository() (LogRepository, bool) {
+	return activeAIContentRepository, activeAIContentRepository != nil
+}
+
+// RepositoryFor is the repository of one of LogSchemaStreams.
+func RepositoryFor(stream string) LogRepository {
+	switch stream {
+	case StreamAILogs:
+		return GetAIRepository()
+	case StreamAIContent:
+		return GetAIContentRepository()
+	}
+	return GetLogCoreRepository()
+}
+
 // GetAllRepositories is every wired logs-schema repository, for the
 // background workers (compaction, upload, retention) that must cover each.
 func GetAllRepositories() []LogRepository {
 	repositories := []LogRepository{GetLogCoreRepository()}
 	if activeAIRepository != nil {
 		repositories = append(repositories, activeAIRepository)
+	}
+	if activeAIContentRepository != nil {
+		repositories = append(repositories, activeAIContentRepository)
 	}
 	return repositories
 }

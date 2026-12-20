@@ -1039,6 +1039,11 @@ export const MainScreenComponent = () => {
                       selectedProject.userRole === ProjectRole.OWNER ||
                       selectedProject.userRole === ProjectRole.ADMIN
                     }
+                    isAdmin={centralUser?.role === UserRole.ADMIN}
+                    onCreateAlert={(draft) => {
+                      setAlertRuleDraft(draft);
+                      setSelectedTab('alerts');
+                    }}
                   />
                 )}
               </>

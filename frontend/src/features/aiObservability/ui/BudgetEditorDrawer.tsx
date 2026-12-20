@@ -245,6 +245,23 @@ export const BudgetEditorDrawer = ({
             />
           </div>
         </div>
+        <fieldset>
+          <legend className={LEGEND}>Also alert</legend>
+          <div className="flex flex-col gap-1">
+            <Checkbox
+              checked={draft.alertOnForecast}
+              onChange={(e) => set({ alertOnForecast: e.target.checked })}
+            >
+              When the forecast passes the amount, before the period ends
+            </Checkbox>
+            <Checkbox
+              checked={draft.alertOnAnomaly}
+              onChange={(e) => set({ alertOnAnomaly: e.target.checked })}
+            >
+              On a day that spends over 3&times; the usual (median of the last 14 days)
+            </Checkbox>
+          </div>
+        </fieldset>
         <div>
           {fieldLabel('Notify')}
           <Select
