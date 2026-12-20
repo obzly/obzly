@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -144,16 +145,27 @@ func (x *sourceIndex) flush(projectID uuid.UUID) error {
 		}
 		return nil
 	}
+	// Rows in key order: workers flushing the same project (one per shard)
+	// otherwise lock shared rows in map order and deadlock each other.
+	type row struct {
+		key    string
+		source *logSource
+	}
+	rows := make([]row, 0, len(sources))
 	for key, source := range sources {
-		encoded, err := json.Marshal(source.attributes)
+		sum := sha256.Sum256([]byte(key))
+		rows = append(rows, row{hex.EncodeToString(sum[:]), source})
+	}
+	slices.SortFunc(rows, func(a, b row) int { return strings.Compare(a.key, b.key) })
+	for _, r := range rows {
+		encoded, err := json.Marshal(r.source.attributes)
 		if err != nil {
 			continue
 		}
-		sum := sha256.Sum256([]byte(key))
-		keys = append(keys, hex.EncodeToString(sum[:]))
+		keys = append(keys, r.key)
 		attributes = append(attributes, string(encoded))
-		firsts = append(firsts, source.first)
-		lasts = append(lasts, source.last)
+		firsts = append(firsts, r.source.first)
+		lasts = append(lasts, r.source.last)
 		if len(keys) == sourceIndexBatch {
 			if err := write(); err != nil {
 				return err

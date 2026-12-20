@@ -49,7 +49,7 @@ func Test_Tail_PendingLogsAreQueryable_AndCountedOnceAfterAWorkerWritesThem(t *t
 	aiWriter, err := aiStore.NewDurableWriter()
 	require.NoError(t, err)
 	ingesttest.StartConsumer(t, client, broker.SignalLogs,
-		NewSink(logsWriter, aiWriter, 64<<20, ingesttest.MaxAge, discardLogger()))
+		NewSink(map[string]Writer{logs_core.StreamLogs: logsWriter, logs_core.StreamAILogs: aiWriter}, 64<<20, ingesttest.MaxAge, discardLogger()))
 
 	want := int64(3 + ingest.TailMaxDeltas + 2)
 	deadline := time.Now().Add(8 * time.Second)

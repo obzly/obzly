@@ -1,6 +1,7 @@
 import { getApiBase } from '../../../constants';
 import RequestOptions from '../../../shared/api/RequestOptions';
 import { apiHelper } from '../../../shared/api/apiHelper';
+import type { AiContentResponse, AiSettings, AiSettingsRequest } from '../model/AiSettings';
 import type {
   AiBudget,
   AiBudgetRequest,
@@ -8,7 +9,9 @@ import type {
   AiModelPrice,
   AiModelPriceRequest,
   AiModelPricesResponse,
+  FillCommonPricesRequest,
   FillCommonPricesResponse,
+  SuggestedPricesResponse,
 } from '../model/Budgets';
 
 const base = (projectId: string) => `${getApiBase()}/projects/${projectId}`;
@@ -46,6 +49,28 @@ export const aiBudgetsApi = {
       `${base(projectId)}/ai-model-prices/${priceId}`,
       new RequestOptions(),
     ),
-  fillCommonPrices: (projectId: string): Promise<FillCommonPricesResponse> =>
-    apiHelper.fetchPostJson(`${base(projectId)}/ai-model-prices/fill-common`, new RequestOptions()),
+  fillCommonPrices: (
+    projectId: string,
+    request?: FillCommonPricesRequest,
+  ): Promise<FillCommonPricesResponse> =>
+    apiHelper.fetchPostJson(
+      `${base(projectId)}/ai-model-prices/fill-common`,
+      request ? withBody(request) : new RequestOptions(),
+    ),
+  getSuggestedPrices: (projectId: string): Promise<SuggestedPricesResponse> =>
+    apiHelper.fetchGetJson(`${base(projectId)}/ai-model-prices/suggested`, new RequestOptions()),
+  getSettings: (projectId: string): Promise<AiSettings> =>
+    apiHelper.fetchGetJson(`${base(projectId)}/ai-settings`, new RequestOptions()),
+  saveSettings: (projectId: string, settings: AiSettingsRequest): Promise<AiSettings> =>
+    apiHelper.fetchPutJson(`${base(projectId)}/ai-settings`, withBody(settings)),
+  getContent: (
+    projectId: string,
+    params: { traceId: string; from: string; to: string },
+  ): Promise<AiContentResponse> =>
+    apiHelper.fetchGetJson(
+      `${base(projectId)}/ai-content?${new URLSearchParams(params).toString()}`,
+      new RequestOptions(),
+    ),
+  deleteContent: (projectId: string): Promise<{ message: string }> =>
+    apiHelper.fetchDeleteJson(`${base(projectId)}/ai-content`, new RequestOptions()),
 };

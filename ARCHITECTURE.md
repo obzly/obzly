@@ -199,8 +199,9 @@ replacement of the structured builder, which stays available as an "Advanced fil
      `WHERE message = 'delete the cache'` for containing the word "delete" inside quoted data; caught in
      review before shipping. The scanner knows only `'...'` and `"..."`, so the string forms DuckDB ends
      elsewhere (`E'...'` with backslash escapes, `$$...$$`/`$tag$...$tag$`), any `$` outside a string, an
-     unterminated quote and comments are refused. DuckDB's own parser (`json_serialize_sql`) then has to
-     see exactly one SELECT.
+     unterminated quote and comments are refused. The statement must start with `SELECT` or `WITH`
+     (CTEs); DuckDB's own parser (`json_serialize_sql`) then has to see exactly one SELECT, reading only
+     `logs` and its own CTEs.
   2. The `logs` table is materialized from the project's own segments — the user's SQL only ever
      references it by name, never a file path or another project's data.
   3. `SET enable_external_access=false` on the (fresh, single-use, thrown-away-after) connection before
@@ -2900,7 +2901,7 @@ registered on each DuckDB handle) and unions them with version 2 files. The `dat
 the old file and object) and rewrites stored dashboards once (`data_migrations` marker). Progress:
 `GET /api/v1/system/data-migration`. Browsers rewrite their saved/recent searches once on load.
 
-## AI observability (Claude Code usage)
+## AI observability (coding agents, LLM apps, agents)
 
 A project-scoped **AI Observability** tab shows Claude Code usage: estimated cost, tokens, cache
 hit rate, sessions, users, models, tools and API errors, plus a per-session timeline. Onboarding is
@@ -2916,7 +2917,7 @@ the Data Sources "Claude Code" entry, which generates the env vars (or a `manage
   not what's billed, and remaining quota isn't exported.
 - **Own stream.** Logs whose instrumentation scope is `com.anthropic.claude_code*` go to the
   `ai_logs` stream (`logs_core.StreamAILogs`), a second logs-schema parquet store, instead of
-  `logs`. Routing happens in the ingest worker (`logs_core.SplitAIEvents`), and live tail skips
+  `logs`. Routing happens in the ingest worker (`logs_core.SplitStreams`), and live tail skips
   them, so Search, patterns, fields and live tail only show infra/app logs. Compaction, upload,
   reconciliation, retention and project deletion cover both streams; the size/count quotas apply
   to `logs` only.
@@ -2939,6 +2940,19 @@ the Data Sources "Claude Code" entry, which generates the env vars (or a `manage
   user or model, the threshold, a severity (warning below 100%, critical from 100%) and the
   period, so each threshold notifies once per period and resolves when the period rolls over.
   `ApplyManagedRules` only touches `synthetics:` rules.
+- **GenAI spans by kind** (v1.3.4): the LLM queries build a `genai` view (every GenAI span with
+  `kind` inference, agent, tool, retrieval or other) and `llm` (inference only). Agents
+  (`/ai-usage/llm/agents`) run one UNION ALL statement over `genai`. A statement with its own
+  `WITH` is merged into the views' `WITH` list (`withViews`).
+- **Prompts and responses** (`features/aicontent`, v1.3.4): span export and log receiving take
+  message content out of GenAI spans and AI events before anything is stored. With the project's
+  `ai_project_settings.capture_content` off it is dropped; on, sampled by trace id and redacted
+  unless turned off, it becomes `ai_content` logs (scope `obzly.ai_content`, a third logs-schema
+  stream routed by `logs_core.SplitStreams`), published like other logs. A sender can't claim that
+  scope. Settings are cached for 30 s per replica. Logs cleanup deletes content older than each
+  project's `content_retention_days`.
+- **Codex CLI and Gemini CLI** events route to `ai_logs` by `event_name` prefix (`codex.`,
+  `gemini_cli.`, `gen_ai.evaluation.`); the OTLP log converter keeps the record's event name.
 - **Budget spend is cached by day:** a day in the budget's time zone is closed an hour after
   it ends; its per-user, per-model totals (Claude Code cost, LLM tokens) go to Valkey for 40
   days, keyed by project, source, zone and date, so every budget of a project and zone shares

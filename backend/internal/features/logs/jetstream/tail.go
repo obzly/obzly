@@ -24,7 +24,7 @@ func NewTail(dir string, log *slog.Logger) (*ingest.Tail, error) {
 // segment writers, as it buffers one project's rows at a time.
 func newDeltaWriter(dir string) (ingest.DeltaWriter, error) {
 	writers := map[string]*logs_ingester.LogIngester{}
-	for _, stream := range []string{logs_core.StreamLogs, logs_core.StreamAILogs} {
+	for _, stream := range logs_core.LogSchemaStreams {
 		writer, err := logs_ingester.NewLogIngesterForStream(dir, stream,
 			segments.WithMaxRows(math.MaxInt), segments.WithMaxBytes(math.MaxInt64))
 		if err != nil {
@@ -50,11 +50,7 @@ func newDeltaWriter(dir string) (ingest.DeltaWriter, error) {
 		}
 
 		files := map[string]*segments.Segment{}
-		logsBatch, aiBatch := logs_core.SplitAIEvents(map[uuid.UUID][]*logs_core.LogItem{projectID: items})
-		for stream, batch := range map[string]map[uuid.UUID][]*logs_core.LogItem{
-			logs_core.StreamLogs:   logsBatch,
-			logs_core.StreamAILogs: aiBatch,
-		} {
+		for stream, batch := range logs_core.SplitStreams(map[uuid.UUID][]*logs_core.LogItem{projectID: items}) {
 			if len(batch[projectID]) == 0 {
 				continue
 			}

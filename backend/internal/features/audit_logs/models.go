@@ -33,6 +33,12 @@ type MCPCallDetails struct {
 	Outcome string `json:"outcome"` // ok, failed or refused
 	Status  int    `json:"status,omitempty"`
 	Bytes   int    `json:"bytes,omitempty"`
+	// DurationMs, Client (the MCP client's own name, e.g. claude-code) and
+	// Failure (canceled, timeout, site_<status>, refused) are recorded since
+	// v1.3.4; older entries lack them.
+	DurationMs int64  `json:"durationMs,omitempty"`
+	Client     string `json:"client,omitempty"`
+	Failure    string `json:"failure,omitempty"`
 }
 
 func (AuditLog) TableName() string {

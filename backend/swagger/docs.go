@@ -373,6 +373,81 @@ const docTemplate = `{
                 }
             }
         },
+        "/ai-usage/coding-agents/{projectId}": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Requests, tokens, cost (Codex's own estimate; Gemini CLI's from model prices), tools and errors per agent, with users, models and tools.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "ai-usage"
+                ],
+                "summary": "Codex CLI and Gemini CLI usage",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Project ID",
+                        "name": "projectId",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Range start, RFC3339",
+                        "name": "from",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Range end, RFC3339",
+                        "name": "to",
+                        "in": "query",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/aiusage.CodingAgentsResponseDTO"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
         "/ai-usage/events/{projectId}": {
             "get": {
                 "security": [
@@ -496,6 +571,81 @@ const docTemplate = `{
                 }
             }
         },
+        "/ai-usage/llm/agents/{projectId}": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Agents (traces with an invoke_agent span), their tools, the failed and slowest runs, possible loops and the costliest conversations. Never returns message content.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "ai-usage"
+                ],
+                "summary": "Agent runs",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Project ID",
+                        "name": "projectId",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Range start, RFC3339",
+                        "name": "from",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Range end, RFC3339",
+                        "name": "to",
+                        "in": "query",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/aiusage.AgentsResponseDTO"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
         "/ai-usage/llm/calls/{projectId}": {
             "get": {
                 "security": [
@@ -577,6 +727,81 @@ const docTemplate = `{
                 }
             }
         },
+        "/ai-usage/llm/evaluations/{projectId}": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Results of gen_ai.evaluation.result events per evaluation: count, average, min and max score, top labels.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "ai-usage"
+                ],
+                "summary": "Evaluation scores",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Project ID",
+                        "name": "projectId",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Range start, RFC3339",
+                        "name": "from",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Range end, RFC3339",
+                        "name": "to",
+                        "in": "query",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/aiusage.EvaluationsResponseDTO"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
         "/ai-usage/llm/overview/{projectId}": {
             "get": {
                 "security": [
@@ -616,7 +841,7 @@ const docTemplate = `{
                     },
                     {
                         "type": "string",
-                        "description": "Breakdown: service (default), model, provider or operation",
+                        "description": "Breakdown: service (default), model, provider, operation, agent, user, customer or feature",
                         "name": "groupBy",
                         "in": "query"
                     },
@@ -1070,6 +1295,80 @@ const docTemplate = `{
                         "description": "OK",
                         "schema": {
                             "$ref": "#/definitions/audit_logs.GetAuditLogsResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/audit-logs/mcp-usage": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Sums MCP tool calls, resource reads and writes from the audit log: calls, users, tokens, outcomes, durations (recorded since v1.3.4), and breakdowns by tool, user, client, project and failure. The caller's own calls, or everyone's with all=true (administrators only).",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "audit-logs"
+                ],
+                "summary": "MCP usage",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "format": "date-time",
+                        "description": "Range start (RFC3339), default 7 days before to",
+                        "name": "from",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "format": "date-time",
+                        "description": "Range end (RFC3339), default now; at most 92 days after from",
+                        "name": "to",
+                        "in": "query"
+                    },
+                    {
+                        "type": "boolean",
+                        "description": "Every user's calls (administrators only)",
+                        "name": "all",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/audit_logs.MCPUsageResponseDTO"
                         }
                     },
                     "400": {
@@ -10998,6 +11297,141 @@ const docTemplate = `{
                 }
             }
         },
+        "/projects/{id}/ai-content": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Project owners and admins; every read is audited. Only calls captured while capture was on, within the retention.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "ai-usage"
+                ],
+                "summary": "Kept prompts and responses of a trace",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Project ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Trace ID (hex)",
+                        "name": "traceId",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Range start, RFC3339",
+                        "name": "from",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Range end, RFC3339",
+                        "name": "to",
+                        "in": "query",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/aiusage.ContentResponseDTO"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            },
+            "delete": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Project owners and admins. Deletes every kept prompt and response of the project now.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "ai-usage"
+                ],
+                "summary": "Delete kept prompts and responses",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Project ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
         "/projects/{id}/ai-model-prices": {
             "get": {
                 "security": [
@@ -11137,7 +11571,10 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Project owners and admins. Adds a short, dated starting list of list prices for models without a price; review each one.",
+                "description": "Project owners and admins. Adds the chosen models of the dated starting list (all without a price when no body is sent); with update, also replaces the chosen prices that differ.",
+                "consumes": [
+                    "application/json"
+                ],
                 "produces": [
                     "application/json"
                 ],
@@ -11152,6 +11589,14 @@ const docTemplate = `{
                         "name": "id",
                         "in": "path",
                         "required": true
+                    },
+                    {
+                        "description": "Models to add or update",
+                        "name": "request",
+                        "in": "body",
+                        "schema": {
+                            "$ref": "#/definitions/aiusage.FillCommonPricesRequest"
+                        }
                     }
                 ],
                 "responses": {
@@ -11159,6 +11604,67 @@ const docTemplate = `{
                         "description": "OK",
                         "schema": {
                             "$ref": "#/definitions/aiusage.FillCommonPricesResponseDTO"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/projects/{id}/ai-model-prices/suggested": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "A dated starting list of list prices beside the project's own: missing, same or different (any member)",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "ai-usage"
+                ],
+                "summary": "Suggested model prices",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Project ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/aiusage.SuggestedPricesResponseDTO"
                         }
                     },
                     "400": {
@@ -11348,6 +11854,138 @@ const docTemplate = `{
                     },
                     "404": {
                         "description": "Not Found",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/projects/{id}/ai-settings": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Prompt and response capture (off by default), its sample, retention and redaction, and the span attributes that name a call's customer and feature (any member)",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "ai-usage"
+                ],
+                "summary": "AI observability settings",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Project ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/aicontent.Settings"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            },
+            "put": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Project owners and admins. Prompts and responses are kept only when capture is on: sampled per trace, redacted unless turned off, and deleted after the retention (1-30 days).",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "ai-usage"
+                ],
+                "summary": "Save AI observability settings",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Project ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "Settings",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/aicontent.SettingsRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/aicontent.Settings"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
                         "schema": {
                             "type": "object",
                             "additionalProperties": {
@@ -21392,6 +22030,214 @@ const docTemplate = `{
                 }
             }
         },
+        "aicontent.Settings": {
+            "type": "object",
+            "properties": {
+                "captureContent": {
+                    "type": "boolean"
+                },
+                "contentRetentionDays": {
+                    "type": "integer"
+                },
+                "contentSamplePercent": {
+                    "type": "integer"
+                },
+                "customerAttribute": {
+                    "type": "string"
+                },
+                "featureAttribute": {
+                    "type": "string"
+                },
+                "projectId": {
+                    "type": "string"
+                },
+                "redactContent": {
+                    "type": "boolean"
+                },
+                "updatedAt": {
+                    "type": "string"
+                },
+                "updatedBy": {
+                    "type": "string"
+                }
+            }
+        },
+        "aicontent.SettingsRequest": {
+            "type": "object",
+            "properties": {
+                "captureContent": {
+                    "type": "boolean"
+                },
+                "contentRetentionDays": {
+                    "type": "integer"
+                },
+                "contentSamplePercent": {
+                    "type": "integer"
+                },
+                "customerAttribute": {
+                    "type": "string"
+                },
+                "featureAttribute": {
+                    "type": "string"
+                },
+                "redactContent": {
+                    "type": "boolean"
+                }
+            }
+        },
+        "aiusage.AgentRowDTO": {
+            "type": "object",
+            "properties": {
+                "costUsd": {
+                    "type": "number"
+                },
+                "failed": {
+                    "type": "integer"
+                },
+                "inputTokens": {
+                    "type": "integer"
+                },
+                "lastRun": {
+                    "type": "integer"
+                },
+                "llmCalls": {
+                    "type": "integer"
+                },
+                "loops": {
+                    "description": "Loops: runs that called one tool loopToolRepeats times or more.",
+                    "type": "integer"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "outputTokens": {
+                    "type": "integer"
+                },
+                "p50Ms": {
+                    "type": "number"
+                },
+                "p95Ms": {
+                    "type": "number"
+                },
+                "runs": {
+                    "type": "integer"
+                },
+                "toolCalls": {
+                    "type": "integer"
+                },
+                "toolErrors": {
+                    "type": "integer"
+                },
+                "unpriced": {
+                    "type": "boolean"
+                }
+            }
+        },
+        "aiusage.AgentRunDTO": {
+            "type": "object",
+            "properties": {
+                "agent": {
+                    "type": "string"
+                },
+                "conversationId": {
+                    "type": "string"
+                },
+                "costUsd": {
+                    "type": "number"
+                },
+                "durationMs": {
+                    "type": "number"
+                },
+                "failed": {
+                    "type": "boolean"
+                },
+                "inputTokens": {
+                    "type": "integer"
+                },
+                "llmCalls": {
+                    "type": "integer"
+                },
+                "loop": {
+                    "type": "boolean"
+                },
+                "mostToolRepeats": {
+                    "type": "integer"
+                },
+                "outputTokens": {
+                    "type": "integer"
+                },
+                "service": {
+                    "type": "string"
+                },
+                "started": {
+                    "type": "integer"
+                },
+                "toolCalls": {
+                    "type": "integer"
+                },
+                "toolErrors": {
+                    "type": "integer"
+                },
+                "traceId": {
+                    "type": "string"
+                },
+                "unpricedTokens": {
+                    "type": "boolean"
+                }
+            }
+        },
+        "aiusage.AgentToolDTO": {
+            "type": "object",
+            "properties": {
+                "calls": {
+                    "type": "integer"
+                },
+                "errors": {
+                    "type": "integer"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "p95Ms": {
+                    "type": "number"
+                },
+                "runs": {
+                    "type": "integer"
+                }
+            }
+        },
+        "aiusage.AgentsResponseDTO": {
+            "type": "object",
+            "properties": {
+                "agents": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/aiusage.AgentRowDTO"
+                    }
+                },
+                "conversations": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/aiusage.ConversationDTO"
+                    }
+                },
+                "loopRepeats": {
+                    "type": "integer"
+                },
+                "runs": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/aiusage.AgentRunDTO"
+                    }
+                },
+                "tools": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/aiusage.AgentToolDTO"
+                    }
+                }
+            }
+        },
         "aiusage.BreakdownRowDTO": {
             "type": "object",
             "properties": {
@@ -21427,6 +22273,13 @@ const docTemplate = `{
         "aiusage.Budget": {
             "type": "object",
             "properties": {
+                "alertOnAnomaly": {
+                    "type": "boolean"
+                },
+                "alertOnForecast": {
+                    "description": "AlertOnForecast: alert once the period is on course to pass the\nbudget. AlertOnAnomaly: alert on a day well above the usual.",
+                    "type": "boolean"
+                },
                 "amountUsd": {
                     "type": "number"
                 },
@@ -21499,6 +22352,12 @@ const docTemplate = `{
         "aiusage.BudgetRequest": {
             "type": "object",
             "properties": {
+                "alertOnAnomaly": {
+                    "type": "boolean"
+                },
+                "alertOnForecast": {
+                    "type": "boolean"
+                },
                 "amountUsd": {
                     "type": "number"
                 },
@@ -21584,6 +22443,194 @@ const docTemplate = `{
                 }
             }
         },
+        "aiusage.CodingAgentBreakdownDTO": {
+            "type": "object",
+            "properties": {
+                "agent": {
+                    "type": "string"
+                },
+                "costUsd": {
+                    "type": "number"
+                },
+                "failures": {
+                    "type": "integer"
+                },
+                "key": {
+                    "type": "string"
+                },
+                "requests": {
+                    "type": "integer"
+                },
+                "tokens": {
+                    "type": "integer"
+                }
+            }
+        },
+        "aiusage.CodingAgentRowDTO": {
+            "type": "object",
+            "properties": {
+                "agent": {
+                    "type": "string"
+                },
+                "cachedTokens": {
+                    "type": "integer"
+                },
+                "costSource": {
+                    "description": "CostSource: \"reported\" (the agent's estimate) or \"prices\".",
+                    "type": "string"
+                },
+                "costUsd": {
+                    "type": "number"
+                },
+                "errors": {
+                    "type": "integer"
+                },
+                "inputTokens": {
+                    "type": "integer"
+                },
+                "lastSeen": {
+                    "type": "integer"
+                },
+                "outputTokens": {
+                    "type": "integer"
+                },
+                "p95Ms": {
+                    "type": "number"
+                },
+                "prompts": {
+                    "type": "integer"
+                },
+                "reasoningTokens": {
+                    "type": "integer"
+                },
+                "requests": {
+                    "type": "integer"
+                },
+                "sessions": {
+                    "type": "integer"
+                },
+                "toolCalls": {
+                    "type": "integer"
+                },
+                "toolFailures": {
+                    "type": "integer"
+                },
+                "unpricedModels": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "users": {
+                    "type": "integer"
+                }
+            }
+        },
+        "aiusage.CodingAgentsResponseDTO": {
+            "type": "object",
+            "properties": {
+                "agents": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/aiusage.CodingAgentRowDTO"
+                    }
+                },
+                "models": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/aiusage.CodingAgentBreakdownDTO"
+                    }
+                },
+                "tools": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/aiusage.CodingAgentBreakdownDTO"
+                    }
+                },
+                "users": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/aiusage.CodingAgentBreakdownDTO"
+                    }
+                }
+            }
+        },
+        "aiusage.ContentItemDTO": {
+            "type": "object",
+            "properties": {
+                "agent": {
+                    "type": "string"
+                },
+                "eventName": {
+                    "type": "string"
+                },
+                "fields": {
+                    "description": "Fields: content field (aicontent.ContentFields) to its text.",
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "string"
+                    }
+                },
+                "model": {
+                    "type": "string"
+                },
+                "operation": {
+                    "type": "string"
+                },
+                "redacted": {
+                    "type": "boolean"
+                },
+                "service": {
+                    "type": "string"
+                },
+                "source": {
+                    "type": "string"
+                },
+                "spanId": {
+                    "type": "string"
+                },
+                "timestamp": {
+                    "type": "integer"
+                },
+                "traceId": {
+                    "type": "string"
+                }
+            }
+        },
+        "aiusage.ContentResponseDTO": {
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/aiusage.ContentItemDTO"
+                    }
+                }
+            }
+        },
+        "aiusage.ConversationDTO": {
+            "type": "object",
+            "properties": {
+                "costUsd": {
+                    "type": "number"
+                },
+                "id": {
+                    "type": "string"
+                },
+                "inputTokens": {
+                    "type": "integer"
+                },
+                "outputTokens": {
+                    "type": "integer"
+                },
+                "runs": {
+                    "type": "integer"
+                },
+                "unpriced": {
+                    "type": "boolean"
+                }
+            }
+        },
         "aiusage.ErrorRowDTO": {
             "type": "object",
             "properties": {
@@ -21601,6 +22648,64 @@ const docTemplate = `{
                 },
                 "statusCode": {
                     "type": "string"
+                }
+            }
+        },
+        "aiusage.EvaluationLabelDTO": {
+            "type": "object",
+            "properties": {
+                "count": {
+                    "type": "integer"
+                },
+                "label": {
+                    "type": "string"
+                }
+            }
+        },
+        "aiusage.EvaluationRowDTO": {
+            "type": "object",
+            "properties": {
+                "average": {
+                    "description": "Average, Min and Max of gen_ai.evaluation.score.value (when scored).",
+                    "type": "number"
+                },
+                "errors": {
+                    "type": "integer"
+                },
+                "labels": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/aiusage.EvaluationLabelDTO"
+                    }
+                },
+                "last": {
+                    "type": "integer"
+                },
+                "max": {
+                    "type": "number"
+                },
+                "min": {
+                    "type": "number"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "results": {
+                    "type": "integer"
+                },
+                "scored": {
+                    "type": "integer"
+                }
+            }
+        },
+        "aiusage.EvaluationsResponseDTO": {
+            "type": "object",
+            "properties": {
+                "evaluations": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/aiusage.EvaluationRowDTO"
+                    }
                 }
             }
         },
@@ -21626,6 +22731,20 @@ const docTemplate = `{
                 }
             }
         },
+        "aiusage.FillCommonPricesRequest": {
+            "type": "object",
+            "properties": {
+                "models": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "update": {
+                    "type": "boolean"
+                }
+            }
+        },
         "aiusage.FillCommonPricesResponseDTO": {
             "type": "object",
             "properties": {
@@ -21640,6 +22759,9 @@ const docTemplate = `{
                     "items": {
                         "type": "string"
                     }
+                },
+                "updated": {
+                    "type": "integer"
                 }
             }
         },
@@ -21704,6 +22826,9 @@ const docTemplate = `{
         "aiusage.LLMCallDTO": {
             "type": "object",
             "properties": {
+                "agentName": {
+                    "type": "string"
+                },
                 "durationMs": {
                     "type": "number"
                 },
@@ -21752,6 +22877,9 @@ const docTemplate = `{
                 },
                 "traceId": {
                     "type": "string"
+                },
+                "ttftMs": {
+                    "type": "number"
                 }
             }
         },
@@ -21769,6 +22897,18 @@ const docTemplate = `{
                     "items": {
                         "$ref": "#/definitions/aiusage.LLMCallDTO"
                     }
+                }
+            }
+        },
+        "aiusage.LLMFinishReasonDTO": {
+            "type": "object",
+            "properties": {
+                "calls": {
+                    "type": "integer"
+                },
+                "reason": {
+                    "description": "Reason is the first finish reason (\"\" when none was reported).",
+                    "type": "string"
                 }
             }
         },
@@ -21813,6 +22953,13 @@ const docTemplate = `{
         "aiusage.LLMSummaryDTO": {
             "type": "object",
             "properties": {
+                "cacheSavingsUsd": {
+                    "description": "CacheSavingsUSD: what cache reads saved against the input price, less\nwhat cache writes cost above it (priced models only).",
+                    "type": "number"
+                },
+                "cacheWriteTokens": {
+                    "type": "integer"
+                },
                 "cachedTokens": {
                     "type": "integer"
                 },
@@ -21826,11 +22973,21 @@ const docTemplate = `{
                 "errors": {
                     "type": "integer"
                 },
+                "finishReasons": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/aiusage.LLMFinishReasonDTO"
+                    }
+                },
                 "inputTokens": {
                     "type": "integer"
                 },
                 "outputTokens": {
                     "type": "integer"
+                },
+                "outputTokensPerSecond": {
+                    "description": "OutputTokensPerSecond: output tokens over generation time (after the first token).",
+                    "type": "number"
                 },
                 "p50Ms": {
                     "type": "number"
@@ -21838,8 +22995,19 @@ const docTemplate = `{
                 "p95Ms": {
                     "type": "number"
                 },
+                "rateLimited": {
+                    "description": "RateLimited: failed calls whose error.type is a rate limit or quota.",
+                    "type": "integer"
+                },
                 "services": {
                     "type": "integer"
+                },
+                "ttftP50Ms": {
+                    "description": "TTFT (gen_ai.response.time_to_first_chunk) of streamed calls; 0 when none report it.",
+                    "type": "number"
+                },
+                "ttftP95Ms": {
+                    "type": "number"
                 },
                 "unpricedModels": {
                     "description": "UnpricedModels used tokens but have no price.",
@@ -21874,6 +23042,10 @@ const docTemplate = `{
         "aiusage.ModelPrice": {
             "type": "object",
             "properties": {
+                "cacheWritePerMillion": {
+                    "description": "CacheWritePerMillion prices tokens written to the prompt cache; the\ninput price when nil.",
+                    "type": "number"
+                },
                 "cachedInputPerMillion": {
                     "type": "number"
                 },
@@ -21903,6 +23075,9 @@ const docTemplate = `{
         "aiusage.ModelPriceRequest": {
             "type": "object",
             "properties": {
+                "cacheWritePerMillion": {
+                    "type": "number"
+                },
                 "cachedInputPerMillion": {
                     "type": "number"
                 },
@@ -21920,6 +23095,10 @@ const docTemplate = `{
         "aiusage.ModelPriceRowDTO": {
             "type": "object",
             "properties": {
+                "cacheWritePerMillion": {
+                    "description": "CacheWritePerMillion prices tokens written to the prompt cache; the\ninput price when nil.",
+                    "type": "number"
+                },
                 "cachedInputPerMillion": {
                     "type": "number"
                 },
@@ -22126,6 +23305,46 @@ const docTemplate = `{
                 },
                 "total": {
                     "type": "integer"
+                }
+            }
+        },
+        "aiusage.SuggestedPriceDTO": {
+            "type": "object",
+            "properties": {
+                "cacheWritePerMillion": {
+                    "type": "number"
+                },
+                "cachedInputPerMillion": {
+                    "type": "number"
+                },
+                "current": {
+                    "$ref": "#/definitions/aiusage.ModelPriceRequest"
+                },
+                "inputPerMillion": {
+                    "type": "number"
+                },
+                "model": {
+                    "type": "string"
+                },
+                "outputPerMillion": {
+                    "type": "number"
+                },
+                "status": {
+                    "type": "string"
+                }
+            }
+        },
+        "aiusage.SuggestedPricesResponseDTO": {
+            "type": "object",
+            "properties": {
+                "asOf": {
+                    "type": "string"
+                },
+                "prices": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/aiusage.SuggestedPriceDTO"
+                    }
                 }
             }
         },
@@ -23258,13 +24477,149 @@ const docTemplate = `{
                 }
             }
         },
+        "audit_logs.MCPUsagePointDTO": {
+            "type": "object",
+            "properties": {
+                "bucket": {
+                    "description": "Bucket start, Unix milliseconds.",
+                    "type": "integer"
+                },
+                "calls": {
+                    "type": "integer"
+                },
+                "failed": {
+                    "type": "integer"
+                }
+            }
+        },
+        "audit_logs.MCPUsageResponseDTO": {
+            "type": "object",
+            "properties": {
+                "all": {
+                    "description": "All: the response covers every user's calls.",
+                    "type": "boolean"
+                },
+                "bucketSeconds": {
+                    "type": "integer"
+                },
+                "clients": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/audit_logs.MCPUsageRowDTO"
+                    }
+                },
+                "failures": {
+                    "description": "Failures: Key is the failure kind (timeout, site_502, ...) or the outcome\nfor entries older than v1.3.4.",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/audit_logs.MCPUsageRowDTO"
+                    }
+                },
+                "projects": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/audit_logs.MCPUsageRowDTO"
+                    }
+                },
+                "summary": {
+                    "$ref": "#/definitions/audit_logs.MCPUsageSummaryDTO"
+                },
+                "timeseries": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/audit_logs.MCPUsagePointDTO"
+                    }
+                },
+                "tools": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/audit_logs.MCPUsageRowDTO"
+                    }
+                },
+                "users": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/audit_logs.MCPUsageRowDTO"
+                    }
+                }
+            }
+        },
+        "audit_logs.MCPUsageRowDTO": {
+            "type": "object",
+            "properties": {
+                "bytes": {
+                    "type": "integer"
+                },
+                "calls": {
+                    "type": "integer"
+                },
+                "failed": {
+                    "type": "integer"
+                },
+                "key": {
+                    "type": "string"
+                },
+                "lastSeen": {
+                    "type": "integer"
+                },
+                "p95Ms": {
+                    "type": "number"
+                },
+                "refused": {
+                    "type": "integer"
+                },
+                "users": {
+                    "type": "integer"
+                }
+            }
+        },
+        "audit_logs.MCPUsageSummaryDTO": {
+            "type": "object",
+            "properties": {
+                "bytes": {
+                    "type": "integer"
+                },
+                "calls": {
+                    "type": "integer"
+                },
+                "failed": {
+                    "type": "integer"
+                },
+                "p50Ms": {
+                    "description": "Durations are known for calls recorded since v1.3.4 only.",
+                    "type": "number"
+                },
+                "p95Ms": {
+                    "type": "number"
+                },
+                "refused": {
+                    "type": "integer"
+                },
+                "tokens": {
+                    "type": "integer"
+                },
+                "users": {
+                    "type": "integer"
+                }
+            }
+        },
         "audit_logs.TokenCall": {
             "type": "object",
             "properties": {
                 "bytes": {
                     "type": "integer"
                 },
+                "client": {
+                    "type": "string"
+                },
                 "createdAt": {
+                    "type": "string"
+                },
+                "durationMs": {
+                    "description": "DurationMs, Client (the MCP client's own name, e.g. claude-code) and\nFailure (canceled, timeout, site_\u003cstatus\u003e, refused) are recorded since\nv1.3.4; older entries lack them.",
+                    "type": "integer"
+                },
+                "failure": {
                     "type": "string"
                 },
                 "kind": {

@@ -276,9 +276,15 @@ func Test_EvaluateBudgetRule_MonthlyAcrossDays_SameSpendFromCacheAndLive(t *test
 	storeClaudeCodeCosts(t, project.ID, time.Date(2026, 10, 15, 10, 0, 0, 0, time.UTC),
 		map[string]int64{"a.rivera@example.com": 600_000, "j.chen@example.com": 100_000})
 	var budget aiusage.Budget
-	test_utils.MakePostRequestAndUnmarshal(t, router, "/api/v1/projects/"+project.ID.String()+"/ai-budgets",
-		"Bearer "+owner.Token, aiusage.BudgetRequest{Name: "Monthly", AmountUSD: 1, Period: "month", Scope: "each_user"},
-		http.StatusOK, &budget)
+	test_utils.MakePostRequestAndUnmarshal(
+		t,
+		router,
+		"/api/v1/projects/"+project.ID.String()+"/ai-budgets",
+		"Bearer "+owner.Token,
+		aiusage.BudgetRequest{Name: "Monthly", AmountUSD: 1, Period: "month", Scope: "each_user"},
+		http.StatusOK,
+		&budget,
+	)
 	var rule alerting.AlertRule
 	require.NoError(t, storage.GetDb().Where("managed_by = ?", "ai-budget:"+budget.ID.String()).First(&rule).Error)
 

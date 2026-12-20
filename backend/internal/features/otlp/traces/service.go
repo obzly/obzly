@@ -6,12 +6,14 @@ import (
 	"time"
 
 	"obzly/internal/broker"
+	"obzly/internal/features/aicontent"
 	api_keys "obzly/internal/features/api_keys"
 	"obzly/internal/features/ingestion"
 	"obzly/internal/features/otlp"
 	spans_core "obzly/internal/features/spans/core"
 	"obzly/internal/ingest"
 	"obzly/internal/telemetry"
+	"obzly/internal/util/logger"
 
 	"github.com/google/uuid"
 
@@ -130,6 +132,8 @@ func (s *OtlpTracesService) ExportForProject(
 			RetryAfter: retryAfter,
 		}
 	}
+	// Prompts and responses never stay on spans; kept ones go to their own stream.
+	content := aicontent.ExtractFromSpans(projectID, converted)
 	entries := map[uuid.UUID][]*spans_core.Span{projectID: converted}
 	if client := broker.Default(); client != nil {
 		if err := ingest.Publish(client, broker.SignalSpans, projectID, converted); err != nil {
@@ -141,6 +145,10 @@ func (s *OtlpTracesService) ExportForProject(
 		return 0, 0, fmt.Errorf("failed to store spans: %w", err)
 	}
 
+	if err := aicontent.Queue(projectID, content); err != nil {
+		// The spans are stored; losing kept content doesn't fail the export.
+		logger.GetLogger().Warn("AI content not stored", "projectId", projectID, "items", len(content), "error", err)
+	}
 	ingestion.GetTracker().ObserveResourceSpans(projectID, resourceSpans)
 	telemetry.IngestAcceptedRows.WithLabelValues(telemetry.SignalSpans).Add(float64(len(converted)))
 	return len(converted), rejected, nil

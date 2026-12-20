@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"obzly/internal/broker"
+	"obzly/internal/features/aicontent"
 	api_keys "obzly/internal/features/api_keys"
 	"obzly/internal/features/ingestion"
 	logs_core "obzly/internal/features/logs/core"
@@ -152,6 +153,7 @@ func (s *LogReceivingService) submitAuthorized(
 	accepted := len(validLogs)
 	sent := validLogs
 	validLogs = sampleLogs(validLogs, projects_services.GetRetentionPolicyService().LogSampleRules(projectID))
+	validLogs = aicontent.PrepareLogs(projectID, validLogs)
 	if err := s.queueValidLogs(validLogs, project); err != nil {
 		return nil, err
 	}
@@ -349,17 +351,15 @@ func (s *LogReceivingService) queueValidLogs(
 	return nil
 }
 
-// storeBatch routes AI tool events to their own stream and everything else
-// to logs.
+// storeBatch routes AI tool events and kept AI content to their own
+// streams and everything else to logs.
 func storeBatch(batch map[uuid.UUID][]*logs_core.LogItem) error {
-	logsBatch, aiBatch := logs_core.SplitAIEvents(batch)
-	if len(logsBatch) > 0 {
-		if err := logs_core.GetLogCoreRepository().StoreLogsBatch(logsBatch); err != nil {
-			return err
+	split := logs_core.SplitStreams(batch)
+	for _, stream := range logs_core.LogSchemaStreams {
+		if len(split[stream]) == 0 {
+			continue
 		}
-	}
-	if len(aiBatch) > 0 {
-		if err := logs_core.GetAIRepository().StoreLogsBatch(aiBatch); err != nil {
+		if err := logs_core.RepositoryFor(stream).StoreLogsBatch(split[stream]); err != nil {
 			return err
 		}
 	}

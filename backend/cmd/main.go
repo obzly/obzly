@@ -720,20 +720,26 @@ func startIngestConsumers(log *slog.Logger) {
 	env := config.GetEnv()
 	logsStore, okLogs := logs_core.GetLogCoreRepository().(*logs_parquetstore.LogParquetStore)
 	aiStore, okAI := logs_core.GetAIRepository().(*logs_parquetstore.LogParquetStore)
+	contentStore, okContent := logs_core.GetAIContentRepository().(*logs_parquetstore.LogParquetStore)
 	spansStore, okSpans := spans_core.GetSpanCoreRepository().(*spans_parquetstore.SpanParquetStore)
 	metricsStore, okMetrics := metrics_core.GetMetricCoreRepository().(*metrics_parquetstore.MetricParquetStore)
-	if !okLogs || !okAI || !okSpans || !okMetrics {
+	if !okLogs || !okAI || !okContent || !okSpans || !okMetrics {
 		log.Error("JetStream ingest needs the Parquet stores")
 		os.Exit(1)
 	}
 	logsWriter := mustDurableWriter(log, "logs", logsStore.NewDurableWriter)
 	aiWriter := mustDurableWriter(log, "AI logs", aiStore.NewDurableWriter)
+	contentWriter := mustDurableWriter(log, "AI content", contentStore.NewDurableWriter)
 	spansWriter := mustDurableWriter(log, "spans", spansStore.NewDurableWriter)
 	metricsWriter := mustDurableWriter(log, "metrics", metricsStore.NewDurableWriter)
 
 	target, maxAge := env.IngestL0TargetBytes, env.IngestL0MaxAge
 	sinks := map[string]broker.ShardHandler{
-		broker.SignalLogs:    logs_jetstream.NewSink(logsWriter, aiWriter, target, maxAge, log),
+		broker.SignalLogs: logs_jetstream.NewSink(map[string]logs_jetstream.Writer{
+			logs_core.StreamLogs:      logsWriter,
+			logs_core.StreamAILogs:    aiWriter,
+			logs_core.StreamAIContent: contentWriter,
+		}, target, maxAge, log),
 		broker.SignalSpans:   spans_jetstream.NewSink(spansWriter, target, maxAge, log),
 		broker.SignalMetrics: metrics_jetstream.NewSink(metricsWriter, metricsWriter.Series(), target, maxAge, log),
 	}
@@ -1604,6 +1610,18 @@ func setUpLogsStorage(log *slog.Logger) {
 	cleanupStaleTempSegments(log, logs_core.StreamAILogs, aiRepository.CleanupStaleTempFiles)
 
 	logs_core.SetAIRepository(aiRepository)
+
+	contentRepository, err := logs_parquetstore.New(
+		dataDir, append(opts, logs_parquetstore.WithStream(logs_core.StreamAIContent))...,
+	)
+	if err != nil {
+		log.Error("Failed to set up AI content storage", "dataDir", dataDir, "error", err)
+		os.Exit(1)
+	}
+
+	cleanupStaleTempSegments(log, logs_core.StreamAIContent, contentRepository.CleanupStaleTempFiles)
+
+	logs_core.SetAIContentRepository(contentRepository)
 }
 
 // Memory gate for SQL mode's per-query DuckDB handles (segments.MemoryGate).

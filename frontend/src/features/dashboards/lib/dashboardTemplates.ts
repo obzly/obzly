@@ -1,5 +1,15 @@
 import type { Panel, Tab, Variable } from '../../../entity/dashboards';
 import type { QueryNode } from '../../../entity/query';
+import {
+  azureOpenAiTabs,
+  azureOpenAiVariables,
+  bedrockTabs,
+  bedrockVariables,
+  codingAgentsTabs,
+  codingAgentsVariables,
+  llmAppsTabs,
+  llmAppsVariables,
+} from './aiDashboardTemplates';
 import { awsWafTabs } from './awsWafTemplate';
 import { claudeCodeUsageTabs, claudeCodeUsageVariables } from './claudeCodeUsageTemplate';
 import { kubernetesClusterTabs, kubernetesClusterVariables } from './kubernetesClusterTemplate';
@@ -413,6 +423,38 @@ export const dashboardTemplates: DashboardTemplate[] = [
       "Cost, tokens, cache hits, sessions, active time, lines of code, commits and edit acceptance from Claude Code's metrics, with user, model, terminal and version variables. Needs Claude Code's metrics exporter (Data Sources, Claude Code).",
     buildTabs: claudeCodeUsageTabs,
     variables: claudeCodeUsageVariables,
+  },
+  {
+    key: 'codex-gemini-cli',
+    title: 'Codex & Gemini CLI',
+    description:
+      "Cost, tokens, sessions, requests and lines changed from Codex CLI's and Gemini CLI's metrics, with user and model variables (Data Sources, Codex CLI / Gemini CLI).",
+    buildTabs: codingAgentsTabs,
+    variables: codingAgentsVariables,
+  },
+  {
+    key: 'llm-apps-metrics',
+    title: 'LLM apps (gen_ai metrics)',
+    description:
+      'Calls, tokens, errors, latency and time to first token from the OpenTelemetry gen_ai metrics, plus LiteLLM cost, with service and model variables. The AI Observability page has the same from spans, with cost.',
+    buildTabs: llmAppsTabs,
+    variables: llmAppsVariables,
+  },
+  {
+    key: 'amazon-bedrock',
+    title: 'Amazon Bedrock',
+    description:
+      'Invocations, tokens, latency, time to first token, throttles, errors and cache use per model, from CloudWatch (Data Sources, Amazon Bedrock).',
+    buildTabs: bedrockTabs,
+    variables: bedrockVariables,
+  },
+  {
+    key: 'azure-openai',
+    title: 'Azure OpenAI',
+    description:
+      'Requests, 429s, tokens, time to response and to first token per deployment, from Azure Monitor (Data Sources, Azure OpenAI).',
+    buildTabs: azureOpenAiTabs,
+    variables: azureOpenAiVariables,
   },
   {
     key: 'aws-waf',

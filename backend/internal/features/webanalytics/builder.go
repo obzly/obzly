@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"sync"
 	"time"
 
 	"obzly/internal/cache"
@@ -28,8 +29,13 @@ const (
 	// backfill doesn't hold the worker.
 	hoursPerPass   = 12
 	passTimeBudget = 3 * time.Minute
-	// hourScanTimeout bounds one slice's statements.
+	// hourScanTimeout bounds one slice's statements; hourScanBudget all of
+	// an hour's slices (no slice starts after it).
 	hourScanTimeout = 2 * time.Minute
+	hourScanBudget  = 20 * time.Minute
+	// splitMemoryTTL: how long an hour that had to be split sets the slice
+	// a project's next hours start with.
+	splitMemoryTTL = 24 * time.Hour
 	// rowsPerSlice: access lines one slice of an hour is sized for, from
 	// the busiest hour built lately (a slice past the caps is split anyway).
 	rowsPerSlice = 1_000_000
@@ -59,11 +65,24 @@ const (
 // analytics into rollups, a few minutes after the hour ends, then each
 // closed day from its hours; on one worker replica (leader-locked).
 type Builder struct {
-	repo *repository
-	logs func() logs_core.LogRepository
-	geo  *countryDB
-	log  *slog.Logger
-	now  func() time.Time
+	repo   *repository
+	logs   func() logs_core.LogRepository
+	geo    *countryDB
+	log    *slog.Logger
+	now    func() time.Time
+	splits *splitMemory
+}
+
+// splitMemory keeps, per project, the shortest slice its hours were split
+// to lately, so the next hour doesn't time out at each length again first.
+type splitMemory struct {
+	mu        sync.Mutex
+	byProject map[uuid.UUID]rememberedSplit
+}
+
+type rememberedSplit struct {
+	slice time.Duration
+	at    time.Time
 }
 
 // sourceIdentity is what Source.Identity stores.
@@ -125,7 +144,7 @@ func (b *Builder) BuildProject(ctx context.Context, settings *Settings) error {
 	if err != nil {
 		return err
 	}
-	slice := sliceFor(built)
+	sized := sliceFor(built)
 	started := time.Now()
 	done, failed := 0, 0
 	for hour := newest; !hour.Before(horizon); hour = hour.Add(-time.Hour) {
@@ -137,6 +156,11 @@ func (b *Builder) BuildProject(ctx context.Context, settings *Settings) error {
 			continue
 		}
 		done++
+		// Per hour: an earlier hour of this pass may just have been split.
+		slice := sized
+		if split := b.splits.get(settings.ProjectID, b.now()); split > 0 && (slice == 0 || split < slice) {
+			slice = split
+		}
 		hourStarted := time.Now()
 		if err := b.buildHour(ctx, settings, hour, slice); err != nil {
 			// Logged here, with what the scan got through; older hours still build.
@@ -169,6 +193,8 @@ func (b *Builder) buildHour(ctx context.Context, settings *Settings, hour time.T
 	result, err := runScan(b.logs(), scanRequest{
 		projectID: settings.ProjectID, from: hour, to: hour.Add(time.Hour), keysFrom: hour, bucket: time.Hour,
 		options: optionsOf(settings), timeout: hourScanTimeout, slice: slice,
+		deadline: started.Add(hourScanBudget), splitOnTimeout: true,
+		onSplit:     func(split time.Duration) { b.splits.put(settings.ProjectID, split, b.now()) },
 		memoryLimit: hourScanMemory(), threads: hourScanThreads,
 	})
 	if err != nil {
@@ -406,4 +432,29 @@ func hexSalt(salt []byte) string {
 func hourScanMemory() int64 {
 	return segments.MemoryLimitBytes(
 		segments.ContainerShare(segments.ContainerMemoryLimit(), hourScanShare, hourScanFloor, hourScanCap))
+}
+
+func newSplitMemory() *splitMemory {
+	return &splitMemory{byProject: map[uuid.UUID]rememberedSplit{}}
+}
+
+// get is the project's remembered slice (0: none, or older than
+// splitMemoryTTL).
+func (m *splitMemory) get(projectID uuid.UUID, now time.Time) time.Duration {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	split, ok := m.byProject[projectID]
+	if !ok || now.Sub(split.at) > splitMemoryTTL {
+		return 0
+	}
+	return split.slice
+}
+
+func (m *splitMemory) put(projectID uuid.UUID, slice time.Duration, now time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if split, ok := m.byProject[projectID]; ok && now.Sub(split.at) <= splitMemoryTTL && split.slice < slice {
+		slice = split.slice
+	}
+	m.byProject[projectID] = rememberedSplit{slice: slice, at: now}
 }

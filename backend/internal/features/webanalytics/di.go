@@ -13,7 +13,7 @@ var repo = &repository{}
 
 var geo = newCountryDB(func() string { return config.GetEnv().WebAnalyticsGeoIPDB }, logger.GetLogger())
 
-var builder = &Builder{repo, logs_core.GetLogCoreRepository, geo, logger.GetLogger(), utcNow}
+var builder = &Builder{repo, logs_core.GetLogCoreRepository, geo, logger.GetLogger(), utcNow, newSplitMemory()}
 
 var service = &Service{repo, logs_core.GetLogCoreRepository, geo, audit_logs.GetAuditLogService(), utcNow,
 	newLiveCache(utcNow)}

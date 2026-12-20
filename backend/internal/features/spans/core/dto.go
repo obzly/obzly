@@ -264,19 +264,27 @@ type LLMCallsQueryDTO struct {
 	Args []any
 	// ScanBudget: 0 for none (background work).
 	ScanBudget int64
+	// CustomerAttribute and FeatureAttribute fill the customer and feature
+	// columns; normal attribute names (attrnames), "" for none.
+	CustomerAttribute string
+	FeatureAttribute  string
 }
 
-// LLMCallColumns are the columns of "llm": ts (TIMESTAMP_NS), service,
-// operation, model (request model, else the response model),
-// response_model, provider (gen_ai.provider.name, else the older
-// gen_ai.system), input_tokens, output_tokens, cached_tokens (DOUBLE, NULL
-// when absent), is_error (BOOLEAN), error_type, finish_reasons, duration_ms
-// (DOUBLE), trace_id, span_id, server_address, user_id (user.id, else
-// enduser.id).
+// LLMCallColumns are the columns of "llm" and "genai": ts (TIMESTAMP_NS),
+// service, operation, kind (inference, agent, tool, retrieval or other;
+// "llm" holds only inference), model (request model, else the response
+// model), response_model, provider (gen_ai.provider.name, else the older
+// gen_ai.system), input_tokens, output_tokens, cached_tokens,
+// cache_write_tokens, reasoning_tokens, ttft_ms (DOUBLE, NULL when absent),
+// is_error (BOOLEAN), error_type, finish_reasons, duration_ms (DOUBLE),
+// trace_id, span_id, parent_span_id, server_address, user_id (user.id, else
+// enduser.id), agent_name, tool_name, conversation_id, customer and
+// feature (the project's chosen attributes, ” when unset).
 var LLMCallColumns = []string{
-	"ts", "service", "operation", "model", "response_model", "provider", "input_tokens", "output_tokens",
-	"cached_tokens", "is_error", "error_type", "finish_reasons", "duration_ms", "trace_id", "span_id",
-	"server_address", "user_id",
+	"ts", "service", "operation", "kind", "model", "response_model", "provider", "input_tokens",
+	"output_tokens", "cached_tokens", "cache_write_tokens", "reasoning_tokens", "ttft_ms", "is_error",
+	"error_type", "finish_reasons", "duration_ms", "trace_id", "span_id", "parent_span_id", "server_address",
+	"user_id", "agent_name", "tool_name", "conversation_id", "customer", "feature",
 }
 
 type LLMCallsResultDTO struct {

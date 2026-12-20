@@ -62,11 +62,24 @@ func convertLogRecord(logRecord *logsv1.LogRecord, inheritedFields map[string]an
 		fields[key] = value
 	}
 	addAttributes(fields, "", logRecord.GetAttributes())
+	// OTLP's own event name; an event.name attribute (older senders) wins.
+	if name := logRecord.GetEventName(); name != "" {
+		if _, ok := fields["event.name"]; !ok {
+			fields["event.name"] = name
+		}
+	}
+	eventName, _ := fields["event.name"].(string)
 	fields = attrnames.NormalizeMap(fields)
+
+	message := messageFor(logRecord)
+	// Events often have no body; an empty message would be refused.
+	if strings.TrimSpace(message) == "" && eventName != "" {
+		message = eventName
+	}
 
 	return logs_receiving.LogItemRequestDTO{
 		Level:     logLevelFor(logRecord),
-		Message:   messageFor(logRecord),
+		Message:   message,
 		Timestamp: timestampFor(logRecord),
 		Fields:    fields,
 		TraceID:   hexEncodeID(logRecord.GetTraceId()),

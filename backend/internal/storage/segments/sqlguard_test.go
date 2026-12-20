@@ -73,6 +73,37 @@ func Test_ValidateSingleStatementSelect_NotASelect_Rejected(t *testing.T) {
 	}
 }
 
+func Test_ValidateSingleStatementSelect_WithQuery_Accepted(t *testing.T) {
+	for _, sql := range []string{
+		"WITH waf AS (SELECT * FROM logs) SELECT count(*) FROM waf",
+		"with recent as (select * from logs where level = 'error') select level from recent;",
+		"WITH\n  a AS (SELECT 1 AS n)\nSELECT n FROM a",
+		"WITH paths AS (SELECT message FROM logs WHERE ends_with(message, ';')) SELECT count(*) FROM paths",
+	} {
+		_, err := segments.ValidateSingleStatementSelect(sql)
+		assert.NoError(t, err, sql)
+	}
+}
+
+func Test_ValidateSingleStatementSelect_WithQueryHidingAWrite_Rejected(t *testing.T) {
+	for _, sql := range []string{
+		"WITH x AS (SELECT 1) INSERT INTO logs SELECT * FROM x",
+		"WITH x AS (SELECT 1) DELETE FROM logs",
+		"WITH x AS (SELECT 1) SELECT * FROM x; DROP TABLE logs",
+		"WITH x AS (SELECT * FROM read_parquet('/tmp/x.parquet')) SELECT * FROM x",
+	} {
+		_, err := segments.ValidateSingleStatementSelect(sql)
+		assert.Error(t, err, "expected %q to be rejected", sql)
+	}
+}
+
+func Test_ValidateSingleStatementSelect_OtherStart_SaysSelectOrWith(t *testing.T) {
+	for _, sql := range []string{"VALUES (1)", "FROM logs SELECT *", "withx AS (SELECT 1) SELECT 1"} {
+		_, err := segments.ValidateSingleStatementSelect(sql)
+		assert.ErrorContains(t, err, "must start with SELECT or WITH", sql)
+	}
+}
+
 func Test_ValidateSingleStatementSelect_BlockedKeywordInStructure_Rejected(t *testing.T) {
 	for _, sql := range []string{
 		"SELECT * FROM logs; CALL some_proc()",

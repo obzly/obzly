@@ -54,7 +54,7 @@ func Test_SubmitLogs_WithJetStream_LogsAreStoredOnlyAfterAWorkerWritesThem(t *te
 	aiWriter, err := logs_core.GetAIRepository().(*logs_parquetstore.LogParquetStore).NewDurableWriter()
 	require.NoError(t, err)
 	ingesttest.StartConsumer(t, client, broker.SignalLogs,
-		logs_jetstream.NewSink(logsWriter, aiWriter, 64<<20, ingesttest.MaxAge, ingesttest.Logger()))
+		logs_jetstream.NewSink(map[string]logs_jetstream.Writer{logs_core.StreamLogs: logsWriter, logs_core.StreamAILogs: aiWriter}, 64<<20, ingesttest.MaxAge, ingesttest.Logger()))
 
 	require.Eventually(t, func() bool {
 		return storedLogs(t, project.ID) == 5 && ingesttest.StreamMessages(t, client, broker.SignalLogs) == 0

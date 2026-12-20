@@ -1,6 +1,7 @@
 package webanalytics
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -41,14 +42,20 @@ type scanRequest struct {
 	// partial leaves out a slice that fails or doesn't fit before the
 	// deadline instead of failing the scan (see runScan).
 	partial bool
+	// splitOnTimeout splits a slice that times out as one that runs out of
+	// memory is: a busy project's whole hour can take longer than timeout
+	// on a worker's one thread while its 5-minute slices take seconds.
+	splitOnTimeout bool
+	// onSplit, when set, hears each split's new slice length.
+	onSplit func(time.Duration)
 	// memoryLimit (bytes) and threads size the scan's DuckDB handle (0: the
 	// querier's search caps).
 	memoryLimit int64
 	threads     int
 }
 
-// minScanSlice: a slice that runs out of memory or spill is split in
-// halves while the halves are at least this long.
+// minScanSlice: a slice that runs out of memory or spill (or, with
+// splitOnTimeout, time) is split in halves while they are at least this long.
 const minScanSlice = 5 * time.Minute
 
 // scanError is a failed scan, with what it got through.
@@ -102,8 +109,9 @@ var keyStatements = []keyStatement{
 
 // runScan reads [from, to) of a project's raw logs into a rollup (not yet
 // finished: see rollup.finish), in slices of request.slice, newest first,
-// merged. A slice that runs out of memory or spill is split in halves (down
-// to minScanSlice), so a busy hour still fits the handle's caps. Counts and
+// merged. A slice that runs out of memory or spill (or, with splitOnTimeout,
+// time) is split in halves (down to minScanSlice), so a busy hour still fits
+// the handle's caps. Counts and
 // visitors merge exactly; a top list merges each slice's top rows, so a key
 // just below the cut in some slices counts fewer hits (as hours merge into
 // days). With request.partial, a slice that still fails, or doesn't start
@@ -137,10 +145,14 @@ func runScan(repository logs_core.LogRepository, request scanRequest) (*rollup, 
 		}
 		part, err := scanSlice(repository, sliceRequest)
 		if err != nil {
-			if half := window.to.Sub(window.from) / 2; outOfMemory(err) && half >= minScanSlice {
+			splittable := outOfMemory(err) || request.splitOnTimeout && timedOut(err)
+			if half := window.to.Sub(window.from) / 2; splittable && half >= minScanSlice {
 				middle := window.from.Add(half).Truncate(time.Minute)
 				if middle.After(window.from) {
 					pending = append([]timeWindow{{middle, window.to}, {window.from, middle}}, pending...)
+					if request.onSplit != nil {
+						request.onSplit(middle.Sub(window.from))
+					}
 					continue
 				}
 			}
@@ -179,6 +191,12 @@ func sliceWindows(from, to time.Time, slice time.Duration) []timeWindow {
 func outOfMemory(err error) bool {
 	text := err.Error()
 	return strings.Contains(text, "Out of Memory") || strings.Contains(text, "max_temp_directory_size")
+}
+
+// timedOut: a slice's statements ran past its timeout (DuckDB reports the
+// interrupt, the driver the context's error).
+func timedOut(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "context deadline exceeded")
 }
 
 // scanSlice reads one slice: its access lines (rawFilterSQL narrows the

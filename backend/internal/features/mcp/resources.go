@@ -131,15 +131,16 @@ func (t *toolSet) resourceHandler(name string, read resourceFunc) mcp.ResourceHa
 			"resource", name, "userId", user.ID, "tokenId", tokenID, "clientId", clientID,
 			"ms", time.Since(started).Milliseconds(), "ok", err == nil)
 		args := map[string]any{"uri": uri, "site": site}
+		meta := callMeta{duration: time.Since(started), client: clientName(request.Session)}
 		if err != nil {
-			auditToolCall("resource", name, user.ID, request.Extra.TokenInfo, args, 0, err)
+			auditToolCall("resource", name, user.ID, request.Extra.TokenInfo, args, 0, err, meta)
 			if apiErr := (*apiError)(nil); errors.As(err, &apiErr) && apiErr.status == http.StatusNotFound {
 				return nil, mcp.ResourceNotFoundError(uri)
 			}
 			return nil, err
 		}
 		text := encodeResult(output)
-		auditToolCall("resource", name, user.ID, request.Extra.TokenInfo, args, len(text), nil)
+		auditToolCall("resource", name, user.ID, request.Extra.TokenInfo, args, len(text), nil, meta)
 		return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{
 			URI: uri, MIMEType: resourceMIME, Text: text,
 		}}}, nil

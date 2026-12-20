@@ -9,9 +9,11 @@ import (
 
 	"obzly/internal/broker"
 	"obzly/internal/config"
+	"obzly/internal/features/aicontent"
 	logs_core "obzly/internal/features/logs/core"
 	projects_models "obzly/internal/features/projects/models"
 	projects_services "obzly/internal/features/projects/services"
+	"obzly/internal/storage"
 	"obzly/internal/util/leaderlock"
 
 	"github.com/google/uuid"
@@ -388,6 +390,11 @@ func (s *LogCleanupBackgroundService) enforceAllProjectsRetention() error {
 		processedProjects++
 	}
 
+	if err := s.enforceAIContentRetention(projects); err != nil {
+		cleanupFailures++
+		s.logger.Error("Failed to enforce AI content retention", slog.String("error", err.Error()))
+	}
+
 	// Routine passes log at debug; a pass that deleted data stays visible.
 	logRetention := s.logger.Debug
 	if totalCleaned > 0 {
@@ -402,6 +409,53 @@ func (s *LogCleanupBackgroundService) enforceAllProjectsRetention() error {
 		return fmt.Errorf("retention cleanup failed for %d projects", cleanupFailures)
 	}
 
+	return nil
+}
+
+// enforceAIContentRetention keeps prompts and responses only for each
+// project's content retention (aicontent), shorter than its logs'.
+func (s *LogCleanupBackgroundService) enforceAIContentRetention(projects []*projects_models.Project) error {
+	repository, ok := logs_core.LookupAIContentRepository()
+	if !ok {
+		return nil
+	}
+	days, err := aicontent.RetentionDays()
+	if err != nil {
+		return err
+	}
+	// Few projects keep content: look only at those with a segment older than
+	// the shortest retention, instead of a query per project every cycle.
+	now := time.Now().UTC()
+	var withContent []uuid.UUID
+	if err := storage.GetDb().Raw("SELECT DISTINCT project_id FROM stream_segments WHERE stream = ? AND min_time < ?",
+		logs_core.StreamAIContent, now.AddDate(0, 0, -1)).Scan(&withContent).Error; err != nil {
+		return fmt.Errorf("failed to list projects with AI content: %w", err)
+	}
+	if len(withContent) == 0 {
+		return nil
+	}
+	hasContent := make(map[uuid.UUID]bool, len(withContent))
+	for _, id := range withContent {
+		hasContent[id] = true
+	}
+	failures := 0
+	for _, project := range projects {
+		if !hasContent[project.ID] {
+			continue
+		}
+		keep, ok := days[project.ID]
+		if !ok {
+			keep = aicontent.DefaultContentRetentionDays
+		}
+		if err := repository.DeleteOldLogs(project.ID, now.AddDate(0, 0, -keep)); err != nil {
+			failures++
+			s.logger.Error("Failed to delete old AI content",
+				slog.String("projectId", project.ID.String()), slog.String("error", err.Error()))
+		}
+	}
+	if failures > 0 {
+		return fmt.Errorf("AI content retention failed for %d projects", failures)
+	}
 	return nil
 }
 

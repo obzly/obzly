@@ -84,9 +84,19 @@ func Test_PeriodSpend_InNonUTCZone_KeysDaysByLocalDate(t *testing.T) {
 	budget := &Budget{ProjectID: uuid.New(), Scope: ScopeProject, TimeZone: "Asia/Kolkata", IncludeClaudeCode: true}
 	start, _ := periodBounds(PeriodWeek, kolkata, time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC))
 
-	_, err = service.periodSpend(context.Background(), budget, nil, start, time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC))
+	_, err = service.periodSpend(
+		context.Background(),
+		budget,
+		nil,
+		start,
+		time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC),
+	)
 	require.NoError(t, err)
-	assert.Contains(t, cache.entries, "ai-budget-spend:v1:"+budget.ProjectID.String()+":claude_code:Asia/Kolkata:2026-10-26")
+	assert.Contains(
+		t,
+		cache.entries,
+		"ai-budget-spend:v2:"+budget.ProjectID.String()+":claude_code:Asia/Kolkata:2026-10-26",
+	)
 	assert.Equal(t, time.Date(2026, 10, 25, 18, 30, 0, 0, time.UTC), source.reads[0].from)
 }
 

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"obzly/internal/features/aicontent"
 	spans_core "obzly/internal/features/spans/core"
 	users_models "obzly/internal/features/users/models"
 
@@ -31,7 +32,30 @@ const llmAggregateColumns = `
 	coalesce(quantile_cont(duration_ms, 0.95), 0)::DOUBLE,
 	coalesce(epoch_ms(max(ts)::TIMESTAMP), 0)::BIGINT,
 	count(DISTINCT service)::BIGINT,
-	(count(*) FILTER (WHERE input_tokens IS NOT NULL OR output_tokens IS NOT NULL))::BIGINT`
+	(count(*) FILTER (WHERE input_tokens IS NOT NULL OR output_tokens IS NOT NULL))::BIGINT,
+	coalesce(sum(cache_write_tokens), 0)::DOUBLE,
+	coalesce(quantile_cont(ttft_ms, 0.5), 0)::DOUBLE,
+	coalesce(quantile_cont(ttft_ms, 0.95), 0)::DOUBLE,
+	coalesce(sum(output_tokens) FILTER (WHERE output_tokens > 0 AND duration_ms - coalesce(ttft_ms, 0) > 0) /
+		nullif(sum((duration_ms - coalesce(ttft_ms, 0)) / 1000) FILTER (
+			WHERE output_tokens > 0 AND duration_ms - coalesce(ttft_ms, 0) > 0), 0), 0)::DOUBLE,
+	(count(*) FILTER (WHERE is_error AND ` + rateLimitedSQL + `))::BIGINT`
+
+// rateLimitedSQL: error.type values providers and instrumentations use for
+// a refused rate or quota (429, RateLimitError, ThrottlingException).
+const rateLimitedSQL = `(error_type ILIKE '%429%' OR error_type ILIKE '%rate%limit%' OR error_type ILIKE '%throttl%'
+	OR error_type ILIKE '%quota%' OR error_type ILIKE '%too_many_requests%' OR error_type ILIKE '%toomanyrequests%')`
+
+// firstFinishReasonSQL: gen_ai.response.finish_reasons is a JSON array or a
+// plain string; a call is counted under its first reason.
+const firstFinishReasonSQL = `CASE WHEN finish_reasons = '' THEN ''
+	WHEN json_valid(finish_reasons) AND starts_with(finish_reasons, '[')
+		THEN coalesce(json_extract_string(finish_reasons, '$[0]'), '')
+	ELSE finish_reasons END`
+
+// llmKeyColumns: grouping flags of bucket, group, model and finish reason,
+// then their values; aggregates start after them.
+const llmKeyColumns = 8
 
 // llmGroupColumns are the breakdown dimensions (columns of "llm").
 var llmGroupColumns = map[string]string{
@@ -39,6 +63,10 @@ var llmGroupColumns = map[string]string{
 	"model":     "model",
 	"provider":  "provider",
 	"operation": "operation",
+	"agent":     "agent_name",
+	"user":      "user_id",
+	"customer":  "customer",
+	"feature":   "feature",
 }
 
 type LLMOverviewRequest struct {
@@ -62,7 +90,25 @@ type LLMSummaryDTO struct {
 	// CostUSD covers models with a price only (see UnpricedModels).
 	CostUSD float64 `json:"costUsd"`
 	// UnpricedModels used tokens but have no price.
-	UnpricedModels []string `json:"unpricedModels"`
+	UnpricedModels   []string `json:"unpricedModels"`
+	CacheWriteTokens int64    `json:"cacheWriteTokens"`
+	// CacheSavingsUSD: what cache reads saved against the input price, less
+	// what cache writes cost above it (priced models only).
+	CacheSavingsUSD float64 `json:"cacheSavingsUsd"`
+	// TTFT (gen_ai.response.time_to_first_chunk) of streamed calls; 0 when none report it.
+	TTFTP50Ms float64 `json:"ttftP50Ms"`
+	TTFTP95Ms float64 `json:"ttftP95Ms"`
+	// OutputTokensPerSecond: output tokens over generation time (after the first token).
+	OutputTokensPerSecond float64 `json:"outputTokensPerSecond"`
+	// RateLimited: failed calls whose error.type is a rate limit or quota.
+	RateLimited   int64                `json:"rateLimited"`
+	FinishReasons []LLMFinishReasonDTO `json:"finishReasons"`
+}
+
+type LLMFinishReasonDTO struct {
+	// Reason is the first finish reason ("" when none was reported).
+	Reason string `json:"reason"`
+	Calls  int64  `json:"calls"`
 }
 
 type LLMTimeseriesPointDTO struct {
@@ -119,6 +165,8 @@ type LLMCallDTO struct {
 	TraceID       string   `json:"traceId"`
 	SpanID        string   `json:"spanId"`
 	ServerAddress string   `json:"serverAddress"`
+	TTFTMs        float64  `json:"ttftMs"`
+	AgentName     string   `json:"agentName"`
 }
 
 type LLMCallsResponseDTO struct {
@@ -137,7 +185,10 @@ func (s *AIUsageService) GetLLMOverview(
 	}
 	groupColumn, ok := llmGroupColumns[request.GroupBy]
 	if !ok {
-		return nil, fmt.Errorf("%w: groupBy must be service, model, provider or operation", ErrInvalidRequest)
+		return nil, fmt.Errorf(
+			"%w: groupBy must be service, model, provider, operation, agent, user, customer or feature",
+			ErrInvalidRequest,
+		)
 	}
 	span := int64(request.To.Sub(request.From) / time.Second)
 	if request.BucketSeconds <= 0 {
@@ -183,7 +234,7 @@ func (s *AIUsageService) GetLLMCalls(
 	}
 	columns := `epoch_ms(ts::TIMESTAMP)::BIGINT, service, operation, model, provider, duration_ms,
 	coalesce(input_tokens, 0)::BIGINT, coalesce(output_tokens, 0)::BIGINT, is_error, error_type,
-	finish_reasons, trace_id, span_id, server_address`
+	finish_reasons, trace_id, span_id, server_address, coalesce(ttft_ms, 0)::DOUBLE, agent_name`
 	statement := `(SELECT 'slow', ` + columns + ` FROM llm ORDER BY duration_ms DESC LIMIT ?)
 UNION ALL
 (SELECT 'failed', ` + columns + ` FROM llm WHERE is_error ORDER BY ts DESC LIMIT ?)`
@@ -200,7 +251,7 @@ UNION ALL
 			Model: toString(r[4]), Provider: toString(r[5]), DurationMs: toFloat(r[6]), InputTokens: toInt(r[7]),
 			OutputTokens: toInt(r[8]), IsError: r[9] == true, ErrorType: toString(r[10]),
 			FinishReasons: finishReasons(toString(r[11])), TraceID: toString(r[12]), SpanID: toString(r[13]),
-			ServerAddress: toString(r[14]),
+			ServerAddress: toString(r[14]), TTFTMs: toFloat(r[15]), AgentName: toString(r[16]),
 		}
 		if call.Kind == "failed" {
 			response.Failed = append(response.Failed, call)
@@ -219,36 +270,50 @@ UNION ALL
 
 // llmOverviewSQL is every aggregate of the overview in one pass: the
 // total, per group, per group and model (for cost), per bucket and model,
-// and per model. groupColumn is from llmGroupColumns.
+// per model and per finish reason. groupColumn is from llmGroupColumns.
 func llmOverviewSQL(groupColumn string) string {
 	return `SELECT
-	grouping(bucket)::INTEGER, grouping(grp)::INTEGER, grouping(model)::INTEGER,
+	grouping(bucket)::INTEGER, grouping(grp)::INTEGER, grouping(model)::INTEGER, grouping(finish)::INTEGER,
 	coalesce(epoch_ms(bucket::TIMESTAMP), 0)::BIGINT,
 	coalesce(grp, ''),
-	coalesce(model, ''),` + llmAggregateColumns + `
-FROM (SELECT *, time_bucket(to_seconds(?::BIGINT), ts::TIMESTAMP) AS bucket, ` + groupColumn + ` AS grp FROM llm) c
-GROUP BY GROUPING SETS ((), (grp), (grp, model), (bucket, model), (model))`
+	coalesce(model, ''),
+	coalesce(finish, ''),` + llmAggregateColumns + `
+FROM (SELECT *, time_bucket(to_seconds(?::BIGINT), ts::TIMESTAMP) AS bucket, ` + groupColumn + ` AS grp,
+	` + firstFinishReasonSQL + ` AS finish FROM llm) c
+GROUP BY GROUPING SETS ((), (grp), (grp, model), (bucket, model), (model), (finish))`
 }
 
 // llmSummarySQL is the total and per-model aggregates only (for cost), in llmOverviewSQL's
-// columns with the bucket and group always rolled up.
+// columns with the bucket, group and finish reason always rolled up.
 func llmSummarySQL() string {
 	return `SELECT
-	1::INTEGER, 1::INTEGER, grouping(model)::INTEGER,
+	1::INTEGER, 1::INTEGER, grouping(model)::INTEGER, 1::INTEGER,
 	0::BIGINT,
 	'',
-	coalesce(model, ''),` + llmAggregateColumns + `
+	coalesce(model, ''),
+	'',` + llmAggregateColumns + `
 FROM llm
 GROUP BY GROUPING SETS ((), (model))`
 }
 
 type llmAggregate struct {
-	key, model                        string
-	bucket                            int64
-	calls, errors, withTokens, latest int64
-	services                          int64
-	input, output, cached             float64
-	p50, p95                          float64
+	key, model, finish                 string
+	bucket                             int64
+	calls, errors, withTokens, latest  int64
+	services, rateLimited              int64
+	input, output, cached, cacheWrite  float64
+	p50, p95, ttftP50, ttftP95, perSec float64
+}
+
+func readLLMAggregate(r []any) llmAggregate {
+	a := r[llmKeyColumns:]
+	return llmAggregate{
+		bucket: toInt(r[4]), key: toString(r[5]), model: toString(r[6]), finish: toString(r[7]),
+		calls: toInt(a[0]), input: toFloat(a[1]), output: toFloat(a[2]), cached: toFloat(a[3]), errors: toInt(a[4]),
+		p50: toFloat(a[5]), p95: toFloat(a[6]), latest: toInt(a[7]), services: toInt(a[8]), withTokens: toInt(a[9]),
+		cacheWrite: toFloat(a[10]), ttftP50: toFloat(a[11]), ttftP95: toFloat(a[12]), perSec: toFloat(a[13]),
+		rateLimited: toInt(a[14]),
+	}
 }
 
 func buildLLMOverview(rows [][]any, prices []*ModelPrice, request *LLMOverviewRequest) *LLMOverviewResponseDTO {
@@ -257,18 +322,16 @@ func buildLLMOverview(rows [][]any, prices []*ModelPrice, request *LLMOverviewRe
 		GroupBy:       request.GroupBy,
 		Timeseries:    []LLMTimeseriesPointDTO{},
 		Breakdown:     []LLMBreakdownRowDTO{},
-		Summary:       LLMSummaryDTO{UnpricedModels: []string{}},
+		Summary:       LLMSummaryDTO{UnpricedModels: []string{}, FinishReasons: []LLMFinishReasonDTO{}},
 	}
 	groups := map[string]*LLMBreakdownRowDTO{}
 	for _, r := range rows {
-		a := llmAggregate{
-			bucket: toInt(r[3]), key: toString(r[4]), model: toString(r[5]), calls: toInt(r[6]),
-			input: toFloat(r[7]), output: toFloat(r[8]), cached: toFloat(r[9]), errors: toInt(r[10]),
-			p50: toFloat(r[11]), p95: toFloat(r[12]), latest: toInt(r[13]), services: toInt(r[14]),
-			withTokens: toInt(r[15]),
-		}
-		bucketed, grouped, byModel := toInt(r[0]) == 0, toInt(r[1]) == 0, toInt(r[2]) == 0
+		a := readLLMAggregate(r)
+		bucketed, grouped, byModel, byFinish := toInt(r[0]) == 0, toInt(r[1]) == 0, toInt(r[2]) == 0, toInt(r[3]) == 0
 		switch {
+		case byFinish:
+			response.Summary.FinishReasons = append(response.Summary.FinishReasons,
+				LLMFinishReasonDTO{Reason: a.finish, Calls: a.calls})
 		case bucketed:
 			response.Timeseries = append(response.Timeseries, LLMTimeseriesPointDTO{
 				Bucket: a.bucket, Model: a.model, Calls: a.calls,
@@ -281,7 +344,7 @@ func buildLLMOverview(rows [][]any, prices []*ModelPrice, request *LLMOverviewRe
 			}
 			row.HasTokens = true
 			if price := matchPrice(prices, a.model); price != nil {
-				cost := price.cost(a.input, a.output, a.cached)
+				cost := price.cost(a.input, a.output, a.cached, a.cacheWrite)
 				if row.CostUSD == nil {
 					row.CostUSD = new(float64)
 				}
@@ -298,7 +361,8 @@ func buildLLMOverview(rows [][]any, prices []*ModelPrice, request *LLMOverviewRe
 				continue
 			}
 			if price := matchPrice(prices, a.model); price != nil {
-				response.Summary.CostUSD += price.cost(a.input, a.output, a.cached)
+				response.Summary.CostUSD += price.cost(a.input, a.output, a.cached, a.cacheWrite)
+				response.Summary.CacheSavingsUSD += price.cacheSavings(a.input, a.cached, a.cacheWrite)
 			} else {
 				response.Summary.UnpricedModels = append(response.Summary.UnpricedModels, a.model)
 			}
@@ -309,6 +373,9 @@ func buildLLMOverview(rows [][]any, prices []*ModelPrice, request *LLMOverviewRe
 				a.cached,
 			), a.p50, a.p95
 			response.Summary.Services, response.LatestCallAt = a.services, a.latest
+			response.Summary.CacheWriteTokens, response.Summary.RateLimited = int64(a.cacheWrite), a.rateLimited
+			response.Summary.TTFTP50Ms, response.Summary.TTFTP95Ms = a.ttftP50, a.ttftP95
+			response.Summary.OutputTokensPerSecond = a.perSec
 		}
 	}
 	for _, row := range groups {
@@ -324,6 +391,13 @@ func buildLLMOverview(rows [][]any, prices []*ModelPrice, request *LLMOverviewRe
 		response.Breakdown = response.Breakdown[:maxLLMBreakdownRows]
 	}
 	sort.Strings(response.Summary.UnpricedModels)
+	sort.Slice(response.Summary.FinishReasons, func(i, j int) bool {
+		a, b := response.Summary.FinishReasons[i], response.Summary.FinishReasons[j]
+		if a.Calls != b.Calls {
+			return a.Calls > b.Calls
+		}
+		return a.Reason < b.Reason
+	})
 	sort.Slice(response.Timeseries, func(i, j int) bool {
 		a, b := response.Timeseries[i], response.Timeseries[j]
 		if a.Bucket != b.Bucket {
@@ -346,8 +420,10 @@ func groupRow(groups map[string]*LLMBreakdownRowDTO, key string) *LLMBreakdownRo
 func queryLLM(
 	ctx context.Context, projectID uuid.UUID, from, to time.Time, scanBudget int64, statement string, args ...any,
 ) ([][]any, error) {
+	settings := aicontent.Cached(projectID)
 	result, err := spans_core.GetSpanCoreRepository().QueryLLMCalls(ctx, projectID, &spans_core.LLMCallsQueryDTO{
 		From: from, To: to, SQL: statement, Args: args, ScanBudget: scanBudget,
+		CustomerAttribute: settings.CustomerAttribute, FeatureAttribute: settings.FeatureAttribute,
 	})
 	if err != nil {
 		return nil, err

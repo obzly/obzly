@@ -15,6 +15,10 @@ export interface AiBudget {
   channelIds: string[];
   includeClaudeCode: boolean;
   includeLlmApps: boolean;
+  /** Alert when the period's forecast passes the amount. */
+  alertOnForecast: boolean;
+  /** Alert on a day that spends far more than usual. */
+  alertOnAnomaly: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -30,6 +34,10 @@ export interface AiBudgetRequest {
   channelIds: string[];
   includeClaudeCode: boolean;
   includeLlmApps: boolean;
+  /** Alert when the period's forecast passes the amount. */
+  alertOnForecast: boolean;
+  /** Alert on a day that spends far more than usual. */
+  alertOnAnomaly: boolean;
 }
 
 export interface AiBudgetGroup {
@@ -62,6 +70,7 @@ export interface AiModelPrice {
   inputPerMillion: number;
   outputPerMillion: number;
   cachedInputPerMillion: number | null;
+  cacheWritePerMillion: number | null;
   /** LLM calls in the last 24 h this price applied to; -1 when unknown. */
   seenCalls: number;
 }
@@ -71,6 +80,7 @@ export interface AiModelPriceRequest {
   inputPerMillion: number;
   outputPerMillion: number;
   cachedInputPerMillion: number | null;
+  cacheWritePerMillion: number | null;
 }
 
 export interface AiModelPricesResponse {
@@ -81,6 +91,25 @@ export interface AiModelPricesResponse {
 
 export interface FillCommonPricesResponse {
   added: number;
+  updated: number;
   asOf: string;
   models: string[];
+}
+
+export interface FillCommonPricesRequest {
+  /** Models to add (every missing one when omitted). */
+  models?: string[];
+  /** Also replace the named models' prices that differ from the list. */
+  update?: boolean;
+}
+
+export interface SuggestedPrice extends AiModelPriceRequest {
+  /** missing: no price yet; same: matches; different: the project's price differs. */
+  status: 'missing' | 'same' | 'different';
+  current?: AiModelPriceRequest;
+}
+
+export interface SuggestedPricesResponse {
+  asOf: string;
+  prices: SuggestedPrice[];
 }

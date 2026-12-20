@@ -280,7 +280,8 @@ func (g *tokenGrant) refuseTool(request *mcp.CallToolRequest, toolset string) *m
 		if limitErr := checkRateLimits(user.ID, tokenID); limitErr != nil {
 			return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: limitErr.Error()}}}
 		}
-		auditToolCall("tool", name, user.ID, request.Extra.TokenInfo, request.Params.Arguments, 0, err)
+		auditToolCall("tool", name, user.ID, request.Extra.TokenInfo, request.Params.Arguments, 0, err,
+			callMeta{client: clientName(request.Session)})
 	}
 	return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: err.Error()}}}
 }

@@ -220,6 +220,49 @@ func Test_BuildProject_BuildsClosedHoursOnceAndNotTheCurrentOne(t *testing.T) {
 	assert.True(t, again[closed].BuiltAt.Equal(firstBuild), "a built hour isn't rebuilt")
 }
 
+func Test_BuildProject_WhenAWholeHourTimesOut_SplitsItAndStartsTheNextHoursAtThatSlice(t *testing.T) {
+	env := newTestEnv(t)
+	liveStart := env.now().Truncate(time.Hour)
+	closed := liveStart.Add(-3 * time.Hour)
+	storeLogs(t, env.project.ID,
+		accessLog(closed.Add(time.Minute), "", nginxRequest("198.51.100.1", "/", "200", "web-1")),
+		accessLog(closed.Add(50*time.Minute), "", nginxRequest("198.51.100.2", "/", "200", "web-1")),
+	)
+	slow := &cappedRepository{LogRepository: logs_core.GetLogCoreRepository(), maxWindow: time.Hour,
+		slowWindow: 20 * time.Minute}
+	env.builder.logs = func() logs_core.LogRepository { return slow }
+
+	require.NoError(t, env.builder.BuildProject(context.Background(), env.settings(t)))
+
+	builds, err := repo.builds(context.Background(), env.project.ID, granularityHour, liveStart.Add(-48*time.Hour),
+		liveStart.Add(time.Hour))
+	require.NoError(t, err)
+	assert.Len(t, builds, hoursPerPass, "every hour builds in slices")
+	assert.Equal(t, int64(2), builds[closed].RowsRead)
+	whole := 0
+	for _, window := range slow.windows {
+		if window == time.Hour {
+			whole++
+		}
+	}
+	assert.Equal(t, 1, whole, "only the first hour is tried whole; the rest start at the remembered slice")
+	assert.Equal(t, 15*time.Minute, env.builder.splits.get(env.project.ID, env.now()))
+}
+
+func Test_SplitMemory_KeepsTheShortestSliceForADay(t *testing.T) {
+	memory := newSplitMemory()
+	projectID := uuid.New()
+	now := time.Now().UTC()
+
+	assert.Zero(t, memory.get(projectID, now))
+	memory.put(projectID, 15*time.Minute, now)
+	memory.put(projectID, 30*time.Minute, now.Add(time.Minute))
+	assert.Equal(t, 15*time.Minute, memory.get(projectID, now.Add(time.Hour)), "a longer split doesn't replace it")
+	assert.Zero(t, memory.get(projectID, now.Add(25*time.Hour)), "forgotten after splitMemoryTTL")
+	memory.put(projectID, 30*time.Minute, now.Add(25*time.Hour))
+	assert.Equal(t, 30*time.Minute, memory.get(projectID, now.Add(25*time.Hour)))
+}
+
 func Test_BuildDays_WhenEveryHourOfADayIsBuilt_MergesThemIntoADay(t *testing.T) {
 	env := newTestEnv(t)
 	day := env.now().Truncate(24 * time.Hour).Add(-48 * time.Hour)
@@ -335,7 +378,8 @@ func newTestEnv(t *testing.T) *testEnv {
 	project, token := projects_testing.CreateTestProjectWithToken("Web analytics "+uuid.NewString()[:8], owner.Token,
 		router)
 	return &testEnv{router: router, project: project, ownerToken: token, now: now,
-		builder: &Builder{repo, logs_core.GetLogCoreRepository, geoOff, slog.Default(), now}, service: testService}
+		builder: &Builder{repo, logs_core.GetLogCoreRepository, geoOff, slog.Default(), now, newSplitMemory()},
+		service: testService}
 }
 
 // useLogs makes the report (not the builder) read raw logs from repository.

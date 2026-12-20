@@ -23,14 +23,16 @@ type cappedRepository struct {
 	logs_core.LogRepository
 	maxWindow   time.Duration
 	brokenUntil time.Time
-	windows     []time.Duration
+	// slowWindow: a longer window times out (0: none does).
+	slowWindow time.Duration
+	windows    []time.Duration
 }
 
 func (r *cappedRepository) ExecuteScopedSQL(projectID uuid.UUID, request *logs_core.ScopedSQLRequestDTO,
 ) ([]*logs_core.SQLQueryResponseDTO, error) {
 	window := request.To.Sub(request.From) + time.Nanosecond
 	r.windows = append(r.windows, window)
-	if request.From.Before(r.brokenUntil) {
+	if request.From.Before(r.brokenUntil) || r.slowWindow > 0 && window > r.slowWindow {
 		return nil, errors.New("failed to prepare logs table: context deadline exceeded\nINTERRUPT Error: Interrupted!")
 	}
 	if window > r.maxWindow {
@@ -382,6 +384,36 @@ func Test_Scan_WhenAWindowRunsOutOfMemory_SplitsItAndCountsEveryRequest(t *testi
 	pages := keysFor(split, "service\n\nnginx\nweb-1")[dimPage]
 	require.Contains(t, pages, "/p/:id")
 	assert.Equal(t, int64(240), pages["/p/:id"].hits)
+}
+
+func Test_Scan_WhenAWindowTimesOutAndSplitOnTimeoutIsSet_SplitsItAndReportsEachSplit(t *testing.T) {
+	projectID := uuid.New()
+	hour := time.Now().UTC().Truncate(time.Hour).Add(-3 * time.Hour)
+	var items []*logs_core.LogItem
+	for i := range 120 {
+		items = append(items, accessLog(hour.Add(time.Duration(i)*30*time.Second), "",
+			nginxRequest("198.51.100.7", "/", "200", "web-1")))
+	}
+	storeLogs(t, projectID, items...)
+	request := scanRequest{projectID: projectID, from: hour, to: hour.Add(time.Hour), keysFrom: hour,
+		bucket: time.Hour, options: scanOptions{ipMode: ipModeTruncate}, timeout: time.Minute}
+
+	slow := &cappedRepository{LogRepository: logs_core.GetLogCoreRepository(), maxWindow: time.Hour,
+		slowWindow: 20 * time.Minute}
+	_, err := runScan(slow, request)
+	require.Error(t, err, "without splitOnTimeout a timeout fails the scan")
+	assert.Equal(t, []time.Duration{time.Hour}, slow.windows)
+
+	var splits []time.Duration
+	request.splitOnTimeout = true
+	request.onSplit = func(slice time.Duration) { splits = append(splits, slice) }
+	slow.windows = nil
+	result, err := runScan(slow, request)
+	require.NoError(t, err)
+	assert.Equal(t, int64(120), result.rowsRead)
+	assert.Equal(t, []time.Duration{time.Hour, 30 * time.Minute, 15 * time.Minute, 15 * time.Minute,
+		30 * time.Minute, 15 * time.Minute, 15 * time.Minute}, slow.windows)
+	assert.Equal(t, []time.Duration{30 * time.Minute, 15 * time.Minute, 15 * time.Minute}, splits)
 }
 
 func Test_Scan_WhenASliceStillFailsAndPartialIsAllowed_ReturnsTheOtherSlices(t *testing.T) {

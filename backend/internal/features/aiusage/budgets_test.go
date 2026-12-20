@@ -75,6 +75,49 @@ func Test_BudgetSamples_EachUser_OneSeriesPerCrossedThresholdWithSeverity(t *tes
 	assert.Equal(t, "warning", byKey["j.chen@example.com/80"].Labels["severity"])
 }
 
+func Test_ForecastSamples_OnCourseToPassButStillUnder_OneSeriesPerUser(t *testing.T) {
+	budget := &Budget{AmountUSD: 100, Scope: ScopeEachUser, Thresholds: Thresholds{80, 100}, TimeZone: "UTC"}
+	start := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	end := time.Date(2026, 10, 31, 0, 0, 0, 0, time.UTC)
+	spend := &budgetSpend{byKey: map[string]float64{
+		"a.rivera@example.com": 40, // 40 in 10 of 30 days: 120 forecast
+		"j.chen@example.com":   20, // 60 forecast
+		"s.patel@example.com":  110,
+	}}
+
+	samples := forecastSamples(budget, spend, start, end, start.Add(10*24*time.Hour))
+
+	require.Len(t, samples, 1, "only a user under the budget and on course to pass it")
+	assert.Equal(t, "a.rivera@example.com", samples[0].Labels["user"])
+	assert.Equal(t, "forecast", samples[0].Labels["kind"])
+	assert.InDelta(t, 120, samples[0].Value, 1e-9)
+	assert.Equal(t, "$120.00", samples[0].Notes["forecast_usd"])
+}
+
+func Test_AnomalySamples_DayWellAboveTheUsual_FiresOnlyWithEnoughHistory(t *testing.T) {
+	budget := &Budget{AmountUSD: 1000, Scope: ScopeEachModel, Thresholds: Thresholds{500}, TimeZone: "UTC"}
+	days := make([]time.Time, anomalyHistoryDays+1)
+	byDay := make([]map[string]float64, anomalyHistoryDays+1)
+	for i := range days {
+		days[i] = time.Date(2026, 10, 1+i, 0, 0, 0, 0, time.UTC)
+		byDay[i] = map[string]float64{"opus": 10, "sonnet": 4}
+		if i < 10 {
+			byDay[i]["haiku"] = 0 // new model: spend only in the last days
+		} else {
+			byDay[i]["haiku"] = 2
+		}
+	}
+	byDay[anomalyHistoryDays] = map[string]float64{"opus": 45, "sonnet": 8, "haiku": 50}
+
+	samples := anomalySamples(budget, days, byDay)
+
+	require.Len(t, samples, 1, "sonnet is 2x usual, haiku has too few days of history")
+	assert.Equal(t, "opus", samples[0].Labels["model"])
+	assert.Equal(t, "2026-10-15", samples[0].Labels["day"])
+	assert.Equal(t, "$10.00", samples[0].Notes["usual_usd"])
+	assert.InDelta(t, 500, samples[0].Value, 1e-9, "450% of usual, raised to the rule's 500 threshold")
+}
+
 func Test_FillStatus_EachModel_ReportsTopAndGroupCounts(t *testing.T) {
 	budget := &Budget{AmountUSD: 100, Scope: ScopeEachModel, Thresholds: Thresholds{80, 100}}
 	spend := &budgetSpend{byKey: map[string]float64{"opus": 120, "sonnet": 85, "haiku": 10}}

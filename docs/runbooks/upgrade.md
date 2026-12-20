@@ -919,6 +919,47 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
     request headers; load balancer checks of `/` log at Debug; a failed MCP tool call logs why
     (`failure`, `reason`), without the values it was given.
 
+- **v1.3.4** - Nothing to configure. One migration (`ai_project_settings`, a cache-write price, two
+  budget options) runs on start. Upgrade the Sites first: the new AI Observability views call routes
+  an older Site doesn't have.
+  - **SQL mode, SQL panels, SQL alert rules and the MCP SQL tools accept `WITH` queries (CTEs).**
+    Before, any query not starting with `SELECT` was refused with "query must be a single SELECT
+    statement"; a query that starts with anything else now says it must start with SELECT or WITH.
+  - **Prompts and responses are removed at ingest unless a project keeps them.** Message content on
+    GenAI spans (`gen_ai.input.messages`, `gen_ai.output.messages`, `gen_ai.prompt.*`,
+    `gen_ai.completion.*`, OpenInference and OpenLLMetry inputs and outputs, `gen_ai.*.message`
+    events) and the prompt fields of Codex CLI and Gemini CLI events are no longer stored with the
+    span or log. Spans that kept them before still have them until retention. To keep them, turn on
+    **AI Observability → Settings → Keep prompts and responses**: they then go, redacted by default,
+    to a separate `ai_content` stream that only project owners and admins can read (1-30 days,
+    default 7). Claude Code events are unchanged: they carry prompts only with
+    `OTEL_LOG_USER_PROMPTS=1`.
+  - **LLM apps counts model calls only.** `invoke_agent`, `execute_tool` and other GenAI spans that
+    aren't model calls moved to the new Agents view, so an agent app shows fewer calls and fewer
+    tokens than before (agent spans repeated their children's usage). The budget spend cache moved to
+    new keys for the same reason: the first evaluation after the upgrade queries each budget's whole
+    period once.
+  - **Codex CLI and Gemini CLI events** go to the AI stream like Claude Code's, with the event name
+    as their message (the old message is kept in the `body` field).
+  - **OTLP log events without a body are stored**, with their event name as the message. Before, a
+    record with an empty body was refused (`rejectedLogRecords`), which dropped most OpenTelemetry
+    events, such as `gen_ai.evaluation.result`.
+  - **Data Sources**: Codex CLI, Gemini CLI, LiteLLM proxy, Amazon Bedrock and Azure OpenAI. The
+    Bedrock and Azure collectors use the same collector image (0.166.0); Azure needs a service
+    principal or managed identity with Monitoring Reader.
+  - **Web analytics builds the hours of very busy projects.** An hour whose whole read timed out (2
+    minutes, `web analytics hour failed ... context deadline exceeded` every few minutes) is now read
+    in halves down to 5 minutes, as one that ran out of memory already was, and the project's next
+    hours start at that slice for a day. An hour gets 20 minutes in all. Missing hours of the last 7
+    days fill in over the following passes.
+  - **Workers no longer deadlock on the log source index** (`failed to update the log source index:
+    deadlock detected`): workers flushing the same project write its sources in one order.
+  - **No more `Skipped validation of multipart checksum` warnings** from the AWS SDK on cold-tier
+    reads of segments uploaded in parts.
+  - **MCP and SQL errors say more**: a window whose start isn't before its end names both times (and
+    says when the start is in the future), and DuckDB's `Malformed JSON` error suggests
+    `json_valid(...)` or `TRY_CAST(... AS JSON)`.
+
 ## Order
 
 1. **Each Site first**, then the control plane last: the control plane ships the UI and must not

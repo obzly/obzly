@@ -54,3 +54,11 @@ func Test_UserSQLError_LongConversionMessage_IsCut(t *testing.T) {
 	require.ErrorContains(t, err, "invalid query: Conversion Error")
 	require.LessOrEqual(t, len(err.Error()), len("invalid query: ")+maxSQLErrorBytes+3)
 }
+
+func Test_UserSQLError_MalformedJSON_SaysHowToSkipValuesThatArentJSON(t *testing.T) {
+	err := userSQLError(&duckdb.Error{Type: duckdb.ErrorTypeInvalidInput,
+		Msg: "Invalid Input Error: Malformed JSON at byte 0 of input: unexpected character."})
+
+	require.ErrorContains(t, err, "invalid query: Invalid Input Error: Malformed JSON")
+	require.ErrorContains(t, err, "json_valid(message)")
+}
