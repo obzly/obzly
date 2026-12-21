@@ -53,7 +53,7 @@ spec:
         kubernetes.io/arch: arm64
       containers:
         - name: obzly-control-plane
-          image: ghcr.io/obzly/obzly:v1.3.4
+          image: ghcr.io/obzly/obzly:v1.3.5
           imagePullPolicy: Always
           # Runs as uid 1000 (the pod's securityContext) with no capabilities
           # and a read-only root filesystem: /tmp is an emptyDir, and
