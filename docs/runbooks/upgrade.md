@@ -1054,6 +1054,25 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
   - **Querier cache**: on a disk below its free-space reserve, a download no longer evicts files
     another download of the same query just fetched (queries failed with "No files found").
 
+- **v1.3.6** - Google Cloud Storage and Azure Blob as object storage, and fixes. No migrations and
+  nothing to configure. Upgrade the Sites first, then the control plane, then probes.
+  - **"Filter by domain" accepts OTLP logs without an `Origin` header** (collectors, server SDKs)
+    with a valid API key; before, it refused all of them. A request with an `Origin` or `Referer`
+    must come from an allowed domain, and the HTTP log API still refuses requests without either.
+    A control plane older than v1.3.6 doesn't pass `Origin` through its ingest relay, so an upgraded
+    Site accepts relayed browser logs from any domain until the control plane is upgraded too.
+  - **`gs://` and `azblob://`** work in `OBJECT_STORAGE_URL`, with GKE and AKS workload identity
+    (see [configuration.md](../configuration.md#object-storage)). A URL with an unsupported
+    scheme stops the process at start. Changing the URL doesn't move existing segments.
+  - **`reconcile`** stops without changing anything when the bucket is missing or can't be listed.
+    `--apply` also stops when more than half of the segments are missing, unless `--force` is given.
+  - **A missing S3 bucket** now fails queries and deletes, where it used to count as missing or
+    already deleted objects.
+  - **Deletions the store refuses** (legal hold, retention lock) are retried hourly and no longer
+    hold up the rest of the queue.
+  - **Deletes with `?prefix=` in an `s3://` URL** use the prefix. Objects that earlier versions
+    failed to delete stay in the bucket.
+
 ## Order
 
 1. **Each Site first**, then the control plane last: the control plane ships the UI and must not
