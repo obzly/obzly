@@ -15,10 +15,14 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// sensitiveQueryParams are redacted before the query string is logged.
+// sensitiveQueryParams (lower case, matched case-insensitively) are redacted
+// before the query string is logged: credentials, invite tokens and OAuth codes.
 var sensitiveQueryParams = map[string]struct{}{
-	"api_key": {},
-	"apiKey":  {},
+	"api_key": {}, "apikey": {}, "key": {},
+	"invite": {}, "code": {}, "state": {}, "token": {},
+	"access_token": {}, "refresh_token": {}, "id_token": {}, "mfatoken": {}, "mfa_token": {},
+	"password": {}, "secret": {}, "client_secret": {}, "code_verifier": {},
+	"assertion": {}, "signature": {}, "sig": {},
 }
 
 // slowRequest: a routine request this slow is logged at Info anyway.
@@ -97,7 +101,7 @@ func redactedQuery(values url.Values) string {
 
 	redacted := make(url.Values, len(values))
 	for key, vals := range values {
-		if _, sensitive := sensitiveQueryParams[key]; sensitive {
+		if _, sensitive := sensitiveQueryParams[strings.ToLower(key)]; sensitive {
 			redacted[key] = []string{"[REDACTED]"}
 			continue
 		}

@@ -180,6 +180,7 @@ spec:
           volumeMounts:
             - name: jetstream
               mountPath: /jetstream
+            {{- include "obzly.scratchMounts" (dict "dataDir" true) | nindent 12 }}
             {{- if $tls }}
             # A directory mount, so a renewed certificate is picked up live.
             - name: broker-tls
@@ -188,12 +189,13 @@ spec:
             {{- end }}
           resources:
             {{- toYaml .Values.broker.resources | nindent 12 }}
-      {{- if $tls }}
       volumes:
+        {{- include "obzly.scratchVolumes" (dict "dataDir" true) | nindent 8 }}
+        {{- if $tls }}
         - name: broker-tls
           secret:
             secretName: {{ $tls }}
-      {{- end }}
+        {{- end }}
   volumeClaimTemplates:
     - metadata:
         name: jetstream
@@ -208,7 +210,9 @@ spec:
 {{- if .Values.broker.networkPolicy }}
 ---
 # Clients (NATS_TOKEN is the second check) and peer routes from this
-# release's pods only; probes and scrapers keep the monitor/metrics ports.
+# release's pods only; the monitoring port (/varz, /connz: client and
+# stream details) and metrics from metrics.scrapers. Kubelet probes on the
+# monitoring port come from the node, which a NetworkPolicy never blocks.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -229,7 +233,13 @@ spec:
           port: 4222
         - protocol: TCP
           port: 6222
+    {{- if .Values.metrics.scrapers }}
+    - from:
+        {{- toYaml .Values.metrics.scrapers | nindent 8 }}
+      ports:
+    {{- else }}
     - ports:
+    {{- end }}
         - protocol: TCP
           port: 8222
         {{- if .Values.metrics.enabled }}

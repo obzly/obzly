@@ -366,7 +366,7 @@ func rowFor(projectID uuid.UUID, logItem *logs_core.LogItem) ([]any, int64, map[
 	promoted, mask := promotedFieldValues(fields, projects_services.GetPromotedFieldService().ActiveFields(projectID))
 	row = append(row, promoted...)
 	row = append(row, mask)
-	row = append(row, logs_core.PatternHash(logItem.Message))
+	row = append(row, logItem.PatternHash())
 
 	// Rough size estimate for the byte-based flush threshold.
 	rowBytes := int64(

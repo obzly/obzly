@@ -94,6 +94,14 @@ func (s *OtlpMetricsService) ExportForProject(
 	projectID uuid.UUID,
 	resourceMetrics []*metricsv1.ResourceMetrics,
 ) (accepted, rejected int, err error) {
+	// Each data point becomes at least one sample: a project already over its
+	// limit is refused before the request is converted.
+	if points := CountDataPoints(resourceMetrics); points > 0 {
+		if refused, retryAfter := otlp.RefusesSamples(projectID, points); refused {
+			ingestion.GetTracker().Refused(projectID, ingestion.SignalMetrics, ingestion.RateLimitReason, points)
+			return 0, 0, rateLimited(retryAfter)
+		}
+	}
 	conversion := ConvertResourceMetrics(projectID, resourceMetrics)
 	converted, rejected := conversion.Samples, conversion.Rejected
 	ids := otlp.RowIDs(
@@ -127,11 +135,7 @@ func (s *OtlpMetricsService) ExportForProject(
 	}
 	if allowed, retryAfter := otlp.TakeSamples(projectID, len(converted)); !allowed {
 		ingestion.GetTracker().Refused(projectID, ingestion.SignalMetrics, ingestion.RateLimitReason, len(converted))
-		return 0, 0, &ExportError{
-			Code:       ExportErrorResourceExhausted,
-			Message:    "project rate limit for metric samples exceeded, retry later",
-			RetryAfter: retryAfter,
-		}
+		return 0, 0, rateLimited(retryAfter)
 	}
 	undo, err := s.makeCumulative(projectID, conversion.Delta)
 	if err != nil {
@@ -190,6 +194,14 @@ func (s *OtlpMetricsService) undoCumulative(undo []DeltaIncrement) {
 	defer cancel()
 	if _, err := s.deltaTotals.Add(ctx, undo); err != nil {
 		logger.GetLogger().Warn("failed to undo OTLP delta totals after a refused request", "error", err)
+	}
+}
+
+func rateLimited(retryAfter time.Duration) error {
+	return &ExportError{
+		Code:       ExportErrorResourceExhausted,
+		Message:    "project rate limit for metric samples exceeded, retry later",
+		RetryAfter: retryAfter,
 	}
 }
 

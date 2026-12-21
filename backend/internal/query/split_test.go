@@ -1,0 +1,140 @@
+package query_test
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"obzly/internal/query"
+
+	"github.com/stretchr/testify/require"
+)
+
+// oomExecutor runs fragments of at most limit segments and fails larger ones
+// as DuckDB does when they don't fit its memory.
+type oomExecutor struct {
+	*query.LocalExecutor
+	id    string
+	limit int
+	mu    sync.Mutex
+	sizes []int
+}
+
+func (o *oomExecutor) ID() string { return o.id }
+
+func (o *oomExecutor) Execute(ctx context.Context, fragment query.Fragment, path string) error {
+	o.mu.Lock()
+	o.sizes = append(o.sizes, len(fragment.Segments))
+	o.mu.Unlock()
+	if len(fragment.Segments) > o.limit {
+		return errors.New("fragment f: Out of Memory Error: could not allocate block of size 256.0 KiB")
+	}
+	return o.LocalExecutor.Execute(ctx, fragment, path)
+}
+
+// One executor's share over the fragment bound runs as several fragments;
+// the merge gives what one query gives.
+func Test_Coordinator_ShareOverTheFragmentBound_RunsAsSeveralFragments(t *testing.T) {
+	dir := t.TempDir()
+	records := writeSegments(t, dir, 8, 400)
+	for _, record := range records {
+		record.SizeBytes = 40 << 20
+	}
+	query.SetFragmentMaxBytes(100 << 20)
+	t.Cleanup(func() { query.SetFragmentMaxBytes(query.DefaultFragmentMaxBytes) })
+	db := duckDB(t)
+	executor := &sliceRecorder{LocalExecutor: query.NewLocalExecutor("e1", db, nil, "", nil)}
+	coordinator, err := query.NewCoordinator(filepath.Join(dir, "results"), db,
+		failingExecutor{id: "local"}, func() []query.Executor { return []query.Executor{executor} }, discard())
+	require.NoError(t, err)
+
+	total, page := countAndPage(t, coordinator, records, nil)
+
+	wantTotal, wantPage := singleQuery(t, records)
+	require.Equal(t, wantTotal, total)
+	require.Equal(t, wantPage, page)
+	require.Equal(t, []int{2, 2, 2, 2, 2, 2, 2, 2}, executor.segments, "4 fragments of 2 segments per query")
+}
+
+// A fragment that runs out of memory is split in halves, recursively, on
+// the same executor, instead of being retried unchanged.
+func Test_Coordinator_FragmentRunsOutOfMemory_RunsItsHalves(t *testing.T) {
+	dir := t.TempDir()
+	records := writeSegments(t, dir, 8, 400)
+	db := duckDB(t)
+	executor := &oomExecutor{LocalExecutor: query.NewLocalExecutor("e1", db, nil, "", nil), id: "e1", limit: 2}
+	coordinator, err := query.NewCoordinator(filepath.Join(dir, "results"), db,
+		failingExecutor{id: "local"}, func() []query.Executor { return []query.Executor{executor} }, discard())
+	require.NoError(t, err)
+
+	total, page := countAndPage(t, coordinator, records, nil)
+
+	wantTotal, wantPage := singleQuery(t, records)
+	require.Equal(t, wantTotal, total)
+	require.Equal(t, wantPage, page)
+	require.Equal(t, []int{8, 4, 2, 2, 4, 2, 2}, executor.sizes[:7], "8 failed, then its halves and theirs")
+}
+
+// In-process, one fragment runs the final SQL itself; out of memory, its
+// halves run as plain fragments merged by the final SQL.
+func Test_Coordinator_InProcessFragmentRunsOutOfMemory_RunsItsHalvesMerged(t *testing.T) {
+	dir := t.TempDir()
+	records := writeSegments(t, dir, 6, 400)
+	db := duckDB(t)
+	local := &oomExecutor{LocalExecutor: query.NewLocalExecutor("local", db, nil, "", nil), id: "local", limit: 3}
+	coordinator, err := query.NewCoordinator(filepath.Join(dir, "results"), db, local, nil, discard())
+	require.NoError(t, err)
+
+	total, page := countAndPage(t, coordinator, records, nil)
+
+	wantTotal, wantPage := singleQuery(t, records)
+	require.Equal(t, wantTotal, total)
+	require.Equal(t, wantPage, page)
+}
+
+// A single-fragment request (a join that needs every row) is never split.
+func Test_Coordinator_SingleFragmentRunsOutOfMemory_IsNotSplit(t *testing.T) {
+	dir := t.TempDir()
+	records := writeSegments(t, dir, 6, 400)
+	db := duckDB(t)
+	local := &oomExecutor{LocalExecutor: query.NewLocalExecutor("local", db, nil, "", nil), id: "local", limit: 3}
+	coordinator, err := query.NewCoordinator(filepath.Join(dir, "results"), db, local, nil, discard())
+	require.NoError(t, err)
+
+	err = coordinator.Query(context.Background(), query.Request{
+		Stream: "logs", Segments: records, FragmentSQL: countSQL,
+		FragmentArgs: []any{"error", records[0].MinTime}, FinalSQL: countFinalSQL, SingleFragment: true,
+	}, func(*sql.Rows) error { return nil })
+
+	require.True(t, query.IsOutOfMemory(err))
+	require.Equal(t, []int{6}, local.sizes)
+}
+
+// Merge replaces the final SQL and gets every fragment's result.
+func Test_Coordinator_Merge_GetsEveryFragmentsResult(t *testing.T) {
+	dir := t.TempDir()
+	records := writeSegments(t, dir, 6, 400)
+	db := duckDB(t)
+	var calls atomic.Int64
+	coordinator, err := query.NewCoordinator(filepath.Join(dir, "results"), db,
+		query.NewLocalExecutor("local", db, nil, "", nil), nil, discard())
+	require.NoError(t, err)
+	var total int64
+
+	err = coordinator.Query(context.Background(), query.Request{
+		Stream: "logs", Segments: records, FragmentSQL: countSQL, FragmentArgs: []any{"error", records[0].MinTime},
+		Merge: func(ctx context.Context, results []string) error {
+			calls.Add(1)
+			return db.QueryRowContext(ctx, "SELECT sum(n)::BIGINT FROM read_parquet(?)", results).Scan(&total)
+		},
+	}, nil)
+
+	require.NoError(t, err)
+	require.Equal(t, int64(1), calls.Load())
+	wantTotal, _ := singleQuery(t, records)
+	require.Equal(t, wantTotal, total)
+}

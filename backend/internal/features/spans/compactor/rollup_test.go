@@ -21,7 +21,7 @@ func Test_RollupSegments_CompactedSegment_GetsStatsHourAndEdgeRollups(t *testing
 	base := time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Minute)
 	raw := seedSpanSegment(t, dataDir, projectID, callTrace("t1", base))
 	compactor := newRollupCompactor(t, dataDir)
-	require.NoError(t, (&segments.SegmentRepository{}).SetLevel([]uuid.UUID{raw.ID}, segments.LevelCompacted))
+	require.NoError(t, (&segments.SegmentRepository{}).SetLevel([]*segments.SegmentRecord{raw}, segments.LevelCompacted))
 
 	require.NoError(t, compactor.RollupSegments(projectID))
 
@@ -82,7 +82,7 @@ func Test_RollupSegments_SegmentWithoutCalls_IsNotRebuiltNextPass(t *testing.T) 
 		StartTime: start, EndTime: start.Add(time.Millisecond), StatusCode: spans_core.StatusCodeOK,
 	}})
 	compactor := newRollupCompactor(t, dataDir)
-	require.NoError(t, (&segments.SegmentRepository{}).SetLevel([]uuid.UUID{raw.ID}, segments.LevelCompacted))
+	require.NoError(t, (&segments.SegmentRepository{}).SetLevel([]*segments.SegmentRecord{raw}, segments.LevelCompacted))
 
 	require.NoError(t, compactor.RollupSegments(projectID))
 	first := listStream(t, projectID, spans_core.StreamSpansEdgeRollup)
@@ -101,11 +101,11 @@ func Test_RollupSegments_SourceGone_DeletesItsRollups(t *testing.T) {
 	raw := seedSpanSegment(t, dataDir, projectID, callTrace("t1", time.Now().UTC().Add(-3*time.Hour)))
 	compactor := newRollupCompactor(t, dataDir)
 	repo := &segments.SegmentRepository{}
-	require.NoError(t, repo.SetLevel([]uuid.UUID{raw.ID}, segments.LevelCompacted))
+	require.NoError(t, repo.SetLevel([]*segments.SegmentRecord{raw}, segments.LevelCompacted))
 	require.NoError(t, compactor.RollupSegments(projectID))
 	require.NotEmpty(t, listStream(t, projectID, spans_core.StreamSpansRollup))
 
-	require.NoError(t, repo.DeleteByIDs([]uuid.UUID{raw.ID}))
+	require.NoError(t, repo.DeleteRecords([]*segments.SegmentRecord{raw}))
 	require.NoError(t, compactor.RollupSegments(projectID))
 
 	for _, stream := range spans_core.SpanRollupStreams {
@@ -118,7 +118,7 @@ func Test_DeleteAllForProject_RemovesSpanRollups(t *testing.T) {
 	projectID := uuid.New()
 	raw := seedSpanSegment(t, dataDir, projectID, callTrace("t1", time.Now().UTC().Add(-3*time.Hour)))
 	compactor := newRollupCompactor(t, dataDir)
-	require.NoError(t, (&segments.SegmentRepository{}).SetLevel([]uuid.UUID{raw.ID}, segments.LevelCompacted))
+	require.NoError(t, (&segments.SegmentRepository{}).SetLevel([]*segments.SegmentRecord{raw}, segments.LevelCompacted))
 	require.NoError(t, compactor.RollupSegments(projectID))
 
 	_, err := compactor.DeleteAllForProject(projectID)

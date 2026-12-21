@@ -78,3 +78,33 @@ func Test_RemoteWrite_OverProjectSampleRate_Returns503WithRetryAfter(t *testing.
 	require.Equal(t, http.StatusServiceUnavailable, code)
 	assert.NotEmpty(t, retryAfter)
 }
+
+// A throttled project's write is refused before it is converted: a write over
+// the per-request sample limit gets the retryable 503 instead of 400.
+func Test_RemoteWrite_WhileThrottled_RefusedBeforeConversion(t *testing.T) {
+	restore := otlp.SetIngestRatesForTest(1, 1)
+	defer restore()
+	router, apiKey, _ := setUpFixture("Remote Write Throttled Before Conversion")
+	now := time.Now().UTC().UnixMilli()
+	for i := 0; i < 10; i++ {
+		request := &prompb.WriteRequest{Timeseries: []prompb.TimeSeries{{
+			Labels:  []prompb.Label{{Name: "__name__", Value: "throttled_total"}},
+			Samples: []prompb.Sample{{Value: float64(i), Timestamp: now}},
+		}}}
+		if postRemoteWrite(t, router, apiKey.Token, request).Code == http.StatusServiceUnavailable {
+			break
+		}
+	}
+	samples := make([]prompb.Sample, 200_001)
+	for i := range samples {
+		samples[i] = prompb.Sample{Value: float64(i), Timestamp: now}
+	}
+	oversized := &prompb.WriteRequest{Timeseries: []prompb.TimeSeries{{
+		Labels: []prompb.Label{{Name: "__name__", Value: "throttled_total"}}, Samples: samples,
+	}}}
+
+	recorder := postRemoteWrite(t, router, apiKey.Token, oversized)
+
+	assert.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
+	assert.NotEmpty(t, recorder.Header().Get("Retry-After"))
+}

@@ -20,6 +20,31 @@ import (
 type Policy func(net.IP) error
 
 var (
+	// ErrRefused: DialContext refused the address or name by policy.
+	ErrRefused = errors.New("address refused by the egress policy")
+	// ErrResolve: DialContext could not resolve the name. Its text can hold
+	// the resolver's address, so it is not for users to see.
+	ErrResolve = errors.New("name resolution failed")
+)
+
+// DialError is DialContext's own failure: Kind is ErrRefused or ErrResolve,
+// and the text is the detailed one (with host names and addresses) for logs.
+type DialError struct {
+	Kind    error
+	Message string
+	Cause   error
+}
+
+func (e *DialError) Error() string { return e.Message }
+
+func (e *DialError) Unwrap() []error {
+	if e.Cause == nil {
+		return []error{e.Kind}
+	}
+	return []error{e.Kind, e.Cause}
+}
+
+var (
 	// Not public though Go's net.IP methods don't say so: carrier-grade NAT,
 	// "this network", IETF protocol assignments, benchmarking, reserved
 	// (with broadcast), and deprecated site-local IPv6.
@@ -137,24 +162,31 @@ func DialContext(policy Policy, dialer *net.Dialer) func(context.Context, string
 		if err != nil {
 			return nil, err
 		}
+		if IsMetadataHost(host) {
+			return nil, &DialError{Kind: ErrRefused, Message: "refusing to dial " + host + ": a metadata endpoint"}
+		}
 		var ips []net.IP
 		if literal := net.ParseIP(host); literal != nil {
 			ips = []net.IP{literal}
 		} else {
 			resolved, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 			if err != nil {
-				return nil, fmt.Errorf("failed to resolve %s: %w", host, err)
+				return nil, &DialError{
+					Kind: ErrResolve, Message: fmt.Sprintf("failed to resolve %s: %v", host, err), Cause: err,
+				}
 			}
 			for _, entry := range resolved {
 				ips = append(ips, entry.IP)
 			}
 		}
 		if len(ips) == 0 {
-			return nil, fmt.Errorf("%s resolved to no addresses", host)
+			return nil, &DialError{Kind: ErrResolve, Message: fmt.Sprintf("%s resolved to no addresses", host)}
 		}
 		for _, ip := range ips {
 			if err := policy(ip); err != nil {
-				return nil, fmt.Errorf("refusing to dial %s: %w", host, err)
+				return nil, &DialError{
+					Kind: ErrRefused, Message: fmt.Sprintf("refusing to dial %s: %v", host, err), Cause: err,
+				}
 			}
 		}
 		var lastErr error

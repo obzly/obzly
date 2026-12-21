@@ -47,6 +47,7 @@ import (
 	logs_jetstream "obzly/internal/features/logs/jetstream"
 	logs_livetail "obzly/internal/features/logs/livetail"
 	logs_parquetstore "obzly/internal/features/logs/parquetstore"
+	logs_querier "obzly/internal/features/logs/querier"
 	logs_querying "obzly/internal/features/logs/querying"
 	logs_queryjobs "obzly/internal/features/logs/queryjobs"
 	logs_receiving "obzly/internal/features/logs/receiving"
@@ -98,6 +99,7 @@ import (
 	"obzly/internal/ingest"
 	"obzly/internal/query"
 	"obzly/internal/query/partcache"
+	"obzly/internal/query/resultcache"
 	"obzly/internal/storage"
 	"obzly/internal/storage/segments"
 	"obzly/internal/telemetry"
@@ -106,6 +108,7 @@ import (
 	env_utils "obzly/internal/util/env"
 	"obzly/internal/util/leaderlock"
 	"obzly/internal/util/logger"
+	"obzly/internal/util/proxytrust"
 	"obzly/internal/util/requestlog"
 	"obzly/internal/util/security_headers"
 	"obzly/internal/util/swaggerui"
@@ -167,6 +170,7 @@ func main() {
 	segments.SetMaxSpillSize(config.GetEnv().QuerierSpillMaxSize)
 	segments.SetSpillBudget(config.GetEnv().SpillDiskBudget)
 	segments.SetMetricPartials1mDays(config.GetEnv().MetricsPartials1mDays)
+	segments.SetCompactionThreads(config.GetEnv().CompactionThreads)
 
 	if mode.IsBroker() {
 		runBroker(log)
@@ -207,6 +211,10 @@ func main() {
 	runMigrations(log)
 	logMasterKeys(log)
 	segments.SetPartialDownloads(config.GetEnv().QueryPartialDownloads.On())
+	logs_querier.SetSQLStreaming(config.GetEnv().QuerySQLStreaming.On())
+	logs_querier.SetSQLDistributed(config.GetEnv().QuerySQLDistributed.On())
+	query.SetFragmentMaxBytes(int64(config.GetEnv().QueryFragmentMaxMB) << 20)
+	resultcache.SetEnabled(config.GetEnv().QueryResultCache.On())
 	if err := system_upgradestatus.RecordRelease(); err != nil {
 		log.Warn("Failed to record this release's schema", "error", err)
 	}
@@ -255,12 +263,16 @@ func main() {
 	orgplan.Start(context.Background(), log)
 	// Dynamically registered OAuth clients never used within a day (leader-locked).
 	oauth.GetOAuthService().StartClientCleanup(context.Background())
-	// MCP activity past MCP_ACTIVITY_RETENTION_DAYS (leader-locked, daily).
+	// Browser sessions' refresh tokens a week past expiry (leader-locked, hourly).
+	users_services.StartSessionCleanup(context.Background())
+	// MCP activity past MCP_ACTIVITY_RETENTION_DAYS, other audit entries past
+	// AUDIT_LOG_RETENTION_DAYS (leader-locked, daily).
 	audit_logs.GetAuditLogService().StartMCPActivityRetention(context.Background())
 	// Monitor alerts ride the shared-config document: built here on a control
 	// plane, kept as managed rules on a Site.
 	sharedconfig.SetMonitorAlerts(synthetics.GetService().MonitorAlertsFor, alerting.ApplyManagedRules)
 	sharedconfig.SetMaintenance(synthetics.GetService().MaintenanceFor, alerting.ApplyManagedSilences)
+	sharedconfig.SetInputsMarker(synthetics.GetService().SharedConfigMarker)
 	synthetics.SetCloudTokenSigner(control_plane_services.SignCloudToken)
 	alerting.SetAICostSource(aiusage.GetAIUsageService().EvaluateBudgetRule)
 	alerting.SetCloudCostSource(cloudcost.GetService().EvaluateRule)
@@ -311,17 +323,17 @@ func main() {
 		log.Error("Invalid TRUSTED_PROXIES", "error", err)
 		os.Exit(1)
 	}
+	// Site health and the log flag a proxy that TRUSTED_PROXIES is missing.
+	proxytrust.WarnAtStartup(log, config.GetEnv().TrustedProxies)
+	ginApp.Use(proxytrust.Middleware(log, proxytrust.ParseTrusted()))
 
 	ginApp.Use(security_headers.Middleware())
 
-	// /sites/ (the control-plane proxy) and /ingest/ (its OTLP relay) are excluded:
-	// a Site's response may already be gzipped and would be corrupted by a second gzip.
+	// gzipResponse keeps the exclusions (/sites/, /ingest/, images) and skips UI
+	// files served from their precompressed copies.
 	ginApp.Use(gzip.Gzip(
 		gzip.DefaultCompression,
-		gzip.WithExcludedExtensions(
-			[]string{".png", ".gif", ".jpeg", ".jpg", ".ico", ".svg", ".pdf", ".mp4"},
-		),
-		gzip.WithExcludedPathsRegexs([]string{"^/sites/", "^/ingest/", "^/mcp$"}),
+		gzip.WithCustomShouldCompressFn(gzipResponse(frontendDir, config.GetEnv().RuntimeConfigFile)),
 	))
 
 	enableCors(ginApp)
@@ -412,6 +424,7 @@ func runBroker(log *slog.Logger) {
 			CertFile: env.NatsTLSCertFile, KeyFile: env.NatsTLSKeyFile, CAFile: env.NatsTLSCAFile,
 			VerifyClients: env.NatsTLSVerifyClients,
 		},
+		MemoryLimit: segments.ContainerMemoryLimit(),
 	}, log)
 	if err != nil {
 		log.Error("Failed to start the NATS broker", "error", err)
@@ -455,7 +468,8 @@ func runQuerier(log *slog.Logger) {
 	}
 	resultsDir := filepath.Join(env.LogsDataDir, "query-results")
 	executorLimit := segments.HandleMemoryLimit(queryExecutorMemoryFraction)
-	db, err := openQueryExecutorDB(executorLimit, filepath.Join(resultsDir, "spill"), env.QuerierSpillMaxSize)
+	db, err := openQueryExecutorDB(executorLimit, filepath.Join(resultsDir, "spill"), env.QuerierSpillMaxSize,
+		env.QuerierThreads)
 	if err != nil {
 		log.Error("Failed to open the query executor's DuckDB", "error", err)
 		os.Exit(1)
@@ -541,8 +555,9 @@ const queryExecutorMemoryFraction = 0.6
 const brokerRaftLogInterval = time.Minute
 
 // openQueryExecutorDB opens the executor's DuckDB capped at limit ("" keeps
-// DuckDB's default), spilling to spillDir up to maxSpill.
-func openQueryExecutorDB(limit, spillDir, maxSpill string) (*sql.DB, error) {
+// DuckDB's default) and threads (0 keeps DuckDB's: every core of the node),
+// spilling to spillDir up to maxSpill.
+func openQueryExecutorDB(limit, spillDir, maxSpill string, threads int) (*sql.DB, error) {
 	// DuckDB deletes its spill files only on a clean Close, so an executor
 	// that was OOM-killed left them on the persistent volume.
 	if err := os.RemoveAll(spillDir); err != nil {
@@ -562,6 +577,10 @@ func openQueryExecutorDB(limit, spillDir, maxSpill string) (*sql.DB, error) {
 			_ = db.Close()
 			return nil, fmt.Errorf("failed to cap the duckdb spill size: %w", err)
 		}
+	}
+	if err := segments.SetHandleLimits(db, "", threads); err != nil {
+		_ = db.Close()
+		return nil, err
 	}
 	if err := segments.RegisterNormalizationFunctions(db); err != nil {
 		_ = db.Close()
@@ -734,7 +753,7 @@ func startIngestConsumers(log *slog.Logger) {
 	metricsWriter := mustDurableWriter(log, "metrics", metricsStore.NewDurableWriter)
 
 	target, maxAge := env.IngestL0TargetBytes, env.IngestL0MaxAge
-	sinks := map[string]broker.ShardHandler{
+	sinks := map[string]*ingest.Sink{
 		broker.SignalLogs: logs_jetstream.NewSink(map[string]logs_jetstream.Writer{
 			logs_core.StreamLogs:      logsWriter,
 			logs_core.StreamAILogs:    aiWriter,
@@ -744,12 +763,19 @@ func startIngestConsumers(log *slog.Logger) {
 		broker.SignalMetrics: metrics_jetstream.NewSink(metricsWriter, metricsWriter.Series(), target, maxAge, log),
 	}
 
+	budgetBytes := ingestBufferBudget(env.IngestBufferMaxBytes, segments.ContainerMemoryLimit())
+	budget := ingest.NewBudget(budgetBytes)
+	for _, sink := range sinks {
+		sink.SetBudget(budget)
+		sink.SetMaxAckPending(env.IngestMaxAckPending)
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
 	var runners []*broker.ShardRunner
 	for signal, sink := range sinks {
 		runner, err := broker.NewShardRunner(broker.Default(), cache.GetCache(), signal,
-			ingest.AckWait, sink, log)
+			ingest.AckWait, sink, log, broker.WithConsumerLimits(env.IngestMaxAckPending, env.IngestConsumerReplicas))
 		if err != nil {
 			log.Error("Failed to set up an ingest consumer", "signal", signal, "error", err)
 			os.Exit(1)
@@ -785,7 +811,20 @@ func startIngestConsumers(log *slog.Logger) {
 		wg.Wait()
 	}
 	log.Info("JetStream ingest consumers started", "l0TargetBytes", target, "l0MaxAge", maxAge,
-		"shardBalance", env.IngestShardBalance)
+		"bufferBudget", budgetBytes, "maxAckPending", env.IngestMaxAckPending,
+		"consumerReplicas", env.IngestConsumerReplicas, "shardBalance", env.IngestShardBalance)
+}
+
+// ingestBufferBudget is INGEST_BUFFER_MAX_BYTES: 0 picks
+// ingest.DefaultBufferBudget, negative is no budget.
+func ingestBufferBudget(setting, containerBytes int64) int64 {
+	switch {
+	case setting < 0:
+		return 0
+	case setting == 0:
+		return ingest.DefaultBufferBudget(containerBytes)
+	}
+	return setting
 }
 
 // mustDurableWriter exits when a store's durable writer can't be created.
@@ -1264,30 +1303,8 @@ func setUpDependencies() {
 func runIngestPipeline(log *slog.Logger) {
 	log.Info("Starting ingest pipeline...")
 
-	// At most one replica, non-blocking: CleanupPendingQueries wipes ALL
-	// concurrent-query slots in Valkey, which would zero other running replicas'
-	// counters on a rolling deploy. Stale slots expire by TTL anyway.
-	_, err := leaderlock.RunExclusive(context.Background(), cache.GetCache(), "cleanup-pending-queries", 30*time.Second,
-		func(ctx context.Context) error {
-			return logs_querying.GetLogQueryService().CleanupPendingQueries()
-		})
-	if err != nil {
-		log.Error("Failed to cleanup pending queries on startup", slog.String("error", err.Error()))
-	}
-
-	// Same for Live Tail's connection tracking.
-	_, err = leaderlock.RunExclusive(
-		context.Background(),
-		cache.GetCache(),
-		"cleanup-pending-live-tails",
-		30*time.Second,
-		func(ctx context.Context) error {
-			return logs_livetail.GetConcurrentTailLimiter().CleanupAllTailSlots()
-		},
-	)
-	if err != nil {
-		log.Error("Failed to cleanup pending live tails on startup", slog.String("error", err.Error()))
-	}
+	// Query and Live Tail slots are leased (querylimit.Slots): a previous
+	// run's expire on their own, so nothing is wiped at startup.
 
 	go drainLegacyLogsQueue(log)
 
@@ -1332,6 +1349,8 @@ func runBackgroundCleanupWorkers(log *slog.Logger) {
 	inventory.GetBuilder().Start(context.Background())
 	// Web analytics hourly and daily rollups (leader-locked).
 	webanalytics.GetBuilder().Start(context.Background())
+	// AI usage and LLM overview hourly rollups (leader-locked).
+	aiusage.GetRollupBuilder().Start(context.Background())
 	// Drops cost batches that never completed, hourly (leader-locked).
 	cloudcost.GetService().StartMaintenance(context.Background())
 	posture.GetService().StartMaintenance(context.Background())
@@ -1368,8 +1387,9 @@ func runPeriodicSegmentFlush(log *slog.Logger) {
 const segmentUploadInterval = 15 * time.Second
 
 // shutdownUploadTimeout caps the final upload so shutdown fits in the pod's
-// termination grace period (60s in the HA manifests, after the drain and
-// the HTTP and gRPC deadlines).
+// termination grace period (180s for workers, which also release their
+// shards; more on api and single pods for the drain and the HTTP and gRPC
+// deadlines).
 const shutdownUploadTimeout = 15 * time.Second
 
 // setUpLocalWriter gives this process its stream_segments.writer_id, stored in
@@ -1574,12 +1594,11 @@ func setUpLogsStorage(log *slog.Logger) {
 		opts = append(opts, logs_parquetstore.WithTail(tail))
 	}
 
-	// Histograms and dashboard series reuse finished partitions' counts.
-	if env := config.GetEnv(); env.ServiceMode.ServesHTTP() {
-		if partitions := partcache.New(partcache.Valkey{Client: cache.GetCache()}, env.QueryCacheTTL,
-			env.QueryCacheDelay); partitions != nil {
-			opts = append(opts, logs_parquetstore.WithPartitionCache(partitions))
-		}
+	// Histograms, dashboard series and alert rules (on workers) reuse finished
+	// partitions' counts.
+	if partitions := partcache.New(partcache.Valkey{Client: cache.GetCache()}, config.GetEnv().QueryCacheTTL,
+		config.GetEnv().QueryCacheDelay); partitions != nil {
+		opts = append(opts, logs_parquetstore.WithPartitionCache(partitions))
 	}
 
 	// A worker's searches are background work in a memory-capped container: an
@@ -2033,8 +2052,10 @@ func runMigrations(log *slog.Logger) {
 func enableCors(ginApp *gin.Engine) {
 	if config.GetEnv().EnvMode == env_utils.EnvModeDevelopment {
 		ginApp.Use(cors.New(cors.Config{
-			AllowOrigins: []string{"*"},
-			AllowMethods: []string{"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"},
+			// Echoes the origin rather than "*": the dev UI sends the session cookie
+			// (credentials) to this other port.
+			AllowOriginFunc: func(string) bool { return true },
+			AllowMethods:    []string{"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"},
 			AllowHeaders: []string{
 				"Origin",
 				"Content-Length",
@@ -2048,6 +2069,7 @@ func enableCors(ginApp *gin.Engine) {
 				"Access-Control-Allow-Methods",
 				"Access-Control-Allow-Headers",
 				"Access-Control-Allow-Origin",
+				"X-Obzly-Session",
 			},
 			AllowCredentials: true,
 		}))
@@ -2055,13 +2077,15 @@ func enableCors(ginApp *gin.Engine) {
 }
 
 func mountFrontend(ginApp *gin.Engine) {
-	ginApp.NoRoute(frontendFallback("./ui/build", config.GetEnv().ServiceMode.IsControlPlane()))
+	env := config.GetEnv()
+	ginApp.NoRoute(frontendFallback(frontendDir, env.RuntimeConfigFile, env.ServiceMode.IsControlPlane()))
 }
 
-// frontendFallback serves static files and index.html for unknown GET paths.
-// Anything else is a JSON 404: answering index.html turns client bugs into
-// "Unexpected token '<'" and swallowed OTLP exports on a control plane.
-func frontendFallback(staticDir string, isControlPlane bool) gin.HandlerFunc {
+// frontendFallback serves static files and index.html for unknown GET paths,
+// and /runtime-config.js from runtimeConfigFile when set. Anything else is a
+// JSON 404: answering index.html turns client bugs into "Unexpected token
+// '<'" and swallowed OTLP exports on a control plane.
+func frontendFallback(staticDir, runtimeConfigFile string, isControlPlane bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		// Cleaned against "/" so ".." can't climb out of staticDir.
 		requestPath := filepath.Clean("/" + c.Request.URL.Path)
@@ -2079,16 +2103,13 @@ func frontendFallback(staticDir string, isControlPlane bool) gin.HandlerFunc {
 			return
 		}
 
-		filePath := filepath.Join(staticDir, requestPath)
-		if info, err := os.Stat(filePath); err == nil && !info.IsDir() {
-			c.Header("Cache-Control", cacheControlFor(requestPath))
-			c.File(filePath)
+		answer := resolveFrontendFile(staticDir, runtimeConfigFile, requestPath)
+		if answer.file == "" {
+			c.Header("Cache-Control", answer.cacheControl)
+			c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
 			return
 		}
-
-		// index.html itself: never cached, see cacheControlFor.
-		c.Header("Cache-Control", cacheControlFor("/index.html"))
-		c.File(filepath.Join(staticDir, "index.html"))
+		serveFrontendFile(c, answer)
 	}
 }
 

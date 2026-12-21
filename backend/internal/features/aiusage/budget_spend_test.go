@@ -191,5 +191,5 @@ func (s *spySource) dayRows(
 }
 
 func testService(cache spendCache, source spendSource) *AIUsageService {
-	return &AIUsageService{nil, nil, cache, source, func() int64 { return 5 << 30 }}
+	return &AIUsageService{nil, nil, cache, source, func() int64 { return 5 << 30 }, nil}
 }

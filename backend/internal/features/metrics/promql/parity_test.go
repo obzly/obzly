@@ -72,6 +72,11 @@ var parityQueries = []string{
 	`sum by (job) (min by (job, zone) (min_over_time(mem_bytes[5m])) > bool 100)`,
 	`max by (job) (quantile_over_time(0.95, (max by (job, zone) (max_over_time(mem_bytes[2m])))[30m:2m]))`,
 	`min by (job, zone) (last_over_time(mem_bytes[7m]))`,
+	// Subqueries: pushed down at their own steps (nested ones too), and one
+	// with an offset the engine evaluates from samples.
+	`max_over_time((sum by (job) (rate(http_requests_total[5m])))[20m:1m])`,
+	`max_over_time((avg_over_time((sum by (job) (sum_over_time(mem_bytes[1m])))[10m:1m]))[20m:5m])`,
+	`avg_over_time((max by (job) (max_over_time(mem_bytes[2m])))[30m:2m] offset 5m)`,
 	// Operands storage evaluates at once: at a 30 s step the 30m side
 	// declines (too many steps per sample) while the other is pushed, so
 	// each answer must land on its own operand.

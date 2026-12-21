@@ -1,8 +1,8 @@
 'use client';
 
 import { useState } from 'react';
-import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
-import { tomorrow } from 'react-syntax-highlighter/dist/esm/styles/prism';
+
+import { CodeHighlighter } from '../../../shared/ui/CodeHighlighter';
 
 type Language = 'Python' | 'Go' | 'Java' | 'PHP' | 'JavaScript' | 'Ruby' | 'cURL' | 'C#' | 'Rust';
 
@@ -446,14 +446,13 @@ export function CodeUsageComponent({
             </button>
 
             <div className="m-0 rounded-lg p-6 pr-20 !font-mono text-sm leading-6">
-              <SyntaxHighlighter
+              <CodeHighlighter
                 language={
                   hasMultipleInstallMethods
                     ? (currentConfig.installation as InstallationMethod[])[selectedInstallMethod]
                         .language
                     : currentConfig.installCommand
                 }
-                style={tomorrow}
                 customStyle={{
                   margin: 0,
                   padding: 0,
@@ -462,7 +461,7 @@ export function CodeUsageComponent({
                 showLineNumbers={false}
               >
                 {getInstallationCommand()}
-              </SyntaxHighlighter>
+              </CodeHighlighter>
             </div>
           </div>
         </div>
@@ -506,9 +505,8 @@ export function CodeUsageComponent({
             </button>
 
             <div className="m-0 rounded-lg p-6 pr-20 text-sm leading-6">
-              <SyntaxHighlighter
+              <CodeHighlighter
                 language={currentIntegration.language}
-                style={tomorrow}
                 customStyle={{
                   margin: 0,
                   padding: 0,
@@ -517,7 +515,7 @@ export function CodeUsageComponent({
                 showLineNumbers={false}
               >
                 {getConfiguration()}
-              </SyntaxHighlighter>
+              </CodeHighlighter>
             </div>
           </div>
         </div>
@@ -558,9 +556,8 @@ export function CodeUsageComponent({
           </button>
 
           <div className="m-0 rounded-lg p-6 pr-20 text-sm leading-6">
-            <SyntaxHighlighter
+            <CodeHighlighter
               language={currentIntegration.language}
-              style={tomorrow}
               customStyle={{
                 margin: 0,
                 padding: 0,
@@ -569,7 +566,7 @@ export function CodeUsageComponent({
               showLineNumbers={false}
             >
               {currentCode}
-            </SyntaxHighlighter>
+            </CodeHighlighter>
           </div>
         </div>
       </div>

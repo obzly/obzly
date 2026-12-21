@@ -68,9 +68,10 @@ gh attestation verify install-obzly.sh --repo obzly/obzly   # optional: its buil
 sudo bash install-obzly.sh
 ```
 
-The probe's `install.sh` always checks the binary against `checksums.txt`, and when `cosign` is on
-the `PATH` it verifies the `checksums.txt` signature too (`OBZLY_PROBE_SKIP_SIGNATURE=1` installs a
-release older than v1.2.5). A probe binary's SBOM:
+The probe's `install.sh` checks the binary against `checksums.txt` and verifies the `checksums.txt`
+signature with `cosign`; without `cosign` on the `PATH` it installs nothing (from v1.3.5).
+`OBZLY_PROBE_SKIP_SIGNATURE=1` skips the signature and checks only `checksums.txt`, e.g. for a
+release older than v1.2.5. A probe binary's SBOM:
 `gh attestation verify obzly-probe_linux_amd64 --repo obzly/obzly --predicate-type https://spdx.dev/Document/v2.3`.
 
 ## Scope

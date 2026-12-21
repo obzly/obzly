@@ -116,7 +116,7 @@ var rawTiers = []rawTier{
 // derivedTimeBudget. Run it after the
 // pass's merges are uploaded: a merge is invisible to queries until then.
 func (c *SpanCompactor) RollupSegments(projectID uuid.UUID) error {
-	records, err := c.segmentRepo.ListByProject(projectID, streamSpans)
+	records, err := c.segmentRepo.ListSlim(projectID, streamSpans)
 	if err != nil {
 		return fmt.Errorf("failed to list segments: %w", err)
 	}
@@ -128,7 +128,7 @@ func (c *SpanCompactor) RollupSegments(projectID uuid.UUID) error {
 	built := make(map[string]map[string]*segments.SegmentRecord, len(spans_core.SpanRollupStreams))
 	var orphans []*segments.SegmentRecord
 	for _, stream := range spans_core.SpanRollupStreams {
-		rollups, err := c.segmentRepo.ListByProject(projectID, stream)
+		rollups, err := c.segmentRepo.ListSlim(projectID, stream)
 		if err != nil {
 			return fmt.Errorf("failed to list %s rollups: %w", stream, err)
 		}

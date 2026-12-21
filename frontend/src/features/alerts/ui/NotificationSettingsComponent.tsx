@@ -80,6 +80,14 @@ export const NotificationSettingsComponent = () => {
   const [loading, setLoading] = useState(true);
 
   const managed = sync?.mode === 'site';
+  // The server keeps the stored password only for the relay it was typed for.
+  const relayChanged =
+    !!smtp?.configured &&
+    (smtpDraft.host.trim().toLowerCase() !== smtp.host.toLowerCase() ||
+      smtpDraft.port !== smtp.port ||
+      smtpDraft.tls !== smtp.tls);
+  const passwordNeeded =
+    !!smtp?.passwordSet && relayChanged && smtpDraft.username === smtp.username;
 
   const load = useCallback(async () => {
     try {
@@ -277,7 +285,14 @@ export const NotificationSettingsComponent = () => {
               <Input.Password
                 value={smtpDraft.password}
                 autoComplete="new-password"
-                placeholder={smtp?.passwordSet ? 'stored (type to replace)' : ''}
+                status={passwordNeeded && !smtpDraft.password ? 'warning' : undefined}
+                placeholder={
+                  passwordNeeded
+                    ? 'type it again for the new host, port or TLS mode'
+                    : smtp?.passwordSet
+                      ? 'stored (type to replace)'
+                      : ''
+                }
                 onChange={(event) => setSmtpDraft({ ...smtpDraft, password: event.target.value })}
               />
             </Labelled>

@@ -55,16 +55,29 @@ spec:
           securityContext:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          {{- if $auth }}
-          # requirepass goes in a config file written from the environment:
-          # as an argument it would show in the node's process list. "$$("
-          # keeps Kubernetes from reading "$(" as a variable reference.
+          # Settings go in a config file, requirepass written from the
+          # environment: as an argument it would show in the node's process
+          # list. "$$(" keeps Kubernetes from reading "$(" as a variable
+          # reference. No snapshots or append-only file: nothing in it has to
+          # survive a restart, and a snapshot's fork can double its memory.
           command: ["/bin/sh", "-c"]
           args:
             - |
               umask 077
-              printf 'requirepass "%s"\n' "$$(printf '%s' "$VALKEY_PASSWORD" | sed 's/[\\"]/\\&/g')" > /run/valkey/valkey.conf
+              {
+              {{- if $auth }}
+                printf 'requirepass "%s"\n' "$$(printf '%s' "$VALKEY_PASSWORD" | sed 's/[\\"]/\\&/g')"
+              {{- end }}
+                printf 'save ""\nappendonly no\n'
+              {{- with .Values.valkey.maxmemory }}
+                printf 'maxmemory %s\n' {{ . | squote }}
+              {{- end }}
+              {{- with .Values.valkey.maxmemoryPolicy }}
+                printf 'maxmemory-policy %s\n' {{ . | squote }}
+              {{- end }}
+              } > /run/valkey/valkey.conf
               exec docker-entrypoint.sh /run/valkey/valkey.conf
+          {{- if $auth }}
           env:
             - name: VALKEY_PASSWORD
               valueFrom:
@@ -92,8 +105,8 @@ spec:
             periodSeconds: 15
           resources:
             {{- toYaml .Values.valkey.resources | nindent 12 }}
-          # The root filesystem is read-only: snapshots and the config file
-          # need these.
+          # The root filesystem is read-only: the config file goes here, and
+          # /data is Valkey's working directory.
           volumeMounts:
             - name: data
               mountPath: /data

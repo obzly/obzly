@@ -11,7 +11,7 @@ import {
 import { Alert, Button, Drawer, Dropdown, Input, Modal, Select, Spin, Tooltip } from 'antd';
 import type { InputRef } from 'antd';
 import dayjs from 'dayjs';
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import {
   type LogContextResponse,
@@ -20,6 +20,7 @@ import {
   queryApi,
 } from '../../../entity/query';
 import { getHttpStatus } from '../../../shared/api';
+import { formatLogMessage } from '../../../shared/lib/formatLogMessage';
 import { formatInTimezone, getUserTimeFormatWithMs } from '../../../shared/time';
 import { levelColor } from '../lib/logLevels';
 import { LevelPillComponent } from './LevelPillComponent';
@@ -262,16 +263,22 @@ export const LogContextPanelComponent = ({
     () => (isFindOpen ? findPattern(findText) : null),
     [isFindOpen, findText],
   );
+  // The message as its row shows it: an expanded row's JSON indented.
+  const messageText = useCallback(
+    (log: LogItem) =>
+      expandedId === log.id ? formatLogMessage(log.message ?? '').text : (log.message ?? ''),
+    [expandedId],
+  );
   // Each match as (row, nth match in its message), in list order.
   const matches = useMemo(() => {
     if (!pattern) return [];
     const found: { id: string; nth: number }[] = [];
     for (const log of ordered) {
-      const count = countMatches(log.message ?? '', pattern);
+      const count = countMatches(messageText(log), pattern);
       for (let nth = 0; nth < count; nth++) found.push({ id: log.id, nth });
     }
     return found;
-  }, [ordered, pattern]);
+  }, [ordered, pattern, messageText]);
   const currentIndex = Math.max(
     0,
     matches.findIndex((m) => m.id === currentKey?.id && m.nth === currentKey?.nth),
@@ -314,7 +321,7 @@ export const LogContextPanelComponent = ({
   // The message with the find text's matches marked; the current one stands
   // out and is what the list scrolls to.
   const renderMessage = (log: LogItem) => {
-    const message = log.message ?? '';
+    const message = messageText(log);
     if (!pattern) return message;
     const parts: React.ReactNode[] = [];
     let last = 0;

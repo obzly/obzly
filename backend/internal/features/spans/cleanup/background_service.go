@@ -14,6 +14,7 @@ import (
 	projects_models "obzly/internal/features/projects/models"
 	projects_services "obzly/internal/features/projects/services"
 	spans_core "obzly/internal/features/spans/core"
+	"obzly/internal/storage/segments"
 	"obzly/internal/util/leaderlock"
 
 	"github.com/google/uuid"
@@ -38,7 +39,14 @@ const (
 	// has a real backlog to merge.
 	compactionInterval     = 5 * time.Minute
 	reconciliationInterval = 10 * time.Minute
+	// compactionPassBudget: a pass starts no project after this, so the
+	// next one isn't held up by a long backlog.
+	compactionPassBudget = 4 * time.Minute
 )
+
+// compactionQueue orders passes by backlog and carries the projects a pass
+// had no time for into the next.
+var compactionQueue = segments.NewCompactionQueue(compactionPassBudget, "spans")
 
 func (s *SpanCleanupBackgroundService) StartWorkers() {
 	s.ctx, s.cancel = context.WithCancel(context.Background())
@@ -184,22 +192,22 @@ func (s *SpanCleanupBackgroundService) compactAllProjects(owned func(uuid.UUID) 
 	}
 
 	compactionFailures := 0
-	processedProjects := 0
-
+	ids := make([]uuid.UUID, 0, len(projects))
 	for _, project := range projects {
-		if owned != nil && !owned(project.ID) {
-			continue
+		if owned == nil || owned(project.ID) {
+			ids = append(ids, project.ID)
 		}
-		policy := projects_services.PolicyOf(policies, project.ID, projects_models.SignalTraces)
+	}
+	processedProjects := compactionQueue.Run(ids, func(projectID uuid.UUID) {
+		policy := projects_services.PolicyOf(policies, projectID, projects_models.SignalTraces)
 		sampling := spans_core.SpanSampling{Rate: policy.SampleRate, SlowMs: policy.SlowMs}
-		if err := spans_core.GetSpanCoreRepository().CompactSmallSegments(project.ID, sampling); err != nil {
+		if err := spans_core.GetSpanCoreRepository().CompactSmallSegments(projectID, sampling); err != nil {
 			compactionFailures++
 			s.logger.Error("Failed to compact segments for project",
-				slog.String("projectId", project.ID.String()),
+				slog.String("projectId", projectID.String()),
 				slog.String("error", err.Error()))
 		}
-		processedProjects++
-	}
+	})
 
 	s.logger.Debug("Compaction completed",
 		slog.Int("processedProjects", processedProjects),

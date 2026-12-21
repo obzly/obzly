@@ -76,7 +76,7 @@ func (q *LogQuerier) computeWithRollups(
 	ranges []timeRange,
 ) (map[int64][]partitionCount, error) {
 	grouped := request.GroupField != ""
-	tokens := requiredTokens(request.Query)
+	skips := requiredSkips(request.Query)
 	var fields []string
 	if grouped {
 		for _, field := range strings.Split(request.GroupField, logs_core.GroupFieldsSeparator) {
@@ -92,7 +92,7 @@ func (q *LogQuerier) computeWithRollups(
 	}
 	if len(sources) == 1 {
 		return q.queryRanges(ctx, q.stream, grouped, false, tail, ordered, whereClause, whereArgs, plan, size, ranges,
-			request.ScanBudget, tokens)
+			request.ScanBudget, skips)
 	}
 
 	builder := newWhereBuilder(projectID)
@@ -126,7 +126,7 @@ func (q *LogQuerier) computeWithRollups(
 				size,
 				sourceRanges,
 				request.ScanBudget,
-				nil,
+				segmentSkips{},
 			)
 		} else {
 			computed, err = q.queryRanges(
@@ -142,7 +142,7 @@ func (q *LogQuerier) computeWithRollups(
 				size,
 				sourceRanges,
 				request.ScanBudget,
-				tokens,
+				skips,
 			)
 		}
 		if err != nil {

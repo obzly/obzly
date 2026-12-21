@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"sync"
+	"time"
 
 	"obzly/internal/telemetry"
 )
@@ -21,11 +22,34 @@ type sharedHandle struct {
 	threads int
 	// setup runs once on a newly opened database.
 	setup func(db *sql.DB) error
+	// idleAfter: the database closes this long after its last release
+	// (0: at once). A quiet worker kept its writer and token filter
+	// databases, and the memory DuckDB had cached, open for good.
+	idleAfter time.Duration
 
 	mu       sync.Mutex
 	db       *sql.DB
 	spillDir string
 	refs     int
+	idle     *time.Timer
+}
+
+// Allocator settings of the shared handles: hand freed memory back to the
+// OS after a task instead of keeping up to 128 MB (512 MB after a bulk
+// free) cached per database, and on background threads.
+var allocatorSettings = []string{
+	"SET allocator_flush_threshold = '32MB'",
+	"SET allocator_bulk_deallocation_flush_threshold = '64MB'",
+	"SET allocator_background_threads = true",
+}
+
+func setAllocator(db *sql.DB) error {
+	for _, setting := range allocatorSettings {
+		if _, err := db.Exec(setting); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // acquire returns the shared database, opening it on the first reference
@@ -33,6 +57,10 @@ type sharedHandle struct {
 func (h *sharedHandle) acquire(spillRoot string) (*sql.DB, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.idle != nil {
+		h.idle.Stop()
+		h.idle = nil
+	}
 	if h.db != nil {
 		h.refs++
 		return h.db, nil
@@ -44,6 +72,9 @@ func (h *sharedHandle) acquire(spillRoot string) (*sql.DB, error) {
 	spillDir, err := ConfigureMemory(db, h.limit, spillRoot)
 	if err == nil {
 		err = SetHandleLimits(db, "", h.threads)
+	}
+	if err == nil {
+		err = setAllocator(db)
 	}
 	if err == nil && h.setup != nil {
 		err = h.setup(db)
@@ -60,7 +91,8 @@ func (h *sharedHandle) acquire(spillRoot string) (*sql.DB, error) {
 	return db, nil
 }
 
-// release drops one reference and closes the database with the last.
+// release drops one reference and closes the database with the last, or
+// idleAfter later if no acquire comes first.
 func (h *sharedHandle) release() error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -71,6 +103,22 @@ func (h *sharedHandle) release() error {
 	if h.refs > 0 {
 		return nil
 	}
+	if h.idleAfter > 0 {
+		db := h.db
+		h.idle = time.AfterFunc(h.idleAfter, func() {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			if h.refs == 0 && h.db == db {
+				_ = h.closeLocked()
+			}
+		})
+		return nil
+	}
+	return h.closeLocked()
+}
+
+func (h *sharedHandle) closeLocked() error {
+	h.idle = nil
 	telemetry.UnregisterDuckDB(h.db)
 	err := h.db.Close()
 	// After Close: DuckDB deletes its spill files only on a clean Close.

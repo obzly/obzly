@@ -249,7 +249,7 @@ func (c *AIUsageController) GetOverview(ctx *gin.Context) {
 		return
 	}
 
-	response, err := c.service.GetOverview(projectID, &OverviewRequest{
+	response, err := c.service.GetOverview(ctx.Request.Context(), projectID, &OverviewRequest{
 		UsageFilter:   filter,
 		BucketSeconds: int64(bucketSeconds),
 		GroupBy:       ctx.Query("groupBy"),

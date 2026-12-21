@@ -35,19 +35,28 @@ var (
 	ErrUnavailable = errors.New("the sign-in check is temporarily unavailable, try again shortly")
 )
 
+// apiKeyQueryParam: the key in the URL is still accepted (documented for
+// Jaeger and Prometheus clients that can't set a header), but it is taken
+// out of the request URL once read, so nothing logs it later.
+const apiKeyQueryParam = "api_key"
+
+// principalKey holds, on the gin context, who Authenticate let in.
+const principalKey = "readauth.principal"
+
 // Authenticate checks the reader of projectID's data: a user with at least
 // read access to the project (returned), or a read-scoped API key of that
-// project (nil user).
+// project (nil user). PrincipalID then names the reader.
 func Authenticate(ctx *gin.Context, projectID uuid.UUID) (*users_models.User, error) {
 	token := bearerToken(ctx.Request)
+	queryKey := takeQueryAPIKey(ctx.Request)
 	if token == "" {
-		if apiKey := firstNonEmpty(ctx.GetHeader("X-API-Key"), ctx.Query("api_key")); apiKey != "" {
-			return nil, authenticateAPIKey(apiKey, projectID)
+		if apiKey := firstNonEmpty(ctx.GetHeader("X-API-Key"), queryKey); apiKey != "" {
+			return nil, authenticateAPIKey(ctx, apiKey, projectID)
 		}
 		return nil, ErrUnauthenticated
 	}
 	if strings.HasPrefix(token, api_keys.TokenPrefix) {
-		return nil, authenticateAPIKey(token, projectID)
+		return nil, authenticateAPIKey(ctx, token, projectID)
 	}
 
 	user, mfaSatisfied, projects, err := resolve(ctx.Request, token)
@@ -70,7 +79,14 @@ func Authenticate(ctx *gin.Context, projectID uuid.UUID) (*users_models.User, er
 	if !decision.Allowed {
 		return nil, ErrForbidden
 	}
+	ctx.Set(principalKey, user.ID)
 	return user, nil
+}
+
+// PrincipalID is the user or API key Authenticate let in (uuid.Nil before).
+func PrincipalID(ctx *gin.Context) uuid.UUID {
+	id, _ := ctx.Value(principalKey).(uuid.UUID)
+	return id
 }
 
 // Status is the HTTP status for an Authenticate error.
@@ -100,7 +116,7 @@ func Message(err error) string {
 	return "failed to check the credentials"
 }
 
-func authenticateAPIKey(token string, projectID uuid.UUID) error {
+func authenticateAPIKey(ctx *gin.Context, token string, projectID uuid.UUID) error {
 	resolved, err := api_keys.GetApiKeyService().ResolveProjectFromApiKey(token)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrUnavailable, err)
@@ -114,7 +130,22 @@ func authenticateAPIKey(token string, projectID uuid.UUID) error {
 	if resolved.ProjectID != projectID {
 		return ErrForbidden
 	}
+	ctx.Set(principalKey, resolved.ApiKeyID)
 	return nil
+}
+
+// takeQueryAPIKey returns the api_key query value and removes it from the
+// request URL.
+func takeQueryAPIKey(request *http.Request) string {
+	query := request.URL.Query()
+	key := query.Get(apiKeyQueryParam)
+	if !query.Has(apiKeyQueryParam) {
+		return ""
+	}
+	query.Del(apiKeyQueryParam)
+	request.URL.RawQuery = query.Encode()
+	request.RequestURI = request.URL.RequestURI()
+	return key
 }
 
 // bearerToken also takes a basic auth password: Grafana datasources offer

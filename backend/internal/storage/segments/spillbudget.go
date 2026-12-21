@@ -66,9 +66,19 @@ func grantSpill(spillDir string) int64 {
 		}
 		reserved += grant
 	}
-	grant := min(MemoryLimitBytes(maxSpillSize), max(minSpillGrant, spillBudget-reserved))
+	// At most half of what is left: grants can't shrink once given, and the
+	// first big query took it all, leaving the next ones minSpillGrant.
+	grant := min(MemoryLimitBytes(maxSpillSize), max(minSpillGrant, (spillBudget-reserved)/2))
 	spillGrants[spillDir] = grant
 	return grant
+}
+
+// SpillGrant is the spill share ConfigureBudgetedMemory gave spillDir (0:
+// none).
+func SpillGrant(spillDir string) int64 {
+	spillGrantsMu.Lock()
+	defer spillGrantsMu.Unlock()
+	return spillGrants[spillDir]
 }
 
 func releaseSpill(spillDir string) {

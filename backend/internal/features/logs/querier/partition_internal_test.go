@@ -79,7 +79,7 @@ func Test_SelectPartitioned_MatchesASingleQueryAndStopsEarly(t *testing.T) {
 
 	for _, ascending := range []bool{false, true} {
 		for _, offset := range []int{0, 37} {
-			want, err := q.selectMatching(context.Background(), nil, records, where, args, ascending, 50, offset, false, nil)
+			want, err := q.selectMatching(context.Background(), nil, records, where, args, ascending, 50, offset, false, segmentSkips{})
 			require.NoError(t, err)
 			var emitted []logs_core.LogItemDTO
 			got, err := q.selectPartitioned(context.Background(), pageRequest{

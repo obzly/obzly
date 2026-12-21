@@ -9,6 +9,7 @@ import { defaultTokenScope, toolsetSummary } from '../features/users/lib/tokenSc
 import { useTokenScopeOptions } from '../features/users/lib/useTokenScopeOptions';
 import { TokenScopeFields } from '../features/users/ui/TokenScopeFields';
 import { consumeReturnTo, rememberReturnTo } from '../shared/lib/returnTo';
+import { isStepUpCancelled, useStepUp } from '../shared/ui/useStepUp';
 import { AuthPageComponent } from './AuthPageComponent';
 
 const PARAMS = [
@@ -29,6 +30,7 @@ interface Props {
 /** OAuth 2.1 consent screen for MCP clients (claude.ai, Claude Desktop, ...). */
 export const OAuthConsentPage = ({ isAuthorized }: Props): JSX.Element => {
   const [searchParams] = useSearchParams();
+  const { withStepUp, stepUpModal } = useStepUp();
   const [info, setInfo] = useState<OAuthConsentInfo | null>(null);
   const [email, setEmail] = useState('');
   const [error, setError] = useState('');
@@ -52,11 +54,19 @@ export const OAuthConsentPage = ({ isAuthorized }: Props): JSX.Element => {
   const decide = async (approve: boolean) => {
     setSubmitting(true);
     try {
-      window.location.assign(
-        await oauthApi.decide(params, approve, approve && allowWrite, approve ? scope : undefined),
-      );
+      const redirectTo = approve
+        ? await withStepUp(
+            {
+              title: 'Confirm access',
+              action: `giving ${info ? consentClientName(info.clientName) : 'this app'} access to your account`,
+              confirmText: 'Allow',
+            },
+            (mfaCode) => oauthApi.decide(params, true, allowWrite, scope, mfaCode),
+          )
+        : await oauthApi.decide(params, false);
+      window.location.assign(redirectTo);
     } catch (e) {
-      setError((e as Error).message);
+      if (!isStepUpCancelled(e)) setError((e as Error).message);
       setSubmitting(false);
     }
   };
@@ -97,6 +107,7 @@ export const OAuthConsentPage = ({ isAuthorized }: Props): JSX.Element => {
 
   return (
     <div className="flex min-h-screen items-center justify-center bg-gray-50 p-4 dark:bg-gray-900">
+      {stepUpModal}
       <div className="w-full max-w-md rounded-lg bg-white p-6 shadow dark:bg-gray-800">
         {error ? (
           <>

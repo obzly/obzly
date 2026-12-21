@@ -21,27 +21,10 @@ import {
   settingsApi,
   userApi,
 } from '../../../entity/users';
-import { AiObservabilityComponent } from '../../../features/aiObservability';
-import { AlertsComponent } from '../../../features/alerts';
-import { CostComponent } from '../../../features/cost';
-import { DashboardsComponent } from '../../../features/dashboards';
-import { SessionsListComponent } from '../../../features/incidents';
-import { InfrastructureComponent, type NavigateTarget } from '../../../features/infrastructure';
-import { OrganizationsComponent } from '../../../features/organizations';
-import { OverviewComponent } from '../../../features/overview';
-import { PostureComponent, type PostureView } from '../../../features/posture';
-import {
-  CreateProjectDialogComponent,
-  ProjectSettingsGroupComponent,
-  type ProjectSettingsSection,
-} from '../../../features/projects';
-import { QueryComponentComponent } from '../../../features/query';
-import { ServiceMapComponent } from '../../../features/serviceMap';
-import { SettingsComponent, rememberSettingsTab } from '../../../features/settings';
-import { SyntheticsComponent } from '../../../features/synthetics';
-import { TracesComponent } from '../../../features/traces';
-import { ProfileComponent } from '../../../features/users/ui/ProfileComponent';
-import { UsersComponent } from '../../../features/users/ui/UsersComponent';
+import type { NavigateTarget } from '../../../features/infrastructure';
+import type { PostureView } from '../../../features/posture';
+import type { ProjectSettingsSection } from '../../../features/projects';
+import { rememberSettingsTab } from '../../../features/settings/lib/tabs';
 import { useScreenHeight } from '../../../shared/hooks';
 import {
   parseNotificationLink,
@@ -61,6 +44,26 @@ import { MobilePlaceholderComponent } from './MobilePlaceholderComponent';
 import { ProjectSelectionComponent } from './ProjectSelectionComponent';
 import { DarkChromeProvider, ThemeMenuComponent } from './ThemeMenuComponent';
 import { LocationPickerComponent } from './locationPicker/LocationPickerComponent';
+import {
+  AiObservabilityComponent,
+  AlertsComponent,
+  CostComponent,
+  CreateProjectDialogComponent,
+  DashboardsComponent,
+  InfrastructureComponent,
+  OrganizationsComponent,
+  OverviewComponent,
+  PostureComponent,
+  ProfileComponent,
+  ProjectSettingsGroupComponent,
+  QueryComponentComponent,
+  ServiceMapComponent,
+  SessionsListComponent,
+  SettingsComponent,
+  SyntheticsComponent,
+  TracesComponent,
+  UsersComponent,
+} from './tabPages';
 
 type TabName =
   | 'overview'

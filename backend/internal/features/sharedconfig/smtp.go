@@ -46,6 +46,12 @@ var errSMTPAddressRefused = errors.New(
 // ErrSMTPNotConfigured: nothing to send email with yet.
 var ErrSMTPNotConfigured = errors.New("email isn't set up: add an SMTP server under Obzly settings → Email")
 
+// ErrSMTPPasswordRequired: the stored password only stays with the relay it
+// was entered for, so an admin can't point it (and Test) at their own server.
+var ErrSMTPPasswordRequired = errors.New(
+	"enter the password again: it is only kept while the host, port, TLS mode and username stay the same",
+)
+
 // SMTPSettings is one stored relay configuration.
 type SMTPSettings struct {
 	Source            string    `gorm:"column:source;primaryKey"`
@@ -117,7 +123,9 @@ func StoredSMTP(source string) (*SMTPSettings, error) {
 }
 
 // SaveSMTP validates and stores settings for source. An empty password
-// keeps the stored one.
+// keeps the stored one while host, port, TLS mode and username are
+// unchanged; a new username drops it, and a new host, port or TLS mode
+// needs it typed again (ErrSMTPPasswordRequired).
 func SaveSMTP(source string, settings SMTP) error {
 	if err := settings.validate(); err != nil {
 		return err
@@ -135,7 +143,11 @@ func SaveSMTP(source string, settings SMTP) error {
 		if row.PasswordEncrypted, err = secrets.Encrypt(settings.Password); err != nil {
 			return err
 		}
-	case existing != nil && existing.Username == settings.Username:
+	case existing == nil || existing.PasswordEncrypted == "" || existing.Username != settings.Username:
+		// Nothing stored, or another account: no password.
+	case !sameRelay(existing, settings):
+		return ErrSMTPPasswordRequired
+	default:
 		row.PasswordEncrypted = existing.PasswordEncrypted
 	}
 	if err := storage.GetDb().Save(&row).Error; err != nil {
@@ -284,6 +296,11 @@ func (s *SMTP) validate() error {
 		return errors.New("the From address isn't a valid email address")
 	}
 	return nil
+}
+
+// sameRelay: settings (validated) reach the server stored was saved for.
+func sameRelay(stored *SMTPSettings, settings SMTP) bool {
+	return strings.EqualFold(stored.Host, settings.Host) && stored.Port == settings.Port && stored.TLS == settings.TLS
 }
 
 func decryptSMTP(row *SMTPSettings) (*SMTP, error) {

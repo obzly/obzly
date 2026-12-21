@@ -386,7 +386,7 @@ func (q *LogQuerier) computePartitions(
 			size, ranges)
 	}
 	return q.queryRanges(ctx, q.stream, request.GroupField != "", !request.Measure.IsCount(), tail, ordered,
-		whereClause, whereArgs, plan, size, ranges, request.ScanBudget, requiredTokens(request.Query))
+		whereClause, whereArgs, plan, size, ranges, request.ScanBudget, requiredSkips(request.Query))
 }
 
 // timeRange is [start, end), or [start, end] when includeEnd.
@@ -411,7 +411,7 @@ func (q *LogQuerier) queryRanges(
 	size time.Duration,
 	ranges []timeRange,
 	scanBudget int64,
-	tokens []string,
+	skips segmentSkips,
 ) (map[int64][]partitionCount, error) {
 	result := map[int64][]partitionCount{}
 	var clauses []string
@@ -449,7 +449,8 @@ func (q *LogQuerier) queryRanges(
 		SingleSQL:    "SELECT " + partSelect + fromWhere,
 		SingleArgs:   append(append([]any{}, selectArgs...), args...),
 		ScanBudget:   scanBudget,
-		Tokens:       tokens,
+		Tokens:       skips.tokens,
+		TraceIDs:     skips.traceIDs,
 	}, func(rows *sql.Rows) error {
 		for rows.Next() {
 			var partID int64

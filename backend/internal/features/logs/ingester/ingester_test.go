@@ -108,15 +108,18 @@ func Test_StoreLogsBatch_LargeBatch_KeepsEveryRowWithItsOwnLog(t *testing.T) {
 	want := map[string]string{}
 	for k := range items {
 		message := fmt.Sprintf("order ORD%06dX shipped to warehouse %d", k, k%7)
-		if k%3 == 0 {
+		// JSON kept as sent (INGEST_COMPACT_JSON_MESSAGES) hashes as indented.
+		asSent := k%3 == 0
+		if asSent {
 			message = fmt.Sprintf(`{"order":"ORD%06dX","note":"line %d"}`, k, k)
 		}
 		items[k] = &logs_core.LogItem{
-			ID:        uuid.New(),
-			ProjectID: projectID,
-			Timestamp: now.Add(time.Duration(k) * time.Millisecond),
-			Level:     logs_core.LogLevelInfo,
-			Message:   message,
+			ID:         uuid.New(),
+			ProjectID:  projectID,
+			Timestamp:  now.Add(time.Duration(k) * time.Millisecond),
+			Level:      logs_core.LogLevelInfo,
+			Message:    message,
+			JSONAsSent: asSent,
 		}
 		want[items[k].ID.String()] = message
 	}

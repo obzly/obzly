@@ -31,6 +31,7 @@ import {
   type SiteStatus,
   sitesApi,
 } from '../../../entity/sites';
+import { userApi } from '../../../entity/users';
 import { copyToClipboard, useVisibleInterval } from '../../../shared/lib';
 import {
   ENVIRONMENT_OPTIONS,
@@ -103,6 +104,8 @@ export function SitesComponent({ focusSiteId }: Props) {
   const [grantsForSite, setGrantsForSite] = useState<SiteAdmin | null>(null);
   const [checkingSiteId, setCheckingSiteId] = useState<string | null>(null);
   const [statuses, setStatuses] = useState<Record<string, SiteStatus>>({});
+  // Address, relay and removal can repoint a Site: root admin only (the server enforces it).
+  const [isRootAdmin, setIsRootAdmin] = useState(false);
   const [form] = Form.useForm<SiteFormValues>();
 
   const loadSites = async () => {
@@ -118,6 +121,10 @@ export function SitesComponent({ focusSiteId }: Props) {
 
   useEffect(() => {
     loadSites();
+    userApi
+      .getCurrentUser()
+      .then((me) => setIsRootAdmin(!!me.isRootAdmin))
+      .catch(() => undefined);
   }, []);
 
   // A failed refresh keeps the last known lights rather than toasting every 30s.
@@ -206,7 +213,8 @@ export function SitesComponent({ focusSiteId }: Props) {
   const handleDelete = async (site: SiteAdmin) => {
     Modal.confirm({
       title: `Remove "${site.name}"?`,
-      content: 'Every grant for this Site will also be removed. This cannot be undone.',
+      content:
+        'Every grant for this Site will also be removed. This cannot be undone. Registering this Site ID again later keeps its shared-config key pinned until an admin accepts a new one.',
       okButtonProps: { danger: true },
       onOk: async () => {
         try {
@@ -367,13 +375,16 @@ export function SitesComponent({ focusSiteId }: Props) {
             aria-label={`Edit ${site.name}`}
             onClick={() => openEdit(site)}
           />
-          <Button
-            size="small"
-            danger
-            icon={<DeleteOutlined />}
-            aria-label={`Remove ${site.name}`}
-            onClick={() => handleDelete(site)}
-          />
+          <Tooltip title={isRootAdmin ? 'Remove' : 'Only the root admin can remove a Site'}>
+            <Button
+              size="small"
+              danger
+              disabled={!isRootAdmin}
+              icon={<DeleteOutlined />}
+              aria-label={`Remove ${site.name}`}
+              onClick={() => handleDelete(site)}
+            />
+          </Tooltip>
         </div>
       ),
     },
@@ -449,8 +460,20 @@ export function SitesComponent({ focusSiteId }: Props) {
           >
             <Select options={ENVIRONMENT_OPTIONS} />
           </Form.Item>
-          <Form.Item name="apiUrl" label="API URL" rules={[{ required: true }]}>
-            <Input placeholder="https://eu-west-1.internal:4005" />
+          <Form.Item
+            name="apiUrl"
+            label="API URL"
+            rules={[{ required: true }]}
+            extra={
+              editingSite !== 'new' && !isRootAdmin
+                ? 'Only the root admin can change a Site’s address.'
+                : undefined
+            }
+          >
+            <Input
+              disabled={editingSite !== 'new' && !isRootAdmin}
+              placeholder="https://eu-west-1.internal:4005"
+            />
           </Form.Item>
           {editingSite !== 'new' && (
             <Form.Item name="enabled" label="Enabled" valuePropName="checked">
@@ -463,10 +486,12 @@ export function SitesComponent({ focusSiteId }: Props) {
               label="Accept telemetry through the control plane"
               valuePropName="checked"
               extra={
-                'For a Site that senders such as Claude Code can\'t reach: they send OTLP to this control plane, which forwards it to the Site. Only API keys with "Send via control plane" are accepted.'
+                isRootAdmin
+                  ? 'For a Site that senders such as Claude Code can\'t reach: they send OTLP to this control plane, which forwards it to the Site. Only API keys with "Send via control plane" are accepted.'
+                  : 'Only the root admin can switch this: it forwards senders’ API keys to the Site’s address.'
               }
             >
-              <Switch />
+              <Switch disabled={!isRootAdmin} />
             </Form.Item>
           )}
         </Form>

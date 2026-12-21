@@ -6,4 +6,6 @@ export interface PublicSSOConnector {
   providerType: SSOProviderType;
   buttonLabel: string;
   authorizeUrl: string;
+  /** PKCE verifier for authorizeUrl's challenge; kept in this tab and sent back on the callback. */
+  codeVerifier?: string;
 }

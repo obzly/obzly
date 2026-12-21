@@ -23,6 +23,7 @@ export const sameMonitorData = (a: MonitorData, b: MonitorData): boolean =>
   ) &&
   a.uptime === b.uptime &&
   a.p95Ms === b.p95Ms &&
+  a.p95State === b.p95State &&
   a.certDays === b.certDays &&
   sameList(a.strip, b.strip, (x, y) => x === y) &&
   sameList(a.impactedBy ?? [], b.impactedBy ?? [], (x, y) => x.id === y.id) &&
@@ -41,6 +42,7 @@ export const reuseUnchanged = (
 ): MonitorDataResult => {
   let changed =
     previous.loading !== next.loading ||
+    previous.p95Loading !== next.p95Loading ||
     previous.from !== next.from ||
     previous.to !== next.to ||
     previous.stepSeconds !== next.stepSeconds ||

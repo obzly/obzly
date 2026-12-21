@@ -212,7 +212,7 @@ func (q *SpanQuerier) matchingTracesRaw(
 
 	var count int64
 	for _, windowFrom := range newestFirstWindows(from, to) {
-		tail, records, err := q.inputs(projectID, windowFrom, to, segments.PruningHints{})
+		tail, records, err := q.inputs(ctx, projectID, windowFrom, to, segments.PruningHints{})
 		if err != nil {
 			return 0, err
 		}

@@ -78,6 +78,16 @@ func hashBootstrapToken(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+func validBootstrapToken(admin *users_models.User, provided string, now time.Time) bool {
+	if provided == "" || admin.BootstrapTokenHash == nil || admin.BootstrapTokenExpiresAt == nil {
+		return false
+	}
+	if !now.Before(*admin.BootstrapTokenExpiresAt) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(hashBootstrapToken(provided)), []byte(*admin.BootstrapTokenHash)) == 1
+}
+
 // ErrSSOEmailNotVerified covers every OAuth/SSO provider, so the message stays
 // generic (only portal connectors have a "require verified email" toggle).
 var ErrSSOEmailNotVerified = errors.New(
@@ -97,6 +107,14 @@ var ErrSSONoMappedGroup = errors.New(
 var ErrOAuthAccountNotLinkable = errors.New(
 	"an account with this email already exists; sign in with your password (or the provider " +
 		"you originally used) instead",
+)
+
+// ErrOAuthEmailHeldByUnverifiedAccount: the provider vouches for the email, but
+// an account whose email nobody verified (a self sign-up) already has it. Only
+// an admin can tell who owns it.
+var ErrOAuthEmailHeldByUnverifiedAccount = errors.New(
+	"an account with this email already exists, but its email was never verified, so it can't be linked " +
+		"to your sign-in; ask an administrator to resolve it (they can see it in Users)",
 )
 
 var errOAuthAccountDeactivated = errors.New("user account is deactivated")
@@ -270,45 +288,44 @@ var ErrAuthUnavailable = errors.New("authentication temporarily unavailable")
 // when there is no real hash so every SignIn path costs the same time.
 const dummyPasswordHash = "$2a$10$XlfgBFRsOezdwzikjO1G6uW2is5pPHFD2OEZVcUrb338puqSIOrDS"
 
-// SignIn checks per-IP and per-email failure counters before the password, so
-// one client can't lock out everyone and one account can't be brute-forced.
+// SignIn checks the failure counters before the password. Lockout is per
+// (email, IP) pair and per IP, so a stranger elsewhere can't lock the owner
+// (or root) out; failures for one email from anywhere only slow its sign-ins.
 func (s *UserService) SignIn(
 	request *users_dto.SignInRequestDTO,
 	clientIP string,
 ) (*users_dto.SignInResponseDTO, error) {
 	// Keyed the way the lookup normalises, so case or spaces can't reset it.
 	normalizedEmail := strings.ToLower(strings.TrimSpace(request.Email))
-	emailKey := "email:" + normalizedEmail
-	emailLimited, err := loginRateLimited(emailKey)
-	if err != nil {
-		return nil, fmt.Errorf("failed to check login rate limit: %w", err)
-	}
-	ipLimited := false
-	if clientIP != "" {
-		ipLimited, err = loginRateLimited("ip:" + clientIP)
+	keys := signInFailureKeys(normalizedEmail, clientIP)
+	locked := false
+	for _, key := range keys.locking() {
+		limited, err := loginRateLimitedAt(key.name, key.limit)
 		if err != nil {
 			return nil, fmt.Errorf("failed to check login rate limit: %w", err)
 		}
+		locked = locked || limited
 	}
-	if emailLimited || ipLimited {
+	if locked {
 		return nil, ErrLoginRateLimited
 	}
+	if slow, err := loginRateLimitedAt(keys.email, emailSlowdownAfter); err == nil && slow {
+		time.Sleep(emailSlowdownDelay)
+	}
 
-	// Reports whether this failure crossed the threshold, so that same request
-	// already gets ErrLoginRateLimited (same shape as mfa_services.verifyCode).
+	// Reports whether this failure crossed a lockout threshold, so that same
+	// request already gets ErrLoginRateLimited (same shape as mfa_services.verifyCode).
 	recordFailure := func() bool {
 		justLockedOut := false
-		if locked, err := recordLoginFailure(emailKey); err != nil {
-			logger.GetLogger().Error("failed to record login failure", "error", err)
-		} else if locked {
-			justLockedOut = true
-		}
-		if clientIP != "" {
-			if locked, err := recordLoginFailure("ip:" + clientIP); err != nil {
+		for _, key := range keys.locking() {
+			if lockedNow, err := recordLoginFailureAt(key.name, key.limit); err != nil {
 				logger.GetLogger().Error("failed to record login failure", "error", err)
-			} else if locked {
+			} else if lockedNow {
 				justLockedOut = true
 			}
+		}
+		if _, err := recordLoginFailureAt(keys.email, emailSlowdownAfter); err != nil {
+			logger.GetLogger().Error("failed to record login failure", "error", err)
 		}
 		if justLockedOut && s.auditLogWriter != nil {
 			s.auditLogWriter.WriteAuditLog(
@@ -362,13 +379,10 @@ func (s *UserService) SignIn(
 		return nil, errors.New("user account is deactivated")
 	}
 
-	// A correct password resets both counters, so a shared IP isn't punished for
+	// A correct password resets the counters, so a shared IP isn't punished for
 	// earlier bad guesses.
-	if err := resetLoginFailures(emailKey); err != nil {
-		logger.GetLogger().Error("failed to reset login failure count", "error", err)
-	}
-	if clientIP != "" {
-		if err := resetLoginFailures("ip:" + clientIP); err != nil {
+	for _, key := range append(keys.locking(), failureKey{name: keys.email}) {
+		if err := resetLoginFailures(key.name); err != nil {
 			logger.GetLogger().Error("failed to reset login failure count", "error", err)
 		}
 	}
@@ -496,7 +510,7 @@ func (s *UserService) GetUserAndClaimsFromToken(token string) (*users_models.Use
 			}
 		}
 
-		user, err := s.userRepository.GetUserByIDWithoutPlan(userID)
+		user, err := s.userRepository.GetUserByIDForAuth(userID)
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, nil, errors.New("user not found")
 		}
@@ -506,6 +520,10 @@ func (s *UserService) GetUserAndClaimsFromToken(token string) (*users_models.Use
 
 		if !user.IsActiveUser() {
 			return nil, nil, errors.New("user account is deactivated")
+		}
+
+		if user.SessionSignedOut(SessionSignedInAt(claims)) {
+			return nil, nil, errSessionSignedOut
 		}
 
 		if passwordCreationTimeUnix, ok := claims["passwordCreationTime"].(float64); ok {
@@ -525,6 +543,28 @@ func (s *UserService) GetUserAndClaimsFromToken(token string) (*users_models.Use
 	}
 
 	return nil, nil, errors.New("invalid token")
+}
+
+var errSessionSignedOut = errors.New("this session was signed out, please sign in again")
+
+// AuthTimeClaim is when the session's sign-in happened. A browser session's
+// short access tokens are re-issued by refresh with the original sign-in time,
+// so "recent sign-in" checks and "sign out everywhere" look at the sign-in, not
+// the latest refresh.
+const AuthTimeClaim = "auth_time"
+
+// SessionSignedInAt is the session's sign-in time: auth_time, else iat (tokens
+// minted before auth_time existed, and every non-browser token).
+func SessionSignedInAt(claims map[string]any) time.Time {
+	for _, name := range []string{AuthTimeClaim, "iat"} {
+		switch value := claims[name].(type) {
+		case float64:
+			return time.Unix(int64(value), 0).UTC()
+		case int64:
+			return time.Unix(value, 0).UTC()
+		}
+	}
+	return time.Time{}
 }
 
 // SignOut revokes the presented token. An already-invalid token, or one with no
@@ -561,6 +601,25 @@ func (s *UserService) SignOut(token string) error {
 		}
 	}
 
+	return nil
+}
+
+// SignOutEverywhere ends every session of the user, the presented one
+// included: browser sessions, and session tokens on every replica within a few
+// seconds (sessions_valid_after). Personal and OAuth tokens are not sessions
+// and stay; they are revoked on their own pages.
+func (s *UserService) SignOutEverywhere(user *users_models.User, currentToken string) error {
+	if err := s.userRepository.EndAllSessions(user.ID, time.Now().UTC()); err != nil {
+		return fmt.Errorf("failed to end sessions: %w", err)
+	}
+	// Also by jti: a token signed in this very second would pass the cut-off.
+	if err := s.SignOut(currentToken); err != nil {
+		logger.GetLogger().Warn("Failed to revoke the current session token", "error", err)
+		notifySessionRevocation(user.ID)
+	}
+	if s.auditLogWriter != nil {
+		s.auditLogWriter.WriteAuditLog("Signed out of every session", &user.ID, nil)
+	}
 	return nil
 }
 
@@ -719,9 +778,21 @@ func (s *UserService) GenerateAccessTokenWithOptions(
 	}, nil
 }
 
+// bootstrapTokenTTL: a token left in old logs must not claim the instance
+// later. A restart or --reset-bootstrap-token prints a new one.
+const bootstrapTokenTTL = 24 * time.Hour
+
+// errBootstrapTokenInvalid covers a wrong, expired or missing token.
+var errBootstrapTokenInvalid = errors.New(
+	"invalid or expired bootstrap token - use the token from the server logs (it is valid for 24 hours); " +
+		"restart the server or run ./main --reset-bootstrap-token to print a new one",
+)
+
 // CreateInitialAdmin creates the password-less root admin if missing (email per
-// config.EffectiveRootAdminEmail) and logs a one-time bootstrap token.
-// Setup requires that token, so only someone with log access can claim the instance.
+// config.EffectiveRootAdminEmail) and logs a bootstrap token, valid for
+// bootstrapTokenTTL. Setup requires that token, so only someone with log access
+// can claim the instance. A root admin still without a password whose token
+// expired (or never expired: an install from before tokens did) gets a new one.
 func (s *UserService) CreateInitialAdmin() error {
 	email := config.GetEnv().EffectiveRootAdminEmail()
 
@@ -729,15 +800,29 @@ func (s *UserService) CreateInitialAdmin() error {
 	if err != nil {
 		return fmt.Errorf("failed to generate bootstrap token: %w", err)
 	}
+	expiresAt := time.Now().UTC().Add(bootstrapTokenTTL)
 
-	created, err := s.userRepository.CreateInitialAdmin(email, tokenHash)
+	created, err := s.userRepository.CreateInitialAdmin(email, tokenHash, expiresAt)
 	if err != nil {
 		return err
 	}
 
 	if created {
 		logger.GetLogger().Warn(
-			"Root admin account created - bootstrap token required to set its password",
+			"Root admin account created - bootstrap token required to set its password (valid for 24 hours)",
+			"email", email,
+			"bootstrapToken", rawToken,
+		)
+		return nil
+	}
+
+	renewed, err := s.userRepository.RenewExpiredBootstrapToken(tokenHash, expiresAt, time.Now().UTC())
+	if err != nil {
+		return fmt.Errorf("failed to renew the bootstrap token: %w", err)
+	}
+	if renewed {
+		logger.GetLogger().Warn(
+			"Root admin has no password yet - new bootstrap token to set it (valid for 24 hours)",
 			"email", email,
 			"bootstrapToken", rawToken,
 		)
@@ -797,15 +882,10 @@ func (s *UserService) SetRootAdminPassword(password, bootstrapToken string) erro
 		return errors.New("admin password is already set")
 	}
 
-	// A nil hash means the account predates bootstrap tokens; allow setup rather
-	// than lock it out.
-	if admin.BootstrapTokenHash != nil &&
-		subtle.ConstantTimeCompare(
-			[]byte(hashBootstrapToken(bootstrapToken)), []byte(*admin.BootstrapTokenHash),
-		) != 1 {
-		return errors.New(
-			"invalid bootstrap token - check the server logs for the token printed when the admin account was created",
-		)
+	// No hash or no expiry means no valid token: startup issues one to such an
+	// account (CreateInitialAdmin), so setup is never open to anyone.
+	if !validBootstrapToken(admin, bootstrapToken, time.Now().UTC()) {
+		return errBootstrapTokenInvalid
 	}
 
 	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
@@ -901,7 +981,9 @@ func (s *UserService) ResetBootstrapToken() (rawToken string, err error) {
 	if err != nil {
 		return "", fmt.Errorf("failed to generate bootstrap token: %w", err)
 	}
-	if err := s.userRepository.SetBootstrapTokenHash(admin.ID, tokenHash); err != nil {
+	if err := s.userRepository.SetBootstrapTokenHash(
+		admin.ID, tokenHash, time.Now().UTC().Add(bootstrapTokenTTL),
+	); err != nil {
 		return "", fmt.Errorf("failed to store the bootstrap token: %w", err)
 	}
 
@@ -1131,41 +1213,43 @@ func (s *UserService) UpdateUIPreferences(
 
 // UpdateUserInfo changes the caller's name and/or email. An email change needs
 // the current password (a stolen token alone mustn't redirect account email);
-// password-less accounts can't change it here. The new address isn't verified yet.
+// password-less accounts can't change it here. The new address isn't verified
+// yet. An email change ends every session; emailChanged tells the caller to
+// hand the user a new one.
 func (s *UserService) UpdateUserInfo(
 	userID uuid.UUID,
 	request *users_dto.UpdateUserInfoRequestDTO,
-) error {
+) (emailChanged bool, err error) {
 	user, err := s.userRepository.GetUserByID(userID)
 	if err != nil {
-		return fmt.Errorf("failed to get user: %w", err)
+		return false, fmt.Errorf("failed to get user: %w", err)
 	}
 
 	emailChanging := request.Email != nil && *request.Email != user.Email
 
 	if user.IsRootAdmin && emailChanging {
-		return errors.New("admin email cannot be changed here - set ADMIN_EMAIL in .env instead")
+		return false, errors.New("admin email cannot be changed here - set ADMIN_EMAIL in .env instead")
 	}
 
 	if emailChanging {
 		if !user.HasPassword() {
-			return errors.New(
+			return false, errors.New(
 				"email cannot be self-service changed on an account with no password set - contact an administrator",
 			)
 		}
 		if err := s.verifyCurrentPassword(user, request.CurrentPassword); err != nil {
-			return err
+			return false, err
 		}
 		if err := s.requireMFAIfEnabled(user, request.MFACode); err != nil {
-			return err
+			return false, err
 		}
 
 		existingUser, err := s.userRepository.GetUserByEmail(*request.Email)
 		if err != nil {
-			return fmt.Errorf("failed to check email: %w", err)
+			return false, fmt.Errorf("failed to check email: %w", err)
 		}
 		if existingUser != nil {
-			return errors.New("email is already taken by another user")
+			return false, errors.New("email is already taken by another user")
 		}
 	}
 
@@ -1175,11 +1259,24 @@ func (s *UserService) UpdateUserInfo(
 		newEmail = request.Email
 	}
 	if err := s.userRepository.UpdateUserInfo(userID, request.Name, newEmail, false); err != nil {
-		return fmt.Errorf("failed to update user info: %w", err)
+		return false, fmt.Errorf("failed to update user info: %w", err)
 	}
 
-	s.auditLogWriter.WriteAuditLog("User info updated", &userID, nil)
-	return nil
+	if !emailChanging {
+		s.auditLogWriter.WriteAuditLog("User info updated", &userID, nil)
+		return false, nil
+	}
+
+	s.auditLogWriter.WriteAuditLog(
+		fmt.Sprintf("Email changed from %s to %s", user.Email, strings.ToLower(strings.TrimSpace(*request.Email))),
+		&userID, nil,
+	)
+	// Whoever else holds a session on the account loses it; the caller gets a new one.
+	if err := s.userRepository.EndAllSessions(userID, time.Now().UTC()); err != nil {
+		return true, fmt.Errorf("failed to end other sessions: %w", err)
+	}
+	notifySessionRevocation(userID)
+	return true, nil
 }
 
 func (s *UserService) OnBeforePlanDeletion(planID uuid.UUID) error {
@@ -1500,6 +1597,11 @@ func (s *UserService) getOrCreateUserFromOAuth(
 	// idpMFATrusted: the provider enforces MFA (see completeOAuthAuthentication).
 	idpMFATrusted bool,
 ) (*users_dto.OAuthCallbackResponseDTO, error) {
+	// Accounts are linked by this id; an empty one (or GitHub's zero) would match another empty one.
+	if strings.TrimSpace(oauthID) == "" || oauthID == "0" {
+		return nil, errors.New("the identity provider returned no account id - try signing in again")
+	}
+
 	var existingUser *users_models.User
 	var err error
 
@@ -1568,6 +1670,10 @@ func (s *UserService) getOrCreateUserFromOAuth(
 			return nil, err
 		}
 		if !linkable {
+			if !userByEmail.EmailVerified {
+				s.auditBlockedByUnverifiedAccount(userByEmail, provider)
+				return nil, ErrOAuthEmailHeldByUnverifiedAccount
+			}
 			return nil, ErrOAuthAccountNotLinkable
 		}
 		if !userByEmail.IsActiveUser() && userByEmail.Status != users_enums.UserStatusInvited {
@@ -1713,6 +1819,26 @@ func (s *UserService) getOrCreateUserFromOAuth(
 		return nil, err
 	}
 	return outcome.toOAuthCallbackResponse(true), nil
+}
+
+// auditBlockedByUnverifiedAccount: anyone could have signed up with an email
+// that isn't theirs (open registration), which then blocks the address's real
+// owner from signing in with SSO. Admins see it in the audit log and resolve it
+// in Users, where the account shows "email unverified".
+func (s *UserService) auditBlockedByUnverifiedAccount(user *users_models.User, provider string) {
+	if s.auditLogWriter == nil {
+		return
+	}
+	s.auditLogWriter.WriteAuditLog(
+		fmt.Sprintf(
+			"%s sign-in refused for %s: an account with an unverified email already uses it. If the person "+
+				"signing in owns the address, delete that account or change its email in Users, then they can sign in",
+			provider, user.Email,
+		),
+		&user.ID, nil,
+	)
+	logger.GetLogger().Warn("SSO sign-in blocked by an account with an unverified email",
+		"provider", provider, "user", user.ID)
 }
 
 // fetchGitHubEmail prefers /user/emails (the only source of verified status);

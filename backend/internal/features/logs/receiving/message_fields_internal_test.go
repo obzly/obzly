@@ -2,6 +2,7 @@ package logs_receiving
 
 import (
 	"fmt"
+	logs_core "obzly/internal/features/logs/core"
 	"strings"
 	"testing"
 
@@ -12,7 +13,7 @@ import (
 func Test_FormatMessage_WithLongNumericID_KeepsEveryDigit(t *testing.T) {
 	message := `{"transactionId":1234567890123456789,"amount":10.50}`
 
-	formatted, fields, _ := formatMessage(message, true, false)
+	formatted, fields, _ := formatMessage(message, true, false, true)
 
 	assert.Contains(t, formatted, "1234567890123456789")
 	assert.Contains(t, formatted, "10.50")
@@ -22,7 +23,7 @@ func Test_FormatMessage_WithLongNumericID_KeepsEveryDigit(t *testing.T) {
 
 func Test_FormatMessage_WithScalarJSON_KeepsMessageAsSent(t *testing.T) {
 	for _, message := range []string{"1e3", "1.0", `"quoted"`, "true"} {
-		formatted, fields, _ := formatMessage(message, true, true)
+		formatted, fields, _ := formatMessage(message, true, true, true)
 
 		assert.Equal(t, message, formatted)
 		assert.Empty(t, fields)
@@ -30,7 +31,7 @@ func Test_FormatMessage_WithScalarJSON_KeepsMessageAsSent(t *testing.T) {
 }
 
 func Test_JSONMessageFields_FlattensNestedObjectsToThreeLevels(t *testing.T) {
-	value, ok := decodeJSONMessage(`{
+	value, ok := logs_core.DecodeJSONMessage(`{
 		"routing": {"rule": "EU-cards", "candidates": [{"mid": "MID-1", "weight": 70}, {"mid": "MID-2", "weight": 30}],
 			"selected": {"mid": "MID-1", "why": {"code": "weight"}}},
 		"skipped": null, "retry": false
@@ -53,7 +54,7 @@ func Test_JSONMessageFields_CapsKeysAndValueSize(t *testing.T) {
 		pairs = append(pairs, fmt.Sprintf(`"k%03d":"v"`, i))
 	}
 	pairs = append(pairs, fmt.Sprintf(`"a_long":"%s"`, strings.Repeat("x", 5000)))
-	value, ok := decodeJSONMessage("{" + strings.Join(pairs, ",") + "}")
+	value, ok := logs_core.DecodeJSONMessage("{" + strings.Join(pairs, ",") + "}")
 	require.True(t, ok)
 
 	fields := jsonMessageFields(value)
@@ -85,7 +86,7 @@ func Test_KVMessageFields_FirstValueWinsAndNamesAreNormalized(t *testing.T) {
 }
 
 func Test_FormatMessage_JSONMessage_IsNotReadForKVPairs(t *testing.T) {
-	_, fields, _ := formatMessage(`{"note":"a=b"}`, false, true)
+	_, fields, _ := formatMessage(`{"note":"a=b"}`, false, true, true)
 
 	assert.Empty(t, fields)
 }
@@ -105,7 +106,7 @@ func Test_JSONMessageLevel_FindsTheLevelKeyTheLoggerUses(t *testing.T) {
 		`[{"level":"DEBUG"}]`:                                      "",
 	}
 	for message, expected := range cases {
-		value, ok := decodeJSONMessage(message)
+		value, ok := logs_core.DecodeJSONMessage(message)
 		require.True(t, ok, message)
 		assert.Equal(t, expected, jsonMessageLevel(value), message)
 	}
@@ -114,9 +115,9 @@ func Test_JSONMessageLevel_FindsTheLevelKeyTheLoggerUses(t *testing.T) {
 func Test_FormatMessage_JSONLevel_OnlyWhenTheProjectParsesJSON(t *testing.T) {
 	message := `{"level":"DEBUG","message":"done"}`
 
-	_, _, level := formatMessage(message, true, false)
+	_, _, level := formatMessage(message, true, false, true)
 	assert.Equal(t, "DEBUG", level)
 
-	_, _, level = formatMessage(message, false, true)
+	_, _, level = formatMessage(message, false, true, true)
 	assert.Empty(t, level)
 }

@@ -99,7 +99,7 @@ func (q *LogQuerier) executeContext(
 	if querySQL != "" {
 		whereClause += " AND " + querySQL
 	}
-	tokens := requiredTokens(filter)
+	skips := requiredSkips(filter)
 
 	start := logs_core.Cursor{Timestamp: anchor.Timestamp, ID: anchor.ID}
 	sides := []struct {
@@ -128,7 +128,7 @@ func (q *LogQuerier) executeContext(
 			clause, args := afterCursor(whereClause, whereArgs, cursor, side.ascending)
 			page, err := q.selectPartitioned(ctx, pageRequest{
 				tail: tail, ordered: ordered, whereClause: clause, whereArgs: args,
-				ascending: side.ascending, limit: side.limit, from: pageFrom, to: pageTo, tokens: tokens,
+				ascending: side.ascending, limit: side.limit, from: pageFrom, to: pageTo, skips: skips,
 			}, nil)
 			mu.Lock()
 			defer mu.Unlock()
@@ -173,7 +173,7 @@ func (q *LogQuerier) contextAnchor(
 	found, err := q.selectMatching(ctx, tail, overlapping(ordered, window),
 		"project_id = ? AND timestamp = "+nanoParam+" AND id = ?",
 		[]any{projectID.String(), nanoTimestamp(at), anchor.ID},
-		false, 1, 0, false, nil)
+		false, 1, 0, false, segmentSkips{})
 	if errors.Is(err, query.ErrNoData) || (err == nil && len(found) == 0) {
 		return nil, nil
 	}

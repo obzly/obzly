@@ -11,7 +11,7 @@ import (
 
 // ListCloudConnections
 // @Summary List cloud connections
-// @Description Read-only access to AWS accounts and Azure subscriptions, scanned by probe groups. Identifiers only, never keys; the role or client ID, external ID and tenant ID for admins only
+// @Description Read-only access to AWS accounts and Azure subscriptions, scanned by probe groups. Identifiers only, never keys; the role or client ID, external ID and tenant ID for admins only. Non-admins see only connections whose project they can read
 // @Tags cloud-connections
 // @Produce json
 // @Security BearerAuth

@@ -537,11 +537,7 @@ func Test_CompactSmallSegments_OneGroupFails_OtherGroupsStillMerge(t *testing.T)
 	records, err := repo.ListByProject(projectID, "logs")
 	require.NoError(t, err)
 	require.Len(t, records, 4)
-	ids := make([]uuid.UUID, len(records))
-	for i, record := range records {
-		ids[i] = record.ID
-	}
-	require.NoError(t, repo.SetLevel(ids, segments.LevelCompacted))
+	require.NoError(t, repo.SetLevel(records, segments.LevelCompacted))
 	require.NoError(t, os.WriteFile(records[0].Path, []byte("not parquet"), 0o644))
 
 	compactor, err := logs_compactor.NewLogCompactor(dataDir)

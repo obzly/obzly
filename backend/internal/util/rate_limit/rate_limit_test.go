@@ -3,6 +3,8 @@ package rate_limit
 import (
 	"context"
 	"crypto/tls"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -396,4 +398,79 @@ func Test_CheckRateLimit_ResetTimeCalculation_IsAccurate(t *testing.T) {
 	assert.True(t, result.ResetTime.After(now))
 	// Reset time should be reasonable (within a few seconds for full refill)
 	assert.True(t, result.ResetTime.Before(now.Add(10*time.Second)))
+}
+
+// A receiver asks Refuses before converting a request: after Valkey refused
+// the project here, a batch that can't fit yet is refused without Valkey.
+func Test_Refuses_AfterValkeyRefusedABatch_RefusesUntilTheBucketCouldHoldIt(t *testing.T) {
+	limiter := NewNamedRateLimiter("test-refuses-" + uuid.NewString())
+	projectID := uuid.New()
+	defer func() { _ = limiter.ResetRateLimit(projectID) }()
+
+	refused, _ := limiter.Refuses(projectID, 10, 10, 50)
+	require.False(t, refused, "nothing refused yet")
+	require.True(t, limiter.TakeBatch(projectID, 100, 10, 50).Allowed, "a full bucket admits, 50 in debt after")
+	require.False(t, limiter.TakeBatch(projectID, 10, 10, 50).Allowed)
+
+	// The shared bucket is gone (as if another replica's state reset): the
+	// answer still comes from what Valkey said here.
+	client := cache.GetCache()
+	require.NoError(t, client.Do(context.Background(),
+		client.B().Del().Key(limiter.prefix+projectID.String()).Build()).Error())
+	refused, retryAfter := limiter.Refuses(projectID, 10, 10, 50)
+
+	assert.True(t, refused)
+	assert.InDelta(t, 6*time.Second, retryAfter, float64(time.Second), "50 owed plus 10 needed, at 10/s")
+	refused, _ = limiter.Refuses(uuid.New(), 10, 10, 50)
+	assert.False(t, refused, "other projects are unaffected")
+}
+
+func Test_Refuses_AfterABatchIsAdmitted_RefusesNothing(t *testing.T) {
+	limiter := NewNamedRateLimiter("test-refuses-" + uuid.NewString())
+	projectID := uuid.New()
+	defer func() { _ = limiter.ResetRateLimit(projectID) }()
+	require.True(t, limiter.TakeBatch(projectID, 5, 5, 5).Allowed)
+	require.False(t, limiter.TakeBatch(projectID, 5, 5, 5).Allowed)
+
+	require.Eventually(t, func() bool { return limiter.TakeBatch(projectID, 5, 5, 5).Allowed },
+		3*time.Second, 50*time.Millisecond)
+	refused, _ := limiter.Refuses(projectID, 5, 5, 5)
+
+	assert.False(t, refused)
+}
+
+// The bucket script goes by its SHA: its text went with every ingest batch.
+func Test_TakeBatch_RunsTheScriptBySHA(t *testing.T) {
+	limiter := NewNamedRateLimiter("test-evalsha-" + uuid.NewString())
+	projectID := uuid.New()
+	defer func() { _ = limiter.ResetRateLimit(projectID) }()
+	require.True(t, limiter.TakeBatch(projectID, 1, 1000, 1000).Allowed, "loads the script if Valkey lacks it")
+	before := evalCalls(t)
+
+	for range 20 {
+		require.True(t, limiter.TakeBatch(projectID, 1, 1000, 1000).Allowed)
+	}
+
+	after := evalCalls(t)
+	assert.GreaterOrEqual(t, after["evalsha"]-before["evalsha"], int64(20))
+}
+
+// evalCalls reads Valkey's EVAL and EVALSHA call counts (shared with other
+// tests, so only a lower bound on what this test ran).
+func evalCalls(t *testing.T) map[string]int64 {
+	t.Helper()
+	client := cache.GetCache()
+	info, err := client.Do(context.Background(), client.B().Info().Section("commandstats").Build()).ToString()
+	require.NoError(t, err)
+	calls := map[string]int64{}
+	for _, line := range strings.Split(info, "\n") {
+		for _, command := range []string{"eval", "evalsha"} {
+			prefix := "cmdstat_" + command + ":calls="
+			if rest, ok := strings.CutPrefix(strings.TrimSpace(line), prefix); ok {
+				value, _, _ := strings.Cut(rest, ",")
+				calls[command], _ = strconv.ParseInt(value, 10, 64)
+			}
+		}
+	}
+	return calls
 }

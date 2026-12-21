@@ -41,7 +41,7 @@ func (SegmentDeletion) TableName() string {
 // DeleteLater removes the data of segments whose catalog rows are already
 // gone, after DeleteGrace. With object storage the local files go now
 // (readers fetch the object meanwhile) and the objects later - keysOf a
-// record (nil: its ObjectKey) may add files kept beside it; without object
+// record (nil: objectKeyOf, its object and filters) gives them; without object
 // storage only this disk holds the files, so they wait.
 func DeleteLater(
 	compactor *Compactor, store *ObjectStore, records []*SegmentRecord, keysOf func(*SegmentRecord) []string,
@@ -137,6 +137,7 @@ func SweepDeletions(ctx context.Context, store *ObjectStore, streams []string, n
 				continue
 			}
 			_ = os.Remove(BloomPath(deletion.Path))
+			_ = os.Remove(TraceBloomPath(deletion.Path))
 		}
 		if deletion.ObjectKey != "" {
 			keys = append(keys, deletion.ObjectKey)
@@ -178,9 +179,17 @@ func pendingDeletionKeys() (map[string]bool, error) {
 	return pending, nil
 }
 
+// objectKeyOf is record's object and the filters uploaded beside it.
 func objectKeyOf(record *SegmentRecord) []string {
 	if record.ObjectKey == "" {
 		return nil
 	}
-	return []string{record.ObjectKey}
+	keys := []string{record.ObjectKey}
+	if record.Stats.HasTokenBloom() {
+		keys = append(keys, record.ObjectKey+BloomSuffix)
+	}
+	if record.Stats.HasTraceBloom() {
+		keys = append(keys, record.ObjectKey+TraceBloomSuffix)
+	}
+	return keys
 }

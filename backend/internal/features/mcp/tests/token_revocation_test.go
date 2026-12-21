@@ -161,4 +161,6 @@ func setSSOAccount(t *testing.T, userID uuid.UUID, ssoOnly bool, lastSSO time.Ti
 		query = "UPDATE users SET last_sso_login_at = ?, hashed_password = NULL WHERE id = ?"
 	}
 	require.NoError(t, storage.GetDb().Exec(query, lastSSO, userID).Error)
+	// Raw SQL skips the repository, which keeps the per-request account cache current.
+	users_repositories.ForgetCachedUser(userID)
 }

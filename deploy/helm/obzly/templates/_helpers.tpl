@@ -290,3 +290,40 @@ livenessProbe:
 {{- end }}
 {{- end -}}
 {{- end -}}
+
+{{/* The read-only root filesystem's writable /tmp (temporary files and
+runtime-config.js, RUNTIME_CONFIG_FILE in the ConfigMap) for an obzly
+container; dataDir adds /obzly-data for a pod without a data volume. */}}
+{{- define "obzly.scratchMounts" -}}
+- name: tmp
+  mountPath: /tmp
+{{- if .dataDir }}
+- name: data
+  mountPath: /obzly-data
+{{- end }}
+{{- end -}}
+
+{{- define "obzly.scratchVolumes" -}}
+- name: tmp
+  emptyDir: {}
+{{- if .dataDir }}
+- name: data
+  emptyDir: {}
+{{- end }}
+{{- end -}}
+
+{{/* DATABASE_* pool settings for one tier's pods: (dict "root" $ "tier"
+.Values.api). The tier's database block wins over the shared one; empty
+values keep the app's defaults. Empty when nothing is set. */}}
+{{- define "obzly.databaseEnv" -}}
+{{- $settings := merge (dict) (.tier.database | default dict) (.root.Values.database | default dict) -}}
+{{- $names := dict "maxOpenConns" "DATABASE_MAX_OPEN_CONNS" "maxIdleConns" "DATABASE_MAX_IDLE_CONNS" "connMaxLifetimeSeconds" "DATABASE_CONN_MAX_LIFETIME_SECONDS" "connMaxIdleSeconds" "DATABASE_CONN_MAX_IDLE_SECONDS" "statementTimeoutSeconds" "DATABASE_STATEMENT_TIMEOUT_SECONDS" -}}
+{{- $lines := list -}}
+{{- range $key := keys $names | sortAlpha -}}
+{{- $value := toString (get $settings $key) -}}
+{{- if and $value (ne $value "<nil>") -}}
+{{- $lines = append $lines (printf "- name: %s\n  value: %s" (get $names $key) ($value | quote)) -}}
+{{- end -}}
+{{- end -}}
+{{- join "\n" $lines -}}
+{{- end -}}

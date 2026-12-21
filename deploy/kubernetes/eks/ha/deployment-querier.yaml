@@ -35,6 +35,17 @@ spec:
       serviceAccountName: obzly
       # Obzly never calls the Kubernetes API (IRSA mounts its own token).
       automountServiceAccountToken: false
+      # The image's obzly user from the start (up to v1.3.4 the container
+      # started as root, chowned /obzly-data/segments to it and dropped to it,
+      # so existing data is already its own). fsGroup makes volumes writable by
+      # gid 1000; OnRootMismatch re-owns a volume once, only when its top
+      # directory isn't group 1000 yet.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
       # Above the 30s a stopping executor lets running fragments finish.
       terminationGracePeriodSeconds: 45
       nodeSelector:
@@ -58,13 +69,14 @@ spec:
         - name: obzly
           image: ghcr.io/obzly/obzly:v1.3.4
           imagePullPolicy: Always
-          # Starts as root only to chown /obzly-data and write
-          # runtime-config.js, then drops to uid 1000 with no capabilities.
+          # Runs as uid 1000 (the pod's securityContext) with no capabilities
+          # and a read-only root filesystem: /tmp is an emptyDir, and
+          # runtime-config.js goes there (RUNTIME_CONFIG_FILE in the ConfigMap).
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
-              add: ["CHOWN", "DAC_OVERRIDE", "SETUID", "SETGID"]
             seccompProfile:
               type: RuntimeDefault
           env:
@@ -104,6 +116,8 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /obzly-data
+            - name: tmp
+              mountPath: /tmp
           # One DuckDB handle, capped at 60% of the memory limit (spills to /obzly-data).
           resources:
             requests:
@@ -116,3 +130,5 @@ spec:
         - name: data
           emptyDir:
             sizeLimit: 20Gi
+        - name: tmp
+          emptyDir: {}

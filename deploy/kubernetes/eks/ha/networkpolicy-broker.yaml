@@ -1,7 +1,10 @@
 # Clients (NATS_TOKEN is the second check) and peer routes from Obzly's own
-# pods only; probes and scrapers keep the monitor (:8222) and metrics
-# (:9464) ports. Needs a CNI that enforces NetworkPolicy; without one this
-# has no effect.
+# pods only. The monitor (:8222: client and stream details) and metrics
+# (:9464) ports from pods in the cluster only; narrow that peer to your
+# Prometheus (namespaceSelector + podSelector), and use an ipBlock for a
+# scraper outside the cluster. Kubelet probes come from the node, which a
+# NetworkPolicy never blocks. Needs a CNI that enforces NetworkPolicy;
+# without one this has no effect.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -25,7 +28,9 @@ spec:
           port: 4222
         - protocol: TCP
           port: 6222
-    - ports:
+    - from:
+        - namespaceSelector: {}
+      ports:
         - protocol: TCP
           port: 8222
         - protocol: TCP

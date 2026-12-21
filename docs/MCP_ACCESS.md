@@ -62,7 +62,9 @@ Toolsets the token does not allow stay off; an unknown name is refused with HTTP
 **Profile → AI assistant access (MCP)**: the create dialog picks sites, projects and toolsets;
 **Edit** changes them later (with your authenticator code when MFA is on; write access itself is
 only chosen at creation). The consent page for connected apps offers the same choice under
-**Change**. Both lists show each token's or app's scope.
+**Change**, and **Allow** asks for your authenticator code when MFA is on (an SSO session whose
+provider did the MFA needs a sign-in from the last 10 minutes instead). Both lists show each
+token's or app's scope.
 
 `PATCH /api/v1/access-tokens/{id}` with `sites`, `projects`, `toolsets` (and `mfaCode`) does the
 same over the API.

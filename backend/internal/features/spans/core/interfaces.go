@@ -13,7 +13,9 @@ import (
 type SpanRepository interface {
 	StoreSpansBatch(entries map[uuid.UUID][]*Span) error
 	ListTraces(ctx context.Context, projectID uuid.UUID, request *ListTracesRequestDTO) (*ListTracesResponseDTO, error)
-	GetTrace(projectID uuid.UUID, traceID string, timeRange *TimeRangeDTO) (*GetTraceResponseDTO, error)
+	GetTrace(
+		ctx context.Context, projectID uuid.UUID, traceID string, timeRange *TimeRangeDTO,
+	) (*GetTraceResponseDTO, error)
 	// GetTraces is GetTrace for several traces in one scan, keyed by trace
 	// id; scanBudget (0: none) refuses a range planned to read more.
 	GetTraces(
@@ -28,7 +30,9 @@ type SpanRepository interface {
 	ListOperations(
 		ctx context.Context, projectID uuid.UUID, serviceName string, timeRange *TimeRangeDTO, scanBudget int64,
 	) (*ListOperationsResponseDTO, error)
-	ExecuteAggregation(projectID uuid.UUID, request *AggregationRequestDTO) (*AggregationResponseDTO, error)
+	ExecuteAggregation(
+		ctx context.Context, projectID uuid.UUID, request *AggregationRequestDTO,
+	) (*AggregationResponseDTO, error)
 	// ServiceCallEdges aggregates spans into parent-service -> child-service
 	// call pairs for the Service Map.
 	ServiceCallEdges(
@@ -58,9 +62,13 @@ type SpanRepository interface {
 	// ServiceErrorSpanCounts counts error spans per service in the range, for
 	// services plus the services that own spanIDs.
 	ServiceErrorSpanCounts(
-		projectID uuid.UUID, timeRange *TimeRangeDTO, services []string, spanIDs []string,
+		ctx context.Context, projectID uuid.UUID, timeRange *TimeRangeDTO, services []string, spanIDs []string,
 	) (map[string]int64, error)
 	QueryLLMCalls(ctx context.Context, projectID uuid.UUID, request *LLMCallsQueryDTO) (*LLMCallsResultDTO, error)
+	// ErrorSpans is the range's error spans (trace and span id, service and
+	// start only), oldest first, at most limit: one scan for the correlation
+	// worker instead of a trace search and a trace read per service.
+	ErrorSpans(ctx context.Context, projectID uuid.UUID, timeRange *TimeRangeDTO, limit int) ([]SpanDTO, error)
 	GetProjectSpanStats(projectID uuid.UUID) (*SpansStatsDTO, error)
 	GetSystemSpanStats() (*SpansStatsDTO, error)
 	DeleteSpansByProject(projectID uuid.UUID) error

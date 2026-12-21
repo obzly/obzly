@@ -35,6 +35,17 @@ spec:
     spec:
       # Never calls the Kubernetes API.
       automountServiceAccountToken: false
+      # The image's obzly user from the start (up to v1.3.4 the container
+      # started as root, chowned /obzly-data/segments to it and dropped to it,
+      # so existing data is already its own). fsGroup makes volumes writable by
+      # gid 1000; OnRootMismatch re-owns a volume once, only when its top
+      # directory isn't group 1000 yet.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
       # Above SHUTDOWN_DRAIN_SECONDS + SHUTDOWN_REQUEST_GRACE_SECONDS (default
       # 180: proxied Site queries run up to 170s) + the HTTP shutdown.
       terminationGracePeriodSeconds: 240
@@ -44,13 +55,14 @@ spec:
         - name: obzly-control-plane
           image: ghcr.io/obzly/obzly:v1.3.4
           imagePullPolicy: Always
-          # Starts as root only to chown /obzly-data and write
-          # runtime-config.js, then drops to uid 1000 with no capabilities.
+          # Runs as uid 1000 (the pod's securityContext) with no capabilities
+          # and a read-only root filesystem: /tmp is an emptyDir, and
+          # runtime-config.js goes there (RUNTIME_CONFIG_FILE in the ConfigMap).
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
-              add: ["CHOWN", "DAC_OVERRIDE", "SETUID", "SETGID"]
             seccompProfile:
               type: RuntimeDefault
           ports:
@@ -66,8 +78,13 @@ spec:
                 name: obzly-control-plane-config
             - secretRef:
                 name: obzly-control-plane-secrets
-          # No volumeMounts/volumes: a control plane has no PVC (see this
-          # file's own doc comment).
+          # No PVC (see this file's own doc comment): only the read-only root
+          # filesystem's writable /tmp and /obzly-data.
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: data
+              mountPath: /obzly-data
           startupProbe:
             httpGet:
               path: /api/v1/system/health
@@ -92,3 +109,8 @@ spec:
             limits:
               cpu: "1"
               memory: 1Gi
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: data
+          emptyDir: {}

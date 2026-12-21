@@ -23,17 +23,17 @@ import (
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/google/uuid"
+	"golang.org/x/oauth2"
 	"golang.org/x/sync/singleflight"
 )
 
 var ErrInsufficientPermissions = errors.New("insufficient permissions to manage SSO connectors")
 var ErrConnectorNotFound = errors.New("SSO connector not found")
 
-// Deleting a connector is a sensitive action: it needs a current MFA code
-// from users who have MFA enabled (every admin, in practice).
+// Saving or deleting a connector is a sensitive action (mfa_services.RequireStepUp).
 var (
-	ErrMFACodeRequired = errors.New("MFA code required to confirm this action")
-	ErrMFACodeInvalid  = errors.New("invalid MFA code")
+	ErrMFACodeRequired = mfa_services.ErrStepUpCodeRequired
+	ErrMFACodeInvalid  = mfa_services.ErrStepUpCodeInvalid
 )
 
 // ErrConnectorRootOnly: a connector's issuer decides who a login links to, so a
@@ -103,6 +103,7 @@ func (s *ConnectorService) ListConnectors(user *users_models.User) (*sso_dto.Lis
 func (s *ConnectorService) CreateConnector(
 	request *sso_dto.CreateConnectorRequestDTO,
 	user *users_models.User,
+	proof mfa_services.StepUp,
 ) (*sso_dto.ConnectorResponseDTO, error) {
 	if !user.CanUpdateSettings() {
 		return nil, ErrInsufficientPermissions
@@ -120,6 +121,10 @@ func (s *ConnectorService) CreateConnector(
 
 	// Real discovery on save, so a bad issuer fails now rather than at first sign-in.
 	if err := discoverAndCheckProvider(request.IssuerURL); err != nil {
+		return nil, err
+	}
+	// After discovery, so a typo in the issuer doesn't use up a code.
+	if err := mfa_services.GetMFAService().RequireStepUp(user, proof); err != nil {
 		return nil, err
 	}
 
@@ -166,6 +171,7 @@ func (s *ConnectorService) UpdateConnector(
 	id uuid.UUID,
 	request *sso_dto.UpdateConnectorRequestDTO,
 	user *users_models.User,
+	proof mfa_services.StepUp,
 ) (*sso_dto.ConnectorResponseDTO, error) {
 	if !user.CanUpdateSettings() {
 		return nil, ErrInsufficientPermissions
@@ -191,6 +197,9 @@ func (s *ConnectorService) UpdateConnector(
 	}
 
 	if err := discoverAndCheckProvider(request.IssuerURL); err != nil {
+		return nil, err
+	}
+	if err := mfa_services.GetMFAService().RequireStepUp(user, proof); err != nil {
 		return nil, err
 	}
 
@@ -242,14 +251,14 @@ func (s *ConnectorService) UpdateConnector(
 	return sso_dto.ToConnectorResponseDTO(connector), nil
 }
 
-func (s *ConnectorService) DeleteConnector(id uuid.UUID, user *users_models.User, mfaCode *string) error {
+func (s *ConnectorService) DeleteConnector(id uuid.UUID, user *users_models.User, proof mfa_services.StepUp) error {
 	if !user.CanUpdateSettings() {
 		return ErrInsufficientPermissions
 	}
 	if !user.IsRootAdmin {
 		return ErrConnectorRootOnly
 	}
-	if err := requireMFAIfEnabled(user, mfaCode); err != nil {
+	if err := mfa_services.GetMFAService().RequireStepUp(user, proof); err != nil {
 		return err
 	}
 
@@ -332,13 +341,17 @@ func (s *ConnectorService) buildPublicConnectorDTO(
 		return nil, err
 	}
 
+	// Providers without PKCE ignore the challenge and the verifier.
+	verifier := oauth2.GenerateVerifier()
 	params := url.Values{
-		"client_id":     {connector.ClientID},
-		"redirect_uri":  {redirectUri},
-		"response_type": {"code"},
-		"scope":         {connector.Scopes},
-		"state":         {state},
-		"nonce":         {NonceForState(state)},
+		"client_id":             {connector.ClientID},
+		"redirect_uri":          {redirectUri},
+		"response_type":         {"code"},
+		"scope":                 {connector.Scopes},
+		"state":                 {state},
+		"nonce":                 {NonceForState(state)},
+		"code_challenge":        {oauth2.S256ChallengeFromVerifier(verifier)},
+		"code_challenge_method": {"S256"},
 	}
 
 	authorizeURL := provider.Endpoint().AuthURL + "?" + params.Encode()
@@ -349,6 +362,7 @@ func (s *ConnectorService) buildPublicConnectorDTO(
 		ProviderType: connector.ProviderType,
 		ButtonLabel:  connector.ButtonLabel,
 		AuthorizeURL: authorizeURL,
+		CodeVerifier: verifier,
 	}, nil
 }
 
@@ -472,21 +486,4 @@ func effectiveScopes(scopes string) string {
 		return defaultScopes
 	}
 	return scopes
-}
-
-// requireMFAIfEnabled mirrors api_keys.ApiKeyService.requireMFAIfEnabled.
-func requireMFAIfEnabled(user *users_models.User, code *string) error {
-	if !user.MFAEnabled {
-		return nil
-	}
-	if code == nil || strings.TrimSpace(*code) == "" {
-		return ErrMFACodeRequired
-	}
-	if err := mfa_services.GetMFAService().VerifyCurrentUserCode(user, strings.TrimSpace(*code)); err != nil {
-		if errors.Is(err, mfa_services.ErrTooManyAttempts) {
-			return err
-		}
-		return ErrMFACodeInvalid
-	}
-	return nil
 }

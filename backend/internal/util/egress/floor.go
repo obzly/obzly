@@ -3,12 +3,42 @@ package egress
 import (
 	"fmt"
 	"net"
+	"strings"
 )
 
-// Cloud metadata and host-agent endpoints outside link-local: AWS IMDS over
-// IPv6, Azure's WireServer, Alibaba Cloud's metadata service.
+// metadataNetworks are cloud metadata and credential endpoints, refused
+// by every policy even when an allow-list covers them (an allow-list for
+// 169.254.0.0/16 must not open the instance's credentials): the link-local
+// IMDS of AWS, GCP, Azure, OCI and others, AWS ECS task credentials and the
+// EKS Pod Identity agent (IPv4 and IPv6), AWS IMDS and GCP metadata over
+// IPv6, Azure's WireServer, Alibaba and Tencent Cloud metadata, and Oracle
+// Cloud Classic's.
 var metadataNetworks = []*net.IPNet{
-	mustCIDR("fd00:ec2::254/128"), mustCIDR("168.63.129.16/32"), mustCIDR("100.100.100.200/32"),
+	mustCIDR("169.254.169.254/32"), mustCIDR("169.254.170.2/32"), mustCIDR("169.254.170.23/32"),
+	mustCIDR("169.254.0.23/32"), mustCIDR("fd00:ec2::254/128"), mustCIDR("fd00:ec2::23/128"),
+	mustCIDR("fd20:ce::254/128"), mustCIDR("168.63.129.16/32"), mustCIDR("100.100.100.200/32"),
+	mustCIDR("192.0.0.192/32"),
+}
+
+// metadataHosts are names that reach a metadata service whatever DNS says
+// (a custom resolver could answer them with an allowed address).
+var metadataHosts = map[string]bool{
+	"metadata.google.internal": true, "metadata.goog": true, "metadata.tencentyun.com": true,
+	"instance-data": true, "instance-data.ec2.internal": true,
+}
+
+// IsMetadata reports whether ip, or the IPv4 address it carries (mapped,
+// NAT64, 6to4), is a cloud metadata or credential endpoint.
+func IsMetadata(ip net.IP) bool {
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	return isMetadata(ip)
+}
+
+// IsMetadataHost reports whether host names a cloud metadata service.
+func IsMetadataHost(host string) bool {
+	return metadataHosts[strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")]
 }
 
 var (
@@ -30,10 +60,8 @@ func PrivateNetworkFloor(ip net.IP) error {
 		ip.IsMulticast() || ip.IsInterfaceLocalMulticast() || thisNetwork.Contains(ip) {
 		return fmt.Errorf("address %s is not allowed", ip)
 	}
-	for _, network := range metadataNetworks {
-		if network.Contains(ip) {
-			return fmt.Errorf("address %s is a metadata endpoint", ip)
-		}
+	if isMetadata(ip) {
+		return fmt.Errorf("address %s is a metadata endpoint", ip)
 	}
 	if len(ip) != net.IPv6len {
 		return nil

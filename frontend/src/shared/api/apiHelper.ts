@@ -1,5 +1,7 @@
-import { accessTokenHelper } from '.';
 import RequestOptions from './RequestOptions';
+import { accessTokenHelper } from './accessTokenHelper';
+import { invalidateGetCache, sharedGet } from './getCache';
+import { SESSION_MODE, SESSION_MODE_HEADER, refreshSession } from './session';
 
 const REPEAT_TRIES_COUNT = 10;
 const REPEAT_INTERVAL_MS = 3_000;
@@ -88,13 +90,38 @@ const handleOrThrowMessageIfResponseError = async (
   }
 };
 
+// The token is read at send time, so a retry after a refresh carries the new one.
+const send = (url: string, optionsWrapper: RequestOptions): Promise<Response> => {
+  const init = optionsWrapper.toRequestInit();
+  const headers = new Headers(init.headers);
+  const token = accessTokenHelper.getAccessToken();
+  if (token) {
+    headers.set('Authorization', token);
+  } else {
+    headers.delete('Authorization');
+  }
+  headers.set(SESSION_MODE_HEADER, SESSION_MODE);
+  // include: the dev UI calls the API on another port and must send the session cookie.
+  return fetch(url, { ...init, headers, credentials: init.credentials ?? 'include' });
+};
+
+// Shared and remembered GET answers belong to one user's session.
+accessTokenHelper.onTokenChange(() => invalidateGetCache());
+
 const makeRequest = async (
   url: string,
   optionsWrapper: RequestOptions,
   currentTry = 0,
+  refreshed = false,
 ): Promise<Response> => {
   try {
-    const response = await fetch(url, optionsWrapper.toRequestInit());
+    const response = await send(url, optionsWrapper);
+    // An expired access token: renew it once and send again.
+    if (response.status === 401 && !refreshed && accessTokenHelper.getAccessToken()) {
+      if ((await refreshSession()) === 'ok') {
+        return makeRequest(url, optionsWrapper, currentTry, true);
+      }
+    }
     await handleOrThrowMessageIfResponseError(url, response);
     return response;
   } catch (e) {
@@ -104,11 +131,41 @@ const makeRequest = async (
 
     if (currentTry < REPEAT_TRIES_COUNT) {
       await new Promise((resolve) => setTimeout(resolve, REPEAT_INTERVAL_MS));
-      return makeRequest(url, optionsWrapper, currentTry + 1);
+      return makeRequest(url, optionsWrapper, currentTry + 1, refreshed);
     }
 
     throw e;
   }
+};
+
+// A write can change what any GET returns: later GETs must not reuse an earlier answer.
+const sendWrite = async (
+  url: string,
+  optionsWrapper: RequestOptions,
+  currentTry: number,
+): Promise<Response> => {
+  try {
+    return await makeRequest(url, optionsWrapper, currentTry);
+  } finally {
+    invalidateGetCache();
+  }
+};
+
+// Identical GETs at the same time share one request (see getCache.ts).
+const getText = (
+  url: string,
+  optionsWrapper: RequestOptions,
+  isRetryOnError: boolean,
+): Promise<string> => {
+  const currentTry = isRetryOnError ? 0 : REPEAT_TRIES_COUNT;
+  if (optionsWrapper.getMethod() !== 'GET' || optionsWrapper.getBody()) {
+    return sendWrite(url, optionsWrapper, currentTry).then((response) => response.text());
+  }
+  const key = `${url} ${optionsWrapper.getHeadersKey()} ${currentTry}`;
+  return sharedGet(key, optionsWrapper.getSignal(), async (signal) => {
+    const response = await makeRequest(url, optionsWrapper.setSignal(signal), currentTry);
+    return response.text();
+  });
 };
 
 export const apiHelper = {
@@ -123,11 +180,7 @@ export const apiHelper = {
       .addHeader('Accept', 'application/json')
       .addHeader('Authorization', accessTokenHelper.getAccessToken());
 
-    const response = await makeRequest(
-      url,
-      optionsWrapper,
-      isRetryOnError ? 0 : REPEAT_TRIES_COUNT,
-    );
+    const response = await sendWrite(url, optionsWrapper, isRetryOnError ? 0 : REPEAT_TRIES_COUNT);
 
     return response.json();
   },
@@ -143,11 +196,7 @@ export const apiHelper = {
       .addHeader('Accept', 'application/json')
       .addHeader('Authorization', accessTokenHelper.getAccessToken());
 
-    const response = await makeRequest(
-      url,
-      optionsWrapper,
-      isRetryOnError ? 0 : REPEAT_TRIES_COUNT,
-    );
+    const response = await sendWrite(url, optionsWrapper, isRetryOnError ? 0 : REPEAT_TRIES_COUNT);
 
     return response.text();
   },
@@ -162,11 +211,7 @@ export const apiHelper = {
       .addHeader('Content-Type', 'application/json')
       .addHeader('Authorization', accessTokenHelper.getAccessToken());
 
-    const response = await makeRequest(
-      url,
-      optionsWrapper,
-      isRetryOnError ? 0 : REPEAT_TRIES_COUNT,
-    );
+    const response = await sendWrite(url, optionsWrapper, isRetryOnError ? 0 : REPEAT_TRIES_COUNT);
 
     return response.blob();
   },
@@ -181,13 +226,8 @@ export const apiHelper = {
       .addHeader('Accept', 'application/json')
       .addHeader('Authorization', accessTokenHelper.getAccessToken());
 
-    const response = await makeRequest(
-      url,
-      optionsWrapper,
-      isRetryOnError ? 0 : REPEAT_TRIES_COUNT,
-    );
-
-    return response.json();
+    // Parsed per caller: one caller changing its answer must not change another's.
+    return JSON.parse(await getText(url, optionsWrapper, isRetryOnError)) as T;
   },
 
   fetchGetRaw: async (
@@ -200,13 +240,7 @@ export const apiHelper = {
       .addHeader('Accept', 'application/json')
       .addHeader('Authorization', accessTokenHelper.getAccessToken());
 
-    const response = await makeRequest(
-      url,
-      optionsWrapper,
-      isRetryOnError ? 0 : REPEAT_TRIES_COUNT,
-    );
-
-    return response.text();
+    return getText(url, optionsWrapper, isRetryOnError);
   },
 
   fetchGetBlob: async (
@@ -239,11 +273,7 @@ export const apiHelper = {
       .addHeader('Accept', 'application/json')
       .addHeader('Authorization', accessTokenHelper.getAccessToken());
 
-    const response = await makeRequest(
-      url,
-      optionsWrapper,
-      isRetryOnError ? 0 : REPEAT_TRIES_COUNT,
-    );
+    const response = await sendWrite(url, optionsWrapper, isRetryOnError ? 0 : REPEAT_TRIES_COUNT);
 
     return response.json();
   },
@@ -259,11 +289,7 @@ export const apiHelper = {
       .addHeader('Accept', 'application/json')
       .addHeader('Authorization', accessTokenHelper.getAccessToken());
 
-    const response = await makeRequest(
-      url,
-      optionsWrapper,
-      isRetryOnError ? 0 : REPEAT_TRIES_COUNT,
-    );
+    const response = await sendWrite(url, optionsWrapper, isRetryOnError ? 0 : REPEAT_TRIES_COUNT);
 
     return response.json();
   },
@@ -278,11 +304,7 @@ export const apiHelper = {
       .addHeader('Accept', 'application/json')
       .addHeader('Authorization', accessTokenHelper.getAccessToken());
 
-    const response = await makeRequest(
-      url,
-      optionsWrapper,
-      isRetryOnError ? 0 : REPEAT_TRIES_COUNT,
-    );
+    const response = await sendWrite(url, optionsWrapper, isRetryOnError ? 0 : REPEAT_TRIES_COUNT);
 
     return response.json();
   },
@@ -297,11 +319,7 @@ export const apiHelper = {
       .addHeader('Accept', 'application/json')
       .addHeader('Authorization', accessTokenHelper.getAccessToken());
 
-    const response = await makeRequest(
-      url,
-      optionsWrapper,
-      isRetryOnError ? 0 : REPEAT_TRIES_COUNT,
-    );
+    const response = await sendWrite(url, optionsWrapper, isRetryOnError ? 0 : REPEAT_TRIES_COUNT);
 
     return response.text();
   },

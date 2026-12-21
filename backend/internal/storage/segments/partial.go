@@ -115,11 +115,13 @@ func resolvePartial(
 	if !partialEnabled || columns == nil || record.IsLegacy() || record.SizeBytes < partialMinSize {
 		return "", errWholeFile
 	}
-	path := filepath.Join(cacheDir, record.Stream, record.ProjectID.String(), record.ID.String()+partialSuffix)
+	path := partialCachePath(cacheDir, record)
 	lock, _ := partialLocks.LoadOrStore(path, &sync.Mutex{})
 	mutex, _ := lock.(*sync.Mutex)
 	mutex.Lock()
 	defer mutex.Unlock()
+	// makeRoom below must not delete the file this call extends.
+	defer holdWhile(path)()
 
 	have := readPartialMeta(path)
 	if _, err := os.Stat(path); err != nil {
@@ -129,6 +131,7 @@ func resolvePartial(
 	if len(missing) == 0 && have[footerKey] {
 		now := time.Now()
 		_ = os.Chtimes(path, now, now)
+		noteCacheUse(cacheDir, path, now)
 		telemetry.QueryPartialReads.WithLabelValues(record.Stream, "cached").Inc()
 		return path, nil
 	}
@@ -141,6 +144,7 @@ func resolvePartial(
 		return "", err
 	}
 	defer func() { _ = file.Close() }()
+	noteCacheUse(cacheDir, path, time.Now())
 
 	if !have[footerKey] {
 		have = map[string]bool{}
@@ -186,6 +190,39 @@ func resolvePartial(
 	}
 	telemetry.QueryPartialReads.WithLabelValues(record.Stream, "fetched").Inc()
 	return path, nil
+}
+
+// FetchColumns writes record's object to path as a sparse file holding only
+// its footer and columns' chunks, which DuckDB reads those columns from:
+// for work outside the query cache reading a column or two of a cold
+// segment (a filter backfill), at a fraction of the download.
+func FetchColumns(ctx context.Context, store *ObjectStore, record *SegmentRecord, columns []string, path string) error {
+	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = file.Close() }()
+	if err := file.Truncate(record.SizeBytes); err != nil {
+		return err
+	}
+	if err := fetchFooter(ctx, store, record, file); err != nil {
+		return err
+	}
+	ranges, _, err := columnRanges(path, columns)
+	if err != nil {
+		return err
+	}
+	group, groupCtx := errgroup.WithContext(ctx)
+	group.SetLimit(partialFetchers)
+	for _, r := range ranges {
+		group.Go(func() error {
+			return store.CopyRange(groupCtx, record.ObjectKey, r.offset, r.length, file)
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return fmt.Errorf("failed to fetch columns of segment %s: %w", record.ID, err)
+	}
+	return nil
 }
 
 const footerKey = "\x00footer"

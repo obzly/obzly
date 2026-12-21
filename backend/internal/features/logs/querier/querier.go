@@ -254,38 +254,31 @@ func (q *LogQuerier) executeQuery(
 	}
 
 	ascending := strings.EqualFold(request.SortOrder, "asc")
-	total := int64(logs_core.TotalNotCounted)
-	countSkipped := false
+	// The count reads the whole window while the page can stop early: they
+	// run side by side, so a search takes the longer of the two, not both.
+	var counted chan countResult
+	cancelCount := context.CancelFunc(func() {})
+	defer func() { cancelCount() }()
 	if request.Cursor == "" && (request.TrackTotal == nil || *request.TrackTotal) {
-		countCtx, cancelCount := ctx, context.CancelFunc(func() {})
+		countCtx, cancel := context.WithCancel(ctx)
 		if request.CountTimeout > 0 {
-			countCtx, cancelCount = context.WithTimeout(ctx, request.CountTimeout)
+			countCtx, cancel = context.WithTimeout(ctx, request.CountTimeout)
 		}
-		total, err = q.countMatching(
-			countCtx,
-			tail,
-			ordered,
-			from,
-			to,
-			querySQL == "",
-			whereClause,
-			whereArgs,
-			request.ScanBudget,
-			requiredTokens(request.Query),
-		)
-		cancelCount()
-		if errors.Is(err, query.ErrNoData) {
-			empty.ExecutedInMs = time.Since(startTime).String()
-			return empty, nil
-		}
-		// Too much to count, or it ran out of its own time: the page is still
-		// worth returning.
-		countTimedOut := err != nil && ctx.Err() == nil && query.IsTimeout(err)
-		if errors.Is(err, query.ErrScanBudget) || countTimedOut {
-			total, countSkipped = logs_core.TotalNotCounted, true
-		} else if err != nil {
-			return nil, err
-		}
+		cancelCount = cancel
+		counted = make(chan countResult, 1)
+		countArgs := slices.Clone(whereArgs)
+		unfiltered, skips := querySQL == "", requiredSkips(request.Query)
+		go func() {
+			result := countResult{}
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					result.err = fmt.Errorf("count panicked: %v", recovered)
+				}
+				counted <- result
+			}()
+			result.total, result.err = q.countMatching(countCtx, tail, ordered, from, to, unfiltered,
+				whereClause, countArgs, request.ScanBudget, skips)
+		}()
 	}
 
 	pageClause, pageArgs := whereClause, whereArgs
@@ -306,12 +299,36 @@ func (q *LogQuerier) executeQuery(
 	page, err := q.selectPartitioned(ctx, pageRequest{
 		tail: tail, ordered: ordered, whereClause: pageClause, whereArgs: pageArgs,
 		ascending: ascending, limit: limit, offset: offset, timestampsOnly: request.TimestampsOnly,
-		from: pageFrom, to: pageTo, tokens: requiredTokens(request.Query), deadline: request.SearchDeadline,
+		from: pageFrom, to: pageTo, skips: requiredSkips(request.Query), deadline: request.SearchDeadline,
 	}, emit)
 	if err != nil {
 		return nil, err
 	}
 	logItems := page.logs
+
+	total := int64(logs_core.TotalNotCounted)
+	countSkipped := false
+	if counted != nil {
+		result := <-counted
+		total = result.total
+		switch {
+		case result.err == nil:
+		case errors.Is(result.err, query.ErrNoData) && len(logItems) == 0:
+			empty.ExecutedInMs = time.Since(startTime).String()
+			return empty, nil
+		case ctx.Err() != nil:
+			return nil, ctx.Err()
+		default:
+			// Too much to count, out of its own time, or failed: the page is
+			// already read and still worth returning.
+			if !errors.Is(result.err, query.ErrScanBudget) && !query.IsTimeout(result.err) &&
+				!errors.Is(result.err, query.ErrNoData) {
+				logger.GetLogger().Warn("Log search count failed; returning the page uncounted",
+					"projectId", projectID, "error", result.err)
+			}
+			total, countSkipped = logs_core.TotalNotCounted, true
+		}
+	}
 
 	response := &logs_core.LogQueryResponseDTO{
 		Logs:         logItems,
@@ -330,6 +347,12 @@ func (q *LogQuerier) executeQuery(
 		response.NextCursor = logs_core.Cursor{Timestamp: last.Timestamp, ID: last.ID}.Encode()
 	}
 	return response, nil
+}
+
+// countResult is a search's count, from its own goroutine.
+type countResult struct {
+	total int64
+	err   error
 }
 
 // afterCursor narrows clause to the rows past cursor in page order: older
@@ -380,7 +403,7 @@ const (
 
 // DiscoverFields returns unique custom field names in the project's newest
 // logs, mirroring LogCoreRepository.DiscoverFields.
-func (q *LogQuerier) DiscoverFields(projectID uuid.UUID) ([]string, error) {
+func (q *LogQuerier) DiscoverFields(ctx context.Context, projectID uuid.UUID) ([]string, error) {
 	newest, err := q.segmentRepo.ListNewest(projectID, q.stream, fieldDiscoveryMaxSegments)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list segments for project: %w", err)
@@ -394,14 +417,14 @@ func (q *LogQuerier) DiscoverFields(projectID uuid.UUID) ([]string, error) {
 			break
 		}
 	}
-	tail, ordered := q.searchInputs(context.Background(), projectID, records, time.Time{}, maxRepresentableTime, false)
+	tail, ordered := q.searchInputs(ctx, projectID, records, time.Time{}, maxRepresentableTime, false)
 	if len(tail) == 0 && len(ordered) == 0 {
 		return []string{}, nil
 	}
 	names := "SELECT DISTINCT unnest(json_keys(fields)) AS name FROM " + query.SourcePlaceholder +
 		" WHERE project_id = ? AND fields <> ''"
 	discovered := []string{}
-	err = q.coordinator.Query(context.Background(), query.Request{
+	err = q.coordinator.Query(ctx, query.Request{
 		Stream:       q.stream,
 		Segments:     ordered,
 		LocalFiles:   tail,
@@ -442,7 +465,7 @@ func (q *LogQuerier) countMatching(
 	whereClause string,
 	whereArgs []any,
 	scanBudget int64,
-	tokens []string,
+	skips segmentSkips,
 ) (int64, error) {
 	var catalogCount int64
 	toRead := ordered
@@ -468,7 +491,8 @@ func (q *LogQuerier) countMatching(
 		FragmentSQL:  "SELECT count(*) AS n FROM " + query.SourcePlaceholder + " WHERE " + whereClause,
 		FragmentArgs: whereArgs,
 		FinalSQL:     "SELECT coalesce(sum(n), 0)::BIGINT FROM " + query.ResultsPlaceholder,
-		Tokens:       tokens,
+		Tokens:       skips.tokens,
+		TraceIDs:     skips.traceIDs,
 		ScanBudget:   scanBudget,
 	}, func(rows *sql.Rows) error {
 		if !rows.Next() {
@@ -507,7 +531,7 @@ type pageRequest struct {
 	limit, offset  int
 	timestampsOnly bool
 	from, to       time.Time
-	tokens         []string
+	skips          segmentSkips
 	// deadline replaces searchDeadline when set.
 	deadline time.Duration
 }
@@ -542,7 +566,7 @@ func (q *LogQuerier) selectPartitioned(
 	defer cancel()
 	if page.offset > singleFragmentOffset {
 		logItems, err := q.selectMatching(deadlineCtx, page.tail, page.ordered, page.whereClause, page.whereArgs,
-			page.ascending, page.limit, page.offset, page.timestampsOnly, page.tokens)
+			page.ascending, page.limit, page.offset, page.timestampsOnly, page.skips)
 		if errors.Is(err, query.ErrNoData) {
 			logItems = []logs_core.LogItemDTO{}
 		} else if err != nil {
@@ -583,7 +607,7 @@ func (q *LogQuerier) selectPartitioned(
 			clause := page.whereClause + " AND timestamp >= ? AND timestamp" + upper
 			args := append(append([]any{}, page.whereArgs...), window.From, window.To)
 			found, err := q.selectMatching(deadlineCtx, page.tail, inWindow, clause, args,
-				page.ascending, needed-len(rows), 0, page.timestampsOnly, page.tokens)
+				page.ascending, needed-len(rows), 0, page.timestampsOnly, page.skips)
 			if timedOut() {
 				result.partial = true
 				break
@@ -626,7 +650,7 @@ func (q *LogQuerier) selectMatching(
 	ascending bool,
 	limit, offset int,
 	timestampsOnly bool,
-	tokens []string,
+	skips segmentSkips,
 ) ([]logs_core.LogItemDTO, error) {
 	direction := "DESC"
 	if ascending {
@@ -652,7 +676,8 @@ func (q *LogQuerier) selectMatching(
 		SingleSQL:      columns + " LIMIT ? OFFSET ?",
 		SingleArgs:     append(append([]any{}, whereArgs...), limit, offset),
 		SingleFragment: offset > singleFragmentOffset,
-		Tokens:         tokens,
+		Tokens:         skips.tokens,
+		TraceIDs:       skips.traceIDs,
 	}, func(rows *sql.Rows) error {
 		for rows.Next() {
 			item, err := scanLogItem(rows)
@@ -776,18 +801,6 @@ func (q *LogQuerier) searchInputs(
 	newest := slices.Clone(records)
 	slices.SortStableFunc(newest, func(a, b *segments.SegmentRecord) int { return b.MaxTime.Compare(a.MaxTime) })
 	return tail, newest
-}
-
-// queryFiles resolves records to readable files (segments.ResolveFiles)
-// and adds the pending tail when it overlaps [from, to].
-func (q *LogQuerier) queryFiles(
-	ctx context.Context,
-	projectID uuid.UUID,
-	records []*segments.SegmentRecord,
-	from, to time.Time,
-) []segments.ResolvedFile {
-	files := segments.ResolveFiles(ctx, q.objectStore, q.cacheDir, records)
-	return segments.AppendTail(ctx, q.tail, projectID, q.stream, records, from, to, files)
 }
 
 // segmentVanished: compaction deleted a planned segment mid-query; replanning

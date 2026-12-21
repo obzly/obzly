@@ -14,11 +14,8 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
-	"github.com/prometheus/prometheus/tsdb/chunkenc"
-	"github.com/prometheus/prometheus/tsdb/chunks"
 	"github.com/prometheus/prometheus/util/annotations"
 )
 
@@ -72,7 +69,7 @@ func (q *projectQuerier) Select(
 
 	series := make([]storage.Series, len(response.Series))
 	for i, s := range response.Series {
-		series[i] = storage.NewListSeries(labelsFor(s), samplesFor(s))
+		series[i] = newSampleSeries(labelsFor(s), s.Samples)
 	}
 
 	if sortSeries {
@@ -147,36 +144,11 @@ func labelsFor(series metrics_core.SeriesDTO) labels.Labels {
 	return labels.FromMap(m)
 }
 
-func samplesFor(series metrics_core.SeriesDTO) []chunks.Sample {
-	samples := make([]chunks.Sample, len(series.Samples))
-	for i, s := range series.Samples {
-		samples[i] = floatSample{t: s.Timestamp.UnixMilli(), f: s.Value}
-	}
-	return samples
-}
-
 func sortByLabels(series []storage.Series) {
 	sort.Slice(series, func(i, j int) bool {
 		return labels.Compare(series[i].Labels(), series[j].Labels()) < 0
 	})
 }
-
-// floatSample is a float-only chunks.Sample: native histograms aren't
-// stored, so H()/FH() return nil.
-type floatSample struct {
-	t int64
-	f float64
-}
-
-func (s floatSample) T() int64 { return s.t }
-
-// ST is 0 ("not set"): start timestamps aren't stored.
-func (s floatSample) ST() int64                     { return 0 }
-func (s floatSample) F() float64                    { return s.f }
-func (s floatSample) H() *histogram.Histogram       { return nil }
-func (s floatSample) FH() *histogram.FloatHistogram { return nil }
-func (s floatSample) Type() chunkenc.ValueType      { return chunkenc.ValFloat }
-func (s floatSample) Copy() chunks.Sample           { return s }
 
 type sliceSeriesSet struct {
 	series []storage.Series

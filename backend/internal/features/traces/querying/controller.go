@@ -220,7 +220,8 @@ func (c *TraceQueryController) GetTrace(ctx *gin.Context) {
 	}
 	traceID := ctx.Param("traceId")
 
-	response, err := c.traceQueryService.GetTrace(projectID, traceID, timeRangeFromQuery(ctx), user)
+	response, err := c.traceQueryService.GetTrace(
+		ctx.Request.Context(), projectID, traceID, timeRangeFromQuery(ctx), user)
 	if err != nil {
 		c.handleError(ctx, err)
 		return

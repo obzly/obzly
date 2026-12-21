@@ -8,8 +8,9 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-// Short-lived handles share one budget: once it is spoken for, a new one
-// gets only the minimum, and a closed handle's share comes back.
+// Short-lived handles share one budget: each gets at most half of what is
+// left (so the next one still finds room), never less than the minimum, and
+// a closed handle's share comes back.
 func Test_GrantSpill_SharesTheBudgetAndFreesClosedHandles(t *testing.T) {
 	t.Cleanup(func() {
 		spillGrants = map[string]int64{}
@@ -27,10 +28,17 @@ func Test_GrantSpill_SharesTheBudgetAndFreesClosedHandles(t *testing.T) {
 	}
 
 	first, second, third := dir("a"), dir("b"), dir("c")
-	assert.Equal(t, MemoryLimitBytes(DefaultMaxSpillSize), grantSpill(first))
-	assert.Equal(t, MemoryLimitBytes("2GB"), grantSpill(second))
-	assert.Equal(t, minSpillGrant, grantSpill(third))
+	assert.Equal(t, MemoryLimitBytes("5GB"), grantSpill(first))
+	assert.Equal(t, MemoryLimitBytes("2.5GB"), grantSpill(second))
+	assert.Equal(t, MemoryLimitBytes("1.25GB"), grantSpill(third))
+	assert.Equal(t, MemoryLimitBytes("1.25GB"), SpillGrant(third))
 
 	_ = os.RemoveAll(first)
-	assert.Equal(t, MemoryLimitBytes(DefaultMaxSpillSize)-minSpillGrant, grantSpill(dir("d")))
+	assert.Equal(t, MemoryLimitBytes("3.125GB"), grantSpill(dir("d")))
+
+	spillBudget = MemoryLimitBytes("100MB")
+	assert.Equal(t, minSpillGrant, grantSpill(dir("e")), "never less than the minimum")
+	spillBudget = MemoryLimitBytes("100GB")
+	spillGrants = map[string]int64{}
+	assert.Equal(t, MemoryLimitBytes(DefaultMaxSpillSize), grantSpill(dir("f")), "never more than one handle's cap")
 }

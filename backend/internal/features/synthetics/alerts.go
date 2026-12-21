@@ -9,6 +9,12 @@ import (
 	"github.com/google/uuid"
 )
 
+// SharedConfigMarker changes whenever MonitorAlertsFor or MaintenanceFor
+// may return something else for some Site (apart from the time passing).
+func (s *Service) SharedConfigMarker() (string, error) {
+	return s.repository.sharedConfigMarker()
+}
+
 // MonitorAlertsFor is siteID's monitor alert rules: Down, plus Degraded and certificate when asked.
 // Down is muted while a parent in the same project is down, so an outage notifies once, for its cause.
 func (s *Service) MonitorAlertsFor(siteID string) ([]sharedconfig.MonitorAlert, error) {

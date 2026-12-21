@@ -19,10 +19,17 @@ import (
 )
 
 var (
-	ErrSiteNotFound     = errors.New("site not found")
-	ErrSiteIDExists     = errors.New("a site with this id already exists")
-	ErrSiteForbidden    = errors.New("only an administrator can manage sites")
-	ErrSiteURLRootOnly  = errors.New("only the root admin can change a Site's address")
+	ErrSiteNotFound    = errors.New("site not found")
+	ErrSiteIDExists    = errors.New("a site with this id already exists")
+	ErrSiteForbidden   = errors.New("only an administrator can manage sites")
+	ErrSiteURLRootOnly = errors.New("only the root admin can change a Site's address")
+	// Removing a Site and registering its id again, or switching the relay that
+	// sends ingest keys to its address, could repoint it: root only, like the address.
+	ErrSiteDeleteRootOnly   = errors.New("only the root admin can remove a Site")
+	ErrSiteRelayRootOnly    = errors.New("only the root admin can switch a Site's control-plane relay")
+	ErrSiteRecreateRootOnly = errors.New(
+		"this Site ID belonged to a removed Site; only the root admin can register it again",
+	)
 	ErrSiteInvalidID    = errors.New("site id must match ^[a-z0-9][a-z0-9-]{0,62}$")
 	ErrSiteInvalidAPURL = errors.New("api url is invalid")
 
@@ -123,6 +130,13 @@ func (s *SiteService) CreateSite(user *users_models.User, request control_plane_
 	if existing != nil {
 		return nil, ErrSiteIDExists
 	}
+	tombstone, err := s.siteRepository.GetTombstone(id)
+	if err != nil {
+		return nil, fmt.Errorf("failed to check removed sites: %w", err)
+	}
+	if tombstone != nil && !user.IsRootAdmin {
+		return nil, ErrSiteRecreateRootOnly
+	}
 
 	site := &control_plane_models.Site{
 		ID:          id,
@@ -134,12 +148,23 @@ func (s *SiteService) CreateSite(user *users_models.User, request control_plane_
 		DisplayName: displayName,
 		Environment: environment,
 	}
-	if err := s.siteRepository.Create(site); err != nil {
+	message := fmt.Sprintf("Site registered: %s (%s)", site.ID, site.ApiURL)
+	if tombstone != nil {
+		// The removed Site's key stays pinned: the new address proves it holds it,
+		// or an admin accepts the key it serves (Settings sync).
+		site.SharedConfigKey = tombstone.SharedConfigKey
+		message = fmt.Sprintf("Site re-registered after removal: %s (%s, was %s)", site.ID, site.ApiURL,
+			tombstone.ApiURL)
+		err = s.siteRepository.CreateReplacing(site)
+	} else {
+		err = s.siteRepository.Create(site)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("failed to create site: %w", err)
 	}
 
 	if s.auditLogWriter != nil {
-		s.auditLogWriter.WriteAuditLog(fmt.Sprintf("Site registered: %s (%s)", site.ID, site.ApiURL), &user.ID, nil)
+		s.auditLogWriter.WriteAuditLog(message, &user.ID, nil)
 	}
 	return site, nil
 }
@@ -170,6 +195,11 @@ func (s *SiteService) UpdateSite(
 		return nil, ErrSiteURLRootOnly
 	}
 
+	// The relay sends senders' ingest keys to the Site's address.
+	if request.IngestRelay != nil && *request.IngestRelay != site.IngestRelay && !user.IsRootAdmin {
+		return nil, ErrSiteRelayRootOnly
+	}
+
 	if request.DisplayName != nil {
 		displayName, err := normalizeSiteDisplayName(*request.DisplayName)
 		if err != nil {
@@ -185,6 +215,7 @@ func (s *SiteService) UpdateSite(
 		site.Environment = environment
 	}
 
+	relayChanged := request.IngestRelay != nil && *request.IngestRelay != site.IngestRelay
 	if request.IngestRelay != nil {
 		site.IngestRelay = *request.IngestRelay
 	}
@@ -211,6 +242,11 @@ func (s *SiteService) UpdateSite(
 		if urlChanged {
 			message += fmt.Sprintf(" (address now %s)", site.ApiURL)
 		}
+		if relayChanged && site.IngestRelay {
+			message += " (control-plane relay on)"
+		} else if relayChanged {
+			message += " (control-plane relay off)"
+		}
 		s.auditLogWriter.WriteAuditLog(message, &user.ID, nil)
 	}
 	return site, nil
@@ -220,7 +256,20 @@ func (s *SiteService) DeleteSite(user *users_models.User, id string) error {
 	if !user.CanUpdateSettings() {
 		return ErrSiteForbidden
 	}
-	if err := s.siteRepository.Delete(id); err != nil {
+	if !user.IsRootAdmin {
+		return ErrSiteDeleteRootOnly
+	}
+	site, err := s.siteRepository.GetByID(id)
+	if err != nil {
+		return fmt.Errorf("failed to load site: %w", err)
+	}
+	if site == nil {
+		return ErrSiteNotFound
+	}
+	if err := s.siteRepository.DeleteKeepingTombstone(&control_plane_models.DeletedSite{
+		ID: site.ID, ApiURL: site.ApiURL, SharedConfigKey: site.SharedConfigKey, DeletedBy: &user.ID,
+		DeletedAt: time.Now().UTC(),
+	}); err != nil {
 		return fmt.Errorf("failed to delete site: %w", err)
 	}
 	siteTokenService.PurgeSite(id)

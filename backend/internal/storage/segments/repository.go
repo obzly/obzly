@@ -107,63 +107,85 @@ func (r *SegmentRepository) ListUploadedSince(since time.Time) ([]*SegmentRecord
 
 // MarkUploaded records that a segment has been pushed to object storage
 // under objectKey.
-func (r *SegmentRepository) MarkUploaded(id uuid.UUID, objectKey string) error {
+func (r *SegmentRepository) MarkUploaded(record *SegmentRecord, objectKey string) error {
 	now := time.Now().UTC()
 
-	return storage.GetDb().
-		Model(&SegmentRecord{}).
-		Where("id = ?", id).
+	return byRecords(storage.GetDb().Model(&SegmentRecord{}), []*SegmentRecord{record}).
 		Updates(map[string]any{"uploaded_at": now, "object_key": objectKey}).
 		Error
 }
 
 // ListUploadedWithoutTokenBloom returns up to limit uploaded segments of
 // stream without a token filter, newest first - the backfill's queue.
+// First-level flushes get none (LogUploader.uploadOne); one relabelled L1
+// without a rewrite does.
 func (r *SegmentRepository) ListUploadedWithoutTokenBloom(stream string, limit int) ([]*SegmentRecord, error) {
 	var records []*SegmentRecord
 	err := storage.GetDb().
 		Where("stream = ? AND uploaded_at IS NOT NULL AND object_key <> ''", stream).
 		Where("stats IS NULL OR stats->>'token_bloom' IS NULL").
+		Where("level <> ? OR size_bytes >= ?", LevelFlush, legacyCompactedBytes).
 		Order("max_time DESC").
 		Limit(limit).
 		Find(&records).Error
 	return records, err
 }
 
-// MarkTokenBloom records that id's token filter is in object storage.
-func (r *SegmentRepository) MarkTokenBloom(id uuid.UUID) error {
-	return r.setTokenBloom(id, true)
+// MarkTokenBloom records that record's token filter is in object storage.
+func (r *SegmentRepository) MarkTokenBloom(record *SegmentRecord) error {
+	return r.setTokenBloom(record, true)
 }
 
-// MarkNoTokenBloom records that id gets no filter (its backfill failed):
+// MarkNoTokenBloom records that record gets no filter (its backfill failed):
 // searches scan it, and the backfill doesn't retry it every pass.
-func (r *SegmentRepository) MarkNoTokenBloom(id uuid.UUID) error {
-	return r.setTokenBloom(id, false)
+func (r *SegmentRepository) MarkNoTokenBloom(record *SegmentRecord) error {
+	return r.setTokenBloom(record, false)
 }
 
-func (r *SegmentRepository) setTokenBloom(id uuid.UUID, present bool) error {
-	return storage.GetDb().Exec(`UPDATE stream_segments
-		SET stats = jsonb_set(coalesce(stats, '{}'::jsonb), '{token_bloom}', to_jsonb(?::boolean)) WHERE id = ?`,
-		present, id).Error
+func (r *SegmentRepository) setTokenBloom(record *SegmentRecord, present bool) error {
+	return setStatsFlag(record, "token_bloom", present)
+}
+
+// ListUploadedWithoutTraceBloom is ListUploadedWithoutTokenBloom for trace
+// filters (legacy files are rewritten first and get one then).
+func (r *SegmentRepository) ListUploadedWithoutTraceBloom(stream string, limit int) ([]*SegmentRecord, error) {
+	var records []*SegmentRecord
+	err := storage.GetDb().
+		Where("stream = ? AND uploaded_at IS NOT NULL AND object_key <> '' AND schema_version <> ?",
+			stream, SchemaVersionLegacy).
+		Where("stats IS NULL OR stats->>'trace_bloom' IS NULL").
+		Where("level <> ? OR size_bytes >= ?", LevelFlush, legacyCompactedBytes).
+		Order("max_time DESC").
+		Limit(limit).
+		Find(&records).Error
+	return records, err
+}
+
+// setStatsFlag sets the boolean stats key (a constant) of record's row.
+func setStatsFlag(record *SegmentRecord, key string, value bool) error {
+	return byRecords(storage.GetDb().Model(&SegmentRecord{}), []*SegmentRecord{record}).
+		UpdateColumn("stats", gorm.Expr(
+			"jsonb_set(coalesce(stats, '{}'::jsonb), '{"+key+"}', to_jsonb(?::boolean))", value)).
+		Error
 }
 
 // SetLevel relabels segments (e.g. a lone old L0 promoted to L1, which needs
 // no rewrite).
-func (r *SegmentRepository) SetLevel(ids []uuid.UUID, level int) error {
-	if len(ids) == 0 {
+func (r *SegmentRepository) SetLevel(records []*SegmentRecord, level int) error {
+	if len(records) == 0 {
 		return nil
 	}
-	return storage.GetDb().Model(&SegmentRecord{}).Where("id IN ?", ids).Update("level", level).Error
+	return byRecords(storage.GetDb().Model(&SegmentRecord{}), records).Update("level", level).Error
 }
 
-// RecordCompactionAttempt counts a merge of ids before it runs, since a
+// RecordCompactionAttempt counts a merge of records before it runs, since a
 // crash during it can't count it afterwards. A merge that succeeds replaces
 // the rows, so only failed attempts stay counted.
-func (r *SegmentRepository) RecordCompactionAttempt(ids []uuid.UUID) error {
-	if len(ids) == 0 {
+func (r *SegmentRepository) RecordCompactionAttempt(records []*SegmentRecord) error {
+	if len(records) == 0 {
 		return nil
 	}
-	return storage.GetDb().Model(&SegmentRecord{}).Where("id IN ?", ids).
+	return byRecords(storage.GetDb().Model(&SegmentRecord{}), records).
 		UpdateColumn("compaction_attempts", gorm.Expr("compaction_attempts + 1")).Error
 }
 
@@ -186,17 +208,17 @@ func (r *SegmentRepository) MarkRollupsAged(projectID uuid.UUID, sourceIDs []str
 
 // Exists reports whether a segment row is still in the catalog (a merge or
 // a deletion removes it).
-func (r *SegmentRepository) Exists(id uuid.UUID) (bool, error) {
+func (r *SegmentRepository) Exists(record *SegmentRecord) (bool, error) {
 	var count int64
-	err := storage.GetDb().Model(&SegmentRecord{}).Where("id = ?", id).Count(&count).Error
+	err := byRecords(storage.GetDb().Model(&SegmentRecord{}), []*SegmentRecord{record}).Count(&count).Error
 	return count > 0, err
 }
 
-// Listed is which of ids the catalog still has. Query executors call it, so an
-// unreachable Postgres is an error here, never an exit.
-func (r *SegmentRepository) Listed(ids []uuid.UUID) (map[uuid.UUID]bool, error) {
-	listed := make(map[uuid.UUID]bool, len(ids))
-	if len(ids) == 0 {
+// Listed is which of records the catalog still has. Query executors call it,
+// so an unreachable Postgres is an error here, never an exit.
+func (r *SegmentRepository) Listed(records []*SegmentRecord) (map[uuid.UUID]bool, error) {
+	listed := make(map[uuid.UUID]bool, len(records))
+	if len(records) == 0 {
 		return listed, nil
 	}
 	db, err := storage.OpenDb()
@@ -204,7 +226,7 @@ func (r *SegmentRepository) Listed(ids []uuid.UUID) (map[uuid.UUID]bool, error) 
 		return nil, err
 	}
 	var found []uuid.UUID
-	if err := db.Model(&SegmentRecord{}).Where("id IN ?", ids).Pluck("id", &found).Error; err != nil {
+	if err := byRecords(db.Model(&SegmentRecord{}), records).Pluck("id", &found).Error; err != nil {
 		return nil, err
 	}
 	for _, id := range found {
@@ -213,21 +235,21 @@ func (r *SegmentRepository) Listed(ids []uuid.UUID) (map[uuid.UUID]bool, error) 
 	return listed, nil
 }
 
-// DeleteByIDs removes segment catalog rows only; callers delete the Parquet
+// DeleteRecords removes segment catalog rows only; callers delete the Parquet
 // files and uploaded objects themselves.
-func (r *SegmentRepository) DeleteByIDs(ids []uuid.UUID) error {
-	if len(ids) == 0 {
+func (r *SegmentRepository) DeleteRecords(records []*SegmentRecord) error {
+	if len(records) == 0 {
 		return nil
 	}
 
-	return storage.GetDb().Where("id IN ?", ids).Delete(&SegmentRecord{}).Error
+	return byRecords(storage.GetDb(), records).Delete(&SegmentRecord{}).Error
 }
 
 // ReplaceSegments swaps merged-away segments for their merged result in one
 // transaction. If any source row is already gone it changes nothing and
 // returns ErrSegmentsGone - otherwise a merge that overlaps a deletion
 // would write the deleted rows back.
-func (r *SegmentRepository) ReplaceSegments(sourceIDs []uuid.UUID, merged *SegmentRecord) error {
+func (r *SegmentRepository) ReplaceSegments(sources []*SegmentRecord, merged *SegmentRecord) error {
 	if merged.ID == uuid.Nil {
 		merged.ID = uuid.New()
 	}
@@ -237,11 +259,11 @@ func (r *SegmentRepository) ReplaceSegments(sourceIDs []uuid.UUID, merged *Segme
 	stampLocalWriter(merged)
 
 	return storage.GetDb().Transaction(func(tx *gorm.DB) error {
-		result := tx.Where("id IN ?", sourceIDs).Delete(&SegmentRecord{})
+		result := byRecords(tx, sources).Delete(&SegmentRecord{})
 		if result.Error != nil {
 			return result.Error
 		}
-		if result.RowsAffected != int64(len(sourceIDs)) {
+		if result.RowsAffected != int64(len(sources)) {
 			return ErrSegmentsGone
 		}
 		return tx.Create(merged).Error
@@ -284,6 +306,113 @@ func (r *SegmentRepository) ListByProject(projectID uuid.UUID, stream string) ([
 	return records, err
 }
 
+// planningColumns are every catalog column but stats, which stands in with
+// only its small keys: the distinct-value lists run to kilobytes a row, and
+// compaction and retention plan over thousands of rows without reading them.
+// The filter flags are booleans (the filters are files beside the segment),
+// kept so a retired segment's filters are deleted with it (objectKeyOf).
+// Records listed this way carry slimStats; LoadStats fills in the rest.
+const planningColumns = "id, project_id, stream, path, row_count, size_bytes, raw_size_bytes, min_time, " +
+	"max_time, created_at, uploaded_at, object_key, schema_version, level, writer_id, compaction_attempts, " +
+	"ingest_seqs, acked_at, CASE WHEN stats IS NULL THEN NULL ELSE jsonb_strip_nulls(jsonb_build_object(" +
+	"'source', stats->'source', 'aged', stats->'aged', 'token_bloom', stats->'token_bloom', " +
+	"'trace_bloom', stats->'trace_bloom', 'promoted_full', stats->'promoted_full')) END AS stats"
+
+func listPlanning(query *gorm.DB) ([]*SegmentRecord, error) {
+	var records []*SegmentRecord
+	if err := query.Model(&SegmentRecord{}).Select(planningColumns).Order("min_time ASC, id ASC").
+		Find(&records).Error; err != nil {
+		return nil, err
+	}
+	for _, record := range records {
+		record.slimStats = true
+	}
+	return records, nil
+}
+
+// ListCompactable is what a compaction pass plans with: a project/stream's
+// segments below LevelCold (cold files never merge again), oldest first,
+// with slim stats.
+func (r *SegmentRepository) ListCompactable(projectID uuid.UUID, stream string) ([]*SegmentRecord, error) {
+	return listPlanning(storage.GetDb().Where("project_id = ? AND stream = ? AND level < ?",
+		projectID, stream, LevelCold))
+}
+
+// ListExpired is a project/stream's segments whose newest row is before
+// cutoff, oldest first, with slim stats: Postgres reads only the months
+// before cutoff, not the whole catalog of the project.
+func (r *SegmentRepository) ListExpired(
+	projectID uuid.UUID, stream string, cutoff time.Time,
+) ([]*SegmentRecord, error) {
+	return listPlanning(storage.GetDb().Where("project_id = ? AND stream = ? AND max_time < ?",
+		projectID, stream, cutoff))
+}
+
+// ListSlim is ListByProject with slim stats: for finding rollups' sources
+// and which segments lack rollups, which read no distinct-value lists.
+func (r *SegmentRepository) ListSlim(projectID uuid.UUID, stream string) ([]*SegmentRecord, error) {
+	return listPlanning(storage.GetDb().Where("project_id = ? AND stream = ?", projectID, stream))
+}
+
+// ListSlimBetween is ListSlim for the segments with rows in [from, to).
+func (r *SegmentRepository) ListSlimBetween(
+	projectID uuid.UUID, stream string, from, to time.Time,
+) ([]*SegmentRecord, error) {
+	return listPlanning(storage.GetDb().Where(
+		"project_id = ? AND stream = ? AND min_time < ? AND max_time >= ?", projectID, stream, to, from))
+}
+
+// LoadStats replaces slim stats with the stored ones, before records are
+// merged (a merge's stats are its inputs'). A record gone meanwhile gets
+// none (unknown); its merge is then discarded on ErrSegmentsGone as before.
+func (r *SegmentRepository) LoadStats(records []*SegmentRecord) error {
+	var slim []*SegmentRecord
+	for _, record := range records {
+		if record.slimStats {
+			slim = append(slim, record)
+		}
+	}
+	if len(slim) == 0 {
+		return nil
+	}
+	var rows []struct {
+		ID    uuid.UUID
+		Stats *SegmentStats
+	}
+	if err := byRecords(storage.GetDb().Model(&SegmentRecord{}), slim).Select("id, stats").
+		Find(&rows).Error; err != nil {
+		return fmt.Errorf("failed to load segment stats: %w", err)
+	}
+	byID := make(map[uuid.UUID]*SegmentStats, len(rows))
+	for _, row := range rows {
+		byID[row.ID] = row.Stats
+	}
+	for _, record := range slim {
+		record.Stats, record.slimStats = byID[record.ID], false
+	}
+	return nil
+}
+
+// CompactionBacklog is each project's segments of stream still to compact
+// (below LevelCold), by bytes.
+func (r *SegmentRepository) CompactionBacklog(stream string) (map[uuid.UUID]int64, error) {
+	var rows []struct {
+		ProjectID uuid.UUID
+		Bytes     int64
+	}
+	if err := storage.GetDb().Raw(
+		"SELECT project_id, COALESCE(SUM(size_bytes), 0) AS bytes FROM stream_segments "+
+			"WHERE stream = ? AND level < ? GROUP BY project_id", stream, LevelCold,
+	).Scan(&rows).Error; err != nil {
+		return nil, fmt.Errorf("failed to read the compaction backlog: %w", err)
+	}
+	backlog := make(map[uuid.UUID]int64, len(rows))
+	for _, row := range rows {
+		backlog[row.ProjectID] = row.Bytes
+	}
+	return backlog, nil
+}
+
 // QuotaMeasure is the stream_segments column a quota counts.
 type QuotaMeasure string
 
@@ -302,15 +431,14 @@ func (r *SegmentRepository) ListOldestCovering(
 		return nil, fmt.Errorf("unknown quota measure %q", measure)
 	}
 	column := string(measure)
+	// One scan: the running sum and the rows come from the same pass.
 	var records []*SegmentRecord
-	err := storage.GetDb().
-		Where("project_id = ? AND stream = ? AND id IN (?)", projectID, stream, gorm.Expr(
-			"SELECT id FROM (SELECT id, SUM("+column+") OVER (ORDER BY min_time, id) - "+column+
-				" AS before FROM stream_segments WHERE project_id = ? AND stream = ?) ordered WHERE before < ?",
-			projectID, stream, amount,
-		)).
-		Order("min_time ASC, id ASC").
-		Find(&records).Error
+	err := storage.GetDb().Raw(
+		"SELECT * FROM (SELECT *, SUM("+column+") OVER (ORDER BY min_time, id) - "+column+
+			" AS quota_before FROM stream_segments WHERE project_id = ? AND stream = ?) ordered"+
+			" WHERE quota_before < ? ORDER BY min_time ASC, id ASC",
+		projectID, stream, amount,
+	).Find(&records).Error
 	return records, err
 }
 
@@ -363,6 +491,55 @@ func (r *SegmentRepository) CountBacklog(stream string, smallThresholdBytes int6
 	return backlog, err
 }
 
+// PendingUploads is, per stream, the segments not uploaded yet and when the
+// oldest was written: one query over the pending-upload index, cheap enough
+// to sample every few seconds.
+func (r *SegmentRepository) PendingUploads(streams []string) (map[string]StreamBacklog, error) {
+	var rows []struct {
+		Stream                string
+		PendingUpload         int64
+		OldestPendingUploadAt *time.Time
+	}
+	if err := storage.GetDb().Raw(`
+		SELECT stream, count(*) AS pending_upload, min(created_at) AS oldest_pending_upload_at
+		FROM stream_segments
+		WHERE uploaded_at IS NULL AND stream IN ?
+		GROUP BY stream`, streams).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	backlog := make(map[string]StreamBacklog, len(rows))
+	for _, row := range rows {
+		backlog[row.Stream] = StreamBacklog{
+			PendingUpload: row.PendingUpload, OldestPendingUploadAt: row.OldestPendingUploadAt,
+		}
+	}
+	return backlog, nil
+}
+
+// SegmentCounts is, per stream, every segment and those under
+// smallThresholdBytes, in one scan of the streams' catalog.
+func (r *SegmentRepository) SegmentCounts(
+	streams []string, smallThresholdBytes int64,
+) (map[string]StreamBacklog, error) {
+	var rows []struct {
+		Stream        string
+		Total         int64
+		SmallSegments int64
+	}
+	if err := storage.GetDb().Raw(`
+		SELECT stream, count(*) AS total, count(*) FILTER (WHERE size_bytes < ?) AS small_segments
+		FROM stream_segments
+		WHERE stream IN ?
+		GROUP BY stream`, smallThresholdBytes, streams).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	counts := make(map[string]StreamBacklog, len(rows))
+	for _, row := range rows {
+		counts[row.Stream] = StreamBacklog{Total: row.Total, SmallSegments: row.SmallSegments}
+	}
+	return counts, nil
+}
+
 func (r *SegmentRepository) AggregateStats(stream string) (StreamStats, error) {
 	return r.aggregate("stream = ?", stream)
 }
@@ -407,4 +584,40 @@ func (r *SegmentRepository) aggregate(whereSQL string, args ...any) (StreamStats
 	}
 
 	return stats, nil
+}
+
+// byRecords narrows a statement to records' rows. The catalog is partitioned
+// by stream, then by max_time month, and its key is (id, stream, max_time):
+// by id alone Postgres probes every partition's index.
+func byRecords(db *gorm.DB, records []*SegmentRecord) *gorm.DB {
+	ids := make([]uuid.UUID, len(records))
+	streams := make([]string, 0, 1)
+	seen := map[string]bool{}
+	var lowest, highest time.Time
+	bounded := true
+	for i, record := range records {
+		ids[i] = record.ID
+		if record.Stream == "" || record.MaxTime.IsZero() {
+			bounded = false
+			continue
+		}
+		if !seen[record.Stream] {
+			seen[record.Stream] = true
+			streams = append(streams, record.Stream)
+		}
+		if lowest.IsZero() || record.MaxTime.Before(lowest) {
+			lowest = record.MaxTime
+		}
+		if record.MaxTime.After(highest) {
+			highest = record.MaxTime
+		}
+	}
+	if !bounded {
+		return db.Where("id IN ?", ids)
+	}
+	// Postgres keeps microseconds; the slack covers a nanosecond time from Go
+	// being truncated or rounded on the way in.
+	return db.Where("stream IN ? AND max_time BETWEEN ? AND ? AND id IN ?", streams,
+		lowest.Truncate(time.Microsecond).Add(-time.Microsecond),
+		highest.Truncate(time.Microsecond).Add(time.Microsecond), ids)
 }

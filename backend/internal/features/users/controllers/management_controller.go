@@ -28,6 +28,9 @@ func (c *ManagementController) RegisterRoutes(router *gin.RouterGroup) {
 	router.DELETE("/users/:id", user_middleware.RequireRole(user_enums.UserRoleAdmin), c.DeleteUser)
 	router.PUT("/users/:id/role", user_middleware.RequireRole(user_enums.UserRoleAdmin), c.ChangeUserRole)
 	router.POST("/users/:id/reset-mfa", user_middleware.RequireRole(user_enums.UserRoleAdmin), c.ResetUserMFA)
+	router.POST(
+		"/users/:id/clear-lockouts", user_middleware.RequireRole(user_enums.UserRoleAdmin), c.ClearSignInLockouts,
+	)
 	router.POST("/users/:id/set-password", user_middleware.RequireRole(user_enums.UserRoleAdmin), c.SetUserPassword)
 }
 
@@ -102,9 +105,10 @@ func (c *ManagementController) GetUsers(ctx *gin.Context) {
 			IsActive:  u.IsActiveUser(),
 			CreatedAt: u.CreatedAt,
 
-			LastLoginAt:  u.LastLoginAt,
-			LastActiveAt: u.LastActiveAt,
-			MFAEnabled:   u.MFAEnabled,
+			LastLoginAt:   u.LastLoginAt,
+			LastActiveAt:  u.LastActiveAt,
+			MFAEnabled:    u.MFAEnabled,
+			EmailVerified: &u.EmailVerified,
 		}
 	}
 
@@ -286,11 +290,14 @@ func (c *ManagementController) DeleteUser(ctx *gin.Context) {
 // @Tags user-management
 // @Produce json
 // @Security BearerAuth
+// @Accept json
 // @Param id path string true "User ID"
+// @Param request body users_dto.ResetUserMFARequestDTO false "mfaCode - required when the caller has MFA enabled"
 // @Success 200 {object} map[string]string
 // @Failure 400 {object} map[string]string
 // @Failure 401 {object} map[string]string
 // @Failure 403 {object} map[string]string
+// @Failure 422 {object} map[string]string "MFA code required or invalid"
 // @Router /users/{id}/reset-mfa [post]
 func (c *ManagementController) ResetUserMFA(ctx *gin.Context) {
 	currentUser, ok := user_middleware.GetUserFromContext(ctx)
@@ -306,12 +313,62 @@ func (c *ManagementController) ResetUserMFA(ctx *gin.Context) {
 		return
 	}
 
-	if err := c.managementService.ResetUserMFA(userID, currentUser); err != nil {
+	// The body is optional; it carries mfaCode when the caller has MFA enabled.
+	var request user_dto.ResetUserMFARequestDTO
+	if ctx.Request.ContentLength != 0 {
+		if err := ctx.ShouldBindJSON(&request); err != nil {
+			ctx.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request format"})
+			return
+		}
+	}
+
+	err = c.managementService.ResetUserMFA(userID, currentUser, user_middleware.StepUpFrom(ctx, request.MFACode))
+	if err != nil {
+		if user_middleware.WriteStepUpError(ctx, err) {
+			return
+		}
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 
 	ctx.JSON(http.StatusOK, gin.H{"message": "MFA reset successfully"})
+}
+
+// ClearSignInLockouts
+// @Summary Clear a user's sign-in lockouts (admin only)
+// @Description Ends the user's MFA code lockout (and its escalation) and the email-wide slowdown of password sign-ins, for an owner who was locked out by someone else's guesses
+// @Tags user-management
+// @Produce json
+// @Security BearerAuth
+// @Param id path string true "User ID"
+// @Success 200 {object} map[string]string
+// @Failure 400 {object} map[string]string
+// @Failure 401 {object} map[string]string
+// @Failure 403 {object} map[string]string
+// @Router /users/{id}/clear-lockouts [post]
+func (c *ManagementController) ClearSignInLockouts(ctx *gin.Context) {
+	currentUser, ok := user_middleware.GetUserFromContext(ctx)
+	if !ok {
+		ctx.JSON(http.StatusUnauthorized, gin.H{"error": "User not authenticated"})
+		return
+	}
+
+	userID, err := uuid.Parse(ctx.Param("id"))
+	if err != nil {
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": "Invalid user ID"})
+		return
+	}
+
+	if err := c.managementService.ClearSignInLockouts(userID, currentUser); err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, users_services.ErrClearLockoutsForbidden) {
+			status = http.StatusForbidden
+		}
+		ctx.JSON(status, gin.H{"error": err.Error()})
+		return
+	}
+
+	ctx.JSON(http.StatusOK, gin.H{"message": "Sign-in lockouts cleared"})
 }
 
 // SetUserPassword
@@ -329,6 +386,7 @@ func (c *ManagementController) ResetUserMFA(ctx *gin.Context) {
 // @Failure 400 {object} map[string]string "Bad request"
 // @Failure 401 {object} map[string]string "Unauthorized"
 // @Failure 403 {object} map[string]string "Forbidden"
+// @Failure 422 {object} map[string]string "MFA code required or invalid"
 // @Router /users/{id}/set-password [post]
 func (c *ManagementController) SetUserPassword(ctx *gin.Context) {
 	currentUser, ok := user_middleware.GetUserFromContext(ctx)
@@ -350,7 +408,12 @@ func (c *ManagementController) SetUserPassword(ctx *gin.Context) {
 		return
 	}
 
-	if err := c.managementService.SetUserPassword(userID, request.Password, currentUser); err != nil {
+	err = c.managementService.SetUserPassword(userID, request.Password, currentUser,
+		user_middleware.StepUpFrom(ctx, request.MFACode))
+	if err != nil {
+		if user_middleware.WriteStepUpError(ctx, err) {
+			return
+		}
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
@@ -404,6 +467,7 @@ func (c *ManagementController) ActivateUser(ctx *gin.Context) {
 // @Failure 400 {object} map[string]string "Bad request"
 // @Failure 401 {object} map[string]string "Unauthorized"
 // @Failure 403 {object} map[string]string "Forbidden"
+// @Failure 422 {object} map[string]string "MFA code required or invalid"
 // @Router /users/{id}/role [put]
 func (c *ManagementController) ChangeUserRole(ctx *gin.Context) {
 	currentUser, ok := user_middleware.GetUserFromContext(ctx)
@@ -425,7 +489,12 @@ func (c *ManagementController) ChangeUserRole(ctx *gin.Context) {
 		return
 	}
 
-	if err := c.managementService.ChangeUserRole(userID, request.Role, currentUser); err != nil {
+	err = c.managementService.ChangeUserRole(userID, request.Role, currentUser,
+		user_middleware.StepUpFrom(ctx, request.MFACode))
+	if err != nil {
+		if user_middleware.WriteStepUpError(ctx, err) {
+			return
+		}
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}

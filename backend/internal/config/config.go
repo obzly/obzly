@@ -132,12 +132,30 @@ func (m ServiceMode) UsesPostgres() bool {
 
 type EnvVariables struct {
 	// DatabaseDsn: every mode but the broker (ServiceMode.UsesPostgres).
-	DatabaseDsn     string            `env:"DATABASE_DSN"`
+	DatabaseDsn string `env:"DATABASE_DSN"`
+	// This process's Postgres pool; each tier sets its own (0: the default).
+	// Postgres needs max_connections above the sum over every pod.
+	DatabaseMaxOpenConns int `env:"DATABASE_MAX_OPEN_CONNS"`
+	// DatabaseMaxIdleConns: 0 keeps up to DatabaseMaxOpenConns idle.
+	DatabaseMaxIdleConns           int `env:"DATABASE_MAX_IDLE_CONNS"`
+	DatabaseConnMaxLifetimeSeconds int `env:"DATABASE_CONN_MAX_LIFETIME_SECONDS"`
+	DatabaseConnMaxIdleSeconds     int `env:"DATABASE_CONN_MAX_IDLE_SECONDS"`
+	// DatabaseStatementTimeoutSecondsRaw is DATABASE_STATEMENT_TIMEOUT_SECONDS:
+	// a statement running longer is cancelled. Unset means
+	// DefaultDatabaseStatementTimeoutSeconds, "0" none. Migrations (goose)
+	// connect without it. Read it through DatabaseStatementTimeout.
+	DatabaseStatementTimeoutSecondsRaw string `env:"DATABASE_STATEMENT_TIMEOUT_SECONDS"`
+	DatabaseStatementTimeout           time.Duration
+
 	EnvMode         env_utils.EnvMode `env:"ENV_MODE"          required:"true"`
 	BackendRootPath string            `env:"BACKEND_ROOT_PATH" required:"true"`
 	// HTTPPort is the main Gin server's port (routes, frontend, OTLP/HTTP); defaults to
 	// DefaultHTTPPort.
 	HTTPPort string `env:"HTTP_PORT"`
+	// RuntimeConfigFile is where the image's start script writes
+	// runtime-config.js, served at /runtime-config.js; unset, the copy in the
+	// UI build. A read-only root filesystem points it at a writable volume.
+	RuntimeConfigFile string `env:"RUNTIME_CONFIG_FILE"`
 	// cache
 	ValkeyHost     string `env:"VALKEY_HOST"     required:"true"`
 	ValkeyPort     string `env:"VALKEY_PORT"     required:"true"`
@@ -234,6 +252,24 @@ type EnvVariables struct {
 	// queryable only after that, so max-age is the low-volume freshness.
 	IngestL0TargetBytes int64         `env:"INGEST_L0_TARGET_BYTES"`
 	IngestL0MaxAge      time.Duration `env:"INGEST_L0_MAX_AGE"`
+	// IngestBufferMaxBytes caps the batches one worker holds unflushed, over
+	// every project and signal; past it the largest project's buffer is
+	// written first. 0: an eighth of the container's memory limit (at least
+	// 128 MB, 1 GB without a limit); negative: no cap.
+	IngestBufferMaxBytes int64 `env:"INGEST_BUFFER_MAX_BYTES"`
+	// IngestMaxAckPending caps each shard consumer's unacked batches; a
+	// worker writes a shard's largest buffer once half are held. -1: no cap
+	// (before 1.3.5).
+	IngestMaxAckPending int `env:"INGEST_MAX_ACK_PENDING"`
+	// IngestConsumerReplicas: replicas of each shard consumer's state; 0
+	// (default) follows JETSTREAM_REPLICAS. 1 on a 3-broker cluster puts
+	// 192 consumers' Raft groups on one broker each, at the cost of their
+	// shards pausing while that broker restarts.
+	IngestConsumerReplicas int `env:"INGEST_CONSUMER_REPLICAS"`
+	// IngestCompactJSONMessages (default true) stores a JSON message as sent
+	// instead of re-indented; the UI indents it to show it, and its pattern
+	// hash is taken from the indented form, so patterns don't change.
+	IngestCompactJSONMessages OnUnlessFalse `env:"INGEST_COMPACT_JSON_MESSAGES"`
 
 	// --- Distributed query. api replicas send query fragments to SERVICE_MODE=querier
 	// replicas when QUERIER_TOKEN is set and any are running; otherwise they run queries
@@ -258,13 +294,21 @@ type EnvVariables struct {
 	QueryResultsTLSKeyFile    string `env:"QUERY_RESULTS_TLS_KEY_FILE"`
 	QueryResultsTLSCAFile     string `env:"QUERY_RESULTS_TLS_CA_FILE"`
 	QueryResultsTLSServerName string `env:"QUERY_RESULTS_TLS_SERVER_NAME"`
-	// QuerierConcurrency: fragments an executor runs at once; more wait.
+	// QuerierConcurrency: fragments an executor runs at once; more wait
+	// (0: the pod's CPU limit, see applyQuerierDefaults).
 	QuerierConcurrency int `env:"QUERIER_CONCURRENCY"`
+	// QuerierThreads: the executor DuckDB's threads, shared by every fragment
+	// it runs (0: the pod's CPU limit).
+	QuerierThreads int `env:"QUERIER_THREADS"`
 	// QuerierSpillMaxSize caps the executor's DuckDB spill files (DuckDB
 	// size syntax, "8GB"), which share the querier volume with the cold
 	// cache; a search that would spill past it fails instead of filling the
 	// disk.
 	QuerierSpillMaxSize string `env:"QUERIER_SPILL_MAX_SIZE"`
+	// CompactionThreads: DuckDB threads of the process's compaction handle,
+	// which merges one sorted segment at a time (0: the pod's CPU limit, at
+	// most 4).
+	CompactionThreads int `env:"COMPACTION_THREADS"`
 	// SpillDiskBudget caps what one process's short-lived DuckDB handles
 	// (SQL sandboxes, query results) spill together (DuckDB size syntax).
 	SpillDiskBudget string `env:"SPILL_DISK_BUDGET"`
@@ -299,6 +343,30 @@ type EnvVariables struct {
 	QueryPartialDownloads OnUnlessFalse `env:"QUERY_PARTIAL_DOWNLOADS"`
 	QueryCacheTTL         time.Duration
 	QueryCacheDelay       time.Duration
+	// QuerySQLStreaming (QUERY_SQL_STREAMING, default true): SQL mode reads the
+	// window's files through a view instead of copying them into a table first.
+	QuerySQLStreaming OnUnlessFalse `env:"QUERY_SQL_STREAMING"`
+	// QuerySQLDistributed (QUERY_SQL_DISTRIBUTED, default true): a SQL-mode
+	// statement the planner proves decomposable (count/sum/min/max/avg grouped
+	// by plain expressions over "logs") runs as fragments on the queriers and
+	// merges, instead of scanning the window in the API pod.
+	QuerySQLDistributed OnUnlessFalse `env:"QUERY_SQL_DISTRIBUTED"`
+	// QueryResultCache (QUERY_RESULT_CACHE, default true): dashboard SQL, span
+	// and metric panels, Prometheus API range queries and instant PromQL
+	// queries asking for an aligned end (Synthetics' uptime and p95) share
+	// results in Valkey for one step of their window (at most 5 minutes),
+	// computed once across replicas.
+	QueryResultCache OnUnlessFalse `env:"QUERY_RESULT_CACHE"`
+	// Query admission and fan-out. 0 means the default.
+	// QueryProjectConcurrency: log queries one project runs at once, over all
+	// users and replicas (each user also has 3). QuerySQLProjectConcurrency:
+	// SQL-mode statements and SQL panels one project runs at once.
+	// QueryFragmentMaxMB: the most planned (compressed) segment data one
+	// query fragment reads; a querier's share past it is split into more
+	// fragments, in time order.
+	QueryProjectConcurrency    int `env:"QUERY_PROJECT_CONCURRENCY"`
+	QuerySQLProjectConcurrency int `env:"QUERY_SQL_PROJECT_CONCURRENCY"`
+	QueryFragmentMaxMB         int `env:"QUERY_FRAGMENT_MAX_MB"`
 	// QueryMaxScanGBRaw is QUERY_MAX_SCAN_GB as given: the most compressed data, in GiB,
 	// one user query may plan to read; over it the query is refused before reading (a
 	// count is skipped). Background work is never limited. Unset means
@@ -329,6 +397,10 @@ type EnvVariables struct {
 	// up in (default the DB-IP Lite file bundled in the image). A missing
 	// file only turns the Countries panel off.
 	WebAnalyticsGeoIPDB string `env:"WEB_ANALYTICS_GEOIP_DB"`
+	// AIUsageRollups (AI_USAGE_ROLLUPS, default true): the AI usage and LLM
+	// overviews read closed hours from hourly rollups a worker builds, and
+	// only the rest of their range raw. "false" reads every range raw.
+	AIUsageRollups OnUnlessFalse `env:"AI_USAGE_ROLLUPS"`
 	// APIMaxBodyMB caps request bodies on /api/v1 routes that set no limit
 	// of their own (default 5); ingest routes keep their own limits.
 	APIMaxBodyMB int `env:"API_MAX_BODY_MB"`
@@ -353,6 +425,12 @@ type EnvVariables struct {
 	// A count past it is skipped and the page returned without a total, instead
 	// of the whole search timing out.
 	SearchCountTimeoutSeconds int `env:"SEARCH_COUNT_TIMEOUT_SECONDS"`
+	// Prometheus-compatible read API (metrics_promapi): how long one call
+	// may run, and how many run at once per reader (over all api replicas)
+	// and per replica. 0 means the default.
+	PrometheusAPITimeoutSeconds     int `env:"PROMETHEUS_API_TIMEOUT_SECONDS"`
+	PrometheusAPIConcurrency        int `env:"PROMETHEUS_API_CONCURRENCY"`
+	PrometheusAPIReplicaConcurrency int `env:"PROMETHEUS_API_REPLICA_CONCURRENCY"`
 	// Query jobs (docs/MCP_ASYNC_QUERIES.md): long-running searches and SQL
 	// queries started through MCP. 0 means the default.
 	QueryJobTimeoutSeconds   int `env:"QUERY_JOB_TIMEOUT_SECONDS"`
@@ -372,6 +450,28 @@ type EnvVariables struct {
 	// SyntheticsScreenshotRetentionDays: browser monitors' failure screenshots
 	// older than this are deleted.
 	SyntheticsScreenshotRetentionDays int `env:"SYNTHETICS_SCREENSHOT_RETENTION_DAYS"`
+	// Retention of Postgres records, in days (docs/configuration.md
+	// "Retention"): unset means the default, "0" keeps them forever. Each
+	// *Raw is the setting as given; read the parsed field beside it.
+	// AuditLogRetentionDays: audit entries other than MCP activity.
+	AuditLogRetentionDaysRaw string `env:"AUDIT_LOG_RETENTION_DAYS"`
+	AuditLogRetentionDays    int
+	// IncidentSessionRetentionDays: correlated incident sessions and their signals.
+	IncidentSessionRetentionDaysRaw string `env:"INCIDENT_SESSION_RETENTION_DAYS"`
+	IncidentSessionRetentionDays    int
+	// CloudCostRetentionDays: daily cloud cost rows.
+	CloudCostRetentionDaysRaw string `env:"CLOUD_COST_RETENTION_DAYS"`
+	CloudCostRetentionDays    int
+	// CostAnomalyRetentionDays: cost anomalies, by the day they flag.
+	CostAnomalyRetentionDaysRaw string `env:"COST_ANOMALY_RETENTION_DAYS"`
+	CostAnomalyRetentionDays    int
+	// PostureResolvedRetentionDays: posture findings resolved this long ago,
+	// with their history.
+	PostureResolvedRetentionDaysRaw string `env:"POSTURE_RESOLVED_RETENTION_DAYS"`
+	PostureResolvedRetentionDays    int
+	// PostureScoreRetentionDays: daily posture scores (Trends).
+	PostureScoreRetentionDaysRaw string `env:"POSTURE_SCORE_RETENTION_DAYS"`
+	PostureScoreRetentionDays    int
 	// SelfTracingSampleRateRaw is SELF_TRACING_SAMPLE_RATE as given: the fraction (0 to
 	// 1) of this replica's requests and background passes traced into the system
 	// project. Unset means DefaultSelfTracingSampleRate; "0" off. Read it through
@@ -725,7 +825,16 @@ func loadEnvVariables() {
 		def, max int
 	}{
 		{"SEARCH_COUNT_TIMEOUT_SECONDS", &env.SearchCountTimeoutSeconds, DefaultSearchCountTimeoutSeconds, 170},
+		{"PROMETHEUS_API_TIMEOUT_SECONDS", &env.PrometheusAPITimeoutSeconds, DefaultPrometheusAPITimeoutSeconds, 300},
+		{"PROMETHEUS_API_CONCURRENCY", &env.PrometheusAPIConcurrency, DefaultPrometheusAPIConcurrency, 100},
+		{
+			"PROMETHEUS_API_REPLICA_CONCURRENCY", &env.PrometheusAPIReplicaConcurrency,
+			DefaultPrometheusAPIReplicaConcurrency, 1000,
+		},
 		{"QUERY_JOB_TIMEOUT_SECONDS", &env.QueryJobTimeoutSeconds, DefaultQueryJobTimeoutSeconds, 3600},
+		{"QUERY_PROJECT_CONCURRENCY", &env.QueryProjectConcurrency, DefaultQueryProjectConcurrency, 1000},
+		{"QUERY_SQL_PROJECT_CONCURRENCY", &env.QuerySQLProjectConcurrency, DefaultQuerySQLProjectConcurrency, 1000},
+		{"QUERY_FRAGMENT_MAX_MB", &env.QueryFragmentMaxMB, DefaultQueryFragmentMaxMB, 1 << 20},
 		{"QUERY_JOBS_PER_USER", &env.QueryJobsPerUser, DefaultQueryJobsPerUser, 100},
 		{"QUERY_JOB_CONCURRENCY", &env.QueryJobConcurrency, DefaultQueryJobConcurrency, 100},
 		{"QUERY_JOB_RESULT_TTL_MINUTES", &env.QueryJobResultTTLMinutes, DefaultQueryJobResultTTLMinutes, 1440},
@@ -734,6 +843,15 @@ func loadEnvVariables() {
 		{"QUERY_JOB_RESULTS_TOTAL_MB", &env.QueryJobResultsTotalMB, DefaultQueryJobResultsTotalMB, 1048576},
 		{"QUERY_JOB_ORPHAN_SECONDS", &env.QueryJobOrphanSeconds, DefaultQueryJobOrphanSeconds, 3600},
 		{"MCP_ACTIVITY_RETENTION_DAYS", &env.McpActivityRetentionDays, DefaultMcpActivityRetentionDays, 3650},
+		{"DATABASE_MAX_OPEN_CONNS", &env.DatabaseMaxOpenConns, DefaultDatabaseMaxOpenConns, 1000},
+		{
+			"DATABASE_CONN_MAX_LIFETIME_SECONDS", &env.DatabaseConnMaxLifetimeSeconds,
+			DefaultDatabaseConnMaxLifetimeSeconds, 86400,
+		},
+		{
+			"DATABASE_CONN_MAX_IDLE_SECONDS", &env.DatabaseConnMaxIdleSeconds,
+			DefaultDatabaseConnMaxIdleSeconds, 86400,
+		},
 		{
 			"SYNTHETICS_SCREENSHOT_RETENTION_DAYS", &env.SyntheticsScreenshotRetentionDays,
 			DefaultSyntheticsScreenshotRetentionDays, 365,
@@ -746,6 +864,46 @@ func loadEnvVariables() {
 		if *setting.value == 0 {
 			*setting.value = setting.def
 		}
+	}
+	if env.DatabaseMaxIdleConns < 0 || env.DatabaseMaxIdleConns > 1000 {
+		log.Error("DATABASE_MAX_IDLE_CONNS is out of range", "value", env.DatabaseMaxIdleConns, "max", 1000)
+		os.Exit(1)
+	}
+	if env.DatabaseMaxIdleConns == 0 {
+		env.DatabaseMaxIdleConns = env.DatabaseMaxOpenConns
+	}
+	statementTimeout, err := ParseWholeNumber(env.DatabaseStatementTimeoutSecondsRaw,
+		DefaultDatabaseStatementTimeoutSeconds, 86400)
+	if err != nil {
+		log.Error("Invalid DATABASE_STATEMENT_TIMEOUT_SECONDS", "error", err)
+		os.Exit(1)
+	}
+	env.DatabaseStatementTimeout = time.Duration(statementTimeout) * time.Second
+	for _, setting := range []struct {
+		name  string
+		raw   string
+		value *int
+		def   int
+	}{
+		{"AUDIT_LOG_RETENTION_DAYS", env.AuditLogRetentionDaysRaw, &env.AuditLogRetentionDays,
+			DefaultAuditLogRetentionDays},
+		{"INCIDENT_SESSION_RETENTION_DAYS", env.IncidentSessionRetentionDaysRaw, &env.IncidentSessionRetentionDays,
+			DefaultIncidentSessionRetentionDays},
+		{"CLOUD_COST_RETENTION_DAYS", env.CloudCostRetentionDaysRaw, &env.CloudCostRetentionDays,
+			DefaultCloudCostRetentionDays},
+		{"COST_ANOMALY_RETENTION_DAYS", env.CostAnomalyRetentionDaysRaw, &env.CostAnomalyRetentionDays,
+			DefaultCostAnomalyRetentionDays},
+		{"POSTURE_RESOLVED_RETENTION_DAYS", env.PostureResolvedRetentionDaysRaw, &env.PostureResolvedRetentionDays,
+			DefaultPostureResolvedRetentionDays},
+		{"POSTURE_SCORE_RETENTION_DAYS", env.PostureScoreRetentionDaysRaw, &env.PostureScoreRetentionDays,
+			DefaultPostureScoreRetentionDays},
+	} {
+		days, err := ParseWholeNumber(setting.raw, setting.def, MaxRetentionDays)
+		if err != nil {
+			log.Error("Invalid "+setting.name, "error", err)
+			os.Exit(1)
+		}
+		*setting.value = days
 	}
 
 	// Service mode
@@ -973,13 +1131,38 @@ const (
 	// stopped sooner (Docker's 10 s, a short terminationGracePeriodSeconds)
 	// only cuts the queries off.
 	DefaultShutdownRequestGraceSeconds = 180
+	// DefaultDatabaseMaxOpenConns is per process, as before it was settable.
+	DefaultDatabaseMaxOpenConns = 20
+	// DefaultDatabaseConnMaxLifetimeSeconds recycles connections, so a
+	// failover or a DNS change is picked up and backends don't grow forever.
+	DefaultDatabaseConnMaxLifetimeSeconds = 1800
+	// DefaultDatabaseConnMaxIdleSeconds closes connections idle this long.
+	DefaultDatabaseConnMaxIdleSeconds = 300
+	// DefaultDatabaseStatementTimeoutSeconds is well above any app query:
+	// it stops a runaway statement holding a connection and locks.
+	DefaultDatabaseStatementTimeoutSeconds = 300
 	// DefaultSearchCountTimeoutSeconds leaves a search most of its 170 s for
 	// the page when the count is slow.
 	DefaultSearchCountTimeoutSeconds = 30
-	DefaultQueryJobTimeoutSeconds    = 600
-	DefaultQueryJobsPerUser          = 5
-	DefaultQueryJobConcurrency       = 4
-	DefaultQueryJobResultTTLMinutes  = 30
+	// DefaultPrometheusAPITimeoutSeconds matches the UI's PromQL timeout.
+	DefaultPrometheusAPITimeoutSeconds = 30
+	// DefaultPrometheusAPIConcurrency queues a Grafana dashboard's panels a
+	// few at a time; DefaultPrometheusAPIReplicaConcurrency caps every
+	// reader together on one replica.
+	DefaultPrometheusAPIConcurrency        = 6
+	DefaultPrometheusAPIReplicaConcurrency = 16
+	DefaultQueryJobTimeoutSeconds          = 600
+	// DefaultQueryProjectConcurrency is 8 users' worth of the per-user 3;
+	// DefaultQuerySQLProjectConcurrency bounds the sandboxes one project's
+	// dashboards open at once (panels wait for a slot).
+	DefaultQueryProjectConcurrency    = 24
+	DefaultQuerySQLProjectConcurrency = 8
+	// DefaultQueryFragmentMaxMB: a few row groups' worth per thread on a
+	// querier's default memory, and a retry repeats at most this much.
+	DefaultQueryFragmentMaxMB       = 512
+	DefaultQueryJobsPerUser         = 5
+	DefaultQueryJobConcurrency      = 4
+	DefaultQueryJobResultTTLMinutes = 30
 	// DefaultSSOTokenSignInMaxAgeDays matches a session's lifetime: someone
 	// removed at the identity provider loses access tokens no later than sessions.
 	DefaultSSOTokenSignInMaxAgeDays = 30
@@ -993,6 +1176,21 @@ const (
 	DefaultMcpActivityRetentionDays = 90
 	// DefaultSyntheticsScreenshotRetentionDays: pages can show personal data.
 	DefaultSyntheticsScreenshotRetentionDays = 14
+	// Record retention defaults (0 would keep forever). Audit entries are
+	// compliance records: a year, the usual minimum. The others match the
+	// longest range their pages offer: cost Explorer and posture Trends query
+	// up to 1900 days, cost anomalies show the last 90 days, and an incident
+	// session points at logs and spans most projects keep for less than 90.
+	// Resolved posture findings: 90 days (Trends counts open, opened and
+	// resolved findings only from findings still kept).
+	DefaultAuditLogRetentionDays        = 365
+	DefaultIncidentSessionRetentionDays = 90
+	DefaultCloudCostRetentionDays       = 1900
+	DefaultCostAnomalyRetentionDays     = 90
+	DefaultPostureResolvedRetentionDays = 90
+	DefaultPostureScoreRetentionDays    = 1900
+	// MaxRetentionDays: a hundred years.
+	MaxRetentionDays = 36500
 	// DefaultSelfTracingSampleRate: 1% of requests.
 	DefaultSelfTracingSampleRate = 0.01
 	// DefaultQueryMemoryFraction: SQL-mode sandboxes and the long-lived
@@ -1049,6 +1247,19 @@ func ValidateBrokerSettings(env EnvVariables) error {
 	}
 	if env.IngestL0MaxAge != 0 && env.IngestL0MaxAge < MinIngestL0MaxAge {
 		return fmt.Errorf("INGEST_L0_MAX_AGE must be at least %s, got %s", MinIngestL0MaxAge, env.IngestL0MaxAge)
+	}
+	pending := env.IngestMaxAckPending
+	if pending < -1 || (pending > 0 && pending < MinIngestMaxAckPending) {
+		return fmt.Errorf("INGEST_MAX_ACK_PENDING must be -1 or at least %d, got %d",
+			MinIngestMaxAckPending, env.IngestMaxAckPending)
+	}
+	if env.IngestConsumerReplicas < 0 || env.IngestConsumerReplicas > 5 {
+		return fmt.Errorf("INGEST_CONSUMER_REPLICAS must be between 0 and 5, got %d", env.IngestConsumerReplicas)
+	}
+	// JetStream refuses a consumer with more replicas than its stream.
+	if env.JetStreamReplicas > 0 && env.IngestConsumerReplicas > env.JetStreamReplicas {
+		return fmt.Errorf("INGEST_CONSUMER_REPLICAS (%d) can't exceed JETSTREAM_REPLICAS (%d)",
+			env.IngestConsumerReplicas, env.JetStreamReplicas)
 	}
 	if env.ServiceMode.IsBroker() {
 		if env.NatsToken == "" {
@@ -1239,7 +1450,13 @@ const (
 	DefaultNatsMonitorPort      = 8222
 	DefaultIngestStreamMaxBytes = 10 << 30 // 10 GiB per signal
 	DefaultIngestL0TargetBytes  = 64 << 20
-	DefaultIngestL0MaxAge       = time.Hour
+	// DefaultIngestL0MaxAge was an hour until 1.3.5: a quiet project's rows
+	// sat that long in worker memory and the broker's pending acks.
+	DefaultIngestL0MaxAge      = 10 * time.Minute
+	DefaultIngestMaxAckPending = 50_000
+	// MinIngestMaxAckPending: below it a shard's small batches would be
+	// written as tiny segments.
+	MinIngestMaxAckPending = 1_000
 	// DefaultWebAnalyticsGeoIPDB is where the Dockerfile puts DB-IP Lite.
 	DefaultWebAnalyticsGeoIPDB = "/app/geoip/dbip-country-lite.mmdb"
 	// MinIngestL0MaxAge keeps low-volume projects from writing (and
@@ -1257,12 +1474,18 @@ const (
 	DefaultQueryCacheDelaySeconds = 300
 )
 
+// applyQuerierDefaults derives slots and threads from GOMAXPROCS, which
+// follows the container's CPU limit (Go 1.25+); NumCPU is the node's cores,
+// so a 2-CPU querier on a 16-core node ran 16 fragments of 16 threads each.
 func applyQuerierDefaults(env *EnvVariables) {
 	if env.QuerierGRPCAddr == "" {
 		env.QuerierGRPCAddr = DefaultQuerierGRPCAddr
 	}
 	if env.QuerierConcurrency <= 0 {
-		env.QuerierConcurrency = runtime.NumCPU()
+		env.QuerierConcurrency = runtime.GOMAXPROCS(0)
+	}
+	if env.QuerierThreads <= 0 {
+		env.QuerierThreads = runtime.GOMAXPROCS(0)
 	}
 	if strings.TrimSpace(env.QuerierSpillMaxSize) == "" {
 		env.QuerierSpillMaxSize = "8GB"
@@ -1314,6 +1537,9 @@ func applyBrokerDefaults(env *EnvVariables) {
 	}
 	if env.IngestL0MaxAge == 0 {
 		env.IngestL0MaxAge = DefaultIngestL0MaxAge
+	}
+	if env.IngestMaxAckPending == 0 {
+		env.IngestMaxAckPending = DefaultIngestMaxAckPending
 	}
 }
 

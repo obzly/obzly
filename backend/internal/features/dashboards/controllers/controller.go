@@ -412,11 +412,13 @@ func (c *DashboardController) CreateDashboard(ctx *gin.Context) {
 
 // ListDashboards
 // @Summary List a project's dashboards
+// @Description With view=summary each dashboard comes without its tabs and variables (GET the dashboard for them); without it, whole dashboards as before.
 // @Tags dashboards
 // @Produce json
 // @Security BearerAuth
 // @Param projectId path string true "Project ID"
-// @Success 200 {object} dashboards_dto.ListDashboardsResponseDTO
+// @Param view query string false "summary: leave out tabs and variables" Enums(summary)
+// @Success 200 {object} dashboards_dto.ListDashboardsResponseDTO "Whole dashboards, or dashboards_dto.ListDashboardSummariesResponseDTO with view=summary"
 // @Failure 401 {object} map[string]string
 // @Failure 403 {object} map[string]string
 // @Router /projects/dashboards/{projectId} [get]
@@ -429,6 +431,16 @@ func (c *DashboardController) ListDashboards(ctx *gin.Context) {
 
 	projectID, ok := parseProjectID(ctx)
 	if !ok {
+		return
+	}
+
+	if ctx.Query("view") == "summary" {
+		summaries, err := c.dashboardService.ListDashboardSummaries(projectID, user)
+		if err != nil {
+			c.handleError(ctx, err)
+			return
+		}
+		ctx.JSON(http.StatusOK, summaries)
 		return
 	}
 

@@ -73,6 +73,7 @@ func (c *QueryJobController) StartJob(ctx *gin.Context) {
 // @Failure 403 {object} map[string]string
 // @Failure 404 {object} map[string]string
 // @Failure 410 {object} map[string]string
+// @Failure 503 {object} map[string]string "The result is still being saved: retry in a few seconds"
 // @Router /logs/query/jobs/{projectId}/{jobId} [get]
 func (c *QueryJobController) GetJob(ctx *gin.Context) {
 	user, projectID, ok := c.userAndProject(ctx)
@@ -104,6 +105,8 @@ func (c *QueryJobController) GetJob(ctx *gin.Context) {
 // @Failure 400 {object} map[string]string
 // @Failure 404 {object} map[string]string
 // @Failure 409 {object} map[string]string
+// @Failure 410 {object} map[string]string
+// @Failure 503 {object} map[string]string "The result is still being saved: retry in a few seconds"
 // @Router /logs/query/jobs/{projectId}/{jobId}/sql [post]
 func (c *QueryJobController) QueryJobResult(ctx *gin.Context) {
 	user, projectID, ok := c.userAndProject(ctx)
@@ -167,7 +170,7 @@ func (c *QueryJobController) fail(ctx *gin.Context, err error) {
 		status, message = http.StatusNotFound, err.Error()
 	case errors.Is(err, ErrForbidden):
 		status, message = http.StatusForbidden, err.Error()
-	case errors.Is(err, ErrStopping), errors.Is(err, ErrDiskQuota):
+	case errors.Is(err, ErrStopping), errors.Is(err, ErrDiskQuota), errors.Is(err, errResultSaving):
 		status, message = http.StatusServiceUnavailable, err.Error()
 	case errors.Is(err, ErrTooManyJobs), errors.Is(err, ErrUserQuota):
 		status, message = http.StatusTooManyRequests, err.Error()

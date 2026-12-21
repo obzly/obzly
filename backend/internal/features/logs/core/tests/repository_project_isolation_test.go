@@ -1,6 +1,7 @@
 package logs_core_tests
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -323,7 +324,7 @@ func Test_DiscoverFields_MultipleProjects_OnlyReturnsProjectFields(t *testing.T)
 	allLogs := MergeLogEntries(project1Logs, project2Logs)
 	StoreTestLogsAndFlush(t, repository, allLogs)
 
-	project1Fields, err := repository.DiscoverFields(project1)
+	project1Fields, err := repository.DiscoverFields(context.Background(), project1)
 	assert.NoError(t, err)
 	assert.NotEmpty(t, project1Fields)
 
@@ -342,7 +343,7 @@ func Test_DiscoverFields_MultipleProjects_OnlyReturnsProjectFields(t *testing.T)
 	assert.False(t, project1FieldMap["project2_field_y"], "Should NOT discover project2_field_y")
 	assert.False(t, project1FieldMap["project2_unique"], "Should NOT discover project2_unique")
 
-	project2Fields, err := repository.DiscoverFields(project2)
+	project2Fields, err := repository.DiscoverFields(context.Background(), project2)
 	assert.NoError(t, err)
 	assert.NotEmpty(t, project2Fields)
 

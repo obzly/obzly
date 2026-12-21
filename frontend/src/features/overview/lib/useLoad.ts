@@ -38,3 +38,20 @@ export const useLoad = <T>(
 
   return state;
 };
+
+type LoadedValues<T extends unknown[]> = { [K in keyof T]: Loaded<T[K]> };
+
+/**
+ * One panel's state from several loads, so panels can share a request: loading while any is,
+ * failed when any failed, and built once all have answered.
+ */
+export const combineLoaded = <T extends unknown[], R>(
+  states: [...LoadedValues<T>],
+  build: (...values: T) => R,
+): Loaded<R> => {
+  const loading = states.some((state) => state.loading);
+  const failed = states.find((state) => state.error !== undefined);
+  if (failed) return { error: failed.error, loading };
+  if (states.some((state) => state.data === undefined)) return { loading };
+  return { data: build(...(states.map((state) => state.data) as T)), loading };
+};

@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	mfa_services "obzly/internal/features/users/mfa/services"
 	sso_dto "obzly/internal/features/users/sso/dto"
 	sso_models "obzly/internal/features/users/sso/models"
 
@@ -28,7 +29,7 @@ func setUpConnectorAtURL(t *testing.T, issuerURL, clientID string) *sso_models.C
 		ClientSecret: "fake-client-secret",
 		ButtonLabel:  "Continue with Test",
 		Enabled:      true,
-	}, adminUserForTest())
+	}, adminUserForTest(), mfa_services.StepUp{})
 	require.NoError(t, err)
 
 	connector, err := connectorRepository.GetByID(response.ID)

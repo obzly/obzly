@@ -8,6 +8,8 @@ type CreateApiKeyRequestDTO struct {
 	Name string `json:"name" binding:"required,min=1,max=100"`
 	// Scopes beyond ingest, which every key has: "cloud", "read" or none.
 	Scopes []string `json:"scopes,omitempty"`
+	// MFACode is the step-up code, required when the caller has MFA enabled.
+	MFACode *string `json:"mfaCode,omitempty"`
 }
 
 type VerifyApiKeyRequestDTO struct {
@@ -29,6 +31,9 @@ type UpdateApiKeyRequestDTO struct {
 	Status *ApiKeyStatus `json:"status,omitempty"`
 	// Scopes replaces the key's scopes when set; ingest always stays.
 	Scopes *[]string `json:"scopes,omitempty"`
+	// MFACode is the step-up code for a status or scope change, required when
+	// the caller has MFA enabled.
+	MFACode *string `json:"mfaCode,omitempty"`
 }
 
 // DeleteApiKeyRequestDTO is the optional DELETE body; MFACode is required only

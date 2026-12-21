@@ -190,6 +190,9 @@ func (s *LogParquetStore) ExecuteQueryForProject(
 	projectID uuid.UUID,
 	request *logs_core.LogQueryRequestDTO,
 ) (*logs_core.LogQueryResponseDTO, error) {
+	if err := logs_core.CheckStorageQueryComplexity(request.Query); err != nil {
+		return nil, err
+	}
 	return s.querier.ExecuteQuery(projectID, request)
 }
 
@@ -199,6 +202,9 @@ func (s *LogParquetStore) StreamQueryForProject(
 	request *logs_core.LogQueryRequestDTO,
 	emit logs_core.SearchEmitter,
 ) (*logs_core.LogQueryResponseDTO, error) {
+	if err := logs_core.CheckStorageQueryComplexity(request.Query); err != nil {
+		return nil, err
+	}
 	return s.querier.ExecuteQueryStream(ctx, projectID, request, emit)
 }
 
@@ -206,6 +212,9 @@ func (s *LogParquetStore) ExecuteSQLQuery(
 	projectID uuid.UUID,
 	request *logs_core.ExecuteSQLQueryRequestDTO,
 ) (*logs_core.SQLQueryResponseDTO, error) {
+	if err := logs_core.CheckStorageQueryComplexity(request.Filter); err != nil {
+		return nil, err
+	}
 	return s.querier.ExecuteSQLQuery(projectID, request)
 }
 
@@ -214,6 +223,9 @@ func (s *LogParquetStore) ExecuteQueryForProjectContext(
 	projectID uuid.UUID,
 	request *logs_core.LogQueryRequestDTO,
 ) (*logs_core.LogQueryResponseDTO, error) {
+	if err := logs_core.CheckStorageQueryComplexity(request.Query); err != nil {
+		return nil, err
+	}
 	return s.querier.ExecuteQueryContext(ctx, projectID, request)
 }
 
@@ -222,6 +234,9 @@ func (s *LogParquetStore) ExecuteSQLQueryContext(
 	projectID uuid.UUID,
 	request *logs_core.ExecuteSQLQueryRequestDTO,
 ) (*logs_core.SQLQueryResponseDTO, error) {
+	if err := logs_core.CheckStorageQueryComplexity(request.Filter); err != nil {
+		return nil, err
+	}
 	return s.querier.ExecuteSQLQueryContext(ctx, projectID, request)
 }
 
@@ -230,6 +245,9 @@ func (s *LogParquetStore) ExecutePatternsContext(
 	projectID uuid.UUID,
 	request *logs_core.PatternsRequestDTO,
 ) (*logs_core.PatternsResponseDTO, error) {
+	if err := logs_core.CheckStorageQueryComplexity(request.Query); err != nil {
+		return nil, err
+	}
 	return s.querier.ExecutePatternsContext(ctx, projectID, request)
 }
 
@@ -240,11 +258,27 @@ func (s *LogParquetStore) ExecuteScopedSQL(
 	return s.querier.ExecuteScopedSQL(projectID, request)
 }
 
+func (s *LogParquetStore) ExecuteCounts(
+	ctx context.Context,
+	projectID uuid.UUID,
+	request *logs_core.CountsRequestDTO,
+) ([]int64, error) {
+	for _, node := range request.Queries {
+		if err := logs_core.CheckStorageQueryComplexity(node); err != nil {
+			return nil, err
+		}
+	}
+	return s.querier.ExecuteCounts(ctx, projectID, request)
+}
+
 func (s *LogParquetStore) ExecuteAggregation(
 	ctx context.Context,
 	projectID uuid.UUID,
 	request *logs_core.AggregationRequestDTO,
 ) (*logs_core.AggregationResponseDTO, error) {
+	if err := logs_core.CheckStorageQueryComplexity(request.Query); err != nil {
+		return nil, err
+	}
 	return s.querier.ExecuteAggregation(ctx, projectID, request)
 }
 
@@ -252,6 +286,9 @@ func (s *LogParquetStore) ExecutePatterns(
 	projectID uuid.UUID,
 	request *logs_core.PatternsRequestDTO,
 ) (*logs_core.PatternsResponseDTO, error) {
+	if err := logs_core.CheckStorageQueryComplexity(request.Query); err != nil {
+		return nil, err
+	}
 	return s.querier.ExecutePatterns(projectID, request)
 }
 
@@ -260,6 +297,9 @@ func (s *LogParquetStore) ExecuteFieldValues(
 	projectID uuid.UUID,
 	request *logs_core.FieldValuesRequestDTO,
 ) (*logs_core.FieldValuesResponseDTO, error) {
+	if err := logs_core.CheckStorageQueryComplexity(request.Query); err != nil {
+		return nil, err
+	}
 	return s.querier.ExecuteFieldValues(ctx, projectID, request)
 }
 
@@ -269,6 +309,9 @@ func (s *LogParquetStore) StreamAggregation(
 	request *logs_core.AggregationRequestDTO,
 	emit logs_core.AggregationEmitter,
 ) (*logs_core.AggregationResponseDTO, error) {
+	if err := logs_core.CheckStorageQueryComplexity(request.Query); err != nil {
+		return nil, err
+	}
 	return s.querier.StreamAggregation(ctx, projectID, request, emit)
 }
 
@@ -277,6 +320,9 @@ func (s *LogParquetStore) ExecutePatternChanges(
 	projectID uuid.UUID,
 	request *logs_core.PatternChangesRequestDTO,
 ) (*logs_core.PatternChangesResponseDTO, error) {
+	if err := logs_core.CheckStorageQueryComplexity(request.Query); err != nil {
+		return nil, err
+	}
 	return s.querier.ExecutePatternChanges(ctx, projectID, request)
 }
 
@@ -285,6 +331,9 @@ func (s *LogParquetStore) ExecuteGroupWindows(
 	projectID uuid.UUID,
 	request *logs_core.GroupWindowsRequestDTO,
 ) (*logs_core.GroupWindowsResponseDTO, error) {
+	if err := logs_core.CheckStorageQueryComplexity(request.Query); err != nil {
+		return nil, err
+	}
 	return s.querier.ExecuteGroupWindows(ctx, projectID, request)
 }
 
@@ -293,6 +342,9 @@ func (s *LogParquetStore) ExecutePatternSamples(
 	projectID uuid.UUID,
 	request *logs_core.PatternSamplesRequestDTO,
 ) (map[string]logs_core.PatternSampleDTO, error) {
+	if err := logs_core.CheckStorageQueryComplexity(request.Query); err != nil {
+		return nil, err
+	}
 	return s.querier.ExecutePatternSamples(ctx, projectID, request)
 }
 
@@ -301,6 +353,9 @@ func (s *LogParquetStore) ExecuteDeploys(
 	projectID uuid.UUID,
 	request *logs_core.DeploysRequestDTO,
 ) (*logs_core.DeploysResponseDTO, error) {
+	if err := logs_core.CheckStorageQueryComplexity(request.Query); err != nil {
+		return nil, err
+	}
 	return s.querier.ExecuteDeploys(ctx, projectID, request)
 }
 
@@ -309,11 +364,14 @@ func (s *LogParquetStore) ExecuteContext(
 	projectID uuid.UUID,
 	request *logs_core.LogContextRequestDTO,
 ) (*logs_core.LogContextResponseDTO, error) {
+	if err := logs_core.CheckStorageQueryComplexity(request.Query); err != nil {
+		return nil, err
+	}
 	return s.querier.ExecuteContext(ctx, projectID, request)
 }
 
-func (s *LogParquetStore) DiscoverFields(projectID uuid.UUID) ([]string, error) {
-	return s.querier.DiscoverFields(projectID)
+func (s *LogParquetStore) DiscoverFields(ctx context.Context, projectID uuid.UUID) ([]string, error) {
+	return s.querier.DiscoverFields(ctx, projectID)
 }
 
 func (s *LogParquetStore) GetProjectLogStats(projectID uuid.UUID) (*logs_core.LogsStatsDTO, error) {
@@ -352,12 +410,41 @@ func (s *LogParquetStore) DeleteOldLogs(projectID uuid.UUID, olderThan time.Time
 	if err != nil {
 		return fmt.Errorf("failed to delete old logs: %w", err)
 	}
-	// The source index forgets sources none of the remaining logs came from.
-	if s.stream == logs_core.StreamLogs {
-		if err := storage.GetDb().Exec("DELETE FROM log_source_index WHERE project_id = ? AND last_seen < ?",
-			projectID, olderThan).Error; err != nil {
-			return fmt.Errorf("failed to prune log sources: %w", err)
-		}
+	return s.pruneSources(projectID, olderThan)
+}
+
+// EnforceQuotas deletes a project's oldest segments over its row-count and
+// size quotas (0 is unlimited), deciding from catalog sums alone.
+func (s *LogParquetStore) EnforceQuotas(projectID uuid.UUID, maxLogs int64, maxSizeMB int) (int, error) {
+	deleted, err := s.compactor.EnforceCountQuota(projectID, maxLogs)
+	if err != nil {
+		return deleted, fmt.Errorf("failed to enforce the log count quota: %w", err)
+	}
+	bySize, err := s.compactor.EnforceSizeQuota(projectID, maxSizeMB)
+	deleted += bySize
+	if err != nil {
+		return deleted, fmt.Errorf("failed to enforce the log size quota: %w", err)
+	}
+	if deleted == 0 || s.stream != logs_core.StreamLogs {
+		return deleted, nil
+	}
+	stats, err := s.segmentRepo.AggregateStatsForProject(projectID, s.stream)
+	if err != nil || stats.OldestTime.IsZero() {
+		return deleted, err
+	}
+	return deleted, s.pruneSources(projectID, stats.OldestTime)
+}
+
+// pruneSources makes the source index forget sources none of the logs from
+// olderThan on came from.
+func (s *LogParquetStore) pruneSources(projectID uuid.UUID, olderThan time.Time) error {
+	if s.stream != logs_core.StreamLogs {
+		return nil
+	}
+	// A stored last_seen can trail the real one by SourceLastSeenStep.
+	if err := storage.GetDb().Exec("DELETE FROM log_source_index WHERE project_id = ? AND last_seen < ?",
+		projectID, olderThan.Add(-logs_core.SourceLastSeenStep)).Error; err != nil {
+		return fmt.Errorf("failed to prune log sources: %w", err)
 	}
 	return nil
 }
@@ -403,7 +490,7 @@ func (s *LogParquetStore) UploadPendingSegments() error {
 
 // ReconcileSegments retires orphaned catalog rows, checks uploaded segments
 // whose local copy is gone (see LogUploader.ReconcileSegments) and backfills
-// token filters. No-op without object storage.
+// token and trace filters. No-op without object storage.
 func (s *LogParquetStore) ReconcileSegments() error {
 	if s.uploader == nil {
 		return nil
@@ -441,6 +528,14 @@ func (s *LogParquetStore) ReconcileSegments() error {
 	done, err := s.uploader.BackfillTokenBlooms(backfillCtx, tokenBloomBackfillBatch, workDir)
 	if done > 0 {
 		logger.GetLogger().Info("Backfilled token filters", "stream", s.stream, "segments", done)
+	}
+	reconcileErr = errors.Join(reconcileErr, err)
+
+	traceCtx, cancelTraces := context.WithTimeout(context.Background(), segments.FilterBackfillTimeout)
+	defer cancelTraces()
+	done, err = s.uploader.BackfillTraceBlooms(traceCtx, segments.FilterBackfillBatch, workDir)
+	if done > 0 {
+		logger.GetLogger().Info("Backfilled trace filters", "stream", s.stream, "segments", done)
 	}
 	return errors.Join(reconcileErr, err)
 }

@@ -1,6 +1,7 @@
 package logs_core_tests
 
 import (
+	"context"
 	"slices"
 	"testing"
 	"time"
@@ -161,7 +162,7 @@ func Test_DiscoverFields_WithCustomFieldsInLogs_ReturnsDiscoveredFields(t *testi
 	allEntries := MergeLogEntries(testLogEntries1, testLogEntries2)
 	StoreTestLogsAndFlush(t, repository, allEntries)
 
-	discoveredFields, discoveryErr := repository.DiscoverFields(projectID)
+	discoveredFields, discoveryErr := repository.DiscoverFields(context.Background(), projectID)
 	assert.NoError(t, discoveryErr)
 	assert.NotNil(t, discoveredFields)
 	assert.IsType(t, []string{}, discoveredFields)
@@ -190,7 +191,7 @@ func Test_DiscoverFields_WithUnavailableRepository_ReturnsError(t *testing.T) {
 	unavailableRepository := logs_core.GetUnavailableLogCoreRepository()
 	projectID := uuid.New()
 
-	discoveredFields, discoveryErr := unavailableRepository.DiscoverFields(projectID)
+	discoveredFields, discoveryErr := unavailableRepository.DiscoverFields(context.Background(), projectID)
 	assert.Error(t, discoveryErr)
 	assert.Nil(t, discoveredFields)
 	assert.Contains(t, discoveryErr.Error(), "logs storage is unavailable")

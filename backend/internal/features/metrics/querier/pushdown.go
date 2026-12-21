@@ -211,7 +211,7 @@ func (q *MetricQuerier) EvaluateRangeFunction(
 
 	from := time.UnixMilli(request.StartMs - request.RangeMs + 1).UTC()
 	to := time.UnixMilli(request.EndMs + 1).UTC().Add(-time.Microsecond)
-	tail, records, err := q.inputs(projectID, from, to, name)
+	tail, records, err := q.inputs(ctx, projectID, from, to, name)
 	if err != nil {
 		return nil, false, err
 	}

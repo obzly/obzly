@@ -1077,8 +1077,8 @@ Kept current as of this writing:
 | Go | 1.27.5 | `Dockerfile` and `Dockerfile.probe` (`golang:1.27.5-bookworm`), `backend/go.mod` (`go` directive), `.github/workflows/ci-release.yml` (`go-version`, 3 jobs), `.github/workflows/vulncheck.yml` |
 | Node.js | 26.15.0 (exact pin, not a floating major tag) | `Dockerfile` (`node:26.15.0-alpine`), `.github/workflows/ci-release.yml` (`node-version`) |
 | TypeScript | 7.0 for `tsc` (the `@typescript/native` alias); the `typescript` name holds the 6.0 API (`@typescript/typescript6`) because typescript-eslint doesn't support 7.0. Drop the alias once it does | `frontend/package.json` |
-| PostgreSQL | 18 | `deploy/docker/docker-compose.yml.example`, `backend/docker-compose.yml.example` (dev/test, what CI's `test-backend` job runs against), `install-obzly.sh` (all `postgres:18-alpine`) |
-| Valkey | 9.2 | `deploy/docker/*.example`, `backend/docker-compose.yml.example`, `deploy/kubernetes/eks/{common,control-plane}/valkey-deployment.yaml`, `deploy/helm/obzly/values.yaml`, `install-obzly.sh` (all `valkey/valkey:9.2-alpine`) |
+| PostgreSQL | 18 | `deploy/docker/docker-compose.yml.example`, `backend/docker-compose.yml.example` (dev/test, what CI's `test-backend` job runs against), `install-obzly.sh` (all `postgres:18-alpine`, pinned by digest; Renovate moves tag and digest together) |
+| Valkey | 9.2 | `deploy/docker/*.example`, `backend/docker-compose.yml.example`, `deploy/kubernetes/eks/{common,control-plane}/valkey-deployment.yaml`, `deploy/helm/obzly/values.yaml`, `install-obzly.sh` (all `valkey/valkey:9.2-alpine`, pinned by digest) |
 
 These have drifted out of sync with each other more than once already (a rebuild/redeploy that
 only bumps one of the files above and not the others is the easy way to reintroduce it) - when
@@ -1417,7 +1417,7 @@ embedded in `api` replicas in HA.
   limit - so the server dropped the connection, the acks were lost and the batches came back only
   after AckWait. The sink (`ingest.Sink`) buffers each project's rows in its own writer (outside the
   30 s force-flush) and writes an L0 segment at `INGEST_L0_TARGET_BYTES` (64 MB) of batches or
-  `INGEST_L0_MAX_AGE` (1 h, floor 5 min), then uploads it and only then acks the batches it covers;
+  `INGEST_L0_MAX_AGE` (10 min, floor 5 min; 1 h before 1.3.5), then uploads it and only then acks the batches it covers;
   a failed upload keeps them held (`+WPI`) and retries each tick. Uploads and acks run in the
   background, in order per project and at most 8 at once per signal, while the shard keeps fetching;
   a project with 2 flushes waiting for their upload holds its shard until one is done, and while
@@ -1898,6 +1898,20 @@ the audit columns with their consumers (items 6, 10c).
   is marked `token_bloom: false` and scanned. Filters go with their segments on deletion and
   are fetched by warm-up and pre-fetch. Building one costs ~1 s and ~2 MB per million rows.
   `obzly_token_filter_skipped_segments_total`.
+- **Trace filters (1.3.5).** The same filter over a segment's distinct `trace_id` values (logs,
+  AI logs, spans), uploaded beside it as `<key>.traces` and recorded as `stats.trace_bloom`
+  (`true`; `false` when it gets none). Built with the token filter when a segment above L0 is
+  uploaded or a merge published, on the token filters' shared DuckDB handle; sized for the file's
+  distinct ids at 1% false positives (~1.2 bytes an id, 1 KB minimum), none past 4 million ids.
+  Span `GetTrace`/`GetTraces` (trace view, Jaeger API, correlation rehydrate) and log queries whose
+  ANDed conditions include `trace_id =` or `IN` send the ids with their fragments; each executor
+  skips segments whose filter holds none of them, and reads every segment without one (L0 flushes,
+  older data, unreadable filters), so no row is missed. The flags are booleans, so planning's slim
+  stats keep them and retention deletes a segment's filters with it. Each logs and spans reconcile
+  pass backfills up to 20 uploaded segments without one (newest first), fetching only the
+  `trace_id` column's pages (`segments.FetchColumns`); a file without the column (old logs) gets an
+  empty filter. 40 segments of 1,000 spans: a lookup opened 40 segments (952 KB) before, 1 (24 KB)
+  after. `obzly_trace_filter_skipped_segments_total{stream}`.
 - **Text search.** A `contains` condition compiles to DuckDB `contains(column, ?)`, not
   `LIKE '%v%' ESCAPE '\'`: the ESCAPE clause turns off DuckDB's substring fast path (3.4 s against
   0.96 s over 20M log-like rows). Same matches, case-sensitive, `%` and `_` literal.
@@ -2168,7 +2182,7 @@ handle kind (writer, querier per stream, compactor, token filter, tail merger, f
 `duckdb_memory()` at scrape time (a handle that misses the scrape timeout reports its last reading),
 beside `obzly_duckdb_memory_limit_bytes` — every handle now has an explicit `memory_limit` (DuckDB's
 default is 80% of RAM each). All writers share one database (384 MB), all compactors one (1 GB, where a
-gate lets one in-memory sort or several streaming merges run at a time) and both token filter builders
+gate lets one in-memory sort or several streaming merges run at a time) and the token and trace filter builders
 one (384 MB); a worker's four search handles get 1/16 of the pod each (256-512 MB, 2 threads). Each
 replica logs the sum of the caps plus 25% for Go at startup (about 4.1 GB on a 4 GiB worker), warning
 when it is over the container limit; and a seed Grafana dashboard, `deploy/observability/grafana/obzly-overview.json`,

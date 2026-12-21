@@ -23,6 +23,7 @@ import (
 	projects_services "obzly/internal/features/projects/services"
 	spans_core "obzly/internal/features/spans/core"
 	users_models "obzly/internal/features/users/models"
+	"obzly/internal/query/resultcache"
 	"obzly/internal/util/querylimit"
 
 	"github.com/google/uuid"
@@ -59,6 +60,10 @@ type DashboardService struct {
 	folderRepository    *dashboards_repositories.FolderRepository
 	projectService      *projects_services.ProjectService
 	panelQueryLimiter   *querylimit.Limiter
+	// results shares SQL, span and metric panel results across replicas
+	// (shared_panels.go); sqlLimiter caps a project's SQL panels at once.
+	results    *resultcache.Cache
+	sqlLimiter *querylimit.Limiter
 }
 
 func (s *DashboardService) ListDashboards(
@@ -75,6 +80,23 @@ func (s *DashboardService) ListDashboards(
 	}
 
 	return &dashboards_dto.ListDashboardsResponseDTO{Dashboards: dashboards}, nil
+}
+
+// ListDashboardSummaries is ListDashboards without tabs and variables.
+func (s *DashboardService) ListDashboardSummaries(
+	projectID uuid.UUID,
+	user *users_models.User,
+) (*dashboards_dto.ListDashboardSummariesResponseDTO, error) {
+	if err := s.requireAccess(projectID, user); err != nil {
+		return nil, err
+	}
+
+	dashboards, err := s.dashboardRepository.ListSummariesByProject(projectID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list dashboards: %w", err)
+	}
+
+	return &dashboards_dto.ListDashboardSummariesResponseDTO{Dashboards: dashboards}, nil
 }
 
 func (s *DashboardService) GetDashboard(
@@ -318,22 +340,15 @@ func (s *DashboardService) ExecutePanelQuery(
 	if err := validatePanelQuery(request); err != nil {
 		return nil, err
 	}
+	if sharedSources[request.Panel.EffectiveSource()] {
+		return s.sharedPanelQuery(ctx, projectID, request, &user.ID)
+	}
 	release, err := s.panelQueryLimiter.Acquire(ctx, user.ID)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
-
-	switch request.Panel.EffectiveSource() {
-	case dashboards_models.PanelSourceLogsSQL:
-		return s.executeSQLPanelQuery(ctx, projectID, request)
-	case dashboards_models.PanelSourceSpans:
-		return s.executeSpanPanelQuery(projectID, request)
-	case dashboards_models.PanelSourceMetrics:
-		return s.executeMetricPanelQuery(ctx, projectID, request)
-	default:
-		return s.executeLogPanelQuery(ctx, projectID, request)
-	}
+	return s.executeLogPanelQuery(ctx, projectID, request)
 }
 
 // StreamPanelQuery is ExecutePanelQuery emitting a time-bucketed logs panel
@@ -363,21 +378,23 @@ func (s *DashboardService) StreamPanelQuery(
 	if err := validatePanelQuery(request); err != nil {
 		return err
 	}
-	release, err := s.panelQueryLimiter.Acquire(ctx, user.ID)
-	if err != nil {
-		return err
-	}
-	defer release()
-	// Started before a SQL panel runs: materializing its window can take
-	// longer than a proxy waits for a silent response, and heartbeats cover it.
-	start()
 	if source == dashboards_models.PanelSourceLogsSQL {
-		response, err := s.executeSQLPanelQuery(ctx, projectID, request)
+		// Started before a SQL panel runs: reading its window can take
+		// longer than a proxy waits for a silent response, and heartbeats
+		// cover it (and a wait for another replica's run of it).
+		start()
+		response, err := s.sharedPanelQuery(ctx, projectID, request, &user.ID)
 		if err != nil {
 			return err
 		}
 		return emit(response)
 	}
+	release, err := s.panelQueryLimiter.Acquire(ctx, user.ID)
+	if err != nil {
+		return err
+	}
+	defer release()
+	start()
 	_, err = logs_core.GetLogCoreRepository().StreamAggregation(ctx, projectID, logAggregationRequest(request),
 		func(buckets []logs_core.AggregationBucketDTO) error {
 			return emit(&dashboards_dto.PanelQueryResponseDTO{Buckets: panelBuckets(buckets)})
@@ -460,6 +477,7 @@ func (s *DashboardService) executeLogPanelQuery(
 }
 
 func (s *DashboardService) executeSpanPanelQuery(
+	ctx context.Context,
 	projectID uuid.UUID,
 	request *dashboards_dto.PanelQueryRequestDTO,
 ) (*dashboards_dto.PanelQueryResponseDTO, error) {
@@ -493,7 +511,7 @@ func (s *DashboardService) executeSpanPanelQuery(
 		ScanBudget:    config.GetEnv().QueryMaxScanBytes,
 	}
 
-	response, err := spans_core.GetSpanCoreRepository().ExecuteAggregation(projectID, aggregationRequest)
+	response, err := spans_core.GetSpanCoreRepository().ExecuteAggregation(ctx, projectID, aggregationRequest)
 	if err != nil {
 		return nil, panelQueryError(err)
 	}
@@ -516,14 +534,10 @@ func (s *DashboardService) executeMetricPanelQuery(
 	projectID uuid.UUID,
 	request *dashboards_dto.PanelQueryRequestDTO,
 ) (*dashboards_dto.PanelQueryResponseDTO, error) {
-	query := metrics_promql.NormalizePromQL(strings.TrimSpace(request.Panel.PromQuery))
+	query, start, end, step := metricPanelRange(request)
 	if query == "" {
 		return &dashboards_dto.PanelQueryResponseDTO{Buckets: []dashboards_dto.PanelBucketDTO{}}, nil
 	}
-
-	start, end := resolveMetricPanelTimeRange(request.TimeRange)
-	step := metricPanelStep(request.Panel.BucketMs, start, end)
-	start, end = alignToStep(start, end, step)
 
 	if err := metrics_promql.ValidateRangeQueryResolution(start, end, step); err != nil {
 		return nil, err
@@ -558,6 +572,16 @@ func (s *DashboardService) executeMetricPanelQuery(
 	}
 
 	return &dashboards_dto.PanelQueryResponseDTO{Buckets: buckets}, nil
+}
+
+// metricPanelRange is the panel's normalized PromQL and the range query it
+// runs: the window aligned to the step.
+func metricPanelRange(request *dashboards_dto.PanelQueryRequestDTO) (string, time.Time, time.Time, time.Duration) {
+	query := metrics_promql.NormalizePromQL(strings.TrimSpace(request.Panel.PromQuery))
+	start, end := resolveMetricPanelTimeRange(request.TimeRange)
+	step := metricPanelStep(request.Panel.BucketMs, start, end)
+	start, end = alignToStep(start, end, step)
+	return query, start, end, step
 }
 
 // resolveMetricPanelTimeRange defaults to the last hour: a PromQL range
@@ -933,6 +957,9 @@ func normalizePanels(panels []dashboards_models.Panel) (dashboards_models.Panels
 		if panel.Query != nil {
 			if encoded, err := json.Marshal(panel.Query); err != nil || len(encoded) > maxTextBytes {
 				return nil, fmt.Errorf("a panel query can't be longer than %d bytes", maxTextBytes)
+			}
+			if err := logs_core.CheckQueryComplexity(panel.Query); err != nil {
+				return nil, fmt.Errorf("panel %q: %w", panel.Title, err)
 			}
 		}
 

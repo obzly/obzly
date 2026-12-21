@@ -26,6 +26,8 @@ data:
   VALKEY_IS_SSL: {{ .Values.valkey.external.ssl | quote }}
   {{- end }}
   LOGS_DATA_DIR: "/obzly-data/segments"
+  # On the /tmp emptyDir: the root filesystem is read-only.
+  RUNTIME_CONFIG_FILE: "/tmp/obzly/runtime-config.js"
   OTLP_GRPC_PORT: "4317"
   METRICS_ADDR: {{ ternary (printf ":%v" .Values.metrics.port) "off" .Values.metrics.enabled | quote }}
   ADMIN_EMAIL: {{ .Values.config.adminEmail | quote }}

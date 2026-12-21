@@ -89,6 +89,15 @@ spec:
               value: {{ .Values.querier.warmHours | quote }}
             - name: QUERIER_WARM_WAIT_SECONDS
               value: {{ .Values.querier.warmWaitSeconds | quote }}
+            {{- with .Values.querier.concurrency }}
+            - name: QUERIER_CONCURRENCY
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.querier.threads }}
+            - name: QUERIER_THREADS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with include "obzly.databaseEnv" (dict "root" . "tier" .Values.querier) }}{{ . | nindent 12 }}{{ end }}
             {{- with include "obzly.brokerClientTlsEnv" . }}{{ . | nindent 12 }}{{ end }}
             {{- if $resultsTLS }}
             - name: QUERY_RESULTS_TLS_CERT_FILE
@@ -120,6 +129,7 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /obzly-data
+            {{- include "obzly.scratchMounts" dict | nindent 12 }}
             {{- with include "obzly.brokerClientTlsMount" . }}{{ . | nindent 12 }}{{ end }}
             {{- if $resultsTLS }}
             # A directory mount, so a renewed certificate is picked up live.
@@ -129,8 +139,8 @@ spec:
             {{- end }}
           resources:
             {{- toYaml .Values.querier.resources | nindent 12 }}
-      {{- if or (not $persistent) $resultsTLS .Values.tls.broker.secretName }}
       volumes:
+        {{- include "obzly.scratchVolumes" dict | nindent 8 }}
         {{- if not $persistent }}
         - name: data
           emptyDir:
@@ -142,7 +152,6 @@ spec:
             secretName: {{ $resultsTLS }}
         {{- end }}
         {{- with include "obzly.brokerClientTlsVolume" . }}{{ . | nindent 8 }}{{ end }}
-      {{- end }}
   {{- if $persistent }}
   volumeClaimTemplates:
     - metadata:
@@ -159,8 +168,8 @@ spec:
 {{- if .Values.querier.networkPolicy }}
 ---
 # An executor runs SQL over any project's segments: only api pods may
-# reach its results port (QUERIER_TOKEN is the second check). Metrics stay
-# open to scrapers.
+# reach its results port (QUERIER_TOKEN is the second check), and only
+# metrics.scrapers its metrics port.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -182,9 +191,13 @@ spec:
         - protocol: TCP
           port: 4319
     {{- if .Values.metrics.enabled }}
+    {{- if .Values.metrics.scrapers }}
     - from:
-        - namespaceSelector: {}
+        {{- toYaml .Values.metrics.scrapers | nindent 8 }}
       ports:
+    {{- else }}
+    - ports:
+    {{- end }}
         - protocol: TCP
           port: {{ .Values.metrics.port }}
     {{- end }}

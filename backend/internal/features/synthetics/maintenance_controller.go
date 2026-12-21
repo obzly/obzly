@@ -21,7 +21,7 @@ func (c *Controller) registerMaintenanceRoutes(router *gin.RouterGroup) {
 
 // ListMaintenance
 // @Summary List maintenance windows
-// @Description Every window with its state (active, upcoming, past, paused), current or next occurrence and the monitors it covers
+// @Description Every window with its state (active, upcoming, past, paused), current or next occurrence and the monitors it covers. Non-admins see only windows covering monitors whose project they can read
 // @Tags synthetics
 // @Produce json
 // @Security BearerAuth
@@ -29,10 +29,11 @@ func (c *Controller) registerMaintenanceRoutes(router *gin.RouterGroup) {
 // @Failure 401 {object} map[string]string
 // @Router /synthetics/maintenance [get]
 func (c *Controller) ListMaintenance(ctx *gin.Context) {
-	if _, ok := currentUser(ctx); !ok {
+	user, ok := currentUser(ctx)
+	if !ok {
 		return
 	}
-	windows, err := c.service.ListMaintenance()
+	windows, err := c.service.ListMaintenance(user)
 	respond(ctx, windows, err)
 }
 
@@ -46,14 +47,15 @@ func (c *Controller) ListMaintenance(ctx *gin.Context) {
 // @Failure 404 {object} map[string]string
 // @Router /synthetics/maintenance/{id} [get]
 func (c *Controller) GetMaintenance(ctx *gin.Context) {
-	if _, ok := currentUser(ctx); !ok {
+	user, ok := currentUser(ctx)
+	if !ok {
 		return
 	}
 	id, ok := pathID(ctx)
 	if !ok {
 		return
 	}
-	window, err := c.service.GetMaintenance(id)
+	window, err := c.service.GetMaintenance(user, id)
 	respond(ctx, window, err)
 }
 
@@ -199,7 +201,8 @@ func (c *Controller) StartMaintenance(ctx *gin.Context) {
 // @Failure 400 {object} map[string]string
 // @Router /synthetics/maintenance/occurrences [get]
 func (c *Controller) MaintenanceOccurrences(ctx *gin.Context) {
-	if _, ok := currentUser(ctx); !ok {
+	user, ok := currentUser(ctx)
+	if !ok {
 		return
 	}
 	from, errFrom := time.Parse(time.RFC3339, ctx.Query("from"))
@@ -208,7 +211,7 @@ func (c *Controller) MaintenanceOccurrences(ctx *gin.Context) {
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": "from and to must be RFC 3339 times"})
 		return
 	}
-	occurrences, err := c.service.MaintenanceOccurrences(from.UTC(), to.UTC())
+	occurrences, err := c.service.MaintenanceOccurrences(user, from.UTC(), to.UTC())
 	respond(ctx, occurrences, err)
 }
 

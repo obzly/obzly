@@ -13,11 +13,11 @@ type QueryValidator struct {
 }
 
 const (
-	// Query complexity limits
-	maxQueryDepth    = 10   // Maximum nesting depth
-	maxQueryNodes    = 50   // Maximum total nodes in query tree
+	// Query complexity limits, shared with saved filters (logs_core).
+	maxQueryDepth    = logs_core.MaxQueryDepth
+	maxQueryNodes    = logs_core.MaxQueryNodes
 	maxValueLength   = 1000 // Maximum value length
-	maxChildrenCount = 20   // Maximum children per logical node
+	maxChildrenCount = logs_core.MaxQueryChildren
 )
 
 func (v *QueryValidator) ValidateQuery(query *logs_core.QueryNode) error {

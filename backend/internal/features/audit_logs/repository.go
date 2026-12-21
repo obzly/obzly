@@ -26,9 +26,10 @@ func (r *AuditLogRepository) RecentForOrg(orgID uuid.UUID, limit int) ([]*AuditL
 	return logs, err
 }
 
-// AuditLogFilter narrows and orders the global or a project's audit log.
+// AuditLogFilter narrows and orders the global, a project's or a user's audit log.
 type AuditLogFilter struct {
 	ProjectID  *uuid.UUID // nil = every project (the global log)
+	UserID     *uuid.UUID // one user's entries
 	BeforeDate *time.Time
 	User       string // matches user name or email
 	Action     string // matches the message
@@ -36,6 +37,14 @@ type AuditLogFilter struct {
 	SortOrder  string // "desc" (default) or "asc"
 	Category   string // exact; "" = every entry
 	TokenID    *uuid.UUID
+	// After: the page starts after this entry (keyset paging, createdAt order only).
+	After *AuditLogCursor
+}
+
+// AuditLogCursor is the last entry of a page, in created_at, id order.
+type AuditLogCursor struct {
+	CreatedAt time.Time
+	ID        uuid.UUID
 }
 
 // likePattern turns a search term into a case-insensitive substring pattern,
@@ -51,6 +60,10 @@ func (f AuditLogFilter) where() (string, []any) {
 	if f.ProjectID != nil {
 		clauses = append(clauses, "al.project_id = ?")
 		args = append(args, *f.ProjectID)
+	}
+	if f.UserID != nil {
+		clauses = append(clauses, "al.user_id = ?")
+		args = append(args, *f.UserID)
 	}
 	if f.BeforeDate != nil {
 		clauses = append(clauses, "al.created_at < ?")
@@ -78,17 +91,38 @@ func (f AuditLogFilter) where() (string, []any) {
 	return " WHERE " + strings.Join(clauses, " AND "), args
 }
 
-// orderBy is built only from fixed strings, never from the request text.
+// pageWhere is where() plus the keyset condition, which a count leaves out.
+func (f AuditLogFilter) pageWhere() (string, []any) {
+	where, args := f.where()
+	if f.After == nil || f.SortBy == "user" {
+		return where, args
+	}
+	condition := "(al.created_at, al.id) < (?, ?)"
+	if f.ascending() {
+		condition = "(al.created_at, al.id) > (?, ?)"
+	}
+	args = append(args, f.After.CreatedAt, f.After.ID)
+	if where == "" {
+		return " WHERE " + condition, args
+	}
+	return where + " AND " + condition, args
+}
+
+func (f AuditLogFilter) ascending() bool { return strings.EqualFold(f.SortOrder, "asc") }
+
+// orderBy is built only from fixed strings, never from the request text. The
+// id breaks ties, so keyset pages neither skip nor repeat entries.
 func (f AuditLogFilter) orderBy() string {
 	direction := "DESC"
-	if strings.EqualFold(f.SortOrder, "asc") {
+	if f.ascending() {
 		direction = "ASC"
 	}
 	if f.SortBy == "user" {
 		// System entries (no user) sort after named users either way.
-		return fmt.Sprintf(" ORDER BY COALESCE(u.name, u.email) %s NULLS LAST, al.created_at DESC", direction)
+		return fmt.Sprintf(" ORDER BY COALESCE(u.name, u.email) %s NULLS LAST, al.created_at DESC, al.id DESC",
+			direction)
 	}
-	return " ORDER BY al.created_at " + direction
+	return fmt.Sprintf(" ORDER BY al.created_at %s, al.id %s", direction, direction)
 }
 
 const globalAuditLogFrom = `
@@ -96,10 +130,11 @@ const globalAuditLogFrom = `
 		LEFT JOIN users u ON al.user_id = u.id
 		LEFT JOIN projects p ON al.project_id = p.id`
 
+// List reads one page: after filter.After when set (keyset), else at offset.
 func (r *AuditLogRepository) List(limit, offset int, filter AuditLogFilter) ([]*AuditLogDTO, error) {
 	var auditLogs = make([]*AuditLogDTO, 0)
 
-	where, args := filter.where()
+	where, args := filter.pageWhere()
 	sql := `
 		SELECT
 			al.id,
@@ -112,6 +147,9 @@ func (r *AuditLogRepository) List(limit, offset int, filter AuditLogFilter) ([]*
 			p.name as project_name,
 			al.token_id,
 			al.category` + globalAuditLogFrom + where + filter.orderBy() + " LIMIT ? OFFSET ?"
+	if filter.After != nil {
+		offset = 0
+	}
 	args = append(args, limit, offset)
 
 	err := storage.GetDb().Raw(sql, args...).Scan(&auditLogs).Error
@@ -146,60 +184,21 @@ func (r *AuditLogRepository) RecentTokenCalls(userID, tokenID uuid.UUID, limit i
 	return logs, err
 }
 
-func (r *AuditLogRepository) GetByUser(
-	userID uuid.UUID,
-	limit, offset int,
-	beforeDate *time.Time,
-) ([]*AuditLogDTO, error) {
-	var auditLogs = make([]*AuditLogDTO, 0)
-
-	sql := `
-		SELECT 
-			al.id,
-			al.user_id,
-			al.project_id,
-			al.message,
-			al.created_at,
-			u.email as user_email,
-			u.name as user_name,
-			p.name as project_name
-		FROM audit_logs al
-		LEFT JOIN users u ON al.user_id = u.id
-		LEFT JOIN projects p ON al.project_id = p.id
-		WHERE al.user_id = ?`
-
-	args := []interface{}{userID}
-
-	if beforeDate != nil {
-		sql += " AND al.created_at < ?"
-		args = append(args, *beforeDate)
-	}
-
-	sql += " ORDER BY al.created_at DESC LIMIT ? OFFSET ?"
-	args = append(args, limit, offset)
-
-	err := storage.GetDb().Raw(sql, args...).Scan(&auditLogs).Error
-
-	return auditLogs, err
-}
-
-func (r *AuditLogRepository) Count(filter AuditLogFilter) (int64, error) {
-	var count int64
+// CountUpTo counts the entries matching filter, stopping past limit: a full
+// count read the whole table for every page. capped says there are more.
+func (r *AuditLogRepository) CountUpTo(filter AuditLogFilter, limit int) (count int64, capped bool, err error) {
 	where, args := filter.where()
-	err := storage.GetDb().Raw("SELECT COUNT(*)"+globalAuditLogFrom+where, args...).Scan(&count).Error
-	return count, err
-}
-
-func (r *AuditLogRepository) CountByUser(userID uuid.UUID, beforeDate *time.Time) (int64, error) {
-	var count int64
-	query := storage.GetDb().Model(&AuditLog{}).Where("user_id = ?", userID)
-
-	if beforeDate != nil {
-		query = query.Where("created_at < ?", *beforeDate)
+	from := " FROM audit_logs al"
+	if strings.TrimSpace(filter.User) != "" {
+		from += " LEFT JOIN users u ON al.user_id = u.id"
 	}
-
-	err := query.Count(&count).Error
-	return count, err
+	args = append(args, limit+1)
+	err = storage.GetDb().Raw("SELECT count(*) FROM (SELECT 1"+from+where+" LIMIT ?) matched", args...).
+		Scan(&count).Error
+	if count > int64(limit) {
+		return int64(limit), true, err
+	}
+	return count, false, err
 }
 
 // DeleteCategoryBefore deletes up to limit entries of category created

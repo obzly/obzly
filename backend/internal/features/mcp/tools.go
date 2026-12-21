@@ -370,7 +370,8 @@ func (t *toolSet) register(server *mcp.Server) {
 		"Evaluate PromQL over a range (or instant). Returns up to maxSeries series (default 20, max 100) with "+
 			"points as [unixSeconds, value]. Window: default 1h, at most 92 days."+jobNote+untrustedNote),
 		wrap("query_metrics", untrusted(t.queryMetrics)))
-	mcp.AddTool(server, add("list_dashboards", "Dashboards in a project."+untrustedNote),
+	mcp.AddTool(server, add("list_dashboards",
+		"Dashboards in a project, without their panels (get_dashboard has them)."+untrustedNote),
 		wrap("list_dashboards", untrusted(t.listDashboards)))
 	mcp.AddTool(server, add("get_dashboard",
 		"One dashboard's definition: panels and their queries."+untrustedNote),
@@ -1242,8 +1243,9 @@ func (t *toolSet) listDashboards(ctx context.Context, user *users_models.User, a
 		return nil, err
 	}
 	var response map[string]any
+	// Summaries: get_dashboard reads a dashboard's panels.
 	if err := t.exec.siteCall(ctx, user, args.Site, http.MethodGet,
-		"/projects/dashboards/"+projectID, nil, nil, &response); err != nil {
+		"/projects/dashboards/"+projectID, url.Values{"view": {"summary"}}, nil, &response); err != nil {
 		return nil, err
 	}
 	links := t.links(args.Site, projectID)

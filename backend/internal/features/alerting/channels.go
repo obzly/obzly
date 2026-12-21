@@ -3,6 +3,7 @@ package alerting
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"obzly/internal/config"
 	"obzly/internal/features/sharedconfig"
 	"obzly/internal/util/egress"
+	"obzly/internal/util/logger"
 )
 
 const (
@@ -147,11 +149,10 @@ func (s *sender) post(ctx context.Context, target string, headers map[string]str
 	}
 	response, err := s.httpClient().Do(request)
 	if err != nil {
-		var urlErr *url.Error
-		if errors.As(err, &urlErr) {
-			return fmt.Errorf("request failed: %w", urlErr.Err)
-		}
-		return fmt.Errorf("request failed: %w", err)
+		// The detail can carry the cluster resolver's address or what a name
+		// resolves to internally; project owners see only fixed text.
+		logger.GetLogger().Warn("notification delivery failed", "host", request.URL.Host, "error", err)
+		return deliveryError(err)
 	}
 	defer func() { _ = response.Body.Close() }()
 	_, _ = egress.ReadLimited(response.Body, responseLimit)
@@ -159,6 +160,27 @@ func (s *sender) post(ctx context.Context, target string, headers map[string]str
 		return fmt.Errorf("receiver answered HTTP %d", response.StatusCode)
 	}
 	return nil
+}
+
+// deliveryError is a failed request as fixed text: which kind of failure,
+// never addresses, resolver answers or certificate names.
+func deliveryError(err error) error {
+	var certificate *tls.CertificateVerificationError
+	var timeout interface{ Timeout() bool }
+	switch {
+	case errors.Is(err, egress.ErrRedirect):
+		return errors.New("request failed: the receiver answered with a redirect, which isn't followed")
+	case errors.Is(err, egress.ErrRefused):
+		return errors.New("request failed: the receiver's address isn't allowed (private, loopback and " +
+			"metadata addresses are refused unless ALERT_EGRESS_ALLOWLIST covers them)")
+	case errors.Is(err, egress.ErrResolve):
+		return errors.New("request failed: the receiver's host name could not be resolved")
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &timeout) && timeout.Timeout():
+		return errors.New("request failed: the receiver didn't answer in time")
+	case errors.As(err, &certificate):
+		return errors.New("request failed: the receiver's TLS certificate isn't trusted")
+	}
+	return errors.New("request failed: could not connect to the receiver")
 }
 
 // slackBody is the message with a side bar coloured by severity and status.

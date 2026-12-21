@@ -42,7 +42,7 @@ spec:
       serviceAccountName: obi-k8s-cache
       containers:
         - name: k8s-cache
-          image: otel/opentelemetry-ebpf-k8s-cache:v0.14.0
+          image: otel/opentelemetry-ebpf-k8s-cache:v0.14.0@sha256:e3c31fcbb8c014f78b1a567cfa8f45cb150f3c38250f13a1d88f8fd9ab1b8138
           ports:
             - containerPort: 50055
 ---

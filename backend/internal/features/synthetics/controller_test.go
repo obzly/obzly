@@ -57,15 +57,22 @@ func Test_ChecksAPI_AdminsManage_MembersRead_SecretsNeverReturned(t *testing.T) 
 	require.Len(t, listed, 1)
 	require.Equal(t, "Bearer ${env:ORDERS_TOKEN}", listed[0].Definition.Request.Headers["Authorization"])
 
-	// Members read a summary: no headers (inline secrets), body, assertions
-	// or secret names - and no address, without access to the project.
+	// Members who can read the project get a summary: no headers (inline
+	// secrets), body, assertions or secret names.
+	reader := readerFor(t, destination)
 	for _, path := range []string{"/api/v1/synthetics/checks", "/api/v1/synthetics/checks/" + created.ID.String()} {
-		response := test_utils.MakeGetRequest(t, router, path, bearer(member), http.StatusOK)
+		response := test_utils.MakeGetRequest(t, router, path, bearer(reader), http.StatusOK)
 		require.NotContains(t, string(response.Body), "ORDERS_TOKEN", path)
 		require.NotContains(t, string(response.Body), "assertions", path)
-		require.NotContains(t, string(response.Body), "api.example.com", path)
 		require.Contains(t, string(response.Body), created.Destination.ProjectID, path)
 	}
+	// Others don't see the monitor at all.
+	var others []synthetics.CheckView
+	test_utils.MakeGetRequestAndUnmarshal(t, router, "/api/v1/synthetics/checks", bearer(member), http.StatusOK,
+		&others)
+	require.Empty(t, others)
+	test_utils.MakeGetRequest(t, router, "/api/v1/synthetics/checks/"+created.ID.String(), bearer(member),
+		http.StatusNotFound)
 
 	duplicate := httpCheckRequest("orders api", destination.ID)
 	response = test_utils.MakePostRequest(
@@ -92,7 +99,8 @@ func Test_ChecksAPI_AdminsManage_MembersRead_SecretsNeverReturned(t *testing.T) 
 }
 
 // A monitor's address is shown to users who can read the project it reports
-// to, without the credentials and query string it may carry; others see none.
+// to, without the credentials and query string it may carry; others don't
+// see the monitor.
 func Test_ChecksAPI_MonitorAddress_OnlyForUsersWithProjectAccess(t *testing.T) {
 	router, admin, _ := setup(t)
 	reader := users_testing.CreateTestUser(users_enums.UserRoleMember)
@@ -122,7 +130,8 @@ func Test_ChecksAPI_MonitorAddress_OnlyForUsersWithProjectAccess(t *testing.T) {
 	require.Equal(t, "https://internal.contoso.example/health", seen.Definition.Request.URL)
 	response := test_utils.MakeGetRequest(t, router, "/api/v1/synthetics/checks", bearer(outsider.Token), http.StatusOK)
 	require.NotContains(t, string(response.Body), "contoso.example/health")
-	require.Contains(t, string(response.Body), "Contoso health")
+	require.NotContains(t, string(response.Body), "Contoso health")
+	test_utils.MakeGetRequest(t, router, path, bearer(outsider.Token), http.StatusNotFound)
 }
 
 // Saves carry the version the editor loaded, so one admin can't silently
@@ -509,7 +518,7 @@ func Test_Test_FromTheControlPlane_RefusesLoopbackPrivateAndMetadataAddresses(t 
 		require.Len(t, run.Tasks, 1)
 		require.True(t, run.Tasks[0].Result.FromControlPlane)
 		require.Equal(t, spec.StatusDown, run.Tasks[0].Result.Status)
-		require.Contains(t, run.Tasks[0].Result.Error, "not public")
+		require.Regexp(t, "not public|metadata endpoint", run.Tasks[0].Result.Error)
 	}
 }
 
@@ -716,4 +725,28 @@ func probeRequest(
 
 func bearer(token string) string {
 	return "Bearer " + token
+}
+
+// readerFor is a member who can read the destinations' projects (a project grant
+// on each one's Site): non-admins see only monitors reporting to those.
+func readerFor(t *testing.T, destinations ...synthetics.Destination) string {
+	t.Helper()
+	db := storage.GetDb()
+	reader := users_testing.CreateTestUser(users_enums.UserRoleMember)
+	for _, destination := range destinations {
+		created := db.Exec("INSERT INTO sites (id, name, api_url, enabled, created_at, updated_at) "+
+			"VALUES (?, ?, ?, TRUE, NOW(), NOW()) ON CONFLICT (id) DO NOTHING",
+			destination.SiteID, "Contoso", "https://"+destination.SiteID+".example.com")
+		require.NoError(t, created.Error)
+		if created.RowsAffected == 1 {
+			siteID := destination.SiteID
+			t.Cleanup(func() { _ = db.Exec("DELETE FROM sites WHERE id = ?", siteID).Error })
+		}
+		projectID := uuid.MustParse(destination.ProjectID)
+		require.NoError(t, (&control_plane_repositories.GrantRepository{}).Create(&control_plane_models.SiteGrant{
+			UserID: reader.UserID, SiteID: destination.SiteID, ProjectID: &projectID, Role: "PROJECT_VIEWER",
+			CreatedBy: reader.UserID,
+		}))
+	}
+	return reader.Token
 }

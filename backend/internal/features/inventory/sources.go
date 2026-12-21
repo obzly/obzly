@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	prom_labels "github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql"
+	"golang.org/x/sync/errgroup"
 )
 
 // anchorMetrics are the series the inventory discovers assets from: one
@@ -81,6 +82,9 @@ var valueQueries = map[string]string{
 	"docker_memory_percent": `avg by (host_name, container_name, container_id) (container_memory_percent{k8s_pod_name=""})`,
 }
 
+// valueQueryConcurrency bounds a build's value queries in flight.
+const valueQueryConcurrency = 4
+
 // hourlyQueries change slowly and read a day of data: run at most hourly
 // per project.
 var hourlyQueries = map[string]bool{"container_restarts_24h": true}
@@ -130,21 +134,9 @@ func (c *storageCollector) collect(ctx context.Context, projectID uuid.UUID, now
 	}
 	snap.series = series
 	if len(series) > 0 {
-		for name, expression := range valueQueries {
-			if samples, ok := c.hourly.get(projectID, name, now); ok && hourlyQueries[name] {
-				snap.values[name] = samples
-				continue
-			}
-			samples, err := instant(ctx, projectID, expression, now)
-			if err != nil {
-				c.log.Debug("inventory value query failed", "projectId", projectID, "query", name, "error", err)
-				continue
-			}
-			snap.values[name] = samples
-			if hourlyQueries[name] {
-				c.hourly.put(projectID, name, now, samples)
-			}
-		}
+		snap.values = c.values(projectID, now, func(expression string) ([]sample, error) {
+			return instant(ctx, projectID, expression, now)
+		})
 		addPodValuesFromContainers(snap.values)
 	}
 
@@ -172,6 +164,44 @@ func (c *storageCollector) collect(ctx context.Context, projectID uuid.UUID, now
 		c.log.Warn("inventory: can't read firing alerts", "projectId", projectID, "error", err)
 	}
 	return snap, nil
+}
+
+// values runs valueQueries, at most valueQueryConcurrency at a time: one by
+// one, a project's 30-odd queries took most of a build. A failed query is
+// left out.
+func (c *storageCollector) values(
+	projectID uuid.UUID,
+	now time.Time,
+	run func(expression string) ([]sample, error),
+) map[string][]sample {
+	values := map[string][]sample{}
+	var mu sync.Mutex
+	var group errgroup.Group
+	group.SetLimit(valueQueryConcurrency)
+	for name, expression := range valueQueries {
+		if samples, ok := c.hourly.get(projectID, name, now); ok && hourlyQueries[name] {
+			mu.Lock()
+			values[name] = samples
+			mu.Unlock()
+			continue
+		}
+		group.Go(func() error {
+			samples, err := run(expression)
+			if err != nil {
+				c.log.Debug("inventory value query failed", "projectId", projectID, "query", name, "error", err)
+				return nil
+			}
+			if hourlyQueries[name] {
+				c.hourly.put(projectID, name, now, samples)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			values[name] = samples
+			return nil
+		})
+	}
+	_ = group.Wait()
+	return values
 }
 
 // podLogCounts is each pod's log lines and error lines in the last 15

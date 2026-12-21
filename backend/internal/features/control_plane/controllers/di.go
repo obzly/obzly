@@ -2,6 +2,7 @@ package control_plane_controllers
 
 import (
 	control_plane_services "obzly/internal/features/control_plane/services"
+	mfa_services "obzly/internal/features/users/mfa/services"
 	users_repositories "obzly/internal/features/users/repositories"
 )
 
@@ -34,6 +35,7 @@ var proxyController = &ProxyController{
 	siteService:      control_plane_services.GetSiteService(),
 	grantService:     control_plane_services.GetGrantService(),
 	siteTokenService: control_plane_services.GetSiteTokenService(),
+	mfaService:       mfa_services.GetMFAService(),
 }
 
 func GetSiteController() *SiteController   { return siteController }

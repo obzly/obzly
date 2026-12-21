@@ -159,7 +159,7 @@ func Test_GetTrace_ReturnsAllSpansOrderedByStartTime(t *testing.T) {
 	base := time.Now().UTC().Truncate(time.Millisecond)
 	projectID, querier := seedProject(t, oneTrace("trace-a", base))
 
-	response, err := querier.GetTrace(projectID, "trace-a", nil)
+	response, err := querier.GetTrace(context.Background(), projectID, "trace-a", nil)
 	require.NoError(t, err)
 	require.Len(t, response.Spans, 3)
 	assert.Equal(t, "s1", response.Spans[0].SpanID)
@@ -193,7 +193,7 @@ func Test_GetTrace_UnknownTraceID_ReturnsEmptySpans(t *testing.T) {
 	base := time.Now().UTC().Truncate(time.Millisecond)
 	projectID, querier := seedProject(t, oneTrace("trace-a", base))
 
-	response, err := querier.GetTrace(projectID, "does-not-exist", nil)
+	response, err := querier.GetTrace(context.Background(), projectID, "does-not-exist", nil)
 	require.NoError(t, err)
 	assert.Empty(t, response.Spans)
 }
@@ -218,7 +218,7 @@ func Test_GetTrace_WithAttributesAndEvents_RoundTripsJSON(t *testing.T) {
 	}
 	projectID, querier := seedProject(t, spanList)
 
-	response, err := querier.GetTrace(projectID, "trace-a", nil)
+	response, err := querier.GetTrace(context.Background(), projectID, "trace-a", nil)
 	require.NoError(t, err)
 	require.Len(t, response.Spans, 1)
 

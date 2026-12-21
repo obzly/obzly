@@ -199,7 +199,7 @@ func Test_AdminResetsAnotherUsersMFA_ThenTheySetItUpAgain(t *testing.T) {
 
 	test_utils.MakePostRequest(
 		t, router, "/api/v1/users/"+member.ID.String()+"/reset-mfa",
-		"Bearer "+adminAccess.Token, nil, http.StatusOK,
+		"Bearer "+adminAccess.Token, resetMFARequest(adminAccess.Token), http.StatusOK,
 	)
 
 	var signIn users_dto.SignInResponseDTO
@@ -229,7 +229,8 @@ func Test_AdminResetsMFA_EndsTheUsersSessions(t *testing.T) {
 	time.Sleep(1100 * time.Millisecond)
 
 	test_utils.MakePostRequest(
-		t, router, "/api/v1/users/"+member.ID.String()+"/reset-mfa", "Bearer "+adminAccess.Token, nil, http.StatusOK,
+		t, router, "/api/v1/users/"+member.ID.String()+"/reset-mfa", "Bearer "+adminAccess.Token,
+		resetMFARequest(adminAccess.Token), http.StatusOK,
 	)
 
 	test_utils.MakeGetRequest(t, router, "/api/v1/users/mfa/status", "Bearer "+session.Token, http.StatusUnauthorized)
@@ -297,7 +298,7 @@ func Test_ResetUserMFA_WhenRootAdminTargetsAdmin_Succeeds(t *testing.T) {
 
 	test_utils.MakePostRequest(
 		t, router, "/api/v1/users/"+targetAdmin.ID.String()+"/reset-mfa",
-		"Bearer "+rootAdmin.Token, nil, http.StatusOK,
+		"Bearer "+rootAdmin.Token, resetMFARequest(rootAdmin.Token), http.StatusOK,
 	)
 }
 
@@ -458,4 +459,8 @@ func Test_LoginVerify_SuccessAfterFewWrongCodes_ResetsAttemptCounter(t *testing.
 		http.StatusOK, &verifyResponse,
 	)
 	assert.NotEmpty(t, verifyResponse.Token)
+}
+
+func resetMFARequest(adminToken string) users_dto.ResetUserMFARequestDTO {
+	return users_dto.ResetUserMFARequestDTO{MFACode: users_testing.StepUpCodeForToken(adminToken)}
 }

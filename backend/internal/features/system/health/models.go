@@ -136,6 +136,8 @@ type Counters struct {
 	ObjectStoreRequests float64 `json:"objectStoreRequests"`
 	ObjectStoreErrors   float64 `json:"objectStoreErrors"`
 	ValkeyUnreachable   float64 `json:"valkeyUnreachable"`
+	// UntrustedForwarded: requests with X-Forwarded-For from a peer not in TRUSTED_PROXIES.
+	UntrustedForwarded float64 `json:"untrustedForwarded,omitempty"`
 }
 
 func (s ReplicaStats) Value() (driver.Value, error) { return jsonValue(s) }

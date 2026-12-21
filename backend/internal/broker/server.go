@@ -52,6 +52,20 @@ type ServerConfig struct {
 	Routes      []string
 	// TLS for the client and cluster ports; off while CertFile is empty.
 	TLS ServerTLS
+	// MemoryLimit: the container's memory limit in bytes (0: none known).
+	MemoryLimit int64
+}
+
+// jetStreamMaxMemory caps memory-backed streams at a quarter of the
+// container (at least 64 MB), 256 MB without a limit. Obzly's streams are
+// all file-backed; NATS's default, 75% of the node's RAM, let any memory
+// stream take more than the pod has.
+func jetStreamMaxMemory(containerBytes int64) int64 {
+	const floor, withoutLimit = 64 << 20, 256 << 20
+	if containerBytes <= 0 {
+		return withoutLimit
+	}
+	return max(containerBytes/4, floor)
 }
 
 // ServerTLS is a broker's certificate (served on both ports and presented to
@@ -113,7 +127,10 @@ func serverOptions(cfg ServerConfig) (*server.Options, error) {
 		JetStream:         true,
 		StoreDir:          cfg.StoreDir,
 		JetStreamMaxStore: maxStore,
-		MaxPayload:        maxServerPayload,
+		// Bounds memory streams only: no option bounds what replaying a
+		// Raft log takes (see checkBrokerRaftLogs in cmd).
+		JetStreamMaxMemory: jetStreamMaxMemory(cfg.MemoryLimit),
+		MaxPayload:         maxServerPayload,
 		// Room for a few shards' fetches at once on one worker's connection
 		// before the broker calls it a slow consumer (default 64 MB).
 		MaxPending: maxClientPending,

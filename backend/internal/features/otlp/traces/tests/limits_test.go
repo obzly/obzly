@@ -1,6 +1,7 @@
 package otlp_traces_tests
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -56,7 +57,7 @@ func Test_OtlpHttpExport_WithSpanOutsideStorableRange_StoresTheOthers(t *testing
 	require.NoError(t, spans_core.GetSpanCoreRepository().ForceFlush())
 	from, to := time.Now().UTC().Add(-time.Hour), time.Now().UTC().Add(time.Hour)
 	trace, err := spans_core.GetSpanCoreRepository().GetTrace(
-		uuid.MustParse(fixture.ProjectID), "0102030405060708090a0b0c0d0e0f10",
+		context.Background(), uuid.MustParse(fixture.ProjectID), "0102030405060708090a0b0c0d0e0f10",
 		&spans_core.TimeRangeDTO{From: &from, To: &to},
 	)
 	require.NoError(t, err)

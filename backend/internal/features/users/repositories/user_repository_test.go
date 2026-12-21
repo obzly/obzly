@@ -33,7 +33,7 @@ func Test_CreateInitialAdmin_WhenNoneExists_CreatesOneWithGivenEmail(t *testing.
 	clearRootAdminFlag(t, repo)
 
 	email := "root-admin-" + uuid.New().String()[:8]
-	created, err := repo.CreateInitialAdmin(email, "test-hash")
+	created, err := repo.CreateInitialAdmin(email, "test-hash", time.Now().UTC().Add(time.Hour))
 	require.NoError(t, err)
 	assert.True(t, created)
 
@@ -52,12 +52,12 @@ func Test_CreateInitialAdmin_WhenOneAlreadyExists_IsANoOp(t *testing.T) {
 	clearRootAdminFlag(t, repo)
 
 	firstEmail := "root-admin-" + uuid.New().String()[:8]
-	created, err := repo.CreateInitialAdmin(firstEmail, "test-hash")
+	created, err := repo.CreateInitialAdmin(firstEmail, "test-hash", time.Now().UTC().Add(time.Hour))
 	require.NoError(t, err)
 	assert.True(t, created)
 
 	// A different email must neither create a second root admin nor rename it.
-	created, err = repo.CreateInitialAdmin("some-other-email", "test-hash-2")
+	created, err = repo.CreateInitialAdmin("some-other-email", "test-hash-2", time.Now().UTC().Add(time.Hour))
 	require.NoError(t, err)
 	assert.False(t, created)
 
@@ -71,7 +71,7 @@ func Test_SyncRootAdminEmail_RenamesWhenDifferent(t *testing.T) {
 	repo := &UserRepository{}
 	clearRootAdminFlag(t, repo)
 
-	_, err := repo.CreateInitialAdmin("old-"+uuid.New().String()[:8], "test-hash")
+	_, err := repo.CreateInitialAdmin("old-"+uuid.New().String()[:8], "test-hash", time.Now().UTC().Add(time.Hour))
 	require.NoError(t, err)
 
 	newEmail := "new-" + uuid.New().String()[:8]
@@ -89,7 +89,7 @@ func Test_SyncRootAdminEmail_SameEmail_IsANoOp(t *testing.T) {
 	clearRootAdminFlag(t, repo)
 
 	email := "same-" + uuid.New().String()[:8]
-	_, createErr := repo.CreateInitialAdmin(email, "test-hash")
+	_, createErr := repo.CreateInitialAdmin(email, "test-hash", time.Now().UTC().Add(time.Hour))
 	require.NoError(t, createErr)
 
 	changed, err := repo.SyncRootAdminEmail(email)
@@ -100,7 +100,7 @@ func Test_SyncRootAdminEmail_SameEmail_IsANoOp(t *testing.T) {
 func Test_SyncRootAdminEmail_BlankEmail_IsANoOp(t *testing.T) {
 	repo := &UserRepository{}
 	clearRootAdminFlag(t, repo)
-	_, err := repo.CreateInitialAdmin("blank-test-"+uuid.New().String()[:8], "test-hash")
+	_, err := repo.CreateInitialAdmin("blank-test-"+uuid.New().String()[:8], "test-hash", time.Now().UTC().Add(time.Hour))
 	require.NoError(t, err)
 
 	changed, err := repo.SyncRootAdminEmail("")
@@ -112,7 +112,7 @@ func Test_SyncRootAdminEmail_BlankEmail_IsANoOp(t *testing.T) {
 func Test_SyncRootAdminEmail_AlreadyTaken_ReturnsClearError(t *testing.T) {
 	repo := &UserRepository{}
 	clearRootAdminFlag(t, repo)
-	_, err := repo.CreateInitialAdmin("taker-test-"+uuid.New().String()[:8], "test-hash")
+	_, err := repo.CreateInitialAdmin("taker-test-"+uuid.New().String()[:8], "test-hash", time.Now().UTC().Add(time.Hour))
 	require.NoError(t, err)
 
 	takenEmail := "taken-" + uuid.New().String()[:8] + "@example.com"
@@ -148,7 +148,7 @@ func Test_CreateInitialAdmin_ConcurrentReplicas_CreatesExactlyOneAdmin(t *testin
 	results := make(chan result, replicas)
 	for i := 0; i < replicas; i++ {
 		go func() {
-			created, err := repo.CreateInitialAdmin(email, "test-hash")
+			created, err := repo.CreateInitialAdmin(email, "test-hash", time.Now().UTC().Add(time.Hour))
 			results <- result{created, err}
 		}()
 	}

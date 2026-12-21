@@ -11,7 +11,7 @@
 # it's "run this stage natively" either way. BUILDPLATFORM is a global
 # arg buildx predefines automatically, no explicit ARG declaration
 # needed.
-FROM --platform=$BUILDPLATFORM node:26.15.0-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS frontend-build
+FROM --platform=$BUILDPLATFORM node:26.15.1-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS frontend-build
 
 WORKDIR /frontend
 
@@ -31,6 +31,11 @@ RUN if [ -f .env.production.example ]; then \
     fi
 
 RUN npm run build
+
+# .br and .gz copies of the build's text files: the server sends those
+# instead of gzipping every response again (backend/cmd/frontend_static.go).
+COPY scripts/precompress-frontend.mjs /precompress-frontend.mjs
+RUN node /precompress-frontend.mjs dist
 
 # ========= BUILD BACKEND =========
 # Backend build stage, always on the build machine's own architecture:
@@ -180,6 +185,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # running the app, so an existing deployment's root-owned data needs no
 # manual chown on upgrade; a bind mount replaces whatever this image has
 # at that path, which is why that happens at start rather than here.
+# Root at start is only for Docker Compose and `docker run`: the Kubernetes
+# manifests run as 1000 from the start (fsGroup makes volumes writable) with
+# a read-only root filesystem, and set RUNTIME_CONFIG_FILE to a path in /tmp.
 RUN groupadd --system --gid 1000 obzly && \
     useradd --system --uid 1000 --gid obzly --no-create-home --shell /usr/sbin/nologin obzly
 
@@ -254,7 +262,8 @@ RUN chmod +x /app/start.sh
 # /app (binary, UI, migrations, goose) stays root-owned, so the app can't
 # overwrite its own code. The runtime user owns only the data directory and
 # runtime-config.js, which start.sh regenerates on every start (also when
-# the container is run as uid 1000 from the start).
+# the container is run as uid 1000 from the start; with a read-only root
+# filesystem RUNTIME_CONFIG_FILE moves it to a writable path).
 RUN mkdir -p /obzly-data && touch /app/ui/build/runtime-config.js && \
     chown obzly:obzly /app/ui/build/runtime-config.js && \
     chown -R obzly:obzly /obzly-data

@@ -119,7 +119,7 @@ func (c *JaegerController) GetTrace(ctx *gin.Context) {
 		return
 	}
 
-	trace, err := c.service.GetTrace(projectID, ctx.Param("traceId"))
+	trace, err := c.service.GetTrace(ctx.Request.Context(), projectID, ctx.Param("traceId"))
 	if err != nil {
 		writeError(ctx, err)
 		return

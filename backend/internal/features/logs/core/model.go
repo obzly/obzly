@@ -17,6 +17,10 @@ type LogItem struct {
 	// TraceID/SpanID: hex-encoded W3C trace/span IDs; empty without trace context.
 	TraceID string `json:"traceId,omitempty"`
 	SpanID  string `json:"spanId,omitempty"`
+	// JSONAsSent: Message may be JSON kept as sent rather than indented
+	// (INGEST_COMPACT_JSON_MESSAGES), so its pattern is taken from the
+	// indented form (LogItem.PatternHash).
+	JSONAsSent bool `json:"jsonAsSent,omitempty"`
 }
 
 // ToDTO converts a just-ingested LogItem into the LogItemDTO a stored search
@@ -47,7 +51,7 @@ func (l *LogItem) ToDTO() LogItemDTO {
 		TraceID:   l.TraceID,
 		SpanID:    l.SpanID,
 		// Same as a stored search's row (logs_querier.scanLogItem).
-		PatternHash: PatternHash(l.Message),
+		PatternHash: l.PatternHash(),
 	}
 }
 

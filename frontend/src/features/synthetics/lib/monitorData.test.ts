@@ -47,4 +47,19 @@ describe('reuseUnchanged', () => {
     ).not.toBe(previous);
     expect(reuseUnchanged(previous, result({ c1: monitor() })).data.size).toBe(1);
   });
+
+  it('notices a p95 that arrived or failed after the rest', () => {
+    const loading = {
+      ...result({ c1: monitor({ p95Ms: undefined, p95State: 'loading' }) }),
+      p95Loading: true,
+    };
+    const arrived = reuseUnchanged(loading, result({ c1: monitor() }));
+    expect(arrived).not.toBe(loading);
+    expect(arrived.data.get('c1')?.p95Ms).toBe(210);
+    const failed = reuseUnchanged(loading, {
+      ...result({ c1: monitor({ p95Ms: undefined, p95State: 'failed' }) }),
+      p95Loading: true,
+    });
+    expect(failed.data.get('c1')?.p95State).toBe('failed');
+  });
 });

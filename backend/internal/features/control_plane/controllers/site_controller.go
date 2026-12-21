@@ -350,7 +350,10 @@ func checkSiteInfo(ctx context.Context, site *control_plane_models.Site) control
 func writeSiteError(ctx *gin.Context, err error) {
 	switch {
 	case errors.Is(err, control_plane_services.ErrSiteForbidden),
-		errors.Is(err, control_plane_services.ErrSiteURLRootOnly):
+		errors.Is(err, control_plane_services.ErrSiteURLRootOnly),
+		errors.Is(err, control_plane_services.ErrSiteDeleteRootOnly),
+		errors.Is(err, control_plane_services.ErrSiteRelayRootOnly),
+		errors.Is(err, control_plane_services.ErrSiteRecreateRootOnly):
 		ctx.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
 	case errors.Is(err, control_plane_services.ErrSiteNotFound):
 		ctx.JSON(http.StatusNotFound, gin.H{"error": err.Error()})

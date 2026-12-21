@@ -1,6 +1,7 @@
 package logs_core_tests
 
 import (
+	"context"
 	"fmt"
 	"testing"
 	"time"
@@ -37,7 +38,7 @@ func Test_DiscoverFields_WithStoredLogsContainingCustomFields_ReturnsDiscoveredF
 	flushErr := repository.ForceFlush()
 	assert.NoError(t, flushErr)
 
-	discoveredFields, discoveryErr := repository.DiscoverFields(projectID)
+	discoveredFields, discoveryErr := repository.DiscoverFields(context.Background(), projectID)
 
 	assert.NoError(t, discoveryErr)
 	assert.NotNil(t, discoveredFields)
@@ -61,7 +62,7 @@ func Test_DiscoverFields_WithUnavailableLogsStorage_PropagatesError(t *testing.T
 	unavailableRepository := logs_core.GetUnavailableLogCoreRepository()
 	projectID := uuid.New()
 
-	discoveredFields, discoveryErr := unavailableRepository.DiscoverFields(projectID)
+	discoveredFields, discoveryErr := unavailableRepository.DiscoverFields(context.Background(), projectID)
 
 	assert.Error(t, discoveryErr)
 	assert.Nil(t, discoveredFields)
@@ -87,7 +88,7 @@ func Test_DiscoverFields_AttributeOnlyBeforeTheNewest2000Rows_IsStillFound(t *te
 	require.NoError(t, repository.StoreLogsBatch(entries))
 	require.NoError(t, repository.ForceFlush())
 
-	discovered, err := repository.DiscoverFields(projectID)
+	discovered, err := repository.DiscoverFields(context.Background(), projectID)
 
 	require.NoError(t, err)
 	require.Contains(t, discovered, "rare_attribute")
@@ -111,7 +112,7 @@ func Test_DiscoverFields_ReadsOnlyTheNewestSegments(t *testing.T) {
 		require.NoError(t, repository.ForceFlush())
 	}
 
-	discovered, err := repository.DiscoverFields(projectID)
+	discovered, err := repository.DiscoverFields(context.Background(), projectID)
 
 	require.NoError(t, err)
 	require.Contains(t, discovered, "recent")

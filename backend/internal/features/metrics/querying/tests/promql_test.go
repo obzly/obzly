@@ -134,3 +134,62 @@ func Test_PromQLQuery_WhenStorageRefusesForALimit_ReturnsTheLimit(t *testing.T) 
 		`{"error":"invalid PromQL: query returns more than 10 points; narrow the time range or matchers"}`,
 		string(resp.Body))
 }
+
+// An instant query asking for an aligned end is evaluated at the end
+// rounded down and shared until the next multiple: the same query again
+// gets the kept result (a sample written since doesn't show), while one
+// without alignSeconds, or with another series limit, runs.
+func Test_PromQLQuery_InstantWithAlignSeconds_SharesTheAlignedResult(t *testing.T) {
+	router := createTestRouter()
+	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
+	project, _ := projects_testing.CreateTestProjectWithToken("PromQL aligned", owner.Token, router)
+	url := "/api/v1/metrics/query/promql/" + project.ID.String()
+
+	// An hour ago: the window is closed, so the entry keeps for alignSeconds.
+	end := time.Now().UTC().Add(-time.Hour)
+	aligned := time.UnixMilli(end.UnixMilli() / 300_000 * 300_000).UTC()
+	store := func(value float64, at time.Time) {
+		require.NoError(t, metrics_core.GetMetricCoreRepository().StoreSamplesBatch(
+			map[uuid.UUID][]*metrics_core.MetricSample{project.ID: {{
+				ID: uuid.New(), ProjectID: project.ID, MetricName: "synthetics_duration_seconds",
+				Labels: map[string]string{"check_id": "c1"}, Value: value, Timestamp: at,
+				Type: metrics_core.MetricTypeGauge,
+			}}},
+		))
+		require.NoError(t, metrics_core.GetMetricCoreRepository().ForceFlush())
+	}
+	query := func(request metrics_querying.PromQLQueryRequestDTO) metrics_querying.PromQLQueryResponseDTO {
+		var response metrics_querying.PromQLQueryResponseDTO
+		test_utils.MakePostRequestAndUnmarshal(t, router, url, "Bearer "+owner.Token, request,
+			http.StatusOK, &response)
+		require.Len(t, response.Series, 1)
+		return response
+	}
+	const expression = "max(synthetics_duration_seconds)"
+
+	store(0.42, aligned.Add(-30*time.Second))
+	first := query(metrics_querying.PromQLQueryRequestDTO{
+		Query: expression, Instant: true, End: &end, AlignSeconds: 300,
+	})
+	assert.Equal(t, 0.42, first.Series[0].Points[0].Value)
+	assert.True(t, first.Series[0].Points[0].Timestamp.Equal(aligned), "evaluated at the aligned end")
+
+	store(0.07, aligned.Add(-10*time.Second))
+	later := end.Add(-time.Duration(end.UnixMilli()-aligned.UnixMilli()) * time.Millisecond / 2)
+	shared := query(metrics_querying.PromQLQueryRequestDTO{
+		Query: expression, Instant: true, End: &later, AlignSeconds: 300,
+	})
+	assert.Equal(t, 0.42, shared.Series[0].Points[0].Value, "the same aligned window is shared")
+
+	fresh := query(metrics_querying.PromQLQueryRequestDTO{Query: expression, Instant: true, End: &aligned})
+	assert.Equal(t, 0.07, fresh.Series[0].Points[0].Value, "without alignSeconds the query runs")
+	otherLimit := query(metrics_querying.PromQLQueryRequestDTO{
+		Query: expression, Instant: true, End: &end, AlignSeconds: 300, MaxSeries: 500,
+	})
+	assert.Equal(t, 0.07, otherLimit.Series[0].Points[0].Value, "another series limit is another entry")
+
+	outsider := users_testing.CreateTestUser(users_enums.UserRoleMember)
+	test_utils.MakePostRequest(t, router, url, "Bearer "+outsider.Token, metrics_querying.PromQLQueryRequestDTO{
+		Query: expression, Instant: true, End: &end, AlignSeconds: 300,
+	}, http.StatusForbidden)
+}

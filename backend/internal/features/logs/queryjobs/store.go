@@ -26,6 +26,7 @@ const (
 	resultsKeyPrefix = "queryjobs:results:"
 	dedupKeyPrefix   = "queryjobs:dedup:"
 	seenKeySuffix    = ":seen"
+	uploadKeySuffix  = ":upload"
 	storeTimeout     = 2 * time.Second
 )
 
@@ -229,6 +230,28 @@ func (s *jobStore) wasSeen(ctx context.Context, id string) bool {
 	defer cancel()
 	n, err := s.client.Do(ctx, s.client.B().Exists().Key(jobKeyPrefix+id+seenKeySuffix).Build()).AsInt64()
 	return err != nil || n > 0
+}
+
+// setUploadState records how the upload of the job's result ended.
+func (s *jobStore) setUploadState(ctx context.Context, id, state string, ttl time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, storeTimeout)
+	defer cancel()
+	return s.client.Do(ctx, s.client.B().Set().Key(jobKeyPrefix+id+uploadKeySuffix).Value(state).
+		Px(max(ttl, time.Minute)).Build()).Error()
+}
+
+// uploadState is uploadDone or uploadFailed once the upload ended, else "".
+func (s *jobStore) uploadState(ctx context.Context, id string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, storeTimeout)
+	defer cancel()
+	state, err := s.client.Do(ctx, s.client.B().Get().Key(jobKeyPrefix+id+uploadKeySuffix).Build()).ToString()
+	if valkey.IsValkeyNil(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("failed to read the result's upload state: %w", err)
+	}
+	return state, nil
 }
 
 // resultMember carries the result's size, so summing needs no other reads.

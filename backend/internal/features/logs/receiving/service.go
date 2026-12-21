@@ -1,7 +1,6 @@
 package logs_receiving
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +12,7 @@ import (
 	"time"
 
 	"obzly/internal/broker"
+	"obzly/internal/config"
 	"obzly/internal/features/aicontent"
 	api_keys "obzly/internal/features/api_keys"
 	"obzly/internal/features/ingestion"
@@ -43,12 +43,6 @@ const (
 	// Individual log limits
 	MaxLogSizeFactor = 1024 // Convert KB to bytes
 
-	// Re-indenting a JSON message grows with nesting depth squared (20 KB of
-	// nested brackets became 200 MB), so past these it is stored as sent.
-	maxPrettyJSONDepth  = 32
-	maxPrettyJSONGrowth = 3
-	prettyJSONSlack     = 1024
-
 	// What keepLogItem changed to store a log it once refused.
 	FieldOriginalLevel     = "obzly_original_level"
 	FieldOriginalTimestamp = "obzly_original_timestamp"
@@ -57,6 +51,9 @@ const (
 	// fields alone are over the limit.
 	minKeptMessageBytes = 1024
 )
+
+// compactJSONMessages is INGEST_COMPACT_JSON_MESSAGES; tests swap it.
+var compactJSONMessages = func() bool { return config.GetEnv().IngestCompactJSONMessages.On() }
 
 type LogReceivingService struct {
 	rateLimiter       *rate_limit.RateLimiter
@@ -128,9 +125,15 @@ func (s *LogReceivingService) submitAuthorized(
 ) (*SubmitLogsResponseDTO, error) {
 	projectID := project.ID
 
-	ids := requestRowIDs(projectID, request)
+	// A project already over its limit is refused before any item is
+	// converted: a throttled sender retries the same batch until it fits.
+	if err := s.precheckRateLimit(project, withMessages(request.Logs)); err != nil {
+		return nil, err
+	}
+
+	sizes, ids := encodeRequest(projectID, request.Logs)
 	validLogs, errors, totalBatchSize, acceptedBytes := s.processLogItems(
-		request.Logs, project, projectID, clientIP, ids,
+		request.Logs, sizes, project, projectID, clientIP, ids,
 	)
 
 	if err := s.validateTotalBatchSize(totalBatchSize); err != nil {
@@ -154,7 +157,8 @@ func (s *LogReceivingService) submitAuthorized(
 	sent := validLogs
 	validLogs = sampleLogs(validLogs, projects_services.GetRetentionPolicyService().LogSampleRules(projectID))
 	validLogs = aicontent.PrepareLogs(projectID, validLogs)
-	if err := s.queueValidLogs(validLogs, project); err != nil {
+	encoded, err := s.queueValidLogs(validLogs, project)
+	if err != nil {
 		return nil, err
 	}
 	// What the source sent, sampled-out logs included.
@@ -166,8 +170,8 @@ func (s *LogReceivingService) submitAuthorized(
 	// Fire-and-forget: Live Tail is a best-effort broadcast, so a slow transport
 	// must never delay or fail ingest. validLogs is not mutated after this.
 	// AI tool events live in their own stream (logs_core.StreamAILogs), not Search.
-	if tailLogs := withoutAIEvents(validLogs); len(tailLogs) > 0 {
-		go s.liveTailPublisher.PublishBatch(context.Background(), projectID, tailLogs)
+	if tailLogs, tailEncoded := withoutAIEvents(validLogs, encoded); len(tailLogs) > 0 {
+		s.liveTailPublisher.PublishAsync(projectID, tailLogs, tailEncoded)
 	}
 
 	return &SubmitLogsResponseDTO{
@@ -184,6 +188,7 @@ func (s *LogReceivingService) submitAuthorized(
 // sender.
 func (s *LogReceivingService) processLogItems(
 	logItems []LogItemRequestDTO,
+	sizes []int,
 	project *projects_models.Project,
 	projectID uuid.UUID,
 	clientIP string,
@@ -193,13 +198,12 @@ func (s *LogReceivingService) processLogItems(
 	var errors []LogSubmissionError
 	var totalBatchSize int
 	var acceptedBytes int64
+	pretty := !compactJSONMessages()
 
 	for i, logItem := range logItems {
 		// Every item takes its id, so ids follow the item's position.
 		id := ids.Next()
-		// A field without a value (JSON null) counts as not sent.
-		maps.DeleteFunc(logItem.Fields, func(_ string, value any) bool { return value == nil })
-		logSize := s.calculateLogSize(&logItem)
+		logSize := sizes[i]
 		totalBatchSize += logSize
 		// Empty messages are still refused: ingesting them crashed before.
 		if strings.TrimSpace(logItem.Message) == "" {
@@ -213,7 +217,9 @@ func (s *LogReceivingService) processLogItems(
 			logItem.Fields[key] = s.convertFieldValueToString(value)
 		}
 		fields := attrnames.NormalizeMap(logItem.Fields)
-		message, parsed, messageLevel := s.formatMessage(logItem.Message, project)
+		message, parsed, messageLevel := formatMessage(
+			logItem.Message, project.ParseJSONMessages, project.ParseKVMessages, pretty,
+		)
 		fields = withParsedFields(fields, parsed, notes)
 		// A level the sender set always wins; without one, a parsed JSON
 		// message's own level does (a raw JSON line shipped from a file).
@@ -233,6 +239,9 @@ func (s *LogReceivingService) processLogItems(
 			ClientIP:  clientIP,
 			TraceID:   logItem.TraceID,
 			SpanID:    logItem.SpanID,
+			// Its pattern is then taken from the indented form, so it keeps
+			// the pattern hash it had when stored indented.
+			JSONAsSent: !pretty && logs_core.MayBeJSON(message),
 		})
 
 		acceptedBytes += int64(logSize)
@@ -307,17 +316,60 @@ func withParsedFields(fields map[string]any, parsed map[string]string, notes map
 	return fields
 }
 
-// requestRowIDs seeds the batch's row ids from the request as the sender
-// sent it, so a resent batch stores the same rows (ingest.RowIDs). A batch
-// with a line lacking a timestamp gets random ids: that line is stamped on
-// arrival, so the same request sent again later is new data, not a resend.
-func requestRowIDs(projectID uuid.UUID, request *SubmitLogsRequestDTO) *ingest.RowIDs {
-	encoded, err := json.Marshal(request.Logs)
-	if err != nil || !allTimestamped(request.Logs) {
-		random := uuid.New()
-		encoded = random[:]
+// encodeRequest JSON-encodes each item once, for two things: its size
+// (without the fields sent as null, which it drops: they count as not sent),
+// and the batch's row ids, seeded from the request as the sender sent it so
+// a resent batch stores the same rows (ingest.RowIDs). The seed is the bytes
+// json.Marshal(items) gives, as before 1.3.5, so ids don't change on upgrade.
+// A batch with a line lacking a timestamp gets random ids: that line is
+// stamped on arrival, so the same request sent again later is new data. A
+// value JSON can't hold (a NaN attribute) sizes the item by its message.
+func encodeRequest(projectID uuid.UUID, items []LogItemRequestDTO) ([]int, *ingest.RowIDs) {
+	sizes := make([]int, len(items))
+	seed := ingest.NewRowIDSeed(projectID)
+	seeded := allTimestamped(items)
+	seed.Write([]byte{'['})
+	for i := range items {
+		item := &items[i]
+		encoded, err := json.Marshal(item)
+		if err != nil {
+			seeded = false
+			sizes[i] = len(item.Message)
+		} else {
+			sizes[i] = len(encoded)
+			if seeded {
+				if i > 0 {
+					seed.Write([]byte{','})
+				}
+				seed.Write(encoded)
+			}
+		}
+		sent := len(item.Fields)
+		maps.DeleteFunc(item.Fields, func(_ string, value any) bool { return value == nil })
+		if err == nil && len(item.Fields) < sent {
+			if without, err := json.Marshal(item); err == nil {
+				sizes[i] = len(without)
+			}
+		}
 	}
-	return ingest.NewRowIDs(projectID, encoded)
+	if !seeded {
+		random := uuid.New()
+		return sizes, ingest.NewRowIDs(projectID, random[:])
+	}
+	seed.Write([]byte{']'})
+	return sizes, seed.RowIDs()
+}
+
+// withMessages counts the items processLogItems keeps (it refuses only an
+// empty message): the least the batch takes from the rate limit.
+func withMessages(items []LogItemRequestDTO) int {
+	n := 0
+	for i := range items {
+		if strings.TrimSpace(items[i].Message) != "" {
+			n++
+		}
+	}
+	return n
 }
 
 func allTimestamped(items []LogItemRequestDTO) bool {
@@ -329,12 +381,14 @@ func allTimestamped(items []LogItemRequestDTO) bool {
 	return true
 }
 
+// queueValidLogs stores the batch. With the broker it returns each item's
+// JSON as published, which Live Tail sends again instead of encoding it anew.
 func (s *LogReceivingService) queueValidLogs(
 	validLogs []*logs_core.LogItem,
 	project *projects_models.Project,
-) error {
+) ([][]byte, error) {
 	if len(validLogs) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	if client := broker.Default(); client != nil {
@@ -346,9 +400,9 @@ func (s *LogReceivingService) queueValidLogs(
 	if err := storeBatch(map[uuid.UUID][]*logs_core.LogItem{project.ID: validLogs}); err != nil {
 		s.logger.Error("Failed to store logs",
 			slog.String("projectId", project.ID.String()), slog.String("error", err.Error()))
-		return fmt.Errorf("failed to store logs: %w", err)
+		return nil, fmt.Errorf("failed to store logs: %w", err)
 	}
-	return nil
+	return nil, nil
 }
 
 // storeBatch routes AI tool events and kept AI content to their own
@@ -372,21 +426,24 @@ func (s *LogReceivingService) publishValidLogs(
 	client *broker.Client,
 	validLogs []*logs_core.LogItem,
 	projectID uuid.UUID,
-) error {
-	err := ingest.Publish(client, broker.SignalLogs, projectID, validLogs)
+) ([][]byte, error) {
+	encoded, err := ingest.EncodeItems(validLogs)
+	if err == nil {
+		err = ingest.PublishEncoded(client, broker.SignalLogs, projectID, validLogs, encoded)
+	}
 	switch {
 	case err == nil:
-		return nil
+		return encoded, nil
 	case errors.Is(err, broker.ErrIngestFull):
 		s.logger.Warn("Logs ingest buffer is full", slog.String("projectId", projectID.String()))
-		return &logs_core.ValidationError{
+		return nil, &logs_core.ValidationError{
 			Code:    logs_core.ErrorIngestBufferFull,
 			Message: "ingest buffer is full, retry later",
 		}
 	default:
 		s.logger.Error("Failed to publish logs to the ingest buffer",
 			slog.String("projectId", projectID.String()), slog.String("error", err.Error()))
-		return &logs_core.ValidationError{
+		return nil, &logs_core.ValidationError{
 			Code:    logs_core.ErrorIngestUnavailable,
 			Message: "ingest buffer is unavailable, retry later",
 		}
@@ -541,12 +598,29 @@ func (s *LogReceivingService) takeRateLimit(project *projects_models.Project, n 
 	if decision.Allowed {
 		return nil
 	}
+	return throttled(limit, n, decision.RetryAfter)
+}
 
+// precheckRateLimit refuses a batch of at least n items that the project's
+// limit would refuse anyway, from what this replica last heard from the
+// shared bucket (rate_limit.RateLimiter.Refuses), without asking Valkey.
+func (s *LogReceivingService) precheckRateLimit(project *projects_models.Project, n int) error {
+	limit := project.EffectiveLogsPerSecondLimit()
+	if limit == 0 || n == 0 {
+		return nil
+	}
+	if refused, retryAfter := s.rateLimiter.Refuses(project.ID, n, limit, limit*LogsBurstMultiplier); refused {
+		return throttled(limit, n, retryAfter)
+	}
+	return nil
+}
+
+func throttled(limit, n int, retryAfter time.Duration) error {
 	telemetry.IngestThrottledRows.WithLabelValues(telemetry.SignalLogs).Add(float64(n))
 	return &logs_core.ValidationError{
 		Code:       logs_core.ErrorRateLimitExceeded,
 		Message:    fmt.Sprintf("project rate limit of %d logs/s exceeded, retry later", limit),
-		RetryAfter: decision.RetryAfter,
+		RetryAfter: retryAfter,
 	}
 }
 
@@ -599,17 +673,6 @@ func (s *LogReceivingService) validateTotalBatchSize(totalBatchSize int) error {
 	return nil
 }
 
-// calculateLogSize is the item's JSON size. A value JSON can't hold (a NaN
-// attribute) falls back to the message's size rather than losing the log.
-func (s *LogReceivingService) calculateLogSize(entry *LogItemRequestDTO) int {
-	jsonData, err := json.Marshal(entry)
-	if err != nil {
-		return len(entry.Message)
-	}
-
-	return len(jsonData)
-}
-
 func (s *LogReceivingService) matchesDomain(origin, allowedDomain string) bool {
 	origin = strings.ToLower(origin)
 	allowedDomain = strings.ToLower(allowedDomain)
@@ -636,20 +699,18 @@ func (s *LogReceivingService) matchesIPOrCIDR(ip net.IP, allowedIP string) bool 
 	return false
 }
 
-// formatMessage trims the message, indents a JSON object or array, and with
-// the project's parsing options on returns fields taken from it (a JSON
-// object's keys, or a plain-text message's key=value pairs) and the level a
-// JSON object names.
-func (s *LogReceivingService) formatMessage(
-	message string,
-	project *projects_models.Project,
-) (string, map[string]string, string) {
-	return formatMessage(message, project.ParseJSONMessages, project.ParseKVMessages)
-}
-
-func formatMessage(message string, parseJSON, parseKV bool) (string, map[string]string, string) {
+// formatMessage trims the message, indents a JSON object or array when
+// pretty (else keeps it as sent: INGEST_COMPACT_JSON_MESSAGES), and with the
+// project's parsing options on returns fields taken from it (a JSON object's
+// keys, or a plain-text message's key=value pairs) and the level a JSON
+// object names.
+func formatMessage(message string, parseJSON, parseKV, pretty bool) (string, map[string]string, string) {
 	message = strings.TrimSpace(message)
-	value, isJSON := decodeJSONMessage(message)
+	if !pretty && !parseJSON && !parseKV {
+		// Nothing to decode it for.
+		return message, nil, ""
+	}
+	value, isJSON := logs_core.DecodeJSONMessage(message)
 	if !isJSON {
 		if parseKV {
 			return message, kvMessageFields(message), ""
@@ -663,24 +724,10 @@ func formatMessage(message string, parseJSON, parseKV bool) (string, map[string]
 		fields = jsonMessageFields(value)
 		level = jsonMessageLevel(value)
 	}
-	return prettyJSONMessage(message, value), fields, level
-}
-
-// prettyJSONMessage indents a decoded JSON message, or keeps it as sent when
-// indenting would grow it too much.
-func prettyJSONMessage(message string, jsonData any) string {
-	limit := len(message)*maxPrettyJSONGrowth + prettyJSONSlack
-	if !indentedSizeWithin(message, maxPrettyJSONDepth, limit) {
-		return message
+	if !pretty {
+		return message, fields, level
 	}
-
-	prettyJSON, err := json.MarshalIndent(jsonData, "", "  ")
-	// The estimate can't see numbers or escapes that re-encode longer.
-	if err != nil || len(prettyJSON) > limit {
-		return message
-	}
-
-	return string(prettyJSON)
+	return logs_core.IndentJSONMessage(message, value), fields, level
 }
 
 func (s *LogReceivingService) validateTimestamp(timestamp any) error {
@@ -742,6 +789,8 @@ func (s *LogReceivingService) normalizeLogLevel(level logs_core.LogLevel) logs_c
 
 func (s *LogReceivingService) convertFieldValueToString(value any) string {
 	switch v := value.(type) {
+	case string:
+		return v
 	case float64:
 		if v == float64(int64(v)) {
 			return fmt.Sprintf("%.0f", v)
@@ -757,14 +806,24 @@ func (s *LogReceivingService) convertFieldValueToString(value any) string {
 	}
 }
 
-func withoutAIEvents(items []*logs_core.LogItem) []*logs_core.LogItem {
+// withoutAIEvents keeps only what Search shows: kept AI content needs
+// project-manage rights and must never reach a project reader's tail. With
+// encoded (each item's JSON, or nil) it returns the kept items' JSON too.
+func withoutAIEvents(items []*logs_core.LogItem, encoded [][]byte) ([]*logs_core.LogItem, [][]byte) {
 	result := make([]*logs_core.LogItem, 0, len(items))
-	for _, item := range items {
-		if !logs_core.IsAIEvent(item) {
+	var resultEncoded [][]byte
+	if len(encoded) == len(items) {
+		resultEncoded = make([][]byte, 0, len(items))
+	}
+	for i, item := range items {
+		if logs_core.StreamOf(item) == logs_core.StreamLogs {
 			result = append(result, item)
+			if resultEncoded != nil {
+				resultEncoded = append(resultEncoded, encoded[i])
+			}
 		}
 	}
-	return result
+	return result, resultEncoded
 }
 
 // sampleLogs applies the project's log sampling rules: the first rule matching
@@ -778,7 +837,7 @@ func sampleLogs(logs []*logs_core.LogItem, rules projects_models.LogSampleRules)
 	for _, log := range logs {
 		service, _ := log.Fields["service_name"].(string)
 		rate := rules.RateFor(service, string(log.Level), func() []string {
-			return logs_core.PatternHashes(log.Message)
+			return log.PatternHashes()
 		})
 		key := log.TraceID
 		if key == "" {
@@ -790,47 +849,4 @@ func sampleLogs(logs []*logs_core.LogItem, rules projects_models.LogSampleRules)
 	}
 	telemetry.LogsSampledOut.Add(float64(len(logs) - len(kept)))
 	return kept
-}
-
-// indentedSizeWithin estimates, without decoding, how long message would be
-// once indented two spaces per level, and reports whether it nests no deeper
-// than maxDepth and stays within limit bytes.
-func indentedSizeWithin(message string, maxDepth, limit int) bool {
-	size, depth := len(message), 0
-	inString, escaped := false, false
-	for i := 0; i < len(message); i++ {
-		c := message[i]
-		if inString {
-			switch {
-			case escaped:
-				escaped = false
-			case c == '\\':
-				escaped = true
-			case c == '"':
-				inString = false
-			}
-			continue
-		}
-		switch c {
-		case '"':
-			inString = true
-		case '{', '[':
-			depth++
-			if depth > maxDepth {
-				return false
-			}
-			size += 1 + 2*depth
-		case '}', ']':
-			depth = max(depth-1, 0)
-			size += 1 + 2*depth
-		case ',':
-			size += 1 + 2*depth
-		case ':':
-			size++
-		}
-		if size > limit {
-			return false
-		}
-	}
-	return true
 }

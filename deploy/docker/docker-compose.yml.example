@@ -14,7 +14,7 @@
 
 services:
   postgres:
-    image: postgres:18-alpine
+    image: postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
     container_name: obzly-postgres
     restart: unless-stopped
     environment:
@@ -37,9 +37,12 @@ services:
       retries: 10
 
   valkey:
-    image: valkey/valkey:9.2-alpine
+    image: valkey/valkey:9.2-alpine@sha256:ae04a5023e8dcdcf6aee74542ca38e1e55769bad888e7b2fb99c232b6a63b21a
     container_name: obzly-valkey
     restart: unless-stopped
+    # Evicts cold cache entries (keys with a TTL, least recently used first)
+    # instead of growing without bound; keys without a TTL are never evicted.
+    command: ["valkey-server", "--maxmemory", "384mb", "--maxmemory-policy", "volatile-lru"]
     volumes:
       - ./valkey-data:/data
     healthcheck:

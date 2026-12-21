@@ -169,10 +169,7 @@ func seedRolledUpWeek(t *testing.T, end time.Time) (uuid.UUID, *chunkReference, 
 	}
 	records := storeSegments(t, projectID, batches)
 	markUploaded(t, records[:len(records)-2])
-	cold := make([]uuid.UUID, 0, len(records)-2)
-	for _, record := range records[:len(records)-2] {
-		cold = append(cold, record.ID)
-	}
+	cold := records[:len(records)-2]
 	repo := &segments.SegmentRepository{}
 	require.NoError(t, repo.SetLevel(cold, segments.LevelCold))
 	compactor := newTestMetricCompactor(t)

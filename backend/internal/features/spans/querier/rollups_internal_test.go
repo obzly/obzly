@@ -49,17 +49,13 @@ func Test_SpanStats_AfterRollup_AnswerAsRawSpansDid(t *testing.T) {
 	records, err := repo.ListByProject(projectID, spans_core.StreamSpans)
 	require.NoError(t, err)
 	require.Len(t, records, 3)
-	ids := make([]uuid.UUID, len(records))
-	for i, record := range records {
-		ids[i] = record.ID
-	}
-	require.NoError(t, repo.SetLevel(ids, segments.LevelCompacted))
+	require.NoError(t, repo.SetLevel(records, segments.LevelCompacted))
 	compactor, err := spans_compactor.NewSpanCompactor(dataDir)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = compactor.Close() })
 	require.NoError(t, compactor.RollupSegments(projectID))
 
-	inputs, err := querier.statsInputs(projectID, []interval{{start: from, end: to, includeEnd: true}},
+	inputs, err := querier.statsInputs(context.Background(), projectID, []interval{{start: from, end: to, includeEnd: true}},
 		segments.PruningHints{}, spanStats.tiers())
 	require.NoError(t, err)
 	kinds := map[rangeKind]string{}
@@ -95,7 +91,7 @@ func Test_ExecuteAggregation_Percentile_IsWithinHistogramResolution(t *testing.T
 	t.Cleanup(func() { _ = querier.Close() })
 	from, to := base, base.Add(2*time.Hour)
 
-	response, err := querier.ExecuteAggregation(projectID, &spans_core.AggregationRequestDTO{
+	response, err := querier.ExecuteAggregation(context.Background(), projectID, &spans_core.AggregationRequestDTO{
 		TimeRange: &spans_core.TimeRangeDTO{From: &from, To: &to}, ServiceName: "svc-b",
 		Metric: spans_core.AggregationMetricP95Duration,
 	})
@@ -179,7 +175,7 @@ func Test_MatchingTraces_FromTraceRollups_MatchRawCount(t *testing.T) {
 	}
 
 	rollUpAll(t, projectID, dataDir)
-	inputs, err := querier.statsInputs(projectID, []interval{{start: from, end: to, includeEnd: true}},
+	inputs, err := querier.statsInputs(context.Background(), projectID, []interval{{start: from, end: to, includeEnd: true}},
 		segments.PruningHints{}, traceStats.tiers())
 	require.NoError(t, err)
 	require.Empty(t, inputs[0].records, "every segment is rolled up")
@@ -208,11 +204,7 @@ func rollUpAll(t *testing.T, projectID uuid.UUID, dataDir string) {
 	repo := &segments.SegmentRepository{}
 	records, err := repo.ListByProject(projectID, spans_core.StreamSpans)
 	require.NoError(t, err)
-	ids := make([]uuid.UUID, len(records))
-	for i, record := range records {
-		ids[i] = record.ID
-	}
-	require.NoError(t, repo.SetLevel(ids, segments.LevelCompacted))
+	require.NoError(t, repo.SetLevel(records, segments.LevelCompacted))
 	compactor, err := spans_compactor.NewSpanCompactor(dataDir)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = compactor.Close() })
@@ -249,7 +241,7 @@ func collectRollupAnswers(
 		{TimeRange: window, RootSpansOnly: true, BucketMs: 600_000, GroupField: spans_core.GroupFieldStatusCode},
 		{TimeRange: window, Metric: spans_core.AggregationMetricAvgDuration, ServiceName: "svc-a"},
 	} {
-		response, err := querier.ExecuteAggregation(projectID, request)
+		response, err := querier.ExecuteAggregation(context.Background(), projectID, request)
 		require.NoError(t, err)
 		require.NotEmpty(t, response.Buckets)
 		for i := range response.Buckets {

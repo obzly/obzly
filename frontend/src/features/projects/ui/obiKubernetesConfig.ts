@@ -33,10 +33,13 @@ export interface ObiKubernetesConfigOptions {
 
 // Pinned: main moves, and one cluster's pods ended up on different builds.
 // v0.14.0 is the first release with the tracefs uprobe fallback (PR #3490).
-// The cache must match OBI's version.
-const OBI_VERSION = 'v0.14.0';
-const OBI_IMAGE = `otel/ebpf-instrument:${OBI_VERSION}`;
-const K8S_CACHE_IMAGE = `otel/opentelemetry-ebpf-k8s-cache:${OBI_VERSION}`;
+// The cache must match OBI's version. By digest too (the tag is for reading),
+// so a re-pushed tag can't change what runs; Renovate moves both, in step with
+// deploy/kubernetes/obi.
+const OBI_IMAGE =
+  'otel/ebpf-instrument:v0.14.0@sha256:0b063b9ec47e10dd4503ce1dc21f273acd3c85ffc9c135f0b753ee64de9c0819';
+const K8S_CACHE_IMAGE =
+  'otel/opentelemetry-ebpf-k8s-cache:v0.14.0@sha256:e3c31fcbb8c014f78b1a567cfa8f45cb150f3c38250f13a1d88f8fd9ab1b8138';
 const K8S_CACHE_PORT = 50055;
 
 const yamlQuote = (value: string): string =>

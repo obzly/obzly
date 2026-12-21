@@ -10,6 +10,9 @@ type GetAuditLogsRequest struct {
 	Limit      int        `form:"limit"      json:"limit"`
 	Offset     int        `form:"offset"     json:"offset"`
 	BeforeDate *time.Time `form:"beforeDate" json:"beforeDate"`
+	// Cursor: the previous page's nextCursor; the page after it, without
+	// reading the skipped entries again (offset is then ignored).
+	Cursor string `form:"cursor" json:"cursor"`
 
 	// Global and project logs: case-insensitive substring filters, and sorting.
 	User      string `form:"user"      json:"user"`      // user name or email
@@ -23,9 +26,13 @@ type GetAuditLogsRequest struct {
 
 type GetAuditLogsResponse struct {
 	AuditLogs []*AuditLogDTO `json:"auditLogs"`
-	Total     int64          `json:"total"`
-	Limit     int            `json:"limit"`
-	Offset    int            `json:"offset"`
+	// Total counts the matching entries up to 10,000; TotalCapped: there are more.
+	Total       int64 `json:"total"`
+	TotalCapped bool  `json:"totalCapped"`
+	Limit       int   `json:"limit"`
+	Offset      int   `json:"offset"`
+	// NextCursor fetches the next page (sorted by createdAt); empty on the last.
+	NextCursor string `json:"nextCursor,omitempty"`
 }
 
 type AuditLogDTO struct {

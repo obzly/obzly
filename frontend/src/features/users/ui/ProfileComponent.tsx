@@ -1,5 +1,5 @@
 import { EyeInvisibleOutlined, EyeTwoTone, LoadingOutlined } from '@ant-design/icons';
-import { App, Button, Input, Spin } from 'antd';
+import { App, Button, Input, Popconfirm, Spin } from 'antd';
 import { useEffect, useState } from 'react';
 
 import { userApi } from '../../../entity/users/api/userApi';
@@ -38,6 +38,7 @@ const initialsOf = (source: string): string => {
 export function ProfileComponent({ contentHeight }: Props) {
   const { message } = App.useApp();
   const [user, setUser] = useState<UserProfile | undefined>(undefined);
+  const [isSigningOutEverywhere, setIsSigningOutEverywhere] = useState(false);
   const [isChangingPassword, setIsChangingPassword] = useState(false);
 
   const [editName, setEditName] = useState('');
@@ -127,14 +128,19 @@ export function ProfileComponent({ contentHeight }: Props) {
         ...(user?.mfaEnabled ? { mfaCode: passwordMfaCode } : {}),
       };
 
-      await userApi.changePassword(request);
+      const result = await userApi.changePassword(request);
 
       setCurrentPassword('');
       setPasswordMfaCode('');
       setNewPassword('');
       setConfirmPassword('');
 
-      // The change ends every session; with MFA, signing in needs a fresh code.
+      // The change ended every session; the answer carries a new one for this browser.
+      if (result.token) {
+        message.success('Password changed. Every other session was signed out.');
+        return;
+      }
+
       if (user?.mfaEnabled) {
         message.success('Password changed. Sign in again with your new password.');
         userApi.logout();
@@ -217,8 +223,12 @@ export function ProfileComponent({ contentHeight }: Props) {
         return;
       }
 
-      await userApi.updateUserInfo(request);
-      message.success('Profile updated successfully');
+      const result = await userApi.updateUserInfo(request);
+      message.success(
+        result.token
+          ? 'Profile updated. Every other session was signed out.'
+          : 'Profile updated successfully',
+      );
       setEmailPassword('');
       setEmailMfaCode('');
 
@@ -234,6 +244,17 @@ export function ProfileComponent({ contentHeight }: Props) {
   const handleLogout = () => {
     userApi.logout();
     window.location.reload();
+  };
+
+  const handleLogoutEverywhere = async () => {
+    setIsSigningOutEverywhere(true);
+    try {
+      await userApi.logoutEverywhere();
+      window.location.reload();
+    } catch (error: unknown) {
+      message.error(error instanceof Error ? error.message : 'Failed to sign out everywhere');
+      setIsSigningOutEverywhere(false);
+    }
   };
 
   const label = 'mb-1 block text-xs font-medium text-gray-500 dark:text-gray-400';
@@ -463,6 +484,27 @@ export function ProfileComponent({ contentHeight }: Props) {
                 <Card title="Two-Factor Authentication">
                   <div className="max-w-xl">
                     <MFASettingsComponent />
+                  </div>
+                </Card>
+
+                <Card title="Sessions">
+                  <div className="flex max-w-xl flex-col items-start gap-3">
+                    <p className="text-sm text-gray-600 dark:text-gray-300">
+                      Signs this account out of every browser and device, this one included. Use it
+                      after signing in on a shared computer or if you think someone else has access.
+                      Access tokens and connected apps keep working; revoke those below.
+                    </p>
+                    <Popconfirm
+                      title="Sign out everywhere?"
+                      description="Every session ends, including this one."
+                      okText="Sign out everywhere"
+                      okButtonProps={{ danger: true }}
+                      onConfirm={handleLogoutEverywhere}
+                    >
+                      <Button danger loading={isSigningOutEverywhere}>
+                        Sign out everywhere
+                      </Button>
+                    </Popconfirm>
                   </div>
                 </Card>
 

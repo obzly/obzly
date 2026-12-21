@@ -3,6 +3,7 @@ package otlp_traces_tests
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -58,7 +59,7 @@ func Test_OtlpHttpExport_WithValidApiKeyAndSpan_Accepted(t *testing.T) {
 	from := time.Now().UTC().Add(-time.Hour)
 	to := time.Now().UTC().Add(time.Hour)
 	trace, err := spans_core.GetSpanCoreRepository().GetTrace(
-		projectID, "0102030405060708090a0b0c0d0e0f10", &spans_core.TimeRangeDTO{From: &from, To: &to},
+		context.Background(), projectID, "0102030405060708090a0b0c0d0e0f10", &spans_core.TimeRangeDTO{From: &from, To: &to},
 	)
 	require.NoError(t, err)
 	require.Len(t, trace.Spans, 1)

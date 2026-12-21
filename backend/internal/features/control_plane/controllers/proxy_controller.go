@@ -14,6 +14,7 @@ import (
 
 	control_plane_models "obzly/internal/features/control_plane/models"
 	control_plane_services "obzly/internal/features/control_plane/services"
+	mfa_services "obzly/internal/features/users/mfa/services"
 	users_middleware "obzly/internal/features/users/middleware"
 	"obzly/internal/util/logger"
 
@@ -66,6 +67,7 @@ type ProxyController struct {
 	siteService      *control_plane_services.SiteService
 	grantService     *control_plane_services.GrantService
 	siteTokenService *control_plane_services.SiteTokenService
+	mfaService       *mfa_services.Service
 }
 
 func (c *ProxyController) RegisterRoutes(r *gin.Engine, authMiddleware, mfaMiddleware gin.HandlerFunc) {
@@ -151,6 +153,18 @@ func (c *ProxyController) Handle(ctx *gin.Context) {
 		}
 	}
 	rewindBody()
+
+	// The user's authenticator lives here, not on the Site, so sensitive Site
+	// actions are confirmed here; the Site trusts a control-plane session's step-up.
+	if control_plane_services.ProxyStepUpRequired(ctx.Request.Method, cleaned, body) {
+		proof := users_middleware.StepUpFrom(ctx, control_plane_services.ProxyStepUpCode(body))
+		if err := c.mfaService.RequireStepUp(user, proof); err != nil {
+			if !users_middleware.WriteStepUpError(ctx, err) {
+				ctx.JSON(http.StatusInternalServerError, gin.H{"error": "failed to confirm the action"})
+			}
+			return
+		}
+	}
 
 	// Rewrite to the Site's own path space. RawPath is cleared so the encoded original
 	// can't override the cleaned, policy-checked Path.

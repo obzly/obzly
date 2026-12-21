@@ -74,13 +74,15 @@ func readRecentValues(
 	ctx, cancel := context.WithTimeout(ctx, recentValuesTimeout)
 	defer cancel()
 	// "last_seen >= recent, or inside the range": the first bound lets the
-	// (project_id, last_seen) index narrow the scan.
+	// (project_id, last_seen) index narrow the scan. A stored last_seen can
+	// trail the real one by SourceLastSeenStep.
+	seenFrom := from.Add(-logs_core.SourceLastSeenStep)
 	sqlText := `
 		SELECT value, max(last_seen) AS last_seen
 		FROM (SELECT attributes->>? AS value, last_seen FROM log_source_index
 			WHERE project_id = ? AND last_seen >= LEAST(?::timestamptz, ?::timestamptz)
 				AND (last_seen >= ? OR first_seen <= ?)`
-	args := []any{field, projectID, recentFrom, from, recentFrom, to}
+	args := []any{field, projectID, recentFrom, seenFrom, recentFrom, to}
 	if where != "" {
 		sqlText += " AND " + where
 		args = append(args, whereArgs...)
@@ -103,7 +105,7 @@ func readRecentValues(
 		result.values = append(result.values, logs_core.RecentFieldValueDTO{
 			Value:    row.Value,
 			LastSeen: lastSeen,
-			InRange:  !lastSeen.Before(from) && !lastSeen.After(to),
+			InRange:  !lastSeen.Before(seenFrom) && !lastSeen.After(to),
 		})
 	}
 	return result, nil

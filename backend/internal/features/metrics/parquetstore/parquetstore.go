@@ -233,8 +233,9 @@ func (s *MetricParquetStore) DeleteOldMetrics(projectID uuid.UUID, rawBefore, ro
 	for table, before := range map[string]time.Time{
 		"metric_label_index": labelsBefore, "metric_name_index": rollupsBefore,
 	} {
+		// A stored last_seen can trail the real one by LabelIndexLastSeenStep.
 		if err := storage.GetDb().Exec("DELETE FROM "+table+" WHERE project_id = ? AND last_seen < ?",
-			projectID, before).Error; err != nil {
+			projectID, before.Add(-metrics_core.LabelIndexLastSeenStep)).Error; err != nil {
 			return fmt.Errorf("failed to prune %s: %w", table, err)
 		}
 	}

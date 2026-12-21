@@ -336,9 +336,10 @@ func Test_ResourceList_OnAControlPlane_PutsSiteDataUnderTheSite(t *testing.T) {
 
 func Test_ReadResource_GoesThroughTheSiteProxyWithTheSite(t *testing.T) {
 	useLimiter(t, &allowAllLimiter{})
-	var paths []string
+	var paths, views []string
 	engine := jsonEngine(t, func(r *http.Request) any {
 		paths = append(paths, r.URL.Path)
+		views = append(views, r.URL.Query().Get("view"))
 		return map[string]any{"dashboards": []any{map[string]any{"id": "d1", "title": "Checkout"}}}
 	})
 	session := connectInMemory(t, newServer(engine, true, "test"))
@@ -354,6 +355,7 @@ func Test_ReadResource_GoesThroughTheSiteProxyWithTheSite(t *testing.T) {
 	assert.Contains(t, result.Contents[0].Text, "Checkout")
 	assert.Contains(t, result.Contents[0].Text, untrustedDataKey)
 	assert.Equal(t, []string{"/sites/eu-1/api/v1/projects/dashboards/" + project}, paths)
+	assert.Equal(t, []string{"summary"}, views, "the list leaves panels out")
 
 	_, err = session.ReadResource(context.Background(), &mcp.ReadResourceParams{URI: "obzly://projects"})
 	assert.Error(t, err, "no site-less project list on a control plane")

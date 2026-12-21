@@ -17,6 +17,7 @@ import (
 	control_plane_models "obzly/internal/features/control_plane/models"
 	users_enums "obzly/internal/features/users/enums"
 	users_models "obzly/internal/features/users/models"
+	"obzly/internal/storage"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -81,7 +82,7 @@ func Test_UpdateSite_WhenTheURLChanges_PurgesCachedTokensAndRechecksTheKey(t *te
 
 func Test_UpdateSite_IngestRelay_SetWhenSentAndKeptWhenOmitted(t *testing.T) {
 	site := createTestSiteRow(t, "https://site-relay.example.com")
-	admin := &users_models.User{ID: uuid.New(), Role: users_enums.UserRoleAdmin}
+	admin := &users_models.User{ID: uuid.New(), Role: users_enums.UserRoleAdmin, IsRootAdmin: true}
 	on := true
 
 	_, err := siteService.UpdateSite(admin, site.ID, control_plane_dto.UpdateSiteRequestDTO{
@@ -211,4 +212,65 @@ func tokenIssuer(t *testing.T, token string) string {
 	t.Helper()
 	issuer, _ := decodeUnverifiedJWTPayload(t, token)["iss"].(string)
 	return issuer
+}
+
+// The relay sends senders' ingest keys to the Site's address: switching it is root only,
+// like the address; sending the current value stays any admin's.
+func Test_UpdateSite_WhenNonRootAdminSwitchesTheRelay_ReturnsForbidden(t *testing.T) {
+	site := createTestSiteRow(t, "https://site-relay-root.example.com")
+	admin := &users_models.User{ID: uuid.New(), Role: users_enums.UserRoleAdmin}
+	on, off := true, false
+
+	_, err := siteService.UpdateSite(admin, site.ID, control_plane_dto.UpdateSiteRequestDTO{
+		Name: site.Name, ApiURL: site.ApiURL, Enabled: true, IngestRelay: &on,
+	})
+	require.ErrorIs(t, err, ErrSiteRelayRootOnly)
+	_, err = siteService.UpdateSite(admin, site.ID, control_plane_dto.UpdateSiteRequestDTO{
+		Name: "Renamed", ApiURL: site.ApiURL, Enabled: true, IngestRelay: &off,
+	})
+	require.NoError(t, err)
+
+	stored, err := siteRepository.GetByID(site.ID)
+	require.NoError(t, err)
+	assert.False(t, stored.IngestRelay)
+}
+
+// Delete + create with the same id must not repoint a Site past the root-only
+// address change: removal and re-registration are root only, and the removed
+// Site's pinned key stays pinned.
+func Test_DeleteAndRecreateSite_RootOnly_KeepsThePinnedKey(t *testing.T) {
+	site := createTestSiteRow(t, "https://site-recreate.example.com")
+	site.SharedConfigKey = "cGlubmVkLWtleQ=="
+	require.NoError(t, siteRepository.Update(site))
+	t.Cleanup(func() { _ = siteRepository.Delete(site.ID); deleteTombstone(site.ID) })
+	admin := &users_models.User{ID: uuid.New(), Role: users_enums.UserRoleAdmin}
+	root := rootActorRow(t)
+
+	require.ErrorIs(t, siteService.DeleteSite(admin, site.ID), ErrSiteDeleteRootOnly)
+	require.NoError(t, siteService.DeleteSite(root, site.ID))
+	request := control_plane_dto.CreateSiteRequestDTO{
+		ID: site.ID, Name: "Contoso", ApiURL: "https://elsewhere.example.com",
+	}
+	_, err := siteService.CreateSite(admin, request)
+	require.ErrorIs(t, err, ErrSiteRecreateRootOnly)
+	recreated, err := siteService.CreateSite(root, request)
+	require.NoError(t, err)
+
+	assert.Equal(t, "cGlubmVkLWtleQ==", recreated.SharedConfigKey)
+	tombstone, err := siteRepository.GetTombstone(site.ID)
+	require.NoError(t, err)
+	assert.Nil(t, tombstone, "the tombstone goes once the id is registered again")
+	require.ErrorIs(t, siteService.DeleteSite(root, "site-never-registered"), ErrSiteNotFound)
+}
+
+// rootActorRow is a root admin with a users row (a tombstone names who removed the Site).
+func rootActorRow(t *testing.T) *users_models.User {
+	t.Helper()
+	user := createTestUserRow(t)
+	user.Role, user.IsRootAdmin = users_enums.UserRoleAdmin, true
+	return user
+}
+
+func deleteTombstone(id string) {
+	_ = storage.GetDb().Where("id = ?", id).Delete(&control_plane_models.DeletedSite{}).Error
 }

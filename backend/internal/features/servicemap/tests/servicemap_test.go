@@ -240,3 +240,32 @@ func Test_GetServiceMap_PastTheScanBudget_IsRefused(t *testing.T) {
 
 	assert.Contains(t, string(response.Body), "QUERY_TOO_LARGE")
 }
+
+// The page polls the map, and each poll ran its reads again; a map for the
+// same project and window length from a few seconds ago is served instead.
+func Test_GetServiceMap_PolledAgainWithinSeconds_ServesTheRecentMap(t *testing.T) {
+	router := CreateServiceMapTestRouter()
+	owner, project := SetUpProjectWithSpansAndNetworkMetrics(t, router, "Service Map Cached")
+	recorder := spans_testsupport.RecordLookups(t)
+	url := func(to time.Time) string {
+		return fmt.Sprintf("/api/v1/service-map/%s?from=%s&to=%s", project.ID.String(),
+			to.Add(-time.Hour).Format(time.RFC3339), to.Format(time.RFC3339))
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+
+	var first, second servicemap.ServiceMapResponseDTO
+	test_utils.MakeGetRequestAndUnmarshal(t, router, url(now), "Bearer "+owner.Token, http.StatusOK, &first)
+	reads := len(recorder.Calls())
+	test_utils.MakeGetRequestAndUnmarshal(t, router, url(now.Add(5*time.Second)), "Bearer "+owner.Token,
+		http.StatusOK, &second)
+
+	require.Positive(t, reads)
+	assert.Len(t, recorder.Calls(), reads, "no reads for the second poll")
+	assert.Equal(t, first, second)
+
+	test_utils.MakeGetRequest(t, router, url(now.Add(-2*time.Hour)), "Bearer "+owner.Token, http.StatusOK)
+	assert.Greater(t, len(recorder.Calls()), reads, "another window is read")
+
+	outsider := users_testing.CreateTestUser(users_enums.UserRoleMember)
+	test_utils.MakeGetRequest(t, router, url(now), "Bearer "+outsider.Token, http.StatusForbidden)
+}

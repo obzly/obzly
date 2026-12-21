@@ -14,6 +14,9 @@ data:
   # RollingUpdate).
   SHUTDOWN_DRAIN_SECONDS: "15"
   ENV_MODE: "production"
+  # The root filesystem is read-only: runtime-config.js (served at
+  # /runtime-config.js) is written to the /tmp emptyDir instead.
+  RUNTIME_CONFIG_FILE: "/tmp/obzly/runtime-config.js"
 
   # In-cluster Valkey - see valkey-service.yaml.
   VALKEY_HOST: "obzly-control-plane-valkey"

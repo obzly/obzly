@@ -13,6 +13,7 @@ import (
 	metrics_promql "obzly/internal/features/metrics/promql"
 	users_models "obzly/internal/features/users/models"
 	obzly_query "obzly/internal/query"
+	"obzly/internal/query/resultcache"
 	"obzly/internal/util/logger"
 
 	"github.com/google/uuid"
@@ -39,6 +40,11 @@ type PromQLQueryRequestDTO struct {
 	Instant bool `json:"instant,omitempty"`
 	// MaxSeries raises the series limit for bulk callers (up to 10000; default 100).
 	MaxSeries int `json:"maxSeries,omitempty"`
+	// AlignSeconds, for instant queries: evaluate at End rounded down to a
+	// multiple of it (10 to 300) and share the result across requests and
+	// replicas until the next multiple (QUERY_RESULT_CACHE). For values over
+	// a day or a week, such as a monitor's p95, where minutes don't matter.
+	AlignSeconds int `json:"alignSeconds,omitempty"`
 }
 
 type PromQLPointDTO struct {
@@ -82,23 +88,48 @@ func (s *MetricQueryService) PromQLQuery(
 	if err := s.requireAccess(projectID, user); err != nil {
 		return nil, err
 	}
-	release, err := s.promQLLimiter.Acquire(ctx, user.ID)
-	if err != nil {
-		return nil, err
-	}
-	defer release()
 
 	end := time.Now().UTC()
 	if request.End != nil {
 		end = request.End.UTC()
 	}
+	if request.Instant && request.AlignSeconds > 0 {
+		// Access was checked above: a shared result is only ever served to
+		// a member. Waiting for another request's run takes no query slot.
+		align := min(max(time.Duration(request.AlignSeconds)*time.Second, resultcache.MinStep),
+			resultcache.MaxStep)
+		end = alignedEnd(end, align)
+		key := resultcache.Key("promql-instant", projectID, metrics_promql.NormalizePromQL(request.Query),
+			end.UnixMilli(), seriesLimit(request.MaxSeries))
+		return resultcache.DoJSON(ctx, s.results, key, alignedTTL(end, align),
+			func(ctx context.Context) (*PromQLQueryResponseDTO, error) {
+				return s.runPromQL(ctx, projectID, request, user, end, end)
+			})
+	}
 	start := end.Add(-time.Hour)
 	if request.Start != nil {
 		start = request.Start.UTC()
 	}
+	return s.runPromQL(ctx, projectID, request, user, start, end)
+}
+
+// runPromQL runs a query over start..end (instant ones at end) in one of the
+// user's query slots.
+func (s *MetricQueryService) runPromQL(
+	ctx context.Context,
+	projectID uuid.UUID,
+	request *PromQLQueryRequestDTO,
+	user *users_models.User,
+	start, end time.Time,
+) (*PromQLQueryResponseDTO, error) {
 	if !start.Before(end) && !request.Instant {
 		return nil, fmt.Errorf("%w: start must be before end", ErrInvalidPromQL)
 	}
+	release, err := s.promQLLimiter.Acquire(ctx, user.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 
 	ctx, cancel := context.WithTimeout(ctx, promQLQueryTimeout)
 	defer cancel()
@@ -134,6 +165,22 @@ func (s *MetricQueryService) PromQLQuery(
 	response := toPromQLResponse(result.Value, seriesLimit(request.MaxSeries))
 	response.StepSeconds = int(step / time.Second)
 	return response, nil
+}
+
+// alignedEnd rounds end down to a multiple of align since the Unix epoch.
+func alignedEnd(end time.Time, align time.Duration) time.Time {
+	alignMs := align.Milliseconds()
+	return time.UnixMilli(end.UnixMilli() / alignMs * alignMs).UTC()
+}
+
+// alignedTTL keeps a result evaluated at an aligned end until the next
+// multiple, when "now" requests align to a new end; one at an end long past
+// keeps for align.
+func alignedTTL(end time.Time, align time.Duration) time.Duration {
+	if left := time.Until(end.Add(align)); left > 0 {
+		return left
+	}
+	return align
 }
 
 // toPromQLResponse converts at most limit series (the ones with the most

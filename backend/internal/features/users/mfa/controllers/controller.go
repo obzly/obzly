@@ -187,6 +187,9 @@ func (c *MFAController) LoginEnable(ctx *gin.Context) {
 	}
 
 	response, err := users_services.GetUserService().CompleteMFASignIn(user, true)
+	if err == nil {
+		response.Token, err = user_middleware.DeliverSession(ctx, users_services.GetUserService(), response.Token)
+	}
 	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to generate access token"})
 		return
@@ -217,6 +220,9 @@ func (c *MFAController) LoginVerify(ctx *gin.Context) {
 	}
 
 	response, err := users_services.GetUserService().CompleteMFASignIn(user, false)
+	if err == nil {
+		response.Token, err = user_middleware.DeliverSession(ctx, users_services.GetUserService(), response.Token)
+	}
 	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to generate access token"})
 		return

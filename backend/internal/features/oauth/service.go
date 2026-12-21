@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	access_tokens "obzly/internal/features/access_tokens"
 	audit_logs "obzly/internal/features/audit_logs"
 	users_enums "obzly/internal/features/users/enums"
+	mfa_services "obzly/internal/features/users/mfa/services"
 	users_models "obzly/internal/features/users/models"
 	users_repositories "obzly/internal/features/users/repositories"
 	cache_utils "obzly/internal/util/cache"
@@ -45,7 +47,12 @@ const (
 	clientCleanupEvery   = time.Hour
 )
 
-var maxUnusedClients int64 = 5000
+// maxUnusedClientsPerSource caps one source (registrationSource) so it can't
+// fill maxUnusedClients, the ceiling for everyone.
+var (
+	maxUnusedClients          int64 = 20000
+	maxUnusedClientsPerSource int64 = 50
+)
 
 var codeVerifierPattern = regexp.MustCompile(`^[A-Za-z0-9._~-]{43,128}$`)
 
@@ -56,6 +63,7 @@ type OAuthService struct {
 	auditLogService    *audit_logs.AuditLogService
 	valkey             valkey.Client
 	metadataCache      *cache_utils.CacheUtil[client]
+	mfaService         *mfa_services.Service
 }
 
 // AuthorizeRequest is the authorization request the consent page forwards.
@@ -156,14 +164,17 @@ func (s *OAuthService) ValidateAuthorize(
 	}, c, nil
 }
 
-// Decide records the decision; sessionSatisfiesMFA is whether the approving
-// session passed MFA elsewhere (see access_tokens.AccessToken.MFASatisfied).
-// mcp:write is granted only when the client requested it and the user ticked
-// allowWrite; otherwise the grant is read-only. choice limits the grant.
+// Decide records the decision; proof is the approving session's step-up
+// (an approval mints a long-lived token, like creating an access token), and
+// proof.SatisfiedElsewhere whether it passed MFA elsewhere (see
+// access_tokens.AccessToken.MFASatisfied). mcp:write is granted only when the
+// client requested it and the user ticked allowWrite; otherwise the grant is
+// read-only. choice limits the grant. Errors are an *AuthorizeError or a
+// step-up error (mfa_services.IsStepUpError).
 func (s *OAuthService) Decide(
 	ctx context.Context, user *users_models.User, request *AuthorizeRequest, approve, allowWrite bool,
-	issuer, resource string, sessionSatisfiesMFA bool, choice ScopeChoice,
-) (string, *AuthorizeError) {
+	issuer, resource string, proof mfa_services.StepUp, choice ScopeChoice,
+) (string, error) {
 	info, c, authErr := s.ValidateAuthorize(ctx, request, issuer, resource)
 	if authErr != nil {
 		if authErr.Fatal {
@@ -174,7 +185,10 @@ func (s *OAuthService) Decide(
 	if !approve {
 		return errorRedirect(request, issuer, "access_denied", "the user denied access"), nil
 	}
-	mfaSatisfied := user.MFAEnabled || sessionSatisfiesMFA
+	if err := s.mfaService.RequireStepUp(user, proof); err != nil {
+		return "", err
+	}
+	mfaSatisfied := user.MFAEnabled || proof.SatisfiedElsewhere
 	scope := readScope
 	if info.WriteRequested && allowWrite {
 		if !mfaSatisfied {
@@ -345,8 +359,9 @@ type RegisterResponse struct {
 	ClientIDIssuedAt        int64    `json:"client_id_issued_at"`
 }
 
-// Register implements RFC 7591 for public clients (no client secret).
-func (s *OAuthService) Register(request *RegisterRequest) (*RegisterResponse, *TokenError) {
+// Register implements RFC 7591 for public clients (no client secret). clientIP
+// is the caller's, for the per-source cap.
+func (s *OAuthService) Register(request *RegisterRequest, clientIP string) (*RegisterResponse, *TokenError) {
 	if err := validateRedirectURIs(request.RedirectURIs); err != nil {
 		return nil, &TokenError{"invalid_redirect_uri", err.Error()}
 	}
@@ -360,8 +375,21 @@ func (s *OAuthService) Register(request *RegisterRequest) (*RegisterResponse, *T
 	if err := validateClientURI(request.ClientURI); err != nil {
 		return nil, &TokenError{"invalid_client_metadata", err.Error()}
 	}
-	// Registration is open, so the clients nobody has used yet are capped.
-	pending, err := s.repository.CountUnusedClientsSince(time.Now().UTC().Add(-unusedClientLifetime))
+	// Registration is open, so the clients nobody has used yet are capped, per
+	// source and overall.
+	since := time.Now().UTC().Add(-unusedClientLifetime)
+	source := registrationSource(clientIP)
+	fromSource, err := s.repository.CountUnusedClientsFromSince(source, since)
+	if err != nil {
+		return nil, &TokenError{"server_error", "failed to register client"}
+	}
+	if fromSource >= maxUnusedClientsPerSource {
+		return nil, &TokenError{
+			"temporarily_unavailable",
+			"too many unused clients registered from this address, retry later",
+		}
+	}
+	pending, err := s.repository.CountUnusedClientsSince(since)
 	if err != nil {
 		return nil, &TokenError{"server_error", "failed to register client"}
 	}
@@ -380,7 +408,7 @@ func (s *OAuthService) Register(request *RegisterRequest) (*RegisterResponse, *T
 	redirects, _ := json.Marshal(request.RedirectURIs)
 	registered := &RegisteredClient{
 		ClientID: registeredClientPrefix + suffix, ClientName: name, RedirectURIs: string(redirects),
-		CreatedAt: time.Now().UTC(),
+		CreatedAt: time.Now().UTC(), RegisteredFrom: &source,
 	}
 	if request.ClientURI != "" {
 		registered.ClientURI = &request.ClientURI
@@ -606,4 +634,18 @@ func (s *OAuthService) deleteUnusedClients(ctx context.Context) error {
 		logger.GetLogger().Info("Deleted unused OAuth clients", "count", deleted)
 	}
 	return err
+}
+
+// registrationSource is a hash of the caller's address: the IP, or its /64 for
+// IPv6, where one host easily holds a whole /64.
+func registrationSource(clientIP string) string {
+	key := clientIP
+	if ip := net.ParseIP(clientIP); ip != nil {
+		if ip.To4() == nil {
+			key = ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
+		} else {
+			key = ip.String()
+		}
+	}
+	return hashValue("oauth-register:" + key)
 }

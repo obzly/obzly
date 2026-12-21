@@ -11,7 +11,7 @@ import {
 import { ssoApi } from '../../../entity/users/api/ssoApi';
 import { userApi } from '../../../entity/users/api/userApi';
 import type { PublicSSOConnector } from '../../../entity/users/model/PublicSSOConnector';
-import { isSafeAuthorizeUrl, rememberOAuthState } from '../lib/oauthState';
+import { isSafeAuthorizeUrl, rememberOAuthState, rememberSSOCodeVerifier } from '../lib/oauthState';
 
 export function OauthComponent() {
   const [ssoConnectors, setSSOConnectors] = useState<PublicSSOConnector[]>([]);
@@ -111,6 +111,7 @@ export function OauthComponent() {
       }
       sessionStorage.removeItem('oauth_provider');
       rememberOAuthState(state);
+      rememberSSOCodeVerifier(connector.codeVerifier);
       window.location.href = connector.authorizeUrl;
     } catch (error) {
       message.error('Invalid SSO configuration');

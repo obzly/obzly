@@ -401,6 +401,11 @@ func (s *Service) applyRule(rule *AlertRule, request RuleRequest) error {
 			return fmt.Errorf("invalid label name %q", name)
 		}
 	}
+	if request.Source == SourceLogs || request.Source == SourceLogPatterns {
+		if err := logs_core.CheckQueryComplexity(request.Query.Logs); err != nil {
+			return err
+		}
+	}
 	switch request.Source {
 	case SourceMetrics:
 		if strings.TrimSpace(request.Query.PromQL) == "" {

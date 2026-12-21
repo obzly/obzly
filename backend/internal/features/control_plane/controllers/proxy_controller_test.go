@@ -19,6 +19,7 @@ import (
 	users_enums "obzly/internal/features/users/enums"
 	users_models "obzly/internal/features/users/models"
 	users_repositories "obzly/internal/features/users/repositories"
+	users_testing "obzly/internal/features/users/testing"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -40,6 +41,8 @@ type fakeSite struct {
 	failExchange http.HandlerFunc
 	// projects answers GET /api/v1/projects when set.
 	projects http.HandlerFunc
+	// apiKeyRequests counts requests that reached the Site's API key routes.
+	apiKeyRequests int64
 }
 
 func newFakeSite(t *testing.T, rejectAll bool) *fakeSite {
@@ -71,6 +74,11 @@ func newFakeSite(t *testing.T, rejectAll bool) *fakeSite {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`[]`))
+	})
+	mux.HandleFunc("/api/v1/projects/api-keys/", func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt64(&f.apiKeyRequests, 1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
 	})
 	mux.HandleFunc("/api/v1/logs/query", func(w http.ResponseWriter, r *http.Request) {
 		if f.rejectAll || r.Header.Get("Authorization") == "Bearer "+fakeToken(1) {
@@ -137,7 +145,12 @@ func setupProxyFixture(t *testing.T, site *fakeSite, grantAdmin bool) (*gin.Engi
 	fakeAuth := func(c *gin.Context) {
 		c.Header("X-Frame-Options", "DENY")
 		c.Header("Access-Control-Allow-Origin", "https://cp.example.com")
-		c.Set("user", user)
+		// Reloaded so a test can change the user (e.g. turn on MFA) after setup.
+		if fresh, err := (&users_repositories.UserRepository{}).GetUserByID(user.ID); err == nil && fresh != nil {
+			c.Set("user", fresh)
+		} else {
+			c.Set("user", user)
+		}
 		c.Next()
 	}
 	passthrough := func(c *gin.Context) { c.Next() }
@@ -414,4 +427,38 @@ func fixtureUser(t *testing.T, siteID string) uuid.UUID {
 	require.NoError(t, err)
 	require.Len(t, grants, 1)
 	return grants[0].UserID
+}
+
+// The user's authenticator lives on the control plane and the Site trusts a
+// control-plane session, so the proxy itself asks for the code on API key
+// writes and only forwards a confirmed request.
+func Test_Proxy_APIKeyWrites_NeedTheUsersMFACodeBeforeReachingTheSite(t *testing.T) {
+	site := newFakeSite(t, false)
+	r, siteID := setupProxyFixture(t, site, true)
+	userID := fixtureUser(t, siteID)
+	keys := "/sites/" + siteID + "/api/v1/projects/api-keys/" + uuid.NewString()
+	send := func(method, path, body string) *closeNotifyingRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := newRecorder()
+		r.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// No MFA: works as before.
+	require.Equal(t, http.StatusOK, send(http.MethodPost, keys, `{"name":"Contoso"}`).Code)
+	require.EqualValues(t, 1, atomic.LoadInt64(&site.apiKeyRequests))
+
+	code := users_testing.EnableRealMFAForTestUser(userID, "proxy-mfa@example.com")
+	rec := send(http.MethodPost, keys, `{"name":"Contoso"}`)
+	assert.Equal(t, http.StatusUnprocessableEntity, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), "mfaRequired")
+	rec = send(http.MethodPut, keys+"/"+uuid.NewString(), `{"status":"DISABLED","mfaCode":"000000"}`)
+	assert.Equal(t, http.StatusUnprocessableEntity, rec.Code, rec.Body.String())
+	assert.EqualValues(t, 1, atomic.LoadInt64(&site.apiKeyRequests), "refused requests never reach the Site")
+
+	// A rename needs no code; a confirmed create goes through.
+	assert.Equal(t, http.StatusOK, send(http.MethodPut, keys+"/"+uuid.NewString(), `{"name":"Fabrikam"}`).Code)
+	assert.Equal(t, http.StatusOK, send(http.MethodPost, keys, `{"name":"Contoso","mfaCode":"`+code+`"}`).Code)
+	assert.EqualValues(t, 3, atomic.LoadInt64(&site.apiKeyRequests))
 }

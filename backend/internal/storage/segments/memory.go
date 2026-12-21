@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // cgroupLimitFiles: cgroup v2, then v1. A v1 "no limit" is a huge number.
@@ -58,7 +59,12 @@ func TailMergerMemoryLimit() string {
 }
 
 // writerHandle is the database every Writer in the process shares.
-var writerHandle = &sharedHandle{kind: "writer", limit: WriterMemoryLimit, threads: writerThreads}
+var writerHandle = &sharedHandle{kind: "writer", limit: WriterMemoryLimit, threads: writerThreads,
+	idleAfter: idleHandleClose}
+
+// idleHandleClose: how long the writer and token filter databases stay
+// open with nothing to do.
+const idleHandleClose = 5 * time.Minute
 
 // DefaultMaxSpillSize caps one handle's spill files until SetMaxSpillSize
 // (QUERIER_SPILL_MAX_SIZE's default). DuckDB's own default is 90% of the

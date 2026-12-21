@@ -51,9 +51,9 @@ func Test_MergeSegments_WritesRowsInStreamSortOrder(t *testing.T) {
 	require.Equal(t, 4, merged.RowCount)
 }
 
-// Hour first: a row group of a merged file then spans about an hour, so
-// time filters skip the rest even in a multi-day file.
-func Test_MergeSegments_SortsByHourBeforeService(t *testing.T) {
+// Time bucket first: a row group of a merged file then spans about a
+// bucket, so time filters skip the rest even in a multi-day file.
+func Test_MergeSegments_SortsByTimeBucketBeforeService(t *testing.T) {
 	schema := segments.Schema{
 		Stream: "logs",
 		Columns: []segments.ColumnDef{
@@ -74,6 +74,30 @@ func Test_MergeSegments_SortsByHourBeforeService(t *testing.T) {
 	merged := mergeSegments(t, records)
 
 	require.Equal(t, []string{"a-10h", "b-10h", "a-11h", "b-11h"}, idsInFileOrder(t, merged.Path))
+}
+
+// Logs buckets are 10 minutes: rows of one hour but different buckets sort
+// by time before service.
+func Test_MergeSegments_Logs_SortByTenMinuteBucketsBeforeService(t *testing.T) {
+	schema := segments.Schema{
+		Stream: "logs",
+		Columns: []segments.ColumnDef{
+			{Name: "id", Type: "VARCHAR"},
+			{Name: "service_name", Type: "VARCHAR"},
+			{Name: "timestamp", Type: "TIMESTAMP_NS"},
+		},
+	}
+	base := time.Date(2026, 9, 30, 10, 0, 0, 0, time.UTC)
+	records := flushSegments(t, schema, [][]any{
+		{"a-10:12", "svc-a", base.Add(12 * time.Minute)},
+		{"b-10:01", "svc-b", base.Add(time.Minute)},
+	}, [][]any{
+		{"a-10:05", "svc-a", base.Add(5 * time.Minute)},
+	})
+
+	merged := mergeSegments(t, records)
+
+	require.Equal(t, []string{"a-10:05", "b-10:01", "a-10:12"}, idsInFileOrder(t, merged.Path))
 }
 
 func Test_MergeSegments_WhenInputsLackASortColumn_SortsByTheRest(t *testing.T) {

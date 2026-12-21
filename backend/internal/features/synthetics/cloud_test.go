@@ -69,13 +69,19 @@ func Test_CloudConnections_AdminsManage_Validated_AndInUseBlocksDeletes(t *testi
 	var connections []synthetics.CloudConnectionView
 	test_utils.MakeGetRequestAndUnmarshal(t, router, "/api/v1/cloud-connections", bearer(member), http.StatusOK,
 		&connections)
+	require.Empty(t, connections, "members see only connections reporting to a project they can read")
+	test_utils.MakeGetRequest(t, router, "/api/v1/cloud-connections/"+created.ID.String(), bearer(member),
+		http.StatusNotFound)
+	reader := readerFor(t, destination)
+	test_utils.MakeGetRequestAndUnmarshal(t, router, "/api/v1/cloud-connections", bearer(reader), http.StatusOK,
+		&connections)
 	require.Len(t, connections, 1)
 	require.Equal(t, "123456789012", connections[0].ScopeID)
 	require.Empty(t, connections[0].Identity, "members don't see who it signs in as")
 	require.Empty(t, connections[0].ExternalID)
 	var single synthetics.CloudConnectionView
 	test_utils.MakeGetRequestAndUnmarshal(t, router, "/api/v1/cloud-connections/"+created.ID.String(),
-		bearer(member), http.StatusOK, &single)
+		bearer(reader), http.StatusOK, &single)
 	require.Empty(t, single.Identity)
 	require.Empty(t, single.ExternalID)
 	test_utils.MakeGetRequestAndUnmarshal(t, router, "/api/v1/cloud-connections/"+created.ID.String(),

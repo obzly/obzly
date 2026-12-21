@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/mail"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -97,7 +98,9 @@ func (c *Controller) RegisterRoutes(router *gin.RouterGroup) {
 // @Param X-Obzly-Site-Time header string true "Unix seconds"
 // @Param X-Obzly-Applied-Version header string false "Version the Site applied"
 // @Param X-Obzly-Site-Auth header string true "HMAC of the request"
+// @Param If-None-Match header string false "The applied version again: 304 when it is still current"
 // @Success 200 {string} string
+// @Success 304 "Not modified"
 // @Failure 401 {object} map[string]string
 // @Failure 404 {object} map[string]string
 // @Failure 429 {object} map[string]string
@@ -110,8 +113,13 @@ func (c *Controller) GetDocument(ctx *gin.Context) {
 		Time:    ctx.GetHeader(HeaderSiteTime),
 		Applied: ctx.GetHeader(HeaderAppliedVersion),
 		MAC:     ctx.GetHeader(HeaderSiteAuth),
+		// Accepted as "v", W/"v" or v.
+		IfNoneMatch: strings.Trim(strings.TrimPrefix(ctx.GetHeader("If-None-Match"), "W/"), `"`),
 	})
 	switch {
+	case errors.Is(err, ErrNotModified):
+		ctx.Header("Cache-Control", "no-store")
+		ctx.Status(http.StatusNotModified)
 	case errors.Is(err, ErrUnknownSite):
 		ctx.JSON(http.StatusNotFound, gin.H{"error": "Unknown Site"})
 	case errors.Is(err, ErrSiteUnauthenticated):
@@ -188,7 +196,7 @@ func (c *Controller) GetSMTP(ctx *gin.Context) {
 
 // PutSMTP
 // @Summary Set the email (SMTP) relay
-// @Description Admins. An empty password keeps the stored one. A control plane's relay is sent to its Sites
+// @Description Admins. An empty password keeps the stored one while host, port, TLS mode and username stay the same (400 otherwise). A control plane's relay is sent to its Sites
 // @Tags settings
 // @Accept json
 // @Produce json

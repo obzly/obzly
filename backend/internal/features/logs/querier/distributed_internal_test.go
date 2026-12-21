@@ -76,9 +76,9 @@ func Test_Searches_SpreadOverExecutors_MatchInProcess(t *testing.T) {
 		require.Equal(t, wantPatterns.Patterns[i].Count, gotPatterns.Patterns[i].Count)
 	}
 
-	wantFields, err := inProcess.DiscoverFields(projectID)
+	wantFields, err := inProcess.DiscoverFields(context.Background(), projectID)
 	require.NoError(t, err)
-	gotFields, err := spread.DiscoverFields(projectID)
+	gotFields, err := spread.DiscoverFields(context.Background(), projectID)
 	require.NoError(t, err)
 	require.Equal(t, wantFields, gotFields)
 
@@ -169,7 +169,7 @@ func seedUploadedSegments(t *testing.T, now time.Time) uuid.UUID {
 	require.NoError(t, err)
 	require.Len(t, records, 6)
 	for _, record := range records {
-		require.NoError(t, repo.MarkUploaded(record.ID, "logs/"+record.ID.String()+".parquet"))
+		require.NoError(t, repo.MarkUploaded(record, "logs/"+record.ID.String()+".parquet"))
 	}
 	return projectID
 }

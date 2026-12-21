@@ -5,11 +5,17 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	logs_core "obzly/internal/features/logs/core"
+	"obzly/internal/query"
 	"obzly/internal/storage/segments"
 
 	"github.com/google/uuid"
@@ -66,7 +72,7 @@ func Test_CountMatching_Unfiltered_CountsInsideSegmentsFromTheCatalog(t *testing
 	where := "project_id = ? AND timestamp >= ? AND timestamp <= ?"
 	args := []any{projectID.String(), from, to}
 
-	total, err := q.countMatching(context.Background(), nil, records, from, to, true, where, args, 0, nil)
+	total, err := q.countMatching(context.Background(), nil, records, from, to, true, where, args, 0, segmentSkips{})
 
 	require.NoError(t, err)
 	require.EqualValues(t, 1000+7, total, "catalog rows plus the boundary file's 7 rows in the window")
@@ -85,4 +91,56 @@ func Test_SegmentVanished_MatchesDuckDBsMissingFileError(t *testing.T) {
 	require.True(t, segmentVanished(errors.New(`fragment f: IO Error: Cannot open file "/data/logs/p/1.parquet": `+
 		`No such file or directory`)), "gone while it ran (seen on the test Site)")
 	require.False(t, segmentVanished(errors.New("syntax error")))
+}
+
+// A search used to count the whole window first and read the page after it,
+// so it took both. The count's fragment here waits for the page's to start:
+// run one after the other, it never would.
+func Test_ExecuteQuery_CountAndPage_RunSideBySide(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	projectID := seedUploadedSegments(t, now)
+	q, err := NewLogQuerier(WithQueryDir(filepath.Join(t.TempDir(), "query")))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = q.Close() })
+	gate := &countAfterPageExecutor{
+		Executor:    query.NewLocalExecutor("local", q.db, nil, "", nil),
+		pageStarted: make(chan struct{}),
+	}
+	q.coordinator, err = query.NewCoordinator(filepath.Join(t.TempDir(), "gated"), q.db, gate, nil,
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	require.NoError(t, err)
+	from, to := now.Add(-time.Hour), now.Add(time.Hour)
+
+	response, err := q.ExecuteQuery(projectID, &logs_core.LogQueryRequestDTO{
+		Query: &logs_core.QueryNode{Type: logs_core.QueryNodeTypeCondition, Condition: &logs_core.ConditionNode{
+			Field: "level", Operator: logs_core.ConditionOperatorEquals, Value: "error"}},
+		TimeRange: &logs_core.TimeRangeDTO{From: &from, To: &to}, Limit: 5,
+	})
+
+	require.NoError(t, err)
+	require.False(t, response.CountSkipped)
+	require.Len(t, response.Logs, 5)
+	require.Positive(t, response.Total)
+}
+
+// countAfterPageExecutor holds count fragments until a page fragment starts.
+type countAfterPageExecutor struct {
+	query.Executor
+	pageStarted chan struct{}
+	once        sync.Once
+}
+
+func (e *countAfterPageExecutor) Execute(ctx context.Context, fragment query.Fragment, resultPath string) error {
+	if strings.Contains(fragment.SQL, "count(*)") {
+		select {
+		case <-e.pageStarted:
+		case <-time.After(10 * time.Second):
+			return errors.New("the page never started while the count ran")
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	} else {
+		e.once.Do(func() { close(e.pageStarted) })
+	}
+	return e.Executor.Execute(ctx, fragment, resultPath)
 }

@@ -211,3 +211,36 @@ func Test_ListChannels_AsViewer_HidesRecipientsAndOtherProjects(t *testing.T) {
 	assert.Equal(t, "oncall@example.com", found.Target, "rule editors see where it sends")
 	assert.Equal(t, alerting.ProjectIDs{project.ID.String()}, found.ProjectIDs)
 }
+
+// A project owner's "Send test" never shows resolver answers or internal
+// addresses: dial and resolve failures come back as fixed text.
+func Test_TestChannel_WhenDeliveryCannotConnect_ReturnsFixedTextWithoutAddresses(t *testing.T) {
+	router := projects_testing.CreateTestRouter(projects_controllers.GetProjectController(),
+		projects_controllers.GetMembershipController(), alerting.GetController(), alerting.GetSettingsController())
+	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
+	globalAdmin := users_testing.CreateTestUser(users_enums.UserRoleAdmin)
+	project, _ := projects_testing.CreateTestProjectWithToken("Channel test errors", owner.Token, router)
+	base := "/api/v1/projects/" + project.ID.String()
+
+	for _, testCase := range []struct{ url, want string }{
+		{"https://no-such-host.invalid/hook", "host name could not be resolved"},
+		{"http://169.254.169.254/latest/meta-data", "address isn't allowed"},
+	} {
+		var channel alerting.SettingsChannel
+		test_utils.MakePostRequestAndUnmarshal(t, router, "/api/v1/settings/channels", "Bearer "+globalAdmin.Token,
+			alerting.SettingsChannelRequest{
+				Name: "unreachable " + uuid.NewString()[:8], Kind: "webhook",
+				Config: &alerting.ChannelConfig{URL: testCase.url}, ProjectIDs: []string{project.ID.String()},
+			}, http.StatusOK, &channel)
+
+		response := test_utils.MakePostRequest(t, router,
+			base+"/notification-channels/"+channel.ID.String()+"/test", "Bearer "+owner.Token, nil,
+			http.StatusBadGateway)
+
+		body := string(response.Body)
+		assert.Contains(t, body, testCase.want, testCase.url)
+		assert.NotContains(t, body, "169.254", testCase.url)
+		assert.NotContains(t, body, "lookup", testCase.url)
+		assert.NotContains(t, body, ":53", testCase.url)
+	}
+}

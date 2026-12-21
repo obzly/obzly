@@ -82,7 +82,7 @@ func (q *SpanQuerier) runStats(
 	if !sq.rawOnly {
 		tiers = sq.schema.tiers()
 	}
-	inputs, err := q.statsInputs(projectID, sq.ranges, sq.hints, tiersFor(tiers, sq.grain))
+	inputs, err := q.statsInputs(ctx, projectID, sq.ranges, sq.hints, tiersFor(tiers, sq.grain))
 	if err != nil {
 		return false, err
 	}

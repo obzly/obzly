@@ -4,6 +4,7 @@
 package attrnames
 
 import (
+	"maps"
 	"sort"
 	"strings"
 )
@@ -14,6 +15,9 @@ const resourcePrefix = "resource."
 // [a-zA-Z0-9_] into "_" and prefixes "_" when the name starts with a digit.
 // Idempotent.
 func Normalize(key string) string {
+	if isSanitized(key) {
+		return key
+	}
 	return sanitize(strings.TrimPrefix(key, resourcePrefix))
 }
 
@@ -34,6 +38,10 @@ func IsNormal(key string) bool {
 func NormalizeMap(fields map[string]any) map[string]any {
 	if len(fields) == 0 {
 		return fields
+	}
+	if allNormal(fields) {
+		// Nothing to rename or rank (an OTLP record arrives normalized).
+		return maps.Clone(fields)
 	}
 	type candidate struct {
 		key  string
@@ -90,6 +98,30 @@ func sourceRank(key string) int {
 		rank++
 	}
 	return rank
+}
+
+// isSanitized: name is already in normal form (no allocation to tell).
+func isSanitized(name string) bool {
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			continue
+		}
+		if c >= '0' && c <= '9' && i > 0 {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func allNormal(fields map[string]any) bool {
+	for key := range fields {
+		if !isSanitized(key) {
+			return false
+		}
+	}
+	return true
 }
 
 func sanitize(name string) string {

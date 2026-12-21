@@ -82,6 +82,13 @@ func (s *RemoteWriteService) WriteForProject(
 	projectID uuid.UUID,
 	request *prompb.WriteRequest,
 ) (accepted, rejected int, err error) {
+	// A project already over its limit is refused before conversion.
+	if samples := countSamples(request.Timeseries); samples > 0 {
+		if refused, retryAfter := otlp.RefusesSamples(projectID, samples); refused {
+			ingestion.GetTracker().Refused(projectID, ingestion.SignalMetrics, ingestion.RateLimitReason, samples)
+			return 0, 0, samplesRateLimited(retryAfter)
+		}
+	}
 	converted := ConvertTimeSeries(projectID, request.Timeseries, MetadataTypes(request.Metadata))
 	if len(converted) == 0 {
 		return 0, 0, nil
@@ -119,11 +126,7 @@ func (s *RemoteWriteService) WriteForProject(
 
 	if allowed, retryAfter := otlp.TakeSamples(projectID, len(converted)); !allowed {
 		ingestion.GetTracker().Refused(projectID, ingestion.SignalMetrics, ingestion.RateLimitReason, len(converted))
-		return 0, 0, &WriteError{
-			Code:       WriteErrorResourceExhausted,
-			Message:    "project rate limit for metric samples exceeded, retry later",
-			RetryAfter: retryAfter,
-		}
+		return 0, 0, samplesRateLimited(retryAfter)
 	}
 
 	entries := map[uuid.UUID][]*metrics_core.MetricSample{projectID: converted}
@@ -148,4 +151,27 @@ func publishError(err error) error {
 		return &WriteError{Code: WriteErrorResourceExhausted, Message: otlp.IngestBufferFullMessage}
 	}
 	return &WriteError{Code: WriteErrorUnavailable, Message: otlp.IngestBufferUnavailableMessage}
+}
+
+func samplesRateLimited(retryAfter time.Duration) error {
+	return &WriteError{
+		Code:       WriteErrorResourceExhausted,
+		Message:    "project rate limit for metric samples exceeded, retry later",
+		RetryAfter: retryAfter,
+	}
+}
+
+// countSamples counts what ConvertTimeSeries converts (series with a name),
+// without converting.
+func countSamples(series []prompb.TimeSeries) int {
+	samples := 0
+	for _, ts := range series {
+		for _, label := range ts.Labels {
+			if label.Name == "__name__" && label.Value != "" {
+				samples += len(ts.Samples)
+				break
+			}
+		}
+	}
+	return samples
 }

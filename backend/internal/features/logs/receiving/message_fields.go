@@ -3,8 +3,6 @@ package logs_receiving
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
-	"io"
 	"regexp"
 	"slices"
 	"sort"
@@ -51,24 +49,6 @@ var messageLevelKeys = []string{"level", "severity", "loglevel", "log_level", "l
 // pinoLevels are pino's and bunyan's numeric levels.
 var pinoLevels = map[string]string{
 	"10": "trace", "20": "debug", "30": "info", "40": "warn", "50": "error", "60": "fatal",
-}
-
-// decodeJSONMessage decodes a message that is one JSON object or array.
-// Numbers stay json.Number, so a long numeric id is never rounded.
-func decodeJSONMessage(message string) (any, bool) {
-	if message == "" || (message[0] != '{' && message[0] != '[') {
-		return nil, false
-	}
-	decoder := json.NewDecoder(strings.NewReader(message))
-	decoder.UseNumber()
-	var value any
-	if err := decoder.Decode(&value); err != nil {
-		return nil, false
-	}
-	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
-		return nil, false
-	}
-	return value, true
 }
 
 // jsonMessageFields flattens a JSON object's scalars into fields, nested

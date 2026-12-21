@@ -47,7 +47,7 @@ func MigrateLegacySegment(
 		return err
 	}
 	rewritten := FromSegment(*segment)
-	if err := repo.ReplaceSegments([]uuid.UUID{record.ID}, rewritten); err != nil {
+	if err := repo.ReplaceSegments([]*SegmentRecord{record}, rewritten); err != nil {
 		_ = compactor.DeleteSegmentFiles([]*SegmentRecord{rewritten})
 		if errors.Is(err, ErrSegmentsGone) {
 			return nil
@@ -59,8 +59,8 @@ func MigrateLegacySegment(
 		return fmt.Errorf("failed to delete old segment file: %w", err)
 	}
 	if store != nil && record.ObjectKey != "" {
-		if record.Stats != nil && record.Stats.TokenBloom {
-			_ = store.Delete(ctx, record.ObjectKey+BloomSuffix)
+		for _, key := range objectKeyOf(record)[1:] {
+			_ = store.Delete(ctx, key)
 		}
 		if err := store.Delete(ctx, record.ObjectKey); err != nil {
 			return fmt.Errorf("failed to delete old segment object: %w", err)

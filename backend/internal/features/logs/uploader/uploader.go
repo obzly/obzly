@@ -30,8 +30,8 @@ type LogUploader struct {
 	// cold tiering). When off, object storage is only a durable backup.
 	DeleteLocalAfterUpload bool
 
-	// blooms builds each segment's token filter before its upload (nil:
-	// none - tests, streams without filters).
+	// blooms builds each segment's token and trace filters before its upload
+	// (nil: none - tests, streams without filters).
 	blooms *segments.TokenBlooms
 }
 
@@ -83,20 +83,28 @@ func (u *LogUploader) uploadOne(ctx context.Context, record *segments.SegmentRec
 	key := segments.ObjectKeyFor(record)
 
 	// The filter goes up first, so a segment marked uploaded with one never
-	// lacks it. A failed filter only means searches scan the segment.
-	withBloom := u.uploadTokenBloom(ctx, record, key)
+	// lacks it. A failed filter only means searches scan the segment. A
+	// first-level flush gets none: it is merged within hours, its filter
+	// built while the batches waited for their ack, and a search scans the
+	// few small ones there are.
+	withBloom := segments.EffectiveLevel(record) != segments.LevelFlush && u.uploadTokenBloom(ctx, record, key)
+	var traces *bool
+	if segments.EffectiveLevel(record) != segments.LevelFlush {
+		traces = segments.UploadTraceBloom(ctx, u.blooms, u.store, record, record.Path, key, perSegmentTimeout)
+	}
 	if err := segments.UploadVerified(ctx, u.store, key, record, perSegmentTimeout); err != nil {
 		return err
 	}
 
-	if err := u.segmentRepo.MarkUploaded(record.ID, key); err != nil {
+	if err := u.segmentRepo.MarkUploaded(record, key); err != nil {
 		return fmt.Errorf("uploaded but failed to record it (will re-upload next pass): %w", err)
 	}
 	uploaded := *record
 	uploaded.ObjectKey = key
-	if withBloom && u.segmentRepo.MarkTokenBloom(record.ID) == nil {
+	if withBloom && u.segmentRepo.MarkTokenBloom(record) == nil {
 		markTokenBloom(&uploaded)
 	}
+	u.segmentRepo.SaveTraceBloom(&uploaded, traces)
 	return u.Published(&uploaded)
 }
 
@@ -109,6 +117,8 @@ func (u *LogUploader) Publish(ctx context.Context, record *segments.SegmentRecor
 		// Set before the upload, so discarding a failed one deletes the filter too.
 		markTokenBloom(record)
 	}
+	segments.SetTraceBloom(record,
+		segments.UploadTraceBloom(ctx, u.blooms, u.store, record, record.Path, record.ObjectKey, perSegmentTimeout))
 	if err := segments.UploadVerified(ctx, u.store, record.ObjectKey, record, perSegmentTimeout); err != nil {
 		return err
 	}
@@ -175,7 +185,7 @@ func (u *LogUploader) BackfillTokenBlooms(ctx context.Context, limit int, workDi
 			}
 			logger.GetLogger().Warn("Failed to backfill a segment's token filter - searches will scan it",
 				"segmentId", record.ID, "error", err)
-			_ = u.segmentRepo.MarkNoTokenBloom(record.ID)
+			_ = u.segmentRepo.MarkNoTokenBloom(record)
 			continue
 		}
 		done++
@@ -208,7 +218,13 @@ func (u *LogUploader) backfillOne(ctx context.Context, record *segments.SegmentR
 	if err := u.store.Upload(uploadCtx, record.ObjectKey+segments.BloomSuffix, segments.BloomPath(path)); err != nil {
 		return err
 	}
-	return u.segmentRepo.MarkTokenBloom(record.ID)
+	return u.segmentRepo.MarkTokenBloom(record)
+}
+
+// BackfillTraceBlooms gives up to limit uploaded segments without a trace
+// filter one (segments.BackfillTraceBlooms); returns the count.
+func (u *LogUploader) BackfillTraceBlooms(ctx context.Context, limit int, workDir string) (int, error) {
+	return segments.BackfillTraceBlooms(ctx, u.blooms, u.store, u.stream, limit, workDir, perSegmentTimeout)
 }
 
 // PendingCount returns how many segments still await upload.

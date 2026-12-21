@@ -138,6 +138,9 @@ export const projectApi = {
     if (params?.beforeDate) {
       urlParams.append('beforeDate', params.beforeDate);
     }
+    if (params?.cursor) {
+      urlParams.append('cursor', params.cursor);
+    }
     for (const key of ['user', 'action', 'sortBy', 'sortOrder'] as const) {
       const value = params?.[key]?.trim();
       if (value) urlParams.append(key, value);

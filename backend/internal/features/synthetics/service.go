@@ -57,8 +57,9 @@ type Service struct {
 
 // Checks
 
-// ListChecks is every monitor; whole definitions (headers and bodies can
-// hold inline secrets) for admins, a summary for everyone else.
+// ListChecks is every monitor with whole definitions (headers and bodies can
+// hold inline secrets) for admins; everyone else gets a summary of the
+// monitors whose results go to a project they can read.
 func (s *Service) ListChecks(user *users_models.User) ([]CheckView, error) {
 	checks, err := s.repository.checks()
 	if err != nil {
@@ -86,6 +87,9 @@ func (s *Service) ListChecks(user *users_models.User) ([]CheckView, error) {
 				return nil, err
 			}
 		} else {
+			if !canRead(destinations[check.DestinationID]) {
+				continue
+			}
 			view = s.summary(check, destinations, canRead)
 		}
 		view.NoBrowserAt = noBrowser(check)
@@ -109,6 +113,9 @@ func (s *Service) GetCheck(user *users_models.User, id uuid.UUID) (*CheckView, e
 	canRead, err := projectReader(user)
 	if err != nil {
 		return nil, err
+	}
+	if !canRead(destinations[check.DestinationID]) {
+		return nil, ErrNotFound
 	}
 	noBrowser, err := s.browserGaps([]*Check{check})
 	if err != nil {
@@ -787,6 +794,23 @@ func sortedKeys(values map[string]bool) []string {
 // control plane through their Site grants, on a standalone install (no Site)
 // through their project role. Not authz.Authorize, which would audit every
 // monitor the user merely lists as a denial.
+// readableChecks is a filter keeping the monitors whose results go to a
+// project user can read; nil (keep all) for admins.
+func (s *Service) readableChecks(user *users_models.User) (func(*Check) bool, error) {
+	if user.CanUpdateSettings() {
+		return nil, nil
+	}
+	destinations, err := s.destinationsByID()
+	if err != nil {
+		return nil, err
+	}
+	canRead, err := projectReader(user)
+	if err != nil {
+		return nil, err
+	}
+	return func(check *Check) bool { return canRead(destinations[check.DestinationID]) }, nil
+}
+
 func projectReader(user *users_models.User) (func(*Destination) bool, error) {
 	grants, err := control_plane_services.GetGrantService().ResolveEffectiveGrants(user.ID)
 	if err != nil {

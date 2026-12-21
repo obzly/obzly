@@ -17,6 +17,7 @@ import (
 	spans_querier "obzly/internal/features/spans/querier"
 	spans_uploader "obzly/internal/features/spans/uploader"
 	"obzly/internal/storage/segments"
+	"obzly/internal/util/logger"
 
 	"github.com/google/uuid"
 )
@@ -119,6 +120,11 @@ func New(dataDir string, opts ...Option) (*SpanParquetStore, error) {
 	var rollupUploaders []*spans_uploader.SpanUploader
 	if cfg.objectStore != nil {
 		uploader = spans_uploader.NewSpanUploader(cfg.objectStore)
+		blooms, err := segments.NewTokenBlooms(filepath.Join(dataDir, "spill", "token-bloom-"+streamSpans))
+		if err != nil {
+			return nil, fmt.Errorf("failed to set up trace filters: %w", err)
+		}
+		uploader.SetTokenBlooms(blooms)
 		compactor.SetPublisher(uploader)
 		for _, stream := range spans_core.SpanRollupStreams {
 			rollupUploaders = append(rollupUploaders, spans_uploader.NewSpanUploaderForStream(cfg.objectStore, stream))
@@ -159,11 +165,12 @@ func (s *SpanParquetStore) GetTraces(
 }
 
 func (s *SpanParquetStore) GetTrace(
+	ctx context.Context,
 	projectID uuid.UUID,
 	traceID string,
 	timeRange *spans_core.TimeRangeDTO,
 ) (*spans_core.GetTraceResponseDTO, error) {
-	return s.querier.GetTrace(projectID, traceID, timeRange)
+	return s.querier.GetTrace(ctx, projectID, traceID, timeRange)
 }
 
 func (s *SpanParquetStore) ListServices(
@@ -186,10 +193,11 @@ func (s *SpanParquetStore) ListOperations(
 }
 
 func (s *SpanParquetStore) ExecuteAggregation(
+	ctx context.Context,
 	projectID uuid.UUID,
 	request *spans_core.AggregationRequestDTO,
 ) (*spans_core.AggregationResponseDTO, error) {
-	return s.querier.ExecuteAggregation(projectID, request)
+	return s.querier.ExecuteAggregation(ctx, projectID, request)
 }
 
 func (s *SpanParquetStore) ServiceCallEdges(
@@ -235,13 +243,23 @@ func (s *SpanParquetStore) ServiceErrorRates(
 	return s.querier.ServiceErrorRates(ctx, projectID, request)
 }
 
+func (s *SpanParquetStore) ErrorSpans(
+	ctx context.Context,
+	projectID uuid.UUID,
+	timeRange *spans_core.TimeRangeDTO,
+	limit int,
+) ([]spans_core.SpanDTO, error) {
+	return s.querier.ErrorSpans(ctx, projectID, timeRange, limit)
+}
+
 func (s *SpanParquetStore) ServiceErrorSpanCounts(
+	ctx context.Context,
 	projectID uuid.UUID,
 	timeRange *spans_core.TimeRangeDTO,
 	services []string,
 	spanIDs []string,
 ) (map[string]int64, error) {
-	return s.querier.ServiceErrorSpanCounts(projectID, timeRange, services, spanIDs)
+	return s.querier.ServiceErrorSpanCounts(ctx, projectID, timeRange, services, spanIDs)
 }
 
 func (s *SpanParquetStore) QueryLLMCalls(
@@ -331,8 +349,8 @@ func (s *SpanParquetStore) UploadPendingSegments() error {
 	return uploadErr
 }
 
-// ReconcileSegments retires orphaned catalog rows and checks uploaded
-// segments against object storage.
+// ReconcileSegments retires orphaned catalog rows, checks uploaded segments
+// against object storage and backfills trace filters.
 func (s *SpanParquetStore) ReconcileSegments() error {
 	if s.uploader == nil {
 		return nil
@@ -351,10 +369,23 @@ func (s *SpanParquetStore) ReconcileSegments() error {
 	ctx, cancel := context.WithTimeout(context.Background(), uploadTimeout)
 	defer cancel()
 
+	var reconcileErr error
 	if _, err := s.uploader.ReconcileSegments(ctx, uploadBatchLimit); err != nil {
-		return fmt.Errorf("failed to reconcile segments: %w", err)
+		reconcileErr = fmt.Errorf("failed to reconcile segments: %w", err)
 	}
-	return nil
+
+	// Its own budget, so a slow or failing reconcile can't starve it.
+	backfillCtx, cancelBackfill := context.WithTimeout(context.Background(), segments.FilterBackfillTimeout)
+	defer cancelBackfill()
+	workDir := filepath.Join(s.dataDir, "spill", "trace-bloom-backfill-"+streamSpans)
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		return errors.Join(reconcileErr, err)
+	}
+	done, err := s.uploader.BackfillTraceBlooms(backfillCtx, segments.FilterBackfillBatch, workDir)
+	if done > 0 {
+		logger.GetLogger().Info("Backfilled trace filters", "stream", streamSpans, "segments", done)
+	}
+	return errors.Join(reconcileErr, err)
 }
 
 func (s *SpanParquetStore) ForceFlush() error {

@@ -164,6 +164,10 @@ func (unavailableRepository) ExecuteScopedSQL(
 	return nil, errRepositoryUnavailable
 }
 
+func (unavailableRepository) ExecuteCounts(context.Context, uuid.UUID, *CountsRequestDTO) ([]int64, error) {
+	return nil, errRepositoryUnavailable
+}
+
 func (unavailableRepository) ExecuteAggregation(
 	context.Context,
 	uuid.UUID,
@@ -236,7 +240,7 @@ func (unavailableRepository) ExecuteContext(
 	return nil, errRepositoryUnavailable
 }
 
-func (unavailableRepository) DiscoverFields(uuid.UUID) ([]string, error) {
+func (unavailableRepository) DiscoverFields(context.Context, uuid.UUID) ([]string, error) {
 	return nil, errRepositoryUnavailable
 }
 
@@ -254,6 +258,10 @@ func (unavailableRepository) DeleteLogsByProject(uuid.UUID) error {
 
 func (unavailableRepository) DeleteOldLogs(uuid.UUID, time.Time) error {
 	return errRepositoryUnavailable
+}
+
+func (unavailableRepository) EnforceQuotas(uuid.UUID, int64, int) (int, error) {
+	return 0, errRepositoryUnavailable
 }
 
 func (unavailableRepository) CompactSmallSegments(uuid.UUID) error {

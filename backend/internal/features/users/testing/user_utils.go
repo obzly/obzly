@@ -58,6 +58,21 @@ func EnableRealMFAForTestUser(userID uuid.UUID, email string) string {
 	return code
 }
 
+// StepUpCodeForToken is the step-up code for the token's user: nil when the
+// user has no MFA, else a fresh code from a new real secret (a code is
+// single-use, so call it right before each step-up request).
+func StepUpCodeForToken(token string) *string {
+	user, err := users_services.GetUserService().GetUserFromToken(strings.TrimPrefix(token, "Bearer "))
+	if err != nil {
+		panic(err)
+	}
+	if !user.MFAEnabled {
+		return nil
+	}
+	code := EnableRealMFAForTestUser(user.ID, user.Email)
+	return &code
+}
+
 func ReacreateInitAdminAndGetAccess() *users_dto.SignInResponseDTO {
 	RecreateInitialAdmin()
 

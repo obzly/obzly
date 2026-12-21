@@ -482,7 +482,7 @@ func (c *LogQueryController) GetQueryableFields(ctx *gin.Context) {
 		return
 	}
 
-	response, err := c.logQueryService.GetQueryableFields(projectID, &request, user)
+	response, err := c.logQueryService.GetQueryableFields(ctx.Request.Context(), projectID, &request, user)
 	if err != nil {
 		if strings.Contains(err.Error(), "insufficient permissions") {
 			ctx.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
@@ -731,6 +731,11 @@ func (c *LogQueryController) errorResponse(err error) (int, gin.H) {
 			"error": validationErr.Message,
 			"code":  validationErr.Code,
 		}
+	}
+	// Storage's own limits (logs_core.CheckStorageQueryComplexity).
+	var storageValidation *logs_core.ValidationError
+	if errors.As(err, &storageValidation) && storageValidation.Code == logs_core.ErrorQueryTooComplex {
+		return http.StatusBadRequest, gin.H{"error": storageValidation.Message, "code": storageValidation.Code}
 	}
 
 	if errors.Is(err, logs_core.ErrSQLOutOfMemory) {

@@ -48,8 +48,16 @@ func AuthMiddleware(userService *users_services.UserService) gin.HandlerFunc {
 			ctx.Set(AuthOriginContextKey, origin)
 		}
 		ctx.Set(mfaSatisfiedContextKey, users_services.ClaimsSatisfyMFA(claims))
-		if issuedAt, ok := claims["iat"].(float64); ok {
-			ctx.Set(sessionIssuedAtContextKey, time.Unix(int64(issuedAt), 0).UTC())
+		extra := map[string]any{}
+		for _, name := range []string{users_services.AuthOriginClaim, "amr"} {
+			if value, ok := claims[name]; ok {
+				extra[name] = value
+			}
+		}
+		ctx.Set(sessionExtraClaimsContextKey, extra)
+		// The sign-in, not the latest refresh of a browser session's access token.
+		if signedInAt := users_services.SessionSignedInAt(claims); !signedInAt.IsZero() {
+			ctx.Set(sessionIssuedAtContextKey, signedInAt)
 		}
 		ctx.Next()
 	}
@@ -74,7 +82,7 @@ func SessionSatisfiesMFA(ctx *gin.Context) bool {
 	return ctx.GetBool(mfaSatisfiedContextKey)
 }
 
-// SessionIssuedAt is when the session token was issued; zero if unknown.
+// SessionIssuedAt is when the session signed in; zero if unknown.
 func SessionIssuedAt(ctx *gin.Context) time.Time {
 	issuedAt, _ := ctx.Get(sessionIssuedAtContextKey)
 	value, _ := issuedAt.(time.Time)

@@ -38,19 +38,38 @@ func Test_RowIDs_OtherRequestOrProject_OtherIDs(t *testing.T) {
 	assert.NotEqual(t, base, NewRowIDs(uuid.New(), []byte("one")).Next())
 }
 
+func Test_RowIDSeed_WrittenInPieces_SameIDsAsTheWholeRequest(t *testing.T) {
+	project := uuid.New()
+	seed := NewRowIDSeed(project)
+	for _, piece := range []string{"[", `{"message":"a"}`, ",", `{"message":"b"}`, "]"} {
+		seed.Write([]byte(piece))
+	}
+
+	whole := NewRowIDs(project, []byte(`[{"message":"a"},{"message":"b"}]`))
+	pieces := seed.RowIDs()
+
+	assert.Equal(t, whole.Next(), pieces.Next())
+	assert.Equal(t, whole.Next(), pieces.Next())
+}
+
 func Test_EncodeForPublish_RowsWithSameIDs_SameMessageIDEvenIfOtherFieldsDiffer(t *testing.T) {
 	ids := NewRowIDs(uuid.New(), []byte("request"))
 	id1, id2 := ids.Next(), ids.Next()
 
 	// A resend through another load balancer node shows another client IP.
-	_, first, err := encodeForPublish([]*testRow{{id1, "10.0.0.1"}, {id2, "10.0.0.1"}})
-	require.NoError(t, err)
-	_, resent, err := encodeForPublish([]*testRow{{id1, "10.0.0.2"}, {id2, "10.0.0.2"}})
-	require.NoError(t, err)
-	_, other, err := encodeForPublish([]*testRow{{id2, "10.0.0.1"}})
-	require.NoError(t, err)
+	first := messageIDs(t, []*testRow{{id1, "10.0.0.1"}, {id2, "10.0.0.1"}})
+	resent := messageIDs(t, []*testRow{{id1, "10.0.0.2"}, {id2, "10.0.0.2"}})
+	other := messageIDs(t, []*testRow{{id2, "10.0.0.1"}})
 
 	require.Len(t, first, 1)
 	assert.Equal(t, first, resent)
 	assert.NotEqual(t, first, other)
+}
+
+func messageIDs(t *testing.T, rows []*testRow) []string {
+	t.Helper()
+	encoded, err := EncodeItems(rows)
+	require.NoError(t, err)
+	_, ids := payloadsWithIDs(rows, encoded)
+	return ids
 }

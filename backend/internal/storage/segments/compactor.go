@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"obzly/internal/telemetry"
@@ -40,11 +42,38 @@ type compactorOptions struct {
 // compactorMemoryLimit bounds a merge: DuckDB defaults to 80% of RAM per
 // handle, and in-memory sorts of L0->L1 merges OOM-killed the worker. Past the
 // limit a merge fails instead; L1MaxRawBytes keeps sorted merges inside it and
-// cold merges don't sort. One thread keeps the writer to one row group buffer.
+// cold merges don't sort.
+const compactorMemoryLimit = "1GB"
+
+// A compaction handle runs on one thread, so that each streaming statement
+// (several run at once, see compactorGateSlots) buffers one row group while
+// writing: a cold merge on 4 threads needs over 480 MB. A sorting statement,
+// which runs alone on its handle and is CPU-bound, gets compactionThreads()
+// for its duration; one thread left every core but one idle.
 const (
-	compactorMemoryLimit = "1GB"
-	compactorThreads     = 1
+	compactorBaseThreads = 1
+	maxCompactorThreads  = 4
 )
+
+// compactorThreads is what sorting statements run on (SetCompactionThreads).
+var compactorThreads atomic.Int64
+
+// SetCompactionThreads sets the threads of sorting compaction statements:
+// 0 is the process's CPU share (GOMAXPROCS, which follows the container's
+// limit) up to maxCompactorThreads.
+func SetCompactionThreads(threads int) {
+	if threads <= 0 {
+		threads = min(runtime.GOMAXPROCS(0), maxCompactorThreads)
+	}
+	compactorThreads.Store(int64(threads))
+}
+
+func compactionThreads() int {
+	if threads := compactorThreads.Load(); threads > 0 {
+		return int(threads)
+	}
+	return min(runtime.GOMAXPROCS(0), maxCompactorThreads)
+}
 
 // A sorting statement (an L1 merge, a legacy rewrite, an ordered rollup)
 // sorts in memory and may need the whole limit, so it holds every slot of
@@ -61,7 +90,7 @@ const (
 // compactorHandle and compactorGate back every WithSharedHandle compactor.
 var (
 	compactorHandle = &sharedHandle{
-		kind: "compactor", limit: compactorMemoryLimit, threads: compactorThreads,
+		kind: "compactor", limit: compactorMemoryLimit, threads: compactorBaseThreads,
 		setup: func(db *sql.DB) error {
 			if _, err := db.Exec("SET preserve_insertion_order = false"); err != nil {
 				return err
@@ -115,7 +144,7 @@ func NewCompactor(opts ...CompactorOption) (*Compactor, error) {
 	// Database-wide settings in DuckDB, so every connection gets them.
 	for _, setting := range []string{
 		fmt.Sprintf("SET memory_limit = '%s'", compactorMemoryLimit),
-		fmt.Sprintf("SET threads = %d", compactorThreads),
+		fmt.Sprintf("SET threads = %d", compactorBaseThreads),
 		fmt.Sprintf("SET temp_directory = '%s'", strings.ReplaceAll(spillDir, "'", "''")),
 		"SET preserve_insertion_order = false",
 	} {
@@ -186,6 +215,9 @@ func (c *Compactor) MergeSegmentsWhere(
 		}
 		if record.IsLegacy() != records[0].IsLegacy() {
 			return nil, errors.New("cannot merge legacy segments with current ones")
+		}
+		if record.slimStats {
+			return nil, errors.New("segment listed with slim stats: LoadStats before merging it")
 		}
 		version = max(version, record.SchemaVersion)
 		paths[i] = record.Path
@@ -317,6 +349,7 @@ func (c *Compactor) DeleteSegmentFiles(records []*SegmentRecord) error {
 			return fmt.Errorf("failed to delete segment file %s: %w", record.Path, err)
 		}
 		_ = os.Remove(BloomPath(record.Path))
+		_ = os.Remove(TraceBloomPath(record.Path))
 	}
 	return nil
 }
@@ -383,6 +416,16 @@ func (c *Compactor) execGated(sorts bool, statement string, args ...any) error {
 		return err
 	}
 	defer c.gate.Release(weight)
+	if sorts {
+		// Threads are database-wide in DuckDB; holding every slot, this
+		// statement is the only one they apply to.
+		if threads := compactionThreads(); threads != compactorBaseThreads {
+			if _, err := c.db.Exec(fmt.Sprintf("SET threads = %d", threads)); err != nil {
+				return fmt.Errorf("failed to set compaction threads: %w", err)
+			}
+			defer func() { _, _ = c.db.Exec(fmt.Sprintf("SET threads = %d", compactorBaseThreads)) }()
+		}
+	}
 	_, err := c.db.Exec(statement, args...)
 	return err
 }

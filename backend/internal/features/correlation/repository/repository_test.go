@@ -1,6 +1,7 @@
 package correlation_repository_test
 
 import (
+	"context"
 	"os"
 	"testing"
 	"time"
@@ -219,4 +220,37 @@ func Test_Watermark_GetSetRoundTrip(t *testing.T) {
 	got, err = repo.GetWatermark(projectID)
 	require.NoError(t, err)
 	require.WithinDuration(t, t2, got, time.Millisecond)
+}
+
+// Sessions past the retention go with their signals; newer ones and other
+// projects' stay.
+func Test_DeleteSessionsBefore_RemovesOnlyTheProjectsOlderSessionsAndTheirSignals(t *testing.T) {
+	projectID := createTestProject(t)
+	otherProjectID := createTestProject(t)
+	repo := correlation_repository.New()
+	now := time.Now().UTC()
+	create := func(project uuid.UUID, start time.Time) uuid.UUID {
+		session := &correlation_core.IncidentSession{ProjectID: project, ServiceName: "checkout",
+			WindowStart: start, WindowEnd: start.Add(5 * time.Minute), TriggerType: correlation_core.TriggerTypeErrorLog}
+		signals := []*correlation_core.IncidentSessionSignal{{SignalType: correlation_core.SignalTypeLog,
+			SignalRef: correlation_core.SignalRefLog(uuid.New().String()), OccurredAt: start}}
+		require.NoError(t, repo.CreateSession(session, signals))
+		return session.ID
+	}
+	old := create(projectID, now.AddDate(0, 0, -100))
+	recent := create(projectID, now.AddDate(0, 0, -10))
+	otherOld := create(otherProjectID, now.AddDate(0, 0, -100))
+
+	deleted, err := repo.DeleteSessionsBefore(context.Background(), projectID, now.AddDate(0, 0, -90))
+
+	require.NoError(t, err)
+	require.Equal(t, int64(1), deleted)
+	var left []uuid.UUID
+	require.NoError(t, storage.GetDb().Table("incident_sessions").
+		Where("id IN ?", []uuid.UUID{old, recent, otherOld}).Pluck("id", &left).Error)
+	require.ElementsMatch(t, []uuid.UUID{recent, otherOld}, left)
+	var orphanSignals int64
+	require.NoError(t, storage.GetDb().Table("incident_session_signals").Where("session_id = ?", old).
+		Count(&orphanSignals).Error)
+	require.Zero(t, orphanSignals)
 }

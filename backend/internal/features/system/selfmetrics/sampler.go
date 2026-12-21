@@ -15,8 +15,14 @@ import (
 )
 
 // SampleInterval is short enough for a 5-minute alert window and cheap: one
-// LLEN, and one aggregate query per stream against an indexed table.
+// LLEN, and one query over the pending-upload index for every stream.
 const SampleInterval = 15 * time.Second
+
+// countsInterval: how often the segment and small-segment counts, a scan
+// of every partition of the streams' catalog, are refreshed. Every 15 s for
+// each of 9 streams they were most of the catalog's reads on an idle
+// cluster; they move with compaction passes, every 5 minutes.
+const countsInterval = 5 * time.Minute
 
 // jetStreamSampleTimeout bounds one stream info request.
 const jetStreamSampleTimeout = 5 * time.Second
@@ -50,9 +56,13 @@ type Options struct {
 }
 
 type sampler struct {
-	log  *slog.Logger
-	opts Options
-	repo *segments.SegmentRepository
+	log     *slog.Logger
+	opts    Options
+	repo    *segments.SegmentRepository
+	streams []string
+	now     func() time.Time
+	// countedAt: when the counts were last refreshed (zero: never).
+	countedAt time.Time
 }
 
 // Start samples once immediately, then every SampleInterval until ctx ends.
@@ -60,7 +70,7 @@ func Start(ctx context.Context, log *slog.Logger, opts Options) {
 	if !opts.Catalog && !opts.JetStream {
 		return
 	}
-	s := &sampler{log: log, opts: opts, repo: &segments.SegmentRepository{}}
+	s := newSampler(log, opts, catalogStreams)
 	go func() {
 		ticker := time.NewTicker(SampleInterval)
 		defer ticker.Stop()
@@ -75,12 +85,14 @@ func Start(ctx context.Context, log *slog.Logger, opts Options) {
 	}()
 }
 
+func newSampler(log *slog.Logger, opts Options, streams []string) *sampler {
+	return &sampler{log: log, opts: opts, repo: &segments.SegmentRepository{}, streams: streams, now: time.Now}
+}
+
 func (s *sampler) sampleOnce() {
 	if s.opts.Catalog {
-		for _, stream := range catalogStreams {
-			if err := s.sampleCatalog(stream); err != nil {
-				s.log.Warn("self-metrics: failed to sample segment catalog", "stream", stream, "error", err)
-			}
+		if err := s.sampleCatalog(); err != nil {
+			s.log.Warn("self-metrics: failed to sample segment catalog", "error", err)
 		}
 	}
 
@@ -120,22 +132,33 @@ func sampleJetStream(client *broker.Client, name string) error {
 	return nil
 }
 
-func (s *sampler) sampleCatalog(stream string) error {
-	backlog, err := s.repo.CountBacklog(stream, smallSegmentThresholdBytes)
-	if err != nil {
-		return err
-	}
-	telemetry.CatalogSegments.WithLabelValues(stream).Set(float64(backlog.Total))
-	telemetry.CatalogSmallSegments.WithLabelValues(stream).Set(float64(backlog.SmallSegments))
-
-	var pending, oldestAge float64
-	if s.opts.ObjectStorageEnabled {
-		pending = float64(backlog.PendingUpload)
-		if backlog.OldestPendingUploadAt != nil {
-			oldestAge = time.Since(*backlog.OldestPendingUploadAt).Seconds()
+func (s *sampler) sampleCatalog() error {
+	if now := s.now(); s.countedAt.IsZero() || now.Sub(s.countedAt) >= countsInterval {
+		counts, err := s.repo.SegmentCounts(s.streams, smallSegmentThresholdBytes)
+		if err != nil {
+			return err
+		}
+		s.countedAt = now
+		for _, stream := range s.streams {
+			telemetry.CatalogSegments.WithLabelValues(stream).Set(float64(counts[stream].Total))
+			telemetry.CatalogSmallSegments.WithLabelValues(stream).Set(float64(counts[stream].SmallSegments))
 		}
 	}
-	telemetry.CatalogPendingUpload.WithLabelValues(stream).Set(pending)
-	telemetry.CatalogOldestPendingUploadAge.WithLabelValues(stream).Set(oldestAge)
+
+	pending := map[string]segments.StreamBacklog{}
+	if s.opts.ObjectStorageEnabled {
+		var err error
+		if pending, err = s.repo.PendingUploads(s.streams); err != nil {
+			return err
+		}
+	}
+	for _, stream := range s.streams {
+		var oldestAge float64
+		if oldest := pending[stream].OldestPendingUploadAt; oldest != nil {
+			oldestAge = s.now().Sub(*oldest).Seconds()
+		}
+		telemetry.CatalogPendingUpload.WithLabelValues(stream).Set(float64(pending[stream].PendingUpload))
+		telemetry.CatalogOldestPendingUploadAge.WithLabelValues(stream).Set(oldestAge)
+	}
 	return nil
 }

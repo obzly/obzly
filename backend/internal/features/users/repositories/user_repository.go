@@ -75,6 +75,7 @@ func (r *UserRepository) GetUserByIDWithoutPlan(userID uuid.UUID) (*users_models
 // UpdateUserPassword also revokes the user's personal access and OAuth
 // tokens: a new password must lock out whoever held the old one.
 func (r *UserRepository) UpdateUserPassword(userID uuid.UUID, hashedPassword string) error {
+	defer forgetCachedUser(userID)
 	return storage.GetDb().Transaction(func(tx *gorm.DB) error {
 		now := time.Now().UTC()
 		if err := tx.Model(&users_models.User{}).
@@ -92,7 +93,10 @@ func (r *UserRepository) UpdateUserPassword(userID uuid.UUID, hashedPassword str
 // CreateInitialAdmin creates the root admin (found by IsRootAdmin, not email)
 // if none exists. idx_users_single_root_admin settles the race between replicas.
 // It reports whether this call created it, so only that caller logs the token.
-func (r *UserRepository) CreateInitialAdmin(email, bootstrapTokenHash string) (created bool, err error) {
+func (r *UserRepository) CreateInitialAdmin(
+	email, bootstrapTokenHash string,
+	bootstrapTokenExpiresAt time.Time,
+) (created bool, err error) {
 	admin, err := r.GetRootAdmin()
 	if err != nil {
 		return false, fmt.Errorf("failed to get admin user: %w", err)
@@ -103,16 +107,17 @@ func (r *UserRepository) CreateInitialAdmin(email, bootstrapTokenHash string) (c
 	}
 
 	admin = &users_models.User{
-		ID:                   uuid.New(),
-		Email:                normalizeEmail(email),
-		Name:                 "Admin",
-		HashedPassword:       nil,
-		PasswordCreationTime: time.Now().UTC(),
-		Role:                 users_enums.UserRoleAdmin,
-		Status:               users_enums.UserStatusActive,
-		IsRootAdmin:          true,
-		CreatedAt:            time.Now().UTC(),
-		BootstrapTokenHash:   &bootstrapTokenHash,
+		ID:                      uuid.New(),
+		Email:                   normalizeEmail(email),
+		Name:                    "Admin",
+		HashedPassword:          nil,
+		PasswordCreationTime:    time.Now().UTC(),
+		Role:                    users_enums.UserRoleAdmin,
+		Status:                  users_enums.UserStatusActive,
+		IsRootAdmin:             true,
+		CreatedAt:               time.Now().UTC(),
+		BootstrapTokenHash:      &bootstrapTokenHash,
+		BootstrapTokenExpiresAt: &bootstrapTokenExpiresAt,
 		// ADMIN_EMAIL is the operator's word.
 		EmailVerified: true,
 	}
@@ -129,9 +134,10 @@ func (r *UserRepository) CreateInitialAdmin(email, bootstrapTokenHash string) (c
 
 // ClearBootstrapToken makes the bootstrap token single-use.
 func (r *UserRepository) ClearBootstrapToken(userID uuid.UUID) error {
+	defer forgetCachedUser(userID)
 	return storage.GetDb().Model(&users_models.User{}).
 		Where("id = ?", userID).
-		Update("bootstrap_token_hash", nil).Error
+		Updates(map[string]any{"bootstrap_token_hash": nil, "bootstrap_token_expires_at": nil}).Error
 }
 
 // SetLastLogin also counts as activity.
@@ -142,6 +148,7 @@ func (r *UserRepository) SetLastLogin(userID uuid.UUID, at time.Time) error {
 }
 
 func (r *UserRepository) SetLastSSOLogin(userID uuid.UUID, at time.Time) error {
+	defer forgetCachedUser(userID)
 	return storage.GetDb().Model(&users_models.User{}).
 		Where("id = ?", userID).
 		Update("last_sso_login_at", at).Error
@@ -156,10 +163,37 @@ func (r *UserRepository) TouchLastActive(userID uuid.UUID, at time.Time, minInte
 		Update("last_active_at", at).Error
 }
 
-func (r *UserRepository) SetBootstrapTokenHash(userID uuid.UUID, tokenHash string) error {
+func (r *UserRepository) SetBootstrapTokenHash(userID uuid.UUID, tokenHash string, expiresAt time.Time) error {
+	defer forgetCachedUser(userID)
 	return storage.GetDb().Model(&users_models.User{}).
 		Where("id = ?", userID).
-		Update("bootstrap_token_hash", tokenHash).Error
+		Updates(map[string]any{"bootstrap_token_hash": tokenHash, "bootstrap_token_expires_at": expiresAt}).Error
+}
+
+// RenewExpiredBootstrapToken replaces the root admin's bootstrap token when it
+// has no password and its token expired or never expired. Conditional, so of
+// replicas starting together only one renews (and logs) it.
+func (r *UserRepository) RenewExpiredBootstrapToken(tokenHash string, expiresAt, now time.Time) (bool, error) {
+	defer forgetAllCachedUsers()
+	result := storage.GetDb().Model(&users_models.User{}).
+		Where("is_root_admin = TRUE AND (hashed_password IS NULL OR hashed_password = '')").
+		Where("bootstrap_token_expires_at IS NULL OR bootstrap_token_expires_at <= ?", now).
+		Updates(map[string]any{"bootstrap_token_hash": tokenHash, "bootstrap_token_expires_at": expiresAt})
+	return result.RowsAffected > 0, result.Error
+}
+
+// EndAllSessions refuses every session signed in before at, browser refresh
+// tokens included ("sign out everywhere").
+func (r *UserRepository) EndAllSessions(userID uuid.UUID, at time.Time) error {
+	defer forgetCachedUser(userID)
+	return storage.GetDb().Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&users_models.User{}).
+			Where("id = ?", userID).
+			Update("sessions_valid_after", at).Error; err != nil {
+			return err
+		}
+		return revokeSessionRefreshTokens(tx, userID, at)
+	})
 }
 
 func (r *UserRepository) GetUsers(limit, offset int, filter UserListFilter) ([]*users_models.User, int64, error) {
@@ -199,6 +233,7 @@ func (r *UserRepository) Summary(now time.Time) (*UsersSummary, error) {
 }
 
 func (r *UserRepository) UpdateUserStatus(userID uuid.UUID, status users_enums.UserStatus) error {
+	defer forgetCachedUser(userID)
 	return storage.GetDb().Model(&users_models.User{}).
 		Where("id = ?", userID).
 		Updates(map[string]any{
@@ -210,6 +245,7 @@ func (r *UserRepository) UpdateUserStatus(userID uuid.UUID, status users_enums.U
 // DeactivateUser marks the account INACTIVE (by is who did it) and ends its
 // sessions and tokens, so re-activating it doesn't bring them back.
 func (r *UserRepository) DeactivateUser(userID uuid.UUID, by string) error {
+	defer forgetCachedUser(userID)
 	return storage.GetDb().Transaction(func(tx *gorm.DB) error {
 		now := time.Now().UTC()
 		if err := tx.Model(&users_models.User{}).
@@ -227,6 +263,7 @@ func (r *UserRepository) DeactivateUser(userID uuid.UUID, by string) error {
 
 // SetInviteToken records an invite token's hash and expiry.
 func (r *UserRepository) SetInviteToken(userID uuid.UUID, tokenHash string, expiresAt time.Time) error {
+	defer forgetCachedUser(userID)
 	return storage.GetDb().Model(&users_models.User{}).
 		Where("id = ?", userID).
 		Updates(map[string]any{
@@ -238,6 +275,7 @@ func (r *UserRepository) SetInviteToken(userID uuid.UUID, tokenHash string, expi
 // ClearInviteToken makes an invite single-use once claimed or the account is
 // activated another way.
 func (r *UserRepository) ClearInviteToken(userID uuid.UUID) error {
+	defer forgetCachedUser(userID)
 	return storage.GetDb().Model(&users_models.User{}).
 		Where("id = ?", userID).
 		Updates(map[string]any{
@@ -247,6 +285,7 @@ func (r *UserRepository) ClearInviteToken(userID uuid.UUID) error {
 }
 
 func (r *UserRepository) UpdateUserRole(userID uuid.UUID, role users_enums.UserRole) error {
+	defer forgetCachedUser(userID)
 	return storage.GetDb().Model(&users_models.User{}).
 		Where("id = ?", userID).
 		Updates(map[string]any{
@@ -259,6 +298,7 @@ func (r *UserRepository) UpdateUserRole(userID uuid.UUID, role users_enums.UserR
 // and tags the role as group-granted. Existing admins (manual, root, or from
 // another connector) are left as they are. Reports whether it promoted.
 func (r *UserRepository) GrantSSOAdmin(userID, connectorID uuid.UUID) (bool, error) {
+	defer forgetCachedUser(userID)
 	result := storage.GetDb().Model(&users_models.User{}).
 		Where("id = ? AND role = ?", userID, users_enums.UserRoleMember).
 		Updates(map[string]any{
@@ -272,6 +312,7 @@ func (r *UserRepository) GrantSSOAdmin(userID, connectorID uuid.UUID) (bool, err
 // It never demotes the root admin, and never the last remaining admin (that
 // would lock everyone out of settings). Reports whether it demoted.
 func (r *UserRepository) RevokeSSOAdmin(userID, connectorID uuid.UUID) (bool, error) {
+	defer forgetCachedUser(userID)
 	result := storage.GetDb().Exec(`
 		UPDATE users SET role = ?, sso_admin_connector_id = NULL
 		WHERE id = ? AND sso_admin_connector_id = ? AND role = ? AND is_root_admin = FALSE
@@ -284,6 +325,7 @@ func (r *UserRepository) RevokeSSOAdmin(userID, connectorID uuid.UUID) (bool, er
 // GrantCentralAdmin promotes a MEMBER to ADMIN for a control-plane assertion and
 // marks it central, so only RevokeCentralAdmin undoes it. Reports whether it promoted.
 func (r *UserRepository) GrantCentralAdmin(userID uuid.UUID) (bool, error) {
+	defer forgetCachedUser(userID)
 	result := storage.GetDb().Model(&users_models.User{}).
 		Where("id = ? AND role = ?", userID, users_enums.UserRoleMember).
 		Updates(map[string]any{
@@ -297,6 +339,7 @@ func (r *UserRepository) GrantCentralAdmin(userID uuid.UUID) (bool, error) {
 // a central assertion granted, never the root admin, and never the last
 // remaining admin. Reports whether it demoted.
 func (r *UserRepository) RevokeCentralAdmin(userID uuid.UUID) (bool, error) {
+	defer forgetCachedUser(userID)
 	result := storage.GetDb().Exec(`
 		UPDATE users SET role = ?, central_admin = FALSE
 		WHERE id = ? AND central_admin = TRUE AND role = ? AND is_root_admin = FALSE
@@ -309,6 +352,7 @@ func (r *UserRepository) RevokeCentralAdmin(userID uuid.UUID) (bool, error) {
 // RetireRootAdminForTests un-flags the current root admin so CreateInitialAdmin
 // creates a fresh one. Test-only.
 func (r *UserRepository) RetireRootAdminForTests(newEmail string) error {
+	defer forgetAllCachedUsers()
 	return storage.GetDb().Model(&users_models.User{}).
 		Where("is_root_admin = ?", true).
 		Updates(map[string]any{
@@ -320,6 +364,7 @@ func (r *UserRepository) RetireRootAdminForTests(newEmail string) error {
 // UpdateUserInfo changes the name and/or email. emailVerified says who vouches
 // for a new email (see User.EmailVerified) and is ignored when email is nil.
 func (r *UserRepository) UpdateUserInfo(userID uuid.UUID, name *string, email *string, emailVerified bool) error {
+	defer forgetCachedUser(userID)
 	updates := make(map[string]any)
 
 	if name != nil {
@@ -340,6 +385,7 @@ func (r *UserRepository) UpdateUserInfo(userID uuid.UUID, name *string, email *s
 }
 
 func (r *UserRepository) UpdateUIPreferences(userID uuid.UUID, prefs *users_models.UIPreferences) error {
+	defer forgetCachedUser(userID)
 	return storage.GetDb().Model(&users_models.User{}).
 		Where("id = ?", userID).
 		Update("ui_preferences", prefs).Error
@@ -386,12 +432,14 @@ func (r *UserRepository) GetUserByGoogleOAuthID(googleID string) (*users_models.
 // SetEmailVerified records that the account's current email was vouched for
 // (see User.EmailVerified).
 func (r *UserRepository) SetEmailVerified(userID uuid.UUID, verified bool) error {
+	defer forgetCachedUser(userID)
 	return storage.GetDb().Model(&users_models.User{}).
 		Where("id = ?", userID).
 		Update("email_verified", verified).Error
 }
 
 func (r *UserRepository) LinkOAuthID(userID uuid.UUID, oauthColumn, oauthID string) error {
+	defer forgetCachedUser(userID)
 	updates := map[string]any{oauthColumn: oauthID}
 	return storage.GetDb().Model(&users_models.User{}).
 		Where("id = ?", userID).
@@ -401,6 +449,7 @@ func (r *UserRepository) LinkOAuthID(userID uuid.UUID, oauthColumn, oauthID stri
 // SetPendingMFASecret stores an unconfirmed TOTP secret and resets mfa_enabled
 // and the replay counter, so a restarted setup can't inherit a stale step.
 func (r *UserRepository) SetPendingMFASecret(userID uuid.UUID, encryptedSecret string) error {
+	defer forgetCachedUser(userID)
 	return storage.GetDb().Model(&users_models.User{}).
 		Where("id = ?", userID).
 		Updates(map[string]any{
@@ -411,6 +460,7 @@ func (r *UserRepository) SetPendingMFASecret(userID uuid.UUID, encryptedSecret s
 }
 
 func (r *UserRepository) EnableMFA(userID uuid.UUID, lastUsedStep int64) error {
+	defer forgetCachedUser(userID)
 	return storage.GetDb().Model(&users_models.User{}).
 		Where("id = ?", userID).
 		Updates(map[string]any{
@@ -423,6 +473,7 @@ func (r *UserRepository) EnableMFA(userID uuid.UUID, lastUsedStep int64) error {
 // than the stored one, so two requests racing with the same code can't
 // both succeed. False means another request consumed it first.
 func (r *UserRepository) UpdateMFALastUsedStep(userID uuid.UUID, lastUsedStep int64) (bool, error) {
+	defer forgetCachedUser(userID)
 	result := storage.GetDb().Model(&users_models.User{}).
 		Where("id = ? AND mfa_last_used_step < ?", userID, lastUsedStep).
 		Update("mfa_last_used_step", lastUsedStep)
@@ -434,6 +485,7 @@ func (r *UserRepository) UpdateMFALastUsedStep(userID uuid.UUID, lastUsedStep in
 // could otherwise enrol their own authenticator. Sessions are tied to
 // password_creation_time, so moving it signs them out.
 func (r *UserRepository) ClearMFA(userID uuid.UUID) error {
+	defer forgetCachedUser(userID)
 	return storage.GetDb().Transaction(func(tx *gorm.DB) error {
 		now := time.Now().UTC()
 		if err := tx.Model(&users_models.User{}).
@@ -451,7 +503,7 @@ func (r *UserRepository) ClearMFA(userID uuid.UUID) error {
 }
 
 // revokeUserTokens revokes every personal access token, OAuth access token
-// and OAuth refresh token the user holds. Raw SQL because those features
+// and OAuth refresh token the user holds, and every browser session. Raw SQL because those features
 // import this package, not the other way round.
 func revokeUserTokens(tx *gorm.DB, userID uuid.UUID, now time.Time) error {
 	if err := tx.Exec(
@@ -463,6 +515,15 @@ func revokeUserTokens(tx *gorm.DB, userID uuid.UUID, now time.Time) error {
 		"UPDATE oauth_refresh_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL", now, userID,
 	).Error; err != nil {
 		return fmt.Errorf("failed to revoke OAuth refresh tokens: %w", err)
+	}
+	return revokeSessionRefreshTokens(tx, userID, now)
+}
+
+func revokeSessionRefreshTokens(tx *gorm.DB, userID uuid.UUID, now time.Time) error {
+	if err := tx.Exec(
+		"UPDATE session_refresh_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL", now, userID,
+	).Error; err != nil {
+		return fmt.Errorf("failed to revoke browser sessions: %w", err)
 	}
 	return nil
 }
@@ -484,6 +545,7 @@ func (r *UserRepository) GetRootAdmin() (*users_models.User, error) {
 // SyncRootAdminEmail sets the root admin's email to newEmail. Returns (false, nil)
 // when there's nothing to do and an error if newEmail belongs to another account.
 func (r *UserRepository) SyncRootAdminEmail(newEmail string) (bool, error) {
+	defer forgetAllCachedUsers()
 	newEmail = normalizeEmail(newEmail)
 	if newEmail == "" {
 		return false, nil
@@ -534,6 +596,7 @@ func (r *UserRepository) OwnedProjectNames(userID uuid.UUID) ([]string, error) {
 // keep their text without the user; the dashboards it created lose their
 // creator, and Site grants it created are attributed to deletedBy.
 func (r *UserRepository) DeleteUser(userID, deletedBy uuid.UUID) error {
+	defer forgetCachedUser(userID)
 	return storage.GetDb().Transaction(func(tx *gorm.DB) error {
 		if err := tx.Exec("UPDATE dashboards SET created_by = NULL WHERE created_by = ?", userID).Error; err != nil {
 			return fmt.Errorf("failed to clear dashboard creator: %w", err)

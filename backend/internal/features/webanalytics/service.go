@@ -36,8 +36,9 @@ const (
 	// the UI's 30 s request timeout); what doesn't fit is left out and the
 	// report says its live part is partial.
 	liveScanBudget = 20 * time.Second
-	// liveScanSlice: a live read goes an hour at a time, newest first, so
-	// the current hour comes first when the budget runs out.
+	// liveScanSlice: a live read's closed hours go an hour at a time (or the
+	// project's remembered split), newest first, so the current hour comes
+	// first when the budget runs out; the current hour goes in liveOpenSlice.
 	liveScanSlice   = time.Hour
 	dbipAttribution = "IP geolocation by DB-IP"
 )
@@ -65,6 +66,10 @@ type Service struct {
 	audit auditWriter
 	now   func() time.Time
 	live  *liveCache
+	// splits is the builder's remembered split per project (shared through
+	// Valkey), where a live read's closed hours start.
+	splits *splitMemory
+	slices *sliceCache
 }
 
 // ReportParams: zero From/To mean the last 24 hours; empty Sources all.
@@ -94,6 +99,8 @@ type rangePlan struct {
 	lastBuiltAt    *time.Time
 	missing        int
 	previousLength time.Duration
+	// sized: the slice recent built hours suggest (0: whole hours).
+	sized time.Duration
 }
 
 // sourceView resolves merges: canonical is what a raw source counts as.
@@ -448,6 +455,7 @@ func (s *Service) plan(ctx context.Context, projectID uuid.UUID, params ReportPa
 		liveFrom = hour
 	}
 	plan.liveFrom, plan.keysFrom = liveFrom, liveFrom
+	plan.sized = sliceFor(hourBuilds)
 
 	plan.totals, plan.keys, plan.rollupHours, plan.missing = selectBuckets(rollupFrom, liveFrom, hourBuilds, dayBuilds,
 		plan.bucket >= 24*time.Hour)
@@ -526,9 +534,19 @@ func (s *Service) liveScan(ctx context.Context, settings *Settings, plan *rangeP
 	if !plan.liveFrom.Before(now) {
 		return newRollup(), info, nil
 	}
+	closedSlice := liveScanSlice
+	if plan.sized > 0 && plan.sized < closedSlice {
+		closedSlice = plan.sized
+	}
+	if split := s.splits.get(settings.ProjectID, now); split > 0 && split < closedSlice {
+		closedSlice = split
+	}
+	// A slice that times out is split (down to minScanSlice) as the
+	// builder's are; closed slices come from (and go to) the slice cache.
 	request := scanRequest{
 		projectID: settings.ProjectID, from: plan.liveFrom, to: now, keysFrom: plan.keysFrom, bucket: plan.liveBucket,
-		options: optionsOf(settings), timeout: liveScanTimeout, slice: liveScanSlice, partial: true,
+		options: optionsOf(settings), timeout: liveScanTimeout, partial: true, splitOnTimeout: true,
+		windows: liveWindows(plan.liveFrom, now, closedSlice), cache: s.slices, closedBefore: now.Add(-buildLag()),
 	}
 	key := fmt.Sprintf("%s|%d|%d|%d|%d|%d", settings.ProjectID, plan.liveFrom.Unix(), now.Unix()/30,
 		int64(plan.liveBucket), plan.keysFrom.Unix(), settings.UpdatedAt.UnixNano())

@@ -120,3 +120,45 @@ func Test_Middleware_ForwardedHTTP_OmitsHSTS(t *testing.T) {
 
 	assert.Empty(t, recorder.Header().Get("Strict-Transport-Security"))
 }
+
+func Test_Middleware_SetsPermissionsAndCrossOriginPolicies(t *testing.T) {
+	router := testRouter()
+	router.NoRoute(func(ctx *gin.Context) { ctx.String(http.StatusOK, "<html></html>") })
+	headers := func(method, path string) http.Header {
+		req, _ := http.NewRequest(method, path, nil)
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, req)
+		return recorder.Header()
+	}
+
+	page := headers(http.MethodGet, "/")
+	assert.Equal(t, security_headers.PermissionsPolicy, page.Get("Permissions-Policy"))
+	assert.Contains(t, page.Get("Permissions-Policy"), "camera=()")
+	assert.NotContains(t, page.Get("Permissions-Policy"), "fullscreen", "dashboards go full screen")
+	assert.Equal(t, "same-origin", page.Get("Cross-Origin-Opener-Policy"))
+	assert.Equal(t, "same-origin", page.Get("Cross-Origin-Resource-Policy"))
+	assert.Equal(t, "same-origin", headers(http.MethodGet, "/api/v1/users/me").Get("Cross-Origin-Resource-Policy"))
+}
+
+// Browser OTLP exporters and browser-based OAuth/MCP clients on other sites
+// call these, and an MCP client may run the consent page in a popup.
+func Test_Middleware_CrossOriginEndpointsAndSignInPages_StayUsableFromOtherSites(t *testing.T) {
+	router := testRouter()
+	router.NoRoute(func(ctx *gin.Context) { ctx.Status(http.StatusOK) })
+	headers := func(path string) http.Header {
+		req, _ := http.NewRequest(http.MethodPost, path, nil)
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, req)
+		return recorder.Header()
+	}
+
+	for _, path := range []string{
+		"/v1/traces", "/ingest/eu/v1/logs", "/.well-known/oauth-authorization-server", "/oauth/token",
+		"/oauth/register", "/mcp",
+	} {
+		assert.Equal(t, "cross-origin", headers(path).Get("Cross-Origin-Resource-Policy"), path)
+	}
+	for _, path := range []string{"/oauth/authorize", "/auth/callback", "/api/v1/users/sso/callback"} {
+		assert.Empty(t, headers(path).Get("Cross-Origin-Opener-Policy"), path)
+	}
+}

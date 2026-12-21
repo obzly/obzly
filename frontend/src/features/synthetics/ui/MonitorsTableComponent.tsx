@@ -28,7 +28,7 @@ import {
 } from '../lib/status';
 import type { MonitorData } from '../lib/useMonitorData';
 import { MaintenanceMarker } from './MaintenanceMarker';
-import { IconAction, LocationPill, StatusBadge, StatusDot, TypeTag } from './parts';
+import { IconAction, LateValue, LocationPill, StatusBadge, StatusDot, TypeTag } from './parts';
 
 type SortKey = 'status' | 'type' | 'name';
 type SortOrder = 'ascend' | 'descend';
@@ -232,7 +232,10 @@ const MonitorsTable = ({
             {(row.check.parentIds ?? []).length > 0 && (
               <Tooltip
                 title={`Depends on ${row.check.parentIds
-                  .map((id) => checks.find((item) => item.id === id)?.name ?? 'a deleted monitor')
+                  .map(
+                    (id) =>
+                      checks.find((item) => item.id === id)?.name ?? 'a monitor not listed here',
+                  )
                   .join(', ')}`}
               >
                 <ApartmentOutlined className="text-xs text-gray-400" />
@@ -283,7 +286,11 @@ const MonitorsTable = ({
       width: 90,
       align: 'right',
       onCell: hiddenForFolder,
-      render: forCheck((check) => formatMs(data.get(check.id)?.p95Ms)),
+      render: forCheck((check) => (
+        <LateValue state={data.get(check.id)?.p95State}>
+          {formatMs(data.get(check.id)?.p95Ms)}
+        </LateValue>
+      )),
     },
     {
       title: 'Cert',

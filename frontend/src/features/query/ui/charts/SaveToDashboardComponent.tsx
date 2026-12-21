@@ -2,7 +2,7 @@ import { LoadingOutlined } from '@ant-design/icons';
 import { App, Button, Input, Popover, Select, Spin } from 'antd';
 import React, { useState } from 'react';
 
-import { type Dashboard, type Panel, dashboardApi } from '../../../../entity/dashboards';
+import { type DashboardSummary, type Panel, dashboardApi } from '../../../../entity/dashboards';
 
 interface Props {
   projectId: string;
@@ -38,7 +38,7 @@ export const SaveToDashboardComponent = ({
   const { message } = App.useApp();
   const [open, setOpen] = useState(false);
   const [title, setTitle] = useState(panel.title);
-  const [dashboards, setDashboards] = useState<Dashboard[] | null>(null);
+  const [dashboards, setDashboards] = useState<DashboardSummary[] | null>(null);
   const [target, setTarget] = useState<string | undefined>();
   const [newTitle, setNewTitle] = useState('');
   const [isSaving, setIsSaving] = useState(false);

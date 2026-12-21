@@ -17,3 +17,6 @@ export interface Dashboard {
   createdAt: string;
   updatedAt: string;
 }
+
+/** A dashboard as the list returns it: no tabs or variables (GET the dashboard for those). */
+export type DashboardSummary = Omit<Dashboard, 'tabs' | 'variables'>;

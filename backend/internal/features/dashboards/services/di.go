@@ -5,7 +5,9 @@ import (
 
 	"obzly/internal/cache"
 	dashboards_repositories "obzly/internal/features/dashboards/repositories"
+	logs_querying "obzly/internal/features/logs/querying"
 	projects_services "obzly/internal/features/projects/services"
+	"obzly/internal/query/resultcache"
 	"obzly/internal/util/querylimit"
 )
 
@@ -19,6 +21,8 @@ var dashboardService = &DashboardService{
 	folderRepository,
 	projects_services.GetProjectService(),
 	querylimit.New(cache.GetCache(), "panel", 12, 30*time.Second),
+	resultcache.New(cache.GetCache()),
+	logs_querying.NewSQLProjectLimiter(querylimit.NewSlots(cache.GetCache(), 0), 30*time.Second),
 }
 
 func GetDashboardService() *DashboardService {

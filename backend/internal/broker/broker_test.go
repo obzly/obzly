@@ -173,6 +173,17 @@ func Test_ServerOptions_StoreLimit_IsTheVolumeSizeNotItsFreeSpace(t *testing.T) 
 	require.EqualValues(t, uint64(fs.Blocks)*uint64(fs.Bsize), opts.JetStreamMaxStore)
 }
 
+// NATS's default memory cap is 75% of the node's RAM, whatever the pod's
+// limit.
+func Test_ServerOptions_MaxMemory_FollowsTheContainerLimit(t *testing.T) {
+	for limit, want := range map[int64]int64{4 << 30: 1 << 30, 128 << 20: 64 << 20, 0: 256 << 20} {
+		opts, err := serverOptions(ServerConfig{Name: "all-1", StoreDir: t.TempDir(), InProcess: true,
+			MemoryLimit: limit})
+		require.NoError(t, err)
+		require.Equal(t, want, opts.JetStreamMaxMemory, limit)
+	}
+}
+
 func Test_EnsureIngestStreams_UpdateNeedsMoreStorageThanTheBrokersHave_KeepsTheExistingStreams(t *testing.T) {
 	client := startLimitedServer(t, 8<<20)
 	ctx := context.Background()

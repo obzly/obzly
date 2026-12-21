@@ -2,6 +2,8 @@ export interface GetAuditLogsRequest {
   limit?: number;
   offset?: number;
   beforeDate?: string;
+  /** nextCursor of the previous page: reads on from there instead of offset. */
+  cursor?: string;
   // Global audit logs only.
   user?: string;
   action?: string;

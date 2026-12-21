@@ -2,6 +2,7 @@ package logs_querier
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -473,6 +474,58 @@ func tokenMatch(column, token string) (string, []any) {
 	// The token holds only letters, digits and dashes: nothing to escape.
 	pattern := "(^|" + boundary + ")" + token + "($|" + boundary + ")"
 	return "(contains(" + column + ", ?) AND regexp_matches(" + column + ", ?))", []any{token, pattern}
+}
+
+// segmentSkips is what executors skip segments by: the ID-like tokens every
+// match holds (token filters), and the trace ids one of which every match
+// has (trace filters).
+type segmentSkips struct {
+	tokens   []string
+	traceIDs []string
+}
+
+func requiredSkips(query *logs_core.QueryNode) segmentSkips {
+	return segmentSkips{tokens: requiredTokens(query), traceIDs: requiredTraceIDs(query)}
+}
+
+// requiredTraceIDs are the trace ids one of which every match of query has:
+// its trace_id equality and IN conditions reached through ANDs alone,
+// intersected; nil when there are none (or the empty trace id is one, which
+// the filters don't hold). A lookup of a trace's logs skips segments whose
+// trace filter holds none.
+func requiredTraceIDs(query *logs_core.QueryNode) []string {
+	if query == nil {
+		return nil
+	}
+	var ids []string
+	switch query.Type {
+	case logs_core.QueryNodeTypeCondition:
+		cond := query.Condition
+		if cond == nil || attrnames.Normalize(strings.TrimSpace(cond.Field)) != "trace_id" {
+			return nil
+		}
+		switch cond.Operator {
+		case logs_core.ConditionOperatorEquals:
+			ids = []string{fmt.Sprintf("%v", cond.Value)}
+		case logs_core.ConditionOperatorIn:
+			ids = slices.Clone(asStringSlice(cond.Value))
+		default:
+			return nil
+		}
+	case logs_core.QueryNodeTypeLogical:
+		if query.Logic == nil || query.Logic.Operator != logs_core.LogicalOperatorAnd {
+			return nil
+		}
+		for i := range query.Logic.Children {
+			if child := requiredTraceIDs(&query.Logic.Children[i]); child != nil {
+				ids = segments.Intersect(ids, child)
+			}
+		}
+	}
+	if len(ids) == 0 || slices.Contains(ids, "") {
+		return nil
+	}
+	return ids
 }
 
 // requiredTokens are the ID-like message tokens every match of query holds:

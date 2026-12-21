@@ -102,6 +102,10 @@ type Job struct {
 	ResultBytes int64 `json:"resultBytes,omitempty"`
 	// Dedup is the job's de-duplication hash (dedupHash).
 	Dedup string `json:"dedup,omitempty"`
+	// AsyncUpload: the result is uploaded after the job is done, so a read on
+	// another replica waits for its upload state (jobStore.uploadState). Jobs
+	// without it were uploaded before they were done.
+	AsyncUpload bool `json:"asyncUpload,omitempty"`
 }
 
 // runState is what a job's runner and its heartbeat share.

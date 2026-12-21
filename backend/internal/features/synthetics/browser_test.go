@@ -74,7 +74,7 @@ func Test_ProbeGroup_SaysWhyAnInstancesBrowserDoesntWork(t *testing.T) {
 }
 
 func Test_BrowserCheck_ListsChosenLocationsWithoutABrowser(t *testing.T) {
-	router, admin, member := browserSetup(t)
+	router, admin, _ := browserSetup(t)
 	destination := createDestination(t, router, admin, "results")
 	chosen := createCheck(t, router, admin, browserCheckRequest("Shop", destination.ID, "office-blr", "office-nyc"))
 	everywhere := createCheck(t, router, admin, browserCheckRequest("Blog", destination.ID))
@@ -92,7 +92,7 @@ func Test_BrowserCheck_ListsChosenLocationsWithoutABrowser(t *testing.T) {
 	}
 	poll(blr.Token, "")
 	poll(nyc.Token, "")
-	assert.Equal(t, []string{"office-blr", "office-nyc"}, gaps(chosen.ID, member))
+	assert.Equal(t, []string{"office-blr", "office-nyc"}, gaps(chosen.ID, readerFor(t, destination)))
 	assert.ElementsMatch(t, []string{"office-blr", "office-nyc"}, gaps(everywhere.ID, admin))
 
 	poll(blr.Token, "browser")

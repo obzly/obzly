@@ -76,7 +76,7 @@ func (u *MetricUploader) uploadOne(ctx context.Context, record *segments.Segment
 	if err := segments.UploadVerified(ctx, u.store, key, record, perSegmentTimeout); err != nil {
 		return err
 	}
-	if err := u.segmentRepo.MarkUploaded(record.ID, key); err != nil {
+	if err := u.segmentRepo.MarkUploaded(record, key); err != nil {
 		return fmt.Errorf("uploaded but failed to record it (will re-upload next pass): %w", err)
 	}
 	uploaded := *record

@@ -1,18 +1,21 @@
 package metrics_ingester
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
+	metrics_core "obzly/internal/features/metrics/core"
 	"obzly/internal/storage"
 	"obzly/internal/telemetry"
 	"obzly/internal/util/logger"
 
 	"github.com/google/uuid"
-	"gorm.io/gorm"
 )
 
 // labelIndexBatch bounds one upsert statement's rows.
@@ -31,6 +34,32 @@ var (
 	maxLabelIndexRowsPerProject = 2_000_000
 	maxNameIndexRowsPerProject  = 100_000
 )
+
+// indexCountTTL: how long a counted index size is trusted. Counting up to the
+// cap (2M rows) on every flush cost more than the upserts.
+const indexCountTTL = 5 * time.Minute
+
+// maxIndexCountEntries: past this many cached counts, stale ones are dropped.
+const maxIndexCountEntries = 10_000
+
+// indexCounts is each project's index size per table as last counted, plus
+// the rows written since (an upper bound: updates count too).
+var indexCounts = struct {
+	sync.Mutex
+	entries map[indexCountKey]*indexCount
+}{entries: map[indexCountKey]*indexCount{}}
+
+type indexCountKey struct {
+	table     string
+	projectID uuid.UUID
+}
+
+type indexCount struct {
+	rows int64
+	at   time.Time
+	// exact: nothing was written since the count.
+	exact bool
+}
 
 type labelKey struct {
 	metricName, labelName, labelValue string
@@ -92,7 +121,9 @@ func widen(span seenSpan, ok bool, entry *seriesEntry) seenSpan {
 	return span
 }
 
-// upsertLabels returns how many entries it left out at the cap.
+// upsertLabels returns how many entries it left out at the cap. A known row
+// changes only when its sighting widens by more than LabelIndexLastSeenStep
+// (or starts earlier), so a flush doesn't rewrite every active value.
 func upsertLabels(projectID uuid.UUID, labels map[labelKey]seenSpan) (int, error) {
 	if len(labels) == 0 {
 		return 0, nil
@@ -101,22 +132,17 @@ func upsertLabels(projectID uuid.UUID, labels map[labelKey]seenSpan) (int, error
 	if err != nil {
 		return 0, err
 	}
-	statement := `
-			INSERT INTO metric_label_index (project_id, metric_name, label_name, label_value, first_seen, last_seen)
-			SELECT ?, * FROM unnest(?::text[], ?::text[], ?::text[], ?::timestamptz[], ?::timestamptz[])
-			ON CONFLICT (project_id, metric_name, label_name, label_value) DO UPDATE SET
-				first_seen = LEAST(metric_label_index.first_seen, EXCLUDED.first_seen),
-				last_seen = GREATEST(metric_label_index.last_seen, EXCLUDED.last_seen)`
-	if full {
-		statement = `
-			UPDATE metric_label_index AS m SET
-				first_seen = LEAST(m.first_seen, u.first_seen),
-				last_seen = GREATEST(m.last_seen, u.last_seen)
-			FROM unnest(?::text[], ?::text[], ?::text[], ?::timestamptz[], ?::timestamptz[])
-				AS u(metric_name, label_name, label_value, first_seen, last_seen)
-			WHERE m.project_id = ? AND m.metric_name = u.metric_name AND m.label_name = u.label_name
-				AND m.label_value = u.label_value`
+	step := metrics_core.LabelIndexLastSeenStep.Seconds()
+	// Rows in key order: workers flushing the same project lock shared rows
+	// in map order otherwise, and deadlock each other.
+	keys := make([]labelKey, 0, len(labels))
+	for key := range labels {
+		keys = append(keys, key)
 	}
+	slices.SortFunc(keys, func(a, b labelKey) int {
+		return cmp.Or(cmp.Compare(a.metricName, b.metricName), cmp.Compare(a.labelName, b.labelName),
+			cmp.Compare(a.labelValue, b.labelValue))
+	})
 	var metricNames, labelNames, labelValues []string
 	var firsts, lasts []time.Time
 	skipped := 0
@@ -128,23 +154,52 @@ func upsertLabels(projectID uuid.UUID, labels map[labelKey]seenSpan) (int, error
 			storage.TextArray(metricNames), storage.TextArray(labelNames), storage.TextArray(labelValues),
 			storage.TimeArray(firsts), storage.TimeArray(lasts),
 		}
-		var result *gorm.DB
+		var err error
 		if full {
-			result = storage.GetDb().Exec(statement, append(arrays, projectID)...)
+			var left int64
+			err = storage.GetDb().Raw(`
+				WITH u AS (
+					SELECT * FROM unnest(?::text[], ?::text[], ?::text[], ?::timestamptz[], ?::timestamptz[])
+						AS u(metric_name, label_name, label_value, first_seen, last_seen)
+				), refreshed AS (
+					UPDATE metric_label_index AS m SET
+						first_seen = LEAST(m.first_seen, u.first_seen),
+						last_seen = GREATEST(m.last_seen, u.last_seen)
+					FROM u
+					WHERE m.project_id = ? AND m.metric_name = u.metric_name AND m.label_name = u.label_name
+						AND m.label_value = u.label_value
+						AND (u.first_seen < m.first_seen OR u.last_seen > m.last_seen + make_interval(secs => ?))
+				)
+				SELECT count(*) FROM u WHERE NOT EXISTS (
+					SELECT 1 FROM metric_label_index AS m
+					WHERE m.project_id = ? AND m.metric_name = u.metric_name AND m.label_name = u.label_name
+						AND m.label_value = u.label_value)`,
+				append(arrays, projectID, step, projectID)...,
+			).Scan(&left).Error
+			skipped += int(left)
 		} else {
-			result = storage.GetDb().Exec(statement, append([]any{projectID}, arrays...)...)
-		}
-		if full && result.Error == nil {
-			skipped += len(metricNames) - int(result.RowsAffected)
+			result := storage.GetDb().Exec(`
+				INSERT INTO metric_label_index (project_id, metric_name, label_name, label_value, first_seen, last_seen)
+				SELECT ?, * FROM unnest(?::text[], ?::text[], ?::text[], ?::timestamptz[], ?::timestamptz[])
+				ON CONFLICT (project_id, metric_name, label_name, label_value) DO UPDATE SET
+					first_seen = LEAST(metric_label_index.first_seen, EXCLUDED.first_seen),
+					last_seen = GREATEST(metric_label_index.last_seen, EXCLUDED.last_seen)
+				WHERE EXCLUDED.first_seen < metric_label_index.first_seen
+					OR EXCLUDED.last_seen > metric_label_index.last_seen + make_interval(secs => ?)`,
+				append(append([]any{projectID}, arrays...), step)...,
+			)
+			err = result.Error
+			indexGrew("metric_label_index", projectID, result.RowsAffected)
 		}
 		metricNames, labelNames, labelValues, firsts, lasts = nil, nil, nil, nil, nil
-		if result.Error != nil {
-			return fmt.Errorf("failed to update metric label index: %w", result.Error)
+		if err != nil {
+			return fmt.Errorf("failed to update metric label index: %w", err)
 		}
 		return nil
 	}
 	defer func() { reportSkipped("metric_label_index", projectID, skipped) }()
-	for key, span := range labels {
+	for _, key := range keys {
+		span := labels[key]
 		metricNames = append(metricNames, key.metricName)
 		labelNames = append(labelNames, key.labelName)
 		labelValues = append(labelValues, key.labelValue)
@@ -193,52 +248,91 @@ func upsertNames(projectID uuid.UUID, names map[string]nameEntry) error {
 	if err != nil {
 		return err
 	}
+	sorted := make([]string, 0, len(names))
+	for name := range names {
+		sorted = append(sorted, name)
+	}
+	slices.Sort(sorted)
 	var metricNames, metricTypes []string
 	var firsts, lasts []time.Time
-	for name, entry := range names {
+	for _, name := range sorted {
+		entry := names[name]
 		metricNames = append(metricNames, name)
 		metricTypes = append(metricTypes, entry.metricType)
 		firsts = append(firsts, entry.first)
 		lasts = append(lasts, entry.last)
 	}
+	arrays := []any{
+		storage.TextArray(metricNames), storage.TextArray(metricTypes), storage.TimeArray(firsts),
+		storage.TimeArray(lasts),
+	}
+	step := metrics_core.LabelIndexLastSeenStep.Seconds()
 	if full {
-		result := storage.GetDb().Exec(`
-			UPDATE metric_name_index AS m SET
-				metric_type = CASE WHEN u.last_seen >= m.last_seen THEN u.metric_type ELSE m.metric_type END,
-				first_seen = LEAST(m.first_seen, u.first_seen),
-				last_seen = GREATEST(m.last_seen, u.last_seen)
-			FROM unnest(?::text[], ?::text[], ?::timestamptz[], ?::timestamptz[])
-				AS u(metric_name, metric_type, first_seen, last_seen)
-			WHERE m.project_id = ? AND m.metric_name = u.metric_name`,
-			storage.TextArray(metricNames), storage.TextArray(metricTypes), storage.TimeArray(firsts),
-			storage.TimeArray(lasts), projectID,
-		)
-		if result.Error != nil {
-			return fmt.Errorf("failed to update metric name index: %w", result.Error)
+		var left int64
+		err := storage.GetDb().Raw(`
+			WITH u AS (
+				SELECT * FROM unnest(?::text[], ?::text[], ?::timestamptz[], ?::timestamptz[])
+					AS u(metric_name, metric_type, first_seen, last_seen)
+			), refreshed AS (
+				UPDATE metric_name_index AS m SET
+					metric_type = CASE WHEN u.last_seen >= m.last_seen THEN u.metric_type ELSE m.metric_type END,
+					first_seen = LEAST(m.first_seen, u.first_seen),
+					last_seen = GREATEST(m.last_seen, u.last_seen)
+				FROM u
+				WHERE m.project_id = ? AND m.metric_name = u.metric_name
+					AND (u.first_seen < m.first_seen OR u.last_seen > m.last_seen + make_interval(secs => ?)
+						OR (u.metric_type <> m.metric_type AND u.last_seen >= m.last_seen))
+			)
+			SELECT count(*) FROM u WHERE NOT EXISTS (
+				SELECT 1 FROM metric_name_index AS m WHERE m.project_id = ? AND m.metric_name = u.metric_name)`,
+			append(arrays, projectID, step, projectID)...,
+		).Scan(&left).Error
+		if err != nil {
+			return fmt.Errorf("failed to update metric name index: %w", err)
 		}
-		reportSkipped("metric_name_index", projectID, len(metricNames)-int(result.RowsAffected))
+		reportSkipped("metric_name_index", projectID, int(left))
 		return nil
 	}
-	err = storage.GetDb().Exec(`
+	result := storage.GetDb().Exec(`
 		INSERT INTO metric_name_index (project_id, metric_name, metric_type, first_seen, last_seen)
 		SELECT ?, * FROM unnest(?::text[], ?::text[], ?::timestamptz[], ?::timestamptz[])
 		ON CONFLICT (project_id, metric_name) DO UPDATE SET
 			metric_type = CASE WHEN EXCLUDED.last_seen >= metric_name_index.last_seen
 				THEN EXCLUDED.metric_type ELSE metric_name_index.metric_type END,
 			first_seen = LEAST(metric_name_index.first_seen, EXCLUDED.first_seen),
-			last_seen = GREATEST(metric_name_index.last_seen, EXCLUDED.last_seen)`,
-		projectID, storage.TextArray(metricNames), storage.TextArray(metricTypes), storage.TimeArray(firsts), storage.TimeArray(lasts),
-	).
-		Error
-	if err != nil {
-		return fmt.Errorf("failed to update metric name index: %w", err)
+			last_seen = GREATEST(metric_name_index.last_seen, EXCLUDED.last_seen)
+		WHERE EXCLUDED.first_seen < metric_name_index.first_seen
+			OR EXCLUDED.last_seen > metric_name_index.last_seen + make_interval(secs => ?)
+			OR (EXCLUDED.metric_type <> metric_name_index.metric_type
+				AND EXCLUDED.last_seen >= metric_name_index.last_seen)`,
+		append(append([]any{projectID}, arrays...), step)...,
+	)
+	if result.Error != nil {
+		return fmt.Errorf("failed to update metric name index: %w", result.Error)
 	}
+	indexGrew("metric_name_index", projectID, result.RowsAffected)
 	return nil
 }
 
-// indexFull reports whether the project has at least limit rows in table;
-// the count stops at limit.
+// indexFull reports whether the project has at least limit rows in table.
+// A count younger than indexCountTTL answers unless the rows written since
+// may have reached limit; a fresh count stops at limit.
 func indexFull(table string, projectID uuid.UUID, limit int) (bool, error) {
+	key := indexCountKey{table, projectID}
+	now := time.Now().UTC()
+	indexCounts.Lock()
+	if cached, ok := indexCounts.entries[key]; ok && now.Sub(cached.at) < indexCountTTL {
+		if cached.rows < int64(limit) {
+			indexCounts.Unlock()
+			return false, nil
+		}
+		if cached.exact {
+			indexCounts.Unlock()
+			return true, nil
+		}
+	}
+	indexCounts.Unlock()
+
 	var rows int64
 	// table is one of this file's constants, never input.
 	err := storage.GetDb().Raw(fmt.Sprintf(
@@ -247,7 +341,30 @@ func indexFull(table string, projectID uuid.UUID, limit int) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("failed to count %s rows: %w", table, err)
 	}
+	indexCounts.Lock()
+	defer indexCounts.Unlock()
+	if len(indexCounts.entries) > maxIndexCountEntries {
+		for stale, cached := range indexCounts.entries {
+			if now.Sub(cached.at) >= indexCountTTL {
+				delete(indexCounts.entries, stale)
+			}
+		}
+	}
+	indexCounts.entries[key] = &indexCount{rows: rows, at: now, exact: true}
 	return rows >= int64(limit), nil
+}
+
+// indexGrew adds written rows to table's cached count for the project.
+func indexGrew(table string, projectID uuid.UUID, written int64) {
+	if written <= 0 {
+		return
+	}
+	indexCounts.Lock()
+	defer indexCounts.Unlock()
+	if cached, ok := indexCounts.entries[indexCountKey{table, projectID}]; ok {
+		cached.rows += written
+		cached.exact = false
+	}
 }
 
 // LabelIndexUsage is the largest share of the label index cap any project uses, and how

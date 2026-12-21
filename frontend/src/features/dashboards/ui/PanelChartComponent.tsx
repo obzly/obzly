@@ -1,7 +1,7 @@
 import { Spin, Table } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import type { ECharts } from 'echarts/core';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 
 import { type Panel, dashboardApi, effectivePanelSource } from '../../../entity/dashboards';
 import type {
@@ -25,6 +25,7 @@ import {
   valuesByGroup,
   valuesOnGrid,
 } from '../lib/panelKinds';
+import type { PanelQueue } from '../lib/panelQueue';
 import { sqlPanelData } from '../lib/sqlPanel';
 import { runSqlPanelQuery } from '../lib/sqlPanelQueue';
 import {
@@ -45,6 +46,10 @@ interface Props {
   panel: Panel;
   timeRange: TimeRange;
   refreshToken?: number;
+  /** The dashboard's shared query slots; without one the panel queries straight away. */
+  queue?: PanelQueue;
+  /** Whether the panel is on screen, for the queue's order. */
+  isVisible?: () => boolean;
 }
 
 interface TableRow {
@@ -70,6 +75,8 @@ export const PanelChartComponent = ({
   panel,
   timeRange,
   refreshToken,
+  queue,
+  isVisible,
 }: Props): React.JSX.Element => {
   const { definition, chartColors } = useTheme();
   const containerRef = useRef<HTMLDivElement>(null);
@@ -107,10 +114,16 @@ export const PanelChartComponent = ({
 
     // Streamed: a time-bucketed logs panel fills in as each group of
     // partitions is read, newest first; anything else arrives at once.
+    // The last answer stays on screen until the first new data lands, so an
+    // auto-refresh doesn't blank the panel.
     const totals = new Map<string, AggregationBucket>();
-    setBuckets([]);
-    setTable(null);
-    setSqlProblem(null);
+    let replaced = false;
+    const replaceOnce = () => {
+      if (replaced) return;
+      replaced = true;
+      setTable(null);
+      setSqlProblem(null);
+    };
     const query = () =>
       dashboardApi.streamPanelQuery(
         projectId,
@@ -119,18 +132,29 @@ export const PanelChartComponent = ({
           timeRange: { from: timeRange.from.toISOString(), to: timeRange.to.toISOString() },
         },
         (received) => {
-          if (!cancelled) setBuckets(mergeBuckets(totals, received));
+          if (cancelled) return;
+          replaceOnce();
+          setBuckets(mergeBuckets(totals, received));
         },
         abort.signal,
         (received) => {
           if (cancelled) return;
+          replaceOnce();
           const data = sqlPanelData(panel.type, received);
           setTable(received);
           setSqlProblem(data.problem);
           setBuckets(data.buckets);
         },
       );
-    (effectivePanelSource(panel) === 'logs_sql' ? runSqlPanelQuery(query, abort.signal) : query())
+    const queued = () => (queue ? queue.run(query, abort.signal, isVisible) : query());
+    (effectivePanelSource(panel) === 'logs_sql' ? runSqlPanelQuery(queued, abort.signal) : queued())
+      .then(() => {
+        // Nothing came back: the panel is empty now.
+        if (!cancelled && !replaced) {
+          replaceOnce();
+          setBuckets([]);
+        }
+      })
       .catch((e: unknown) => {
         if (!cancelled) setError((e as Error).message);
       })
@@ -142,7 +166,7 @@ export const PanelChartComponent = ({
       cancelled = true;
       abort.abort();
     };
-  }, [projectId, panel, timeRange, effectiveBucketMs, refreshToken]);
+  }, [projectId, panel, timeRange, effectiveBucketMs, refreshToken, queue, isVisible]);
 
   // A stat with trend compares against the window just before this one, read
   // as one un-bucketed total (a metrics panel as a range query, latest point).
@@ -160,10 +184,12 @@ export const PanelChartComponent = ({
         ? null
         : summaryValue(result.buckets, isMetricsPanel);
 
-    setPreviousValue(undefined);
-    setCurrentValue(undefined);
-    dashboardApi
-      .executePanelQuery(
+    const queued = <T,>(task: () => Promise<T>) =>
+      queue ? queue.run(task, abort.signal, isVisible) : task();
+
+    // Like the buckets, the last values stay until the new ones land.
+    queued(() =>
+      dashboardApi.executePanelQuery(
         projectId,
         {
           panel: totalPanel,
@@ -173,20 +199,22 @@ export const PanelChartComponent = ({
           },
         },
         abort.signal,
-      )
+      ),
+    )
       .then((result) => !cancelled && setPreviousValue(totalOf(result)))
       .catch(() => !cancelled && setPreviousValue(null));
 
     if (!additive && !isMetricsPanel) {
-      dashboardApi
-        .executePanelQuery(
+      queued(() =>
+        dashboardApi.executePanelQuery(
           projectId,
           {
             panel: totalPanel,
             timeRange: { from: timeRange.from.toISOString(), to: timeRange.to.toISOString() },
           },
           abort.signal,
-        )
+        ),
+      )
         .then((result) => !cancelled && setCurrentValue(totalOf(result)))
         .catch(() => !cancelled && setCurrentValue(null));
     }
@@ -195,10 +223,19 @@ export const PanelChartComponent = ({
       cancelled = true;
       abort.abort();
     };
-  }, [projectId, panel, timeRange, refreshToken]);
+  }, [projectId, panel, timeRange, refreshToken, queue, isVisible]);
+
+  // Built once per answer (not on every render), and grouped in one pass.
+  const chartOption = useMemo(
+    () =>
+      ECHARTS_TYPES.has(panel.type)
+        ? buildEchartsOption(panel, { buckets }, chartPalette(definition.colors, chartColors))
+        : null,
+    [buckets, panel, definition.colors, chartColors],
+  );
 
   useEffect(() => {
-    if (!ECHARTS_TYPES.has(panel.type)) {
+    if (!chartOption) {
       chartRef.current?.dispose();
       chartRef.current = null;
       return;
@@ -213,15 +250,12 @@ export const PanelChartComponent = ({
     }
     const chart = chartRef.current ?? echarts.init(containerRef.current);
     chartRef.current = chart;
-    chart.setOption(
-      buildEchartsOption(panel, { buckets }, chartPalette(definition.colors, chartColors)),
-      true,
-    );
+    chart.setOption(chartOption, true);
 
     const handleResize = () => chart.resize();
     window.addEventListener('resize', handleResize);
     return () => window.removeEventListener('resize', handleResize);
-  }, [buckets, panel, definition, chartColors]);
+  }, [chartOption]);
 
   useEffect(() => {
     return () => {

@@ -38,6 +38,7 @@ type fakeOIDCServer struct {
 	tokenRequests  int
 	lastUsedBasic  bool   // client secret sent in an HTTP Basic header
 	lastBodySecret string // client_secret sent in the form body
+	lastVerifier   string // PKCE code_verifier sent in the form body
 	// authMethods, when set, is advertised as token_endpoint_auth_methods_supported.
 	authMethods []string
 	// nonce is echoed in every ID token, as a real provider echoes the authorize nonce.
@@ -117,6 +118,7 @@ func (f *fakeOIDCServer) handleToken(w http.ResponseWriter, r *http.Request) {
 	f.tokenRequests++
 	_, _, f.lastUsedBasic = r.BasicAuth()
 	f.lastBodySecret = r.PostFormValue("client_secret")
+	f.lastVerifier = r.PostFormValue("code_verifier")
 
 	claims, ok := f.codes[code]
 	if !ok {

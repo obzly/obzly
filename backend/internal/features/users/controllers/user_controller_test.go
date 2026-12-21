@@ -220,6 +220,41 @@ func Test_SignInUser_AfterRepeatedWrongPassword_LocksOutAccount(t *testing.T) {
 	assert.Contains(t, string(resp.Body), "too many")
 }
 
+// A stranger failing against an account from elsewhere must not lock its owner
+// out: lockout is per (email, IP), the email-wide counter only slows sign-ins.
+func Test_SignInUser_AfterWrongPasswordsFromAnotherIP_OwnerCanStillSignIn(t *testing.T) {
+	router := createUserTestRouter()
+	email := "lockout-other-ip-" + uuid.New().String() + "@example.com"
+	password := "testpassword123"
+
+	test_utils.MakePostRequest(
+		t, router, "/api/v1/users/signup", "",
+		users_dto.SignUpRequestDTO{Email: email, Password: password, Name: "Test User"},
+		http.StatusOK,
+	)
+
+	attacker := test_utils.RandomTestRemoteAddr()
+	for range 12 {
+		test_utils.MakeRequest(t, router, test_utils.RequestOptions{
+			Method:     "POST",
+			URL:        "/api/v1/users/signin",
+			Body:       users_dto.SignInRequestDTO{Email: email, Password: "wrongpassword"},
+			RemoteAddr: attacker,
+		})
+	}
+
+	resp := test_utils.MakeRequest(t, router, test_utils.RequestOptions{
+		Method:         "POST",
+		URL:            "/api/v1/users/signin",
+		Body:           users_dto.SignInRequestDTO{Email: email, Password: password},
+		RemoteAddr:     test_utils.RandomTestRemoteAddr(),
+		ExpectedStatus: http.StatusOK,
+	})
+	var response users_dto.SignInResponseDTO
+	require.NoError(t, json.Unmarshal(resp.Body, &response))
+	assert.NotEmpty(t, response.MFAToken, "the owner's correct password is accepted")
+}
+
 // A successful sign-in resets the failure counter.
 func Test_SignInUser_SuccessAfterFewWrongPasswords_ResetsAttemptCounter(t *testing.T) {
 	router := createUserTestRouter()
@@ -261,7 +296,8 @@ func Test_SignInUser_RepeatedFailuresFromOneIPAcrossDifferentAccounts_LocksOutIP
 	router := createUserTestRouter()
 	remoteAddr := test_utils.RandomTestRemoteAddr()
 
-	for i := range 10 {
+	// maxFailedLoginsPerIP: room for an office behind one NAT.
+	for i := range 50 {
 		resp := test_utils.MakeRequest(t, router, test_utils.RequestOptions{
 			Method: "POST",
 			URL:    "/api/v1/users/signin",
@@ -272,7 +308,7 @@ func Test_SignInUser_RepeatedFailuresFromOneIPAcrossDifferentAccounts_LocksOutIP
 			RemoteAddr:     remoteAddr,
 			ExpectedStatus: 0, // checked manually below - status varies right at the threshold
 		})
-		if i < 9 {
+		if i < 49 {
 			assert.NotContains(t, string(resp.Body), "too many")
 		}
 	}
@@ -933,10 +969,14 @@ func signUpAndSignInWithPassword(t *testing.T, router *gin.Engine) (token, passw
 	return session.Token, password, session.UserID
 }
 
-func Test_UpdateUserInfo_WithValidEmailAndCorrectPassword_EmailUpdated(t *testing.T) {
+// An email change ends every other session (sessions_valid_after) and hands
+// the caller a new one.
+func Test_UpdateUserInfo_WithValidEmailAndCorrectPassword_EmailUpdatedAndOtherSessionsEnded(t *testing.T) {
 	router := createUserTestRouter()
 	token, password, userID := signUpAndSignInWithPassword(t, router)
 	code := users_testing.EnableRealMFAForTestUser(userID, "irrelevant@example.com")
+	// Sessions are cut off by whole seconds, like a token's iat.
+	time.Sleep(1100 * time.Millisecond)
 
 	newEmail := "newemail" + uuid.New().String() + "@example.com"
 	request := users_dto.UpdateUserInfoRequestDTO{
@@ -945,26 +985,23 @@ func Test_UpdateUserInfo_WithValidEmailAndCorrectPassword_EmailUpdated(t *testin
 		MFACode:         &code,
 	}
 
-	test_utils.MakePutRequest(
-		t,
-		router,
-		"/api/v1/users/me",
-		"Bearer "+token,
-		request,
-		http.StatusOK,
+	var renewed struct {
+		Token  string    `json:"token"`
+		UserID uuid.UUID `json:"userId"`
+	}
+	test_utils.MakePutRequestAndUnmarshal(
+		t, router, "/api/v1/users/me", "Bearer "+token, request, http.StatusOK, &renewed,
 	)
+	require.NotEmpty(t, renewed.Token)
+	assert.Equal(t, userID, renewed.UserID)
 
 	var profile users_dto.UserProfileResponseDTO
 	test_utils.MakeGetRequestAndUnmarshal(
-		t,
-		router,
-		"/api/v1/users/me",
-		"Bearer "+token,
-		http.StatusOK,
-		&profile,
+		t, router, "/api/v1/users/me", "Bearer "+renewed.Token, http.StatusOK, &profile,
 	)
-
 	assert.Equal(t, newEmail, profile.Email)
+
+	test_utils.MakeGetRequest(t, router, "/api/v1/users/me", "Bearer "+token, http.StatusUnauthorized)
 }
 
 // A bearer token alone must not be enough to change the email.
@@ -1248,7 +1285,8 @@ func Test_GitHubOAuth_WithExistingPasswordAccount_RefusesAutoLink(t *testing.T) 
 		mockServer.URL+"/user",
 	)
 
-	assert.ErrorIs(t, err, users_services.ErrOAuthAccountNotLinkable)
+	// A self-signed-up account's email is unverified: refused, and admins are told.
+	assert.ErrorIs(t, err, users_services.ErrOAuthEmailHeldByUnverifiedAccount)
 	assert.Nil(t, response)
 }
 
@@ -1521,7 +1559,8 @@ func Test_GoogleOAuth_WithExistingPasswordAccount_RefusesAutoLink(t *testing.T) 
 		mockServer.URL+"/userinfo",
 	)
 
-	assert.ErrorIs(t, err, users_services.ErrOAuthAccountNotLinkable)
+	// A self-signed-up account's email is unverified: refused, and admins are told.
+	assert.ErrorIs(t, err, users_services.ErrOAuthEmailHeldByUnverifiedAccount)
 	assert.Nil(t, response)
 }
 

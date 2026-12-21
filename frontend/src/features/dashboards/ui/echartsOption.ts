@@ -240,7 +240,15 @@ export function buildEchartsOption(
     };
   }
 
-  const groupKeys = Array.from(new Set(data.buckets.map((bucket) => bucket.groupKey || '')));
+  // One pass: filtering the buckets once per series was series x buckets work on every
+  // streamed frame. Series keep first-appearance order, points their order in the answer.
+  const pointsByGroup = new Map<string, [string | undefined, number][]>();
+  for (const bucket of data.buckets) {
+    const groupKey = bucket.groupKey || '';
+    const points = pointsByGroup.get(groupKey);
+    if (points) points.push([bucket.timestamp, bucket.value]);
+    else pointsByGroup.set(groupKey, [[bucket.timestamp, bucket.value]]);
+  }
 
   return {
     color: c.series,
@@ -262,15 +270,13 @@ export function buildEchartsOption(
     grid: { left: 8, right: 16, top: 8, bottom: isStacked ? 20 : 32, containLabel: true },
     xAxis: { type: 'time', ...axisStyle },
     yAxis: { type: 'value', ...valueAxisStyle },
-    series: groupKeys.map((groupKey) => ({
+    series: [...pointsByGroup].map(([groupKey, points]) => ({
       name: groupKey || '(none)',
       type: seriesType,
       stack: seriesType === 'bar' ? 'total' : undefined,
       smooth: seriesType === 'line',
       showSymbol: false,
-      data: data.buckets
-        .filter((bucket) => (bucket.groupKey || '') === groupKey)
-        .map((bucket) => [bucket.timestamp, bucket.value]),
+      data: points,
     })),
   };
 }

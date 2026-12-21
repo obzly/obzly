@@ -221,13 +221,48 @@ func Test_SaveSMTP_RefusesPlaintextAndKeepsThePasswordWhenLeftEmpty(t *testing.T
 		t,
 		SaveSMTP(SourceLocal, SMTP{Host: "smtp.example.com", From: "a@example.com", Username: "u", Password: "p"}),
 	)
-	require.NoError(t, SaveSMTP(SourceLocal, SMTP{Host: "smtp2.example.com", From: "a@example.com", Username: "u"}))
+	require.NoError(t, SaveSMTP(SourceLocal, SMTP{Host: "SMTP.example.com", From: "b@example.com", Username: "u"}))
 
 	forgetSMTP()
 	current, err := CurrentSMTP()
 	require.NoError(t, err)
-	require.Equal(t, "smtp2.example.com", current.Host)
+	require.Equal(t, "b@example.com", current.From)
 	require.Equal(t, "p", current.Password)
+}
+
+// The stored password must not follow the settings to another server: an
+// admin could save their own host and press Test to collect it.
+func Test_SaveSMTP_WhenHostPortOrTLSChangesWithoutThePassword_RefusesAndKeepsTheRelay(t *testing.T) {
+	require.NoError(t, DeleteSMTP(SourceLocal))
+	t.Cleanup(func() { _ = DeleteSMTP(SourceLocal) })
+	stored := SMTP{Host: "smtp.example.com", Port: 587, TLS: "starttls", From: "a@example.com", Username: "u"}
+	withPassword := stored
+	withPassword.Password = "p"
+	require.NoError(t, SaveSMTP(SourceLocal, withPassword))
+
+	for _, changed := range []SMTP{
+		{Host: "smtp.fabrikam.example", Port: 587, TLS: "starttls", From: "a@example.com", Username: "u"},
+		{Host: "smtp.example.com", Port: 2525, TLS: "starttls", From: "a@example.com", Username: "u"},
+		{Host: "smtp.example.com", Port: 587, TLS: "tls", From: "a@example.com", Username: "u"},
+	} {
+		require.ErrorIs(t, SaveSMTP(SourceLocal, changed), ErrSMTPPasswordRequired, changed)
+	}
+
+	forgetSMTP()
+	current, err := CurrentSMTP()
+	require.NoError(t, err)
+	require.Equal(t, "smtp.example.com", current.Host)
+	require.Equal(t, 587, current.Port)
+	require.Equal(t, "starttls", current.TLS)
+
+	moved := stored
+	moved.Host, moved.Password = "smtp.fabrikam.example", "new"
+	require.NoError(t, SaveSMTP(SourceLocal, moved), "typing the password again moves it")
+	forgetSMTP()
+	current, err = CurrentSMTP()
+	require.NoError(t, err)
+	require.Equal(t, "smtp.fabrikam.example", current.Host)
+	require.Equal(t, "new", current.Password)
 }
 
 type testChannel struct {

@@ -40,6 +40,7 @@ func WarmCache(
 			defer func() { <-slots }()
 			_, source, err := resolveFile(ctx, store, cacheDir, record)
 			FetchTokenBloom(ctx, store, cacheDir, record)
+			FetchTraceBloom(ctx, store, cacheDir, record)
 			mu.Lock()
 			defer mu.Unlock()
 			switch {

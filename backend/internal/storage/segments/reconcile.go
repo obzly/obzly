@@ -157,7 +157,7 @@ func reconcileRows(
 				}
 			default:
 				// A merge running meanwhile deletes the row, then the object.
-				if cataloged, err := (&SegmentRepository{}).Exists(row.ID); err != nil || !cataloged {
+				if cataloged, err := (&SegmentRepository{}).Exists(row); err != nil || !cataloged {
 					return err
 				}
 				finding.Kind = FindingLost
@@ -204,6 +204,14 @@ func reconcileObjects(
 	}
 	visit := func(object ObjectInfo) error {
 		report.ObjectsListed++
+		// A segment's filter goes with it.
+		for _, suffix := range []string{BloomSuffix, TraceBloomSuffix} {
+			if base, isFilter := strings.CutSuffix(object.Key, suffix); isFilter {
+				if segment, ok := parseObjectKey(base); (ok && known[segment.id]) || pending[base] {
+					return nil
+				}
+			}
+		}
 		orphan, ok := parseObjectKey(object.Key)
 		if (ok && known[orphan.id]) || pending[object.Key] {
 			return nil
@@ -347,7 +355,7 @@ func describeOrphan(
 // already gone (merged away since it was read) is no loss.
 func markLost(row *SegmentRecord, reason string) error {
 	return storage.GetDb().Transaction(func(tx *gorm.DB) error {
-		deleted := tx.Where("stream = ? AND id = ?", row.Stream, row.ID).Delete(&SegmentRecord{})
+		deleted := byRecords(tx, []*SegmentRecord{row}).Delete(&SegmentRecord{})
 		if deleted.Error != nil || deleted.RowsAffected == 0 {
 			return deleted.Error
 		}

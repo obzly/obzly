@@ -190,6 +190,72 @@ func (o *ObjectStore) Download(ctx context.Context, key, localPath string) (err 
 	return nil
 }
 
+// Objects of at least rangedDownloadMin bytes download as rangedDownloadPart
+// byte ranges, rangedDownloadStreams at a time: one stream from S3 moves
+// some tens of MB/s, so a 1 GB cold segment took most of a query's time.
+const (
+	rangedDownloadPart    = 16 << 20
+	rangedDownloadStreams = 4
+)
+
+// rangedDownloadMin: a variable so tests can use small objects.
+var rangedDownloadMin int64 = 64 << 20
+
+// DownloadSized is Download for an object the catalog says is size bytes:
+// a large one comes down in parallel byte ranges (its real size read
+// first, so a wrong catalog size can't cut it short).
+func (o *ObjectStore) DownloadSized(ctx context.Context, key, localPath string, size int64) error {
+	if size < rangedDownloadMin {
+		return o.Download(ctx, key, localPath)
+	}
+	actual, found, err := o.Size(ctx, key)
+	if err != nil {
+		return err
+	}
+	if !found || actual < rangedDownloadMin {
+		return o.Download(ctx, key, localPath) // a missing key fails as Download's does
+	}
+	return o.downloadRanges(ctx, key, localPath, actual)
+}
+
+// downloadRanges writes key's size bytes to localPath, through a temp file
+// as Download does.
+func (o *ObjectStore) downloadRanges(ctx context.Context, key, localPath string, size int64) (err error) {
+	if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
+		return fmt.Errorf("failed to create local directory for %q: %w", localPath, err)
+	}
+	file, err := os.CreateTemp(filepath.Dir(localPath), filepath.Base(localPath)+".*.parquet.tmp")
+	if err != nil {
+		return fmt.Errorf("failed to create local file for %q: %w", localPath, err)
+	}
+	tempPath := file.Name()
+	defer func() {
+		if err != nil {
+			_ = file.Close()
+			_ = os.Remove(tempPath)
+		}
+	}()
+	if err := file.Truncate(size); err != nil {
+		return fmt.Errorf("failed to size %q: %w", localPath, err)
+	}
+	group, groupCtx := errgroup.WithContext(ctx)
+	group.SetLimit(rangedDownloadStreams)
+	for offset := int64(0); offset < size; offset += rangedDownloadPart {
+		length := min(rangedDownloadPart, size-offset)
+		group.Go(func() error { return o.CopyRange(groupCtx, key, offset, length, file) })
+	}
+	if err := group.Wait(); err != nil {
+		return fmt.Errorf("failed to download %q: %w", key, err)
+	}
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("failed to write %q: %w", localPath, err)
+	}
+	if err := os.Rename(tempPath, localPath); err != nil {
+		return fmt.Errorf("failed to place downloaded %q: %w", localPath, err)
+	}
+	return nil
+}
+
 func (o *ObjectStore) Exists(ctx context.Context, key string) (bool, error) {
 	start := time.Now()
 	exists, err := o.bucket.Exists(ctx, key)

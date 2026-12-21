@@ -1,18 +1,17 @@
 import { CopyOutlined, LoadingOutlined } from '@ant-design/icons';
 import { App, Button, Spin, Tooltip } from 'antd';
 import { useEffect, useState } from 'react';
-import { useSearchParams } from 'react-router';
 
 import { CONTROL_PLANE_URL, IS_CONTROL_PLANE, SITE_ID, SITE_NAME } from '../constants';
 import { userApi } from '../entity/users';
-import {
-  AdminPasswordComponent,
-  AuthBrandPanelComponent,
-  AuthNavbarComponent,
-  SignInComponent,
-  SignUpComponent,
-} from '../features/users';
-import { copyToClipboard } from '../shared/lib';
+// Component files, not the features/users index: it also exports the signed-in
+// pages, which would then load with the sign-in page.
+import { AdminPasswordComponent } from '../features/users/ui/AdminPasswordComponent';
+import { AuthBrandPanelComponent } from '../features/users/ui/AuthBrandPanelComponent';
+import { AuthNavbarComponent } from '../features/users/ui/AuthNavbarComponent';
+import { SignInComponent } from '../features/users/ui/SignInComponent';
+import { SignUpComponent } from '../features/users/ui/SignUpComponent';
+import { copyToClipboard, readInviteParams } from '../shared/lib';
 
 /**
  * On an enrolled Site, signing in here is a break-glass login, so link the
@@ -66,11 +65,11 @@ function SiteIdentityBanner(): React.JSX.Element | null {
 }
 
 export function AuthPageComponent() {
-  const [searchParams] = useSearchParams();
   // Proves the signup comes from whoever holds the invite link; works even
   // with public registration disabled.
-  const inviteToken = searchParams.get('invite') ?? undefined;
-  const inviteEmail = searchParams.get('email') ?? undefined;
+  const [{ inviteToken, inviteEmail }] = useState(() =>
+    readInviteParams(window.location.hash, window.location.search),
+  );
 
   const [isAdminHasPassword, setIsAdminHasPassword] = useState(false);
   const [isRegistrationEnabled, setIsRegistrationEnabled] = useState(false);

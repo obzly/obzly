@@ -32,11 +32,15 @@ func (q *SpanQuerier) QueryLLMCalls(
 	from := clampToRepresentableRange(request.From)
 	to := clampToRepresentableRange(request.To)
 	result := &spans_core.LLMCallsResultDTO{Rows: [][]any{}}
-	tail, records, err := q.inputs(projectID, from, to, segments.PruningHints{})
+	tail, records, err := q.inputs(ctx, projectID, from, to, segments.PruningHints{})
 	if err != nil {
 		return nil, err
 	}
 
+	maxRows := maxLLMResultRows
+	if request.MaxRows > 0 {
+		maxRows = request.MaxRows
+	}
 	extract := llmCallsSQL(request.CustomerAttribute, request.FeatureAttribute)
 	whereArgs := []any{projectID.String(), from, to}
 	_, err = q.runContext(ctx, query.Request{
@@ -55,7 +59,8 @@ func (q *SpanQuerier) QueryLLMCalls(
 			return err
 		}
 		for rows.Next() {
-			if len(result.Rows) >= maxLLMResultRows {
+			if len(result.Rows) >= maxRows {
+				result.Truncated = true
 				break
 			}
 			values := make([]any, len(columns))

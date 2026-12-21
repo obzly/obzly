@@ -1,6 +1,9 @@
 package metrics_promapi
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"time"
@@ -8,7 +11,9 @@ import (
 	metrics_promql "obzly/internal/features/metrics/promql"
 	"obzly/internal/features/readauth"
 	"obzly/internal/query"
+	"obzly/internal/query/resultcache"
 	"obzly/internal/util/logger"
+	"obzly/internal/util/querylimit"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -18,6 +23,16 @@ import (
 )
 
 const maxWarnings = 10
+
+// slotWait is how long a call queues for a query slot before a 429: a
+// Grafana dashboard sends all its panels at once.
+const slotWait = 15 * time.Second
+
+// statusClientClosedRequest (nginx's 499) is logged for a call whose client left.
+const statusClientClosedRequest = 499
+
+var errTooManyQueries = errors.New("too many concurrent Prometheus API queries: " +
+	"wait for the running ones to finish, or lower the data source's concurrency")
 
 var authErrorTypes = map[int]string{
 	http.StatusUnauthorized:        "unauthorized",
@@ -30,11 +45,16 @@ var authErrorTypes = map[int]string{
 // Prometheus datasource's URL is exactly this prefix.
 type Controller struct {
 	service *MetricsQueryService
+	// readerLimit caps one reader's (user or API key) calls at once over
+	// all replicas; replicaLimit caps every reader's together on this one.
+	readerLimit  *querylimit.Limiter
+	replicaLimit *replicaLimit
+	results      *resultcache.Cache
 }
 
 func (c *Controller) RegisterRoutes(router gin.IRouter) {
 	prefix := "/api/v1/metrics/:projectId/api/v1"
-	routes := router.Group(prefix, c.authenticate)
+	routes := router.Group(prefix, c.authenticate, c.limit)
 
 	routes.GET("/query", c.InstantQuery)
 	routes.POST("/query", c.InstantQuery)
@@ -68,7 +88,7 @@ func (c *Controller) InstantQuery(ctx *gin.Context) {
 		return
 	}
 
-	value, warnings, err := c.service.InstantQuery(projectID, query, ts)
+	value, warnings, err := c.service.InstantQuery(ctx.Request.Context(), projectID, query, ts)
 	if err != nil {
 		writeQueryError(ctx, err)
 		return
@@ -105,13 +125,30 @@ func (c *Controller) RangeQuery(ctx *gin.Context) {
 		return
 	}
 
-	value, warnings, err := c.service.RangeQuery(projectID, query, start, end, step)
+	// A dashboard's panels repeat over replicas and viewers: one run per
+	// range is shared for a step (resultcache; access was checked above).
+	normalized := metrics_promql.NormalizePromQL(query)
+	key := resultcache.Key("promql-range", projectID, normalized, start.UnixMilli(), end.UnixMilli(), step)
+	body, err := c.results.Do(ctx.Request.Context(), key, rangeResultTTL(end, step),
+		func(runCtx context.Context) ([]byte, error) {
+			value, warnings, err := c.service.RangeQuery(runCtx, projectID, query, start, end, step)
+			if err != nil {
+				return nil, err
+			}
+			return json.Marshal(successResponse(queryDataFor(value), warningStrings(warnings, query)))
+		})
 	if err != nil {
 		writeQueryError(ctx, err)
 		return
 	}
 
-	ctx.JSON(http.StatusOK, successResponse(queryDataFor(value), warningStrings(warnings, query)))
+	ctx.Data(http.StatusOK, "application/json; charset=utf-8", body)
+}
+
+// rangeResultTTL keeps a range's result for one step (at least
+// resultcache.MinStep, at most MaxStep): the next step's point changes it.
+func rangeResultTTL(end time.Time, step time.Duration) time.Duration {
+	return resultcache.TTL(end, min(max(step, resultcache.MinStep), resultcache.MaxStep))
 }
 
 func (c *Controller) Series(ctx *gin.Context) {
@@ -142,7 +179,7 @@ func (c *Controller) Series(ctx *gin.Context) {
 		return
 	}
 
-	result, err := c.service.Series(projectID, matcherSets, start, end)
+	result, err := c.service.Series(ctx.Request.Context(), projectID, matcherSets, start, end)
 	if err != nil {
 		writeQueryError(ctx, err)
 		return
@@ -173,7 +210,7 @@ func (c *Controller) LabelNames(ctx *gin.Context) {
 		return
 	}
 
-	names, err := c.service.LabelNames(projectID, matchers, start, end)
+	names, err := c.service.LabelNames(ctx.Request.Context(), projectID, matchers, start, end)
 	if err != nil {
 		writeQueryError(ctx, err)
 		return
@@ -204,7 +241,7 @@ func (c *Controller) LabelValues(ctx *gin.Context) {
 		return
 	}
 
-	values, err := c.service.LabelValues(projectID, ctx.Param("name"), matchers, start, end)
+	values, err := c.service.LabelValues(ctx.Request.Context(), projectID, ctx.Param("name"), matchers, start, end)
 	if err != nil {
 		writeQueryError(ctx, err)
 		return
@@ -271,6 +308,38 @@ func (c *Controller) authenticate(ctx *gin.Context) {
 	ctx.Next()
 }
 
+// limit takes a slot of the reader's and one of this replica's, waiting up
+// to slotWait for each, and answers 429 when none frees up.
+func (c *Controller) limit(ctx *gin.Context) {
+	release, err := c.readerLimit.Acquire(ctx.Request.Context(), readauth.PrincipalID(ctx))
+	if err != nil {
+		writeLimitError(ctx, err)
+		return
+	}
+	defer release()
+	releaseReplica, err := c.replicaLimit.acquire(ctx.Request.Context(), slotWait)
+	if err != nil {
+		writeLimitError(ctx, err)
+		return
+	}
+	defer releaseReplica()
+	ctx.Next()
+}
+
+func writeLimitError(ctx *gin.Context, err error) {
+	switch {
+	case ctx.Request.Context().Err() != nil:
+		ctx.Status(statusClientClosedRequest)
+	case errors.Is(err, querylimit.ErrTooManyQueries) || errors.Is(err, errTooManyQueries):
+		writeError(ctx, http.StatusTooManyRequests, "too_many_requests", errTooManyQueries.Error())
+	default:
+		logger.GetLogger().Warn("Prometheus API query slot check failed", "error", err)
+		writeError(ctx, http.StatusServiceUnavailable, "unavailable",
+			"the query limiter is unavailable, try again shortly")
+	}
+	ctx.Abort()
+}
+
 func formValue(ctx *gin.Context, name string) string {
 	if v := ctx.PostForm(name); v != "" {
 		return v
@@ -328,6 +397,11 @@ func warningStrings(warnings annotations.Annotations, query string) []string {
 }
 
 func writeQueryError(ctx *gin.Context, err error) {
+	if ctx.Request.Context().Err() != nil {
+		// The client left: nobody reads the answer.
+		ctx.Status(statusClientClosedRequest)
+		return
+	}
 	if query.IsTimeout(err) {
 		writeError(ctx, http.StatusServiceUnavailable, "timeout", "the query timed out: narrow the time range")
 		return

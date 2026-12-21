@@ -5,3 +5,4 @@ export { StringUtils } from './StringUtils';
 export { downloadText } from './downloadText';
 export { toCSV } from './csv';
 export { useVisibleInterval } from './useVisibleInterval';
+export { buildInviteLink, readInviteParams } from './inviteLink';

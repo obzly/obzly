@@ -323,20 +323,18 @@ func (s *AccessTokenService) Authenticate(rawToken, audience string) (*users_mod
 	return user, token, nil
 }
 
+// requireMFAIfEnabled is the shared step-up check, kept to the code (as
+// before) and with this feature's own messages.
 func (s *AccessTokenService) requireMFAIfEnabled(user *users_models.User, code *string) error {
-	if !user.MFAEnabled {
-		return nil
-	}
-	if code == nil || strings.TrimSpace(*code) == "" {
+	err := s.mfaService.RequireStepUp(user, mfa_services.StepUp{Code: code})
+	switch {
+	case errors.Is(err, mfa_services.ErrStepUpCodeRequired):
 		return ErrMFACodeRequired
-	}
-	if err := s.mfaService.VerifyCurrentUserCode(user, strings.TrimSpace(*code)); err != nil {
-		if errors.Is(err, mfa_services.ErrTooManyAttempts) {
-			return err
-		}
+	case errors.Is(err, mfa_services.ErrStepUpCodeInvalid):
 		return ErrMFACodeInvalid
+	default:
+		return err
 	}
-	return nil
 }
 
 // recordLastUsed writes last_used_at at most once per throttle window.

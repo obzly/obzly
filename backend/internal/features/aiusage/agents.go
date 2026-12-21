@@ -104,7 +104,7 @@ func (s *AIUsageService) GetLLMAgents(
 	if err != nil {
 		return nil, err
 	}
-	rows, err := queryLLM(ctx, projectID, filter.From, filter.To, s.scanBudget(), agentsSQL())
+	rows, err := cachedQueryLLM(ctx, projectID, filter.From, filter.To, s.scanBudget(), agentsSQL())
 	if err != nil {
 		return nil, err
 	}

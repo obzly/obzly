@@ -24,6 +24,7 @@ import type { SSOConnector } from '../../../entity/users/model/SSOConnector';
 import { SSOProviderType } from '../../../entity/users/model/SSOProviderType';
 import type { UpdateSSOConnectorRequest } from '../../../entity/users/model/UpdateSSOConnectorRequest';
 import { MFAConfirmModal } from '../../../shared/ui/MFAConfirmModal';
+import { isStepUpCancelled, useStepUp } from '../../../shared/ui/useStepUp';
 import { Card } from '../../../shared/ui/v2';
 import {
   ALWAYS_TRUST_WARNING,
@@ -78,6 +79,7 @@ const initialFormValues: FormValues = {
 
 export const SSOSettingsComponent = () => {
   const { message } = App.useApp();
+  const { withStepUp, stepUpModal } = useStepUp();
 
   const [connectors, setConnectors] = useState<SSOConnector[]>([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -217,7 +219,14 @@ export const SSOSettingsComponent = () => {
           buttonLabel: formValues.buttonLabel,
           enabled: formValues.enabled,
         };
-        await ssoApi.updateConnector(editingConnector.id, requestData);
+        await withStepUp(
+          {
+            title: 'Confirm connector change',
+            action: `saving the connector "${formValues.name}"`,
+            confirmText: 'Save connector',
+          },
+          (mfaCode) => ssoApi.updateConnector(editingConnector.id, { ...requestData, mfaCode }),
+        );
         message.success('Connector updated successfully');
       } else {
         const requestData: CreateSSOConnectorRequest = {
@@ -233,7 +242,14 @@ export const SSOSettingsComponent = () => {
           buttonLabel: formValues.buttonLabel,
           enabled: formValues.enabled,
         };
-        await ssoApi.createConnector(requestData);
+        await withStepUp(
+          {
+            title: 'Confirm new connector',
+            action: `creating the connector "${formValues.name}"`,
+            confirmText: 'Create connector',
+          },
+          (mfaCode) => ssoApi.createConnector({ ...requestData, mfaCode }),
+        );
         message.success('Connector created successfully');
       }
 
@@ -241,7 +257,7 @@ export const SSOSettingsComponent = () => {
       setFormValues(initialFormValues);
       await loadConnectors();
     } catch (error: unknown) {
-      if (error instanceof Error && error.message) {
+      if (!isStepUpCancelled(error) && error instanceof Error && error.message) {
         message.error(error.message);
       }
     } finally {
@@ -583,6 +599,8 @@ export const SSOSettingsComponent = () => {
             onClose={() => setMappingsConnector(null)}
           />
         ))}
+
+      {stepUpModal}
 
       {isDeleteModalVisible && mfaEnabled && (
         <MFAConfirmModal

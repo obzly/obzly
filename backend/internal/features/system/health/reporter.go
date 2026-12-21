@@ -261,6 +261,7 @@ func readCounters() Counters {
 	c.ObjectStoreRequests = telemetry.Sum(telemetry.ObjectStoreRequests, nil)
 	c.ObjectStoreErrors = telemetry.Sum(telemetry.ObjectStoreRequests, failed)
 	c.ValkeyUnreachable = telemetry.Sum(telemetry.ValkeyUnreachable, nil)
+	c.UntrustedForwarded = telemetry.Sum(telemetry.UntrustedForwardedFor, nil)
 	return c
 }
 
@@ -303,6 +304,7 @@ func (c Counters) minus(base Counters) Counters {
 		ObjectStoreRequests: c.ObjectStoreRequests - base.ObjectStoreRequests,
 		ObjectStoreErrors:   c.ObjectStoreErrors - base.ObjectStoreErrors,
 		ValkeyUnreachable:   c.ValkeyUnreachable - base.ValkeyUnreachable,
+		UntrustedForwarded:  c.UntrustedForwarded - base.UntrustedForwarded,
 	}
 }
 

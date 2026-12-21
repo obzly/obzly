@@ -73,6 +73,8 @@ type CreateConnectorRequestDTO struct {
 	TrustIdPMFA *bool  `json:"trustIdpMfa"`
 	ButtonLabel string `json:"buttonLabel" binding:"required,min=1,max=100"`
 	Enabled     bool   `json:"enabled"`
+	// MFACode is the step-up code, required when the caller has MFA enabled.
+	MFACode *string `json:"mfaCode,omitempty"`
 }
 
 type UpdateConnectorRequestDTO struct {
@@ -92,6 +94,8 @@ type UpdateConnectorRequestDTO struct {
 	TrustIdPMFA *bool  `json:"trustIdpMfa"`
 	ButtonLabel string `json:"buttonLabel" binding:"required,min=1,max=100"`
 	Enabled     bool   `json:"enabled"`
+	// MFACode is the step-up code, required when the caller has MFA enabled.
+	MFACode *string `json:"mfaCode,omitempty"`
 }
 
 // PublicConnectorDTO is what the unauthenticated login page gets; AuthorizeURL
@@ -102,6 +106,10 @@ type PublicConnectorDTO struct {
 	ProviderType sso_models.ProviderType `json:"providerType"`
 	ButtonLabel  string                  `json:"buttonLabel"`
 	AuthorizeURL string                  `json:"authorizeUrl"`
+	// CodeVerifier is the PKCE verifier for AuthorizeURL's code_challenge: the
+	// browser keeps it and sends it back with the callback, so a code caught
+	// on its way back can't be redeemed elsewhere.
+	CodeVerifier string `json:"codeVerifier"`
 }
 
 type ListPublicConnectorsResponseDTO struct {
@@ -112,6 +120,10 @@ type SSOCallbackRequestDTO struct {
 	State       string `json:"state"       binding:"required"`
 	Code        string `json:"code"        binding:"required"`
 	RedirectUri string `json:"redirectUri" binding:"required"`
+	// CodeVerifier is PublicConnectorDTO.CodeVerifier. Optional for a sign-in
+	// started before PKCE; the provider refuses a code issued with a challenge
+	// but redeemed without it.
+	CodeVerifier string `json:"codeVerifier,omitempty"`
 }
 
 type GroupMappingResponseDTO struct {

@@ -48,3 +48,16 @@ func Test_EnvVariables_HasNoFieldCleanenvCannotRead(t *testing.T) {
 	assert.False(t, read.LinkByEmail())
 	assert.False(t, read.QueryPartialDownloads.On())
 }
+
+// JSON messages are stored as sent unless INGEST_COMPACT_JSON_MESSAGES=false.
+func Test_IngestCompactJSONMessages_OnUnlessFalse(t *testing.T) {
+	var unset EnvVariables
+	assert.True(t, unset.IngestCompactJSONMessages.On())
+
+	t.Setenv("INGEST_COMPACT_JSON_MESSAGES", "false")
+	var env struct {
+		Compact OnUnlessFalse `env:"INGEST_COMPACT_JSON_MESSAGES"`
+	}
+	require.NoError(t, cleanenv.ReadEnv(&env))
+	assert.False(t, env.Compact.On())
+}

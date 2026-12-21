@@ -132,6 +132,7 @@ func (q *SpanQuerier) ServiceNodeStats(
 // listed service with spans but no errors comes back as 0; one with no
 // spans at all is absent.
 func (q *SpanQuerier) ServiceErrorSpanCounts(
+	ctx context.Context,
 	projectID uuid.UUID,
 	timeRange *spans_core.TimeRangeDTO,
 	services []string,
@@ -142,7 +143,7 @@ func (q *SpanQuerier) ServiceErrorSpanCounts(
 		return result, nil
 	}
 	from, to := resolveTimeRange(timeRange)
-	tail, records, err := q.inputs(projectID, from, to, segments.PruningHints{})
+	tail, records, err := q.inputs(ctx, projectID, from, to, segments.PruningHints{})
 	if err != nil {
 		return nil, err
 	}
@@ -168,7 +169,7 @@ func (q *SpanQuerier) ServiceErrorSpanCounts(
 		" WHERE project_id = ? AND start_time >= ? AND start_time <= ?) " +
 		"SELECT service_name, count(*) FILTER (WHERE status_code = 'ERROR') FROM segs " +
 		"WHERE " + strings.Join(members, " OR ") + " GROUP BY service_name"
-	_, err = q.run(query.Request{
+	_, err = q.runContext(ctx, query.Request{
 		Segments:       records,
 		LocalFiles:     tail,
 		SingleSQL:      sqlText,

@@ -21,7 +21,7 @@ func Test_ExecuteAggregation_ServiceFilter_SkipsOtherServicesSegments(t *testing
 	projectID, querier := seedTraceAcrossTwoSegments(t, base)
 	before := prunedSpans()
 
-	response, err := querier.ExecuteAggregation(projectID, &spans_core.AggregationRequestDTO{
+	response, err := querier.ExecuteAggregation(context.Background(), projectID, &spans_core.AggregationRequestDTO{
 		TimeRange:   timeRange(base.Add(-time.Minute), base.Add(time.Minute)),
 		ServiceName: "payments",
 		Metric:      spans_core.AggregationMetricCount,

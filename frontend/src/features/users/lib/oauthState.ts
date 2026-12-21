@@ -1,11 +1,33 @@
 // Compared on the callback so an attacker's code and state can't complete
 // in a victim's browser (login CSRF).
 const OAUTH_STATE_KEY = 'obzly_oauth_state';
+const SSO_VERIFIER_KEY = 'obzly_sso_code_verifier';
 
 type StateStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 
 export const rememberOAuthState = (state: string, storage: StateStorage = sessionStorage): void => {
   storage.setItem(OAUTH_STATE_KEY, state);
+};
+
+/** Stores (or clears) the SSO sign-in's PKCE verifier for the callback. */
+export const rememberSSOCodeVerifier = (
+  verifier: string | undefined,
+  storage: StateStorage = sessionStorage,
+): void => {
+  if (verifier) {
+    storage.setItem(SSO_VERIFIER_KEY, verifier);
+  } else {
+    storage.removeItem(SSO_VERIFIER_KEY);
+  }
+};
+
+/** One-shot read of the stored PKCE verifier. */
+export const consumeSSOCodeVerifier = (
+  storage: StateStorage = sessionStorage,
+): string | undefined => {
+  const verifier = storage.getItem(SSO_VERIFIER_KEY) ?? undefined;
+  storage.removeItem(SSO_VERIFIER_KEY);
+  return verifier;
 };
 
 /** One-shot: true only when returnedState is the one this browser stored. */

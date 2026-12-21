@@ -90,10 +90,10 @@ func (b *Builder) BuildAll(ctx context.Context) error {
 	}
 	close(work)
 	wg.Wait()
-	if err := b.repo.deleteCountsBefore(b.now().Add(-keepCounts)); err != nil {
+	if err := b.repo.deleteCountsBefore(ctx, b.now().Add(-keepCounts)); err != nil {
 		return err
 	}
-	return b.repo.deleteChangesBefore(b.now().Add(-keepChanges))
+	return b.repo.deleteChangesBefore(ctx, b.now().Add(-keepChanges))
 }
 
 // Build rebuilds one project's inventory now.
@@ -117,8 +117,8 @@ func (b *Builder) Build(ctx context.Context, projectID uuid.UUID) error {
 			"the least recently seen are dropped", "projectId", projectID, "assets", len(assets), "limit", limit)
 		assets, changes, stale = capAssets(assets, changes, stale, limit)
 	}
-	changed, seen := splitUnchanged(existing, assets)
-	if err := b.repo.save(ctx, changed, seen, changes, stale); err != nil {
+	changed, live := splitUnchanged(existing, assets)
+	if err := b.repo.save(ctx, changed, live, changes, stale); err != nil {
 		return err
 	}
 	hour := now.Truncate(time.Hour)
@@ -169,10 +169,12 @@ func capAssets(assets []*Asset, changes []Change, stale []uuid.UUID, limit int) 
 	return kept, changes, stale
 }
 
-// splitUnchanged separates the assets to write from those whose stored
-// row only needs last_seen moved (or nothing at all), so a steady
-// inventory isn't rewritten on every build.
-func splitUnchanged(existing []Asset, assets []*Asset) (changed []*Asset, seen []*Asset) {
+// splitUnchanged separates the assets whose row must be written (new, or
+// anything but metrics and last sighting changed) from those whose metrics
+// or last sighting moved (live, every changed one too): on a steady
+// inventory every asset is seen again with new metrics each build, and only
+// the narrow inventory_asset_metrics rows are written for it.
+func splitUnchanged(existing []Asset, assets []*Asset) (changed []*Asset, live []*Asset) {
 	previous := make(map[string]*Asset, len(existing))
 	for i := range existing {
 		previous[existing[i].Key] = &existing[i]
@@ -182,14 +184,16 @@ func splitUnchanged(existing []Asset, assets []*Asset) (changed []*Asset, seen [
 		switch {
 		case !ok || a.ID != before.ID || !samePersisted(before, a):
 			changed = append(changed, a)
-		case !sameTime(before.LastSeen, a.LastSeen):
-			seen = append(seen, a)
+			live = append(live, a)
+		case !sameTime(before.LastSeen, a.LastSeen) || !sameValue(before.Metrics, a.Metrics):
+			live = append(live, a)
 		}
 	}
-	return changed, seen
+	return changed, live
 }
 
-// samePersisted compares every stored field but last_seen and updated_at.
+// samePersisted compares every stored field but the live ones (metrics,
+// last_seen) and updated_at.
 func samePersisted(a, b *Asset) bool {
 	if a.ProjectID != b.ProjectID || a.Kind != b.Kind || a.Name != b.Name || a.Subtype != b.Subtype ||
 		a.ParentKey != b.ParentKey || a.NodeKey != b.NodeKey || a.Cluster != b.Cluster ||
@@ -197,16 +201,18 @@ func samePersisted(a, b *Asset) bool {
 		!sameTime(a.FirstSeen, b.FirstSeen) {
 		return false
 	}
-	for _, pair := range [][2]driver.Valuer{
-		{a.Attributes, b.Attributes}, {a.Sources, b.Sources}, {a.Reasons, b.Reasons}, {a.Metrics, b.Metrics},
-	} {
-		left, errLeft := pair[0].Value()
-		right, errRight := pair[1].Value()
-		if errLeft != nil || errRight != nil || left != right {
+	for _, pair := range [][2]driver.Valuer{{a.Attributes, b.Attributes}, {a.Sources, b.Sources}, {a.Reasons, b.Reasons}} {
+		if !sameValue(pair[0], pair[1]) {
 			return false
 		}
 	}
 	return true
+}
+
+func sameValue(a, b driver.Valuer) bool {
+	left, errLeft := a.Value()
+	right, errRight := b.Value()
+	return errLeft == nil && errRight == nil && left == right
 }
 
 // sameTime: equal at Postgres' microsecond precision.

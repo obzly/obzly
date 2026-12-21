@@ -68,9 +68,9 @@ func Test_SpanQueries_SpreadOverExecutors_MatchInProcess(t *testing.T) {
 	}
 
 	traceID := fmt.Sprintf("trace-%02d", 3)
-	wantTrace, err := inProcess.GetTrace(projectID, traceID, window)
+	wantTrace, err := inProcess.GetTrace(context.Background(), projectID, traceID, window)
 	require.NoError(t, err)
-	gotTrace, err := spread.GetTrace(projectID, traceID, window)
+	gotTrace, err := spread.GetTrace(context.Background(), projectID, traceID, window)
 	require.NoError(t, err)
 	require.Len(t, gotTrace.Spans, 4)
 	require.Equal(t, wantTrace, gotTrace)
@@ -101,9 +101,9 @@ func Test_SpanQueries_SpreadOverExecutors_MatchInProcess(t *testing.T) {
 		{TimeRange: window, Metric: spans_core.AggregationMetricP95Duration, GroupField: spans_core.GroupFieldServiceName},
 		{TimeRange: window, RootSpansOnly: true, BucketMs: 120_000, GroupField: spans_core.GroupFieldStatusCode},
 	} {
-		want, err := inProcess.ExecuteAggregation(projectID, request)
+		want, err := inProcess.ExecuteAggregation(context.Background(), projectID, request)
 		require.NoError(t, err)
-		got, err := spread.ExecuteAggregation(projectID, request)
+		got, err := spread.ExecuteAggregation(context.Background(), projectID, request)
 		require.NoError(t, err)
 		require.NotEmpty(t, want.Buckets)
 		require.Equal(t, want, got, "aggregation %+v", request)
@@ -185,9 +185,9 @@ func Test_SingleFragmentSpanQueries_OnOneExecutor_MatchInProcess(t *testing.T) {
 	require.NotEmpty(t, wantEdges)
 	require.ElementsMatch(t, wantEdges, gotEdges)
 
-	wantCounts, err := inProcess.ServiceErrorSpanCounts(projectID, window, []string{"svc-a", "svc-b"}, []string{"c"})
+	wantCounts, err := inProcess.ServiceErrorSpanCounts(context.Background(), projectID, window, []string{"svc-a", "svc-b"}, []string{"c"})
 	require.NoError(t, err)
-	gotCounts, err := remote.ServiceErrorSpanCounts(projectID, window, []string{"svc-a", "svc-b"}, []string{"c"})
+	gotCounts, err := remote.ServiceErrorSpanCounts(context.Background(), projectID, window, []string{"svc-a", "svc-b"}, []string{"c"})
 	require.NoError(t, err)
 	require.Equal(t, int64(3), wantCounts["svc-b"])
 	require.Equal(t, wantCounts, gotCounts)
@@ -290,7 +290,7 @@ func seedSplitTraces(t *testing.T, now time.Time, local int) uuid.UUID {
 	require.NoError(t, err)
 	require.Len(t, records, 6)
 	for _, record := range records[:len(records)-local] {
-		require.NoError(t, repo.MarkUploaded(record.ID, "spans/"+record.ID.String()+".parquet"))
+		require.NoError(t, repo.MarkUploaded(record, "spans/"+record.ID.String()+".parquet"))
 	}
 	return projectID
 }

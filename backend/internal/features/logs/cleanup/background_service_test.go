@@ -1,78 +1,90 @@
 package logs_cleanup
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
 	logs_core "obzly/internal/features/logs/core"
+	projects_models "obzly/internal/features/projects/models"
+	"obzly/internal/storage"
 
 	"github.com/google/uuid"
-	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
-// Test_CalculateCutoffTimeForLogCount_OffsetQueryFindsNothing_ReturnsErrorNotNow:
-// a cutoff of "now" would make DeleteOldLogs wipe the whole project, so when
-// stats claim more logs than the offset query finds, it must error instead.
-func Test_CalculateCutoffTimeForLogCount_OffsetQueryFindsNothing_ReturnsErrorNotNow(t *testing.T) {
-	service := GetLogCleanupBackgroundService()
-	projectID := uuid.New() // no logs ever stored for this project
+// The count quota used to search the project's whole history for a cutoff
+// every 5 s, and deleted nothing when no segment ended before it. It now
+// deletes the oldest whole segments until the project is at or under quota.
+func Test_EnforceProjectQuotas_OverCountQuota_DeletesOldestSegmentsDownToTheQuota(t *testing.T) {
+	projectID := uuid.New()
+	base := time.Now().UTC().Add(-3 * time.Hour).Truncate(time.Millisecond)
+	storeSegments(t, projectID, base, "checkout", "billing", "search")
+	project := &projects_models.Project{ID: projectID, IsRateLimitingEnabled: true, MaxLogsAmount: 3}
 
-	stats := &logs_core.LogsStatsDTO{
-		TotalLogs:     5,
-		OldestLogTime: time.Now().UTC().Add(-time.Hour),
-		NewestLogTime: time.Now().UTC(),
-	}
+	require.NoError(t, GetLogCleanupBackgroundService().enforceProjectQuotas(projectID, project))
 
-	before := time.Now().UTC()
-	cutoff, err := service.calculateCutoffTimeForLogCount(projectID, 3, stats)
-	after := time.Now().UTC()
-
-	assert.Error(t, err, "an offset query that can't find the claimed logs must be a hard error, not a guess")
-	assert.True(
-		t,
-		cutoff.IsZero(),
-		"no cutoff should be returned alongside an error - a caller that ignored err must not accidentally get a usable-looking time.Time",
-	)
-	// Never "now" (which deletes everything), even if a future change stops
-	// zeroing the value on error.
-	assert.False(
-		t,
-		!cutoff.Before(before) && !cutoff.After(after),
-		"cutoff must never silently be approximately time.Now()",
-	)
+	stats, err := logs_core.GetLogCoreRepository().GetProjectLogStats(projectID)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, stats.TotalLogs, "the two oldest 2-row segments cover the 3 rows over")
+	require.WithinDuration(t, base.Add(2*time.Hour), stats.OldestLogTime, time.Second, "the newest segment stays")
+	require.Equal(t, []string{"search"}, indexedServices(t, projectID),
+		"sources only the deleted segments had are forgotten")
 }
 
-// Test_CalculateCutoffTimeForLogCount_NormalCase_ReturnsMidpointBetweenLogs is
-// the happy path.
-func Test_CalculateCutoffTimeForLogCount_NormalCase_ReturnsMidpointBetweenLogs(t *testing.T) {
-	service := GetLogCleanupBackgroundService()
-	repo := logs_core.GetLogCoreRepository()
+func Test_EnforceProjectQuotas_UnderQuota_DeletesNothing(t *testing.T) {
 	projectID := uuid.New()
+	base := time.Now().UTC().Add(-3 * time.Hour).Truncate(time.Millisecond)
+	storeSegments(t, projectID, base, "checkout", "billing")
+	project := &projects_models.Project{ID: projectID, IsRateLimitingEnabled: true, MaxLogsAmount: 4, MaxLogsSizeMB: 100}
 
-	base := time.Now().UTC().Add(-time.Hour).Truncate(time.Millisecond)
-	var entries []*logs_core.LogItem
-	for i := range 5 {
-		entries = append(entries, &logs_core.LogItem{
-			ID:        uuid.New(),
-			ProjectID: projectID,
-			Timestamp: base.Add(time.Duration(i) * time.Minute),
-			Level:     logs_core.LogLevelInfo,
-			Message:   "cutoff calc test",
-		})
+	require.NoError(t, GetLogCleanupBackgroundService().enforceProjectQuotas(projectID, project))
+
+	stats, err := logs_core.GetLogCoreRepository().GetProjectLogStats(projectID)
+	require.NoError(t, err)
+	require.EqualValues(t, 4, stats.TotalLogs)
+}
+
+func Test_EnforceProjectQuotas_RateLimitingOff_DeletesNothing(t *testing.T) {
+	projectID := uuid.New()
+	base := time.Now().UTC().Add(-3 * time.Hour).Truncate(time.Millisecond)
+	storeSegments(t, projectID, base, "checkout", "billing")
+	project := &projects_models.Project{ID: projectID, IsRateLimitingEnabled: false, MaxLogsAmount: 1}
+
+	require.NoError(t, GetLogCleanupBackgroundService().enforceProjectQuotas(projectID, project))
+
+	stats, err := logs_core.GetLogCoreRepository().GetProjectLogStats(projectID)
+	require.NoError(t, err)
+	require.EqualValues(t, 4, stats.TotalLogs)
+}
+
+// storeSegments writes one 2-row segment per service, an hour apart.
+func storeSegments(t *testing.T, projectID uuid.UUID, base time.Time, services ...string) {
+	t.Helper()
+	repo := logs_core.GetLogCoreRepository()
+	t.Cleanup(func() { _ = repo.DeleteLogsByProject(projectID) })
+	for i, service := range services {
+		at := base.Add(time.Duration(i) * time.Hour)
+		var entries []*logs_core.LogItem
+		for j := range 2 {
+			entries = append(entries, &logs_core.LogItem{
+				ID:        uuid.New(),
+				ProjectID: projectID,
+				Timestamp: at.Add(time.Duration(j) * time.Second),
+				Level:     logs_core.LogLevelInfo,
+				Message:   fmt.Sprintf("quota test %d", j),
+				Fields:    map[string]any{"service_name": service},
+			})
+		}
+		require.NoError(t, repo.StoreLogsBatch(map[uuid.UUID][]*logs_core.LogItem{projectID: entries}))
+		require.NoError(t, repo.ForceFlush())
 	}
-	for _, e := range entries {
-		assert.NoError(t, repo.StoreLogsBatch(map[uuid.UUID][]*logs_core.LogItem{projectID: {e}}))
-	}
-	assert.NoError(t, repo.ForceFlush())
+}
 
-	stats, err := repo.GetProjectLogStats(projectID)
-	assert.NoError(t, err)
-	assert.Equal(t, int64(5), stats.TotalLogs)
-
-	// Delete the oldest 2 of 5 - cutoff should land strictly between
-	// entries[1] (last to delete) and entries[2] (first to keep).
-	cutoff, err := service.calculateCutoffTimeForLogCount(projectID, 2, stats)
-	assert.NoError(t, err)
-	assert.True(t, cutoff.After(entries[1].Timestamp))
-	assert.True(t, cutoff.Before(entries[2].Timestamp))
+func indexedServices(t *testing.T, projectID uuid.UUID) []string {
+	t.Helper()
+	var services []string
+	require.NoError(t, storage.GetDb().Raw(`SELECT attributes->>'service_name' FROM log_source_index
+		WHERE project_id = ? ORDER BY 1`, projectID).Scan(&services).Error)
+	return services
 }

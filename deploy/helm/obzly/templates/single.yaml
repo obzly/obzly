@@ -41,7 +41,8 @@ spec:
       containers:
         - name: obzly
           {{- include "obzly.containerBase" (dict "root" . "tier" "obzly") | nindent 10 }}
-          {{- with include "obzly.otlpTlsEnv" . }}
+          {{- $env := list (include "obzly.otlpTlsEnv" .) (include "obzly.databaseEnv" (dict "root" . "tier" .Values.single)) | compact | join "\n" }}
+          {{- with $env }}
           env:
             {{- . | nindent 12 }}
           {{- end }}
@@ -55,6 +56,7 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /obzly-data
+            {{- include "obzly.scratchMounts" dict | nindent 12 }}
             {{- with include "obzly.otlpTlsMount" . }}{{ . | nindent 12 }}{{ end }}
           resources:
             {{- toYaml .Values.single.resources | nindent 12 }}
@@ -62,5 +64,6 @@ spec:
         - name: data
           persistentVolumeClaim:
             claimName: {{ $fullname }}-data
+        {{- include "obzly.scratchVolumes" dict | nindent 8 }}
         {{- with include "obzly.otlpTlsVolume" . }}{{ . | nindent 8 }}{{ end }}
 {{- end }}

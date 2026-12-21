@@ -3,6 +3,7 @@ package dashboards_repositories
 import (
 	"time"
 
+	dashboards_dto "obzly/internal/features/dashboards/dto"
 	dashboards_models "obzly/internal/features/dashboards/models"
 	"obzly/internal/storage"
 
@@ -40,6 +41,22 @@ func (r *DashboardRepository) ListByProject(projectID uuid.UUID) ([]*dashboards_
 		Where("project_id = ?", projectID).
 		Order("is_pinned DESC, is_auto_generated DESC, created_at ASC").
 		Find(&dashboards).Error
+	return dashboards, err
+}
+
+// ListSummariesByProject is ListByProject without each dashboard's tabs and
+// variables, which can run to hundreds of kilobytes per dashboard.
+func (r *DashboardRepository) ListSummariesByProject(
+	projectID uuid.UUID,
+) ([]*dashboards_dto.DashboardSummaryDTO, error) {
+	dashboards := []*dashboards_dto.DashboardSummaryDTO{}
+	err := storage.GetDb().
+		Model(&dashboards_models.Dashboard{}).
+		Select("id, project_id, title, description, is_auto_generated, is_pinned, keep_warm, folder_id, "+
+			"created_by, created_at, updated_at").
+		Where("project_id = ?", projectID).
+		Order("is_pinned DESC, is_auto_generated DESC, created_at ASC").
+		Scan(&dashboards).Error
 	return dashboards, err
 }
 

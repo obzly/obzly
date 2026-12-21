@@ -37,6 +37,21 @@
         "go install (?<depName>[^@\\s]+?)(?:/cmd/[^@\\s]+)?@(?<currentValue>v[\\w.+-]+)"
       ],
       "datasourceTemplate": "go"
+    },
+    {
+      "description": "Third-party images pinned as image:tag@sha256:digest where no built-in manager looks (Kubernetes manifests, the *.example Compose files, install-obzly.sh, the OBI bundle the UI generates): Renovate moves the tag and digest together. The chart's values.yaml and the probe's compose.browser.yaml have built-in managers.",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^deploy/kubernetes/.+\\.ya?ml$/",
+        "/^deploy/docker/[^/]+\\.example$/",
+        "/^backend/docker-compose\\.yml\\.example$/",
+        "/^install-obzly\\.sh$/",
+        "/^frontend/src/features/projects/ui/obiKubernetesConfig\\.ts$/"
+      ],
+      "matchStrings": [
+        "(?:image:\\s*|')(?<depName>[a-z0-9][a-z0-9._/-]*):(?<currentValue>[\\w][\\w.-]*)@(?<currentDigest>sha256:[a-f0-9]{64})"
+      ],
+      "datasourceTemplate": "docker"
     }
   ],
   "packageRules": [
@@ -84,9 +99,12 @@
       "allowedVersions": "/^v?1\\.11\\.0$|^v?2\\.30\\./"
     },
     {
-      "description": "Dockerfile base images stay pinned by digest (tag@sha256); Renovate moves the digest with the tag",
+      "description": "Images stay pinned by digest (tag@sha256): Dockerfile base images, the Helm charts and Compose files, and the regex manager's manifests; Renovate moves the digest with the tag",
       "matchManagers": [
-        "dockerfile"
+        "dockerfile",
+        "helm-values",
+        "docker-compose",
+        "custom.regex"
       ],
       "pinDigests": true
     },
@@ -98,6 +116,15 @@
       "groupName": "Chromium for browser monitors",
       "groupSlug": "probe-chromium",
       "dependencyDashboardApproval": false
+    },
+    {
+      "description": "OBI and its Kubernetes cache must run the same version: one PR for both images in the manifests and the UI's bundle",
+      "matchPackageNames": [
+        "otel/ebpf-instrument",
+        "otel/opentelemetry-ebpf-k8s-cache"
+      ],
+      "groupName": "OBI eBPF instrumentation",
+      "groupSlug": "obi"
     },
     {
       "description": "Our own images are bumped by the release PR",

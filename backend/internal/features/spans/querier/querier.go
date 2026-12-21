@@ -200,7 +200,7 @@ func (q *SpanQuerier) listTracesIn(
 	from, to time.Time,
 	limit int,
 ) ([]spans_core.TraceSummaryDTO, error) {
-	tail, records, err := q.inputs(projectID, from, to, segments.PruningHints{})
+	tail, records, err := q.inputs(ctx, projectID, from, to, segments.PruningHints{})
 	if err != nil {
 		return nil, err
 	}
@@ -340,29 +340,91 @@ func scanTraceSummary(rows *sql.Rows) (spans_core.TraceSummaryDTO, error) {
 	}, nil
 }
 
-// GetTrace returns every span of one trace. timeRange narrows which
-// segments are opened; nil searches the whole retained history.
+// GetTrace returns every span of one trace in timeRange (nil: the whole
+// retained history). It reads newest first, window by window
+// (newestFirstWindows), each window only the time the ones before didn't,
+// and stops once the spans found hold the root span or start at least
+// traceWindowMargin after the window's start (a span starts after its
+// parent, as ListTraces assumes): a trace id lookup read every segment of
+// the retention, now mostly minutes of it. A trace that isn't there still
+// reads the whole range, once.
 func (q *SpanQuerier) GetTrace(
+	ctx context.Context,
 	projectID uuid.UUID,
 	traceID string,
 	timeRange *spans_core.TimeRangeDTO,
 ) (*spans_core.GetTraceResponseDTO, error) {
 	from, to := resolveTimeRange(timeRange)
-	tail, records, err := q.inputs(projectID, from, to, segments.PruningHints{})
+	// Windows grow back from now (or the range's end before it); the
+	// newest still reads up to the range's end (clock skew).
+	newest := time.Now().UTC()
+	if to.Before(newest) {
+		newest = to
+	}
+	if newest.Before(from) {
+		newest = from
+	}
+	var spanList []spans_core.SpanDTO
+	upper, upperIncluded := to, true
+	for _, windowFrom := range newestFirstWindows(from, newest) {
+		found, err := q.traceSpans(ctx, projectID, traceID, windowFrom, upper, upperIncluded)
+		if err != nil {
+			return nil, err
+		}
+		spanList = append(found, spanList...)
+		upper, upperIncluded = windowFrom, false
+		if traceComplete(spanList, windowFrom) {
+			break
+		}
+	}
+	if len(spanList) > maxSpansPerTrace {
+		spanList = spanList[:maxSpansPerTrace]
+	}
+	if spanList == nil {
+		spanList = []spans_core.SpanDTO{}
+	}
+	return &spans_core.GetTraceResponseDTO{TraceID: traceID, Spans: spanList}, nil
+}
+
+// traceComplete: spans (ascending by start) found from windowFrom on hold
+// the whole trace - its root, or nothing that started near the window's
+// start.
+func traceComplete(spans []spans_core.SpanDTO, windowFrom time.Time) bool {
+	if len(spans) == 0 {
+		return false
+	}
+	for _, span := range spans {
+		if span.ParentSpanID == "" {
+			return true
+		}
+	}
+	return !spans[0].StartTime.Before(windowFrom.Add(traceWindowMargin))
+}
+
+// traceSpans is traceID's spans starting in [from, to] (to excluded unless
+// toIncluded), ascending, at most maxSpansPerTrace.
+func (q *SpanQuerier) traceSpans(
+	ctx context.Context, projectID uuid.UUID, traceID string, from, to time.Time, toIncluded bool,
+) ([]spans_core.SpanDTO, error) {
+	tail, records, err := q.inputs(ctx, projectID, from, to, segments.PruningHints{})
 	if err != nil {
 		return nil, err
 	}
-
+	upper := "start_time < ?"
+	if toIncluded {
+		upper = "start_time <= ?"
+	}
 	spansOf := "SELECT id, trace_id, span_id, parent_span_id, name, service_name, kind, " +
 		"start_time, end_time, status_code, status_message, attributes, resource_attributes, events " +
 		"FROM " + query.SourcePlaceholder +
-		" WHERE project_id = ? AND trace_id = ? AND start_time >= ? AND start_time <= ? " +
-		"ORDER BY start_time ASC, span_id ASC LIMIT ?"
+		" WHERE project_id = ? AND trace_id = ? AND start_time >= ? AND " + upper +
+		" ORDER BY start_time ASC, span_id ASC LIMIT ?"
 	args := []any{projectID.String(), traceID, from, to, maxSpansPerTrace}
-	spanList := make([]spans_core.SpanDTO, 0)
-	_, err = q.run(query.Request{
+	var spanList []spans_core.SpanDTO
+	_, err = q.runContext(ctx, query.Request{
 		Segments:     records,
 		LocalFiles:   tail,
+		TraceIDs:     []string{traceID},
 		FragmentSQL:  spansOf,
 		FragmentArgs: args,
 		FinalSQL:     "SELECT * FROM " + query.ResultsPlaceholder + " ORDER BY start_time ASC, span_id ASC LIMIT ?",
@@ -382,7 +444,7 @@ func (q *SpanQuerier) GetTrace(
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute get-trace query: %w", err)
 	}
-	return &spans_core.GetTraceResponseDTO{TraceID: traceID, Spans: spanList}, nil
+	return spanList, nil
 }
 
 // GetTraces returns the spans of traceIDs within timeRange in one scan
@@ -400,7 +462,7 @@ func (q *SpanQuerier) GetTraces(
 		return result, nil
 	}
 	from, to := resolveTimeRange(timeRange)
-	tail, records, err := q.inputs(projectID, from, to, segments.PruningHints{})
+	tail, records, err := q.inputs(ctx, projectID, from, to, segments.PruningHints{})
 	if err != nil {
 		return nil, err
 	}
@@ -420,6 +482,7 @@ func (q *SpanQuerier) GetTraces(
 	_, err = q.runContext(ctx, query.Request{
 		Segments:     records,
 		LocalFiles:   tail,
+		TraceIDs:     traceIDs,
 		FragmentSQL:  spansOf,
 		FragmentArgs: args,
 		FinalSQL: "SELECT * FROM " + query.ResultsPlaceholder + perTrace +
@@ -568,6 +631,7 @@ func (q *SpanQuerier) distinctStrings(
 
 // inputs is a query's pending tail files and planned segments.
 func (q *SpanQuerier) inputs(
+	ctx context.Context,
 	projectID uuid.UUID,
 	from, to time.Time,
 	hints segments.PruningHints,
@@ -576,17 +640,12 @@ func (q *SpanQuerier) inputs(
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to list segments for project: %w", err)
 	}
-	tail := segments.AppendTail(context.Background(), q.tail, projectID, "spans", records, from, to, nil)
+	tail := segments.AppendTail(ctx, q.tail, projectID, "spans", records, from, to, nil)
 	return tail, records, nil
 }
 
-// run runs request over the spans stream; false when there was nothing to
-// read (the caller returns its empty response).
-func (q *SpanQuerier) run(request query.Request, scan func(*sql.Rows) error) (bool, error) {
-	return q.runContext(context.Background(), request, scan)
-}
-
-// runContext is run, ended early when ctx is (a caller gone away).
+// runContext runs request over the spans stream, ended early when ctx is
+// (a caller gone away); false when there was nothing to read.
 func (q *SpanQuerier) runContext(ctx context.Context, request query.Request, scan func(*sql.Rows) error) (bool, error) {
 	if len(request.Segments) == 0 && len(request.LocalFiles) == 0 {
 		return false, nil

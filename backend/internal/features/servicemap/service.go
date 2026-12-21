@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"sync"
 	"time"
 
 	"obzly/internal/config"
@@ -34,11 +35,34 @@ const (
 	// maxRankedNodes keeps the graph cheap and readable; the rest collapse
 	// into "other" (see rankAndCollapse).
 	maxRankedNodes = 50
+
+	// mapCacheTTL: the page polls, and every open tab ran the map's four
+	// reads each time. A map this fresh, for a window as long ending at most
+	// this much earlier, is served again.
+	mapCacheTTL = 20 * time.Second
 )
 
 type ServiceMapService struct {
 	projectService *projects_services.ProjectService
 	queryLimiter   *querylimit.Limiter
+	cache          *mapCache
+}
+
+// mapCache keeps recent maps per project and window length.
+type mapCache struct {
+	mu      sync.Mutex
+	entries map[mapCacheKey]cachedMap
+}
+
+type mapCacheKey struct {
+	projectID uuid.UUID
+	window    time.Duration
+}
+
+type cachedMap struct {
+	to       time.Time
+	at       time.Time
+	response *ServiceMapResponseDTO
 }
 
 // GetServiceMap merges span call edges with network-metric edges into one graph.
@@ -51,6 +75,10 @@ func (s *ServiceMapService) GetServiceMap(
 	if err := s.requireAccess(projectID, user); err != nil {
 		return nil, err
 	}
+	resolvedFrom, resolvedTo := clampTimeRange(from, to)
+	if cached := s.cache.get(projectID, resolvedFrom, resolvedTo); cached != nil {
+		return cached, nil
+	}
 	// One slot for the map's three span queries, which stop with ctx and are
 	// refused past the scan budget: they ran unbounded, whoever was waiting.
 	release, err := s.queryLimiter.Acquire(ctx, user.ID)
@@ -59,7 +87,6 @@ func (s *ServiceMapService) GetServiceMap(
 	}
 	defer release()
 
-	resolvedFrom, resolvedTo := clampTimeRange(from, to)
 	timeRange := &spans_core.TimeRangeDTO{From: &resolvedFrom, To: &resolvedTo}
 	scanBudget := config.GetEnv().QueryMaxScanBytes
 
@@ -90,6 +117,7 @@ func (s *ServiceMapService) GetServiceMap(
 		buildNodeStats(nodeStats),
 	)
 	response.WindowSeconds = resolvedTo.Sub(resolvedFrom).Seconds()
+	s.cache.put(projectID, resolvedFrom, resolvedTo, response)
 	return response, nil
 }
 
@@ -383,4 +411,26 @@ func sortedKeys(set map[string]bool) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+func (c *mapCache) get(projectID uuid.UUID, from, to time.Time) *ServiceMapResponseDTO {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[mapCacheKey{projectID, to.Sub(from).Truncate(time.Second)}]
+	if !ok || time.Now().UTC().Sub(entry.at) > mapCacheTTL || to.Before(entry.to) || to.Sub(entry.to) > mapCacheTTL {
+		return nil
+	}
+	return entry.response
+}
+
+func (c *mapCache) put(projectID uuid.UUID, from, to time.Time, response *ServiceMapResponseDTO) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now().UTC()
+	for key, entry := range c.entries {
+		if now.Sub(entry.at) > mapCacheTTL {
+			delete(c.entries, key)
+		}
+	}
+	c.entries[mapCacheKey{projectID, to.Sub(from).Truncate(time.Second)}] = cachedMap{to, now, response}
 }

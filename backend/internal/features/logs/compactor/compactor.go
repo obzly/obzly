@@ -95,7 +95,7 @@ func (c *LogCompactor) Close() error {
 // project up to the Writer's flush size/row targets.
 func (c *LogCompactor) CompactSmallSegments(projectID uuid.UUID) (*CompactionResult, error) {
 	segments.SweepDue(c.objectStore, []string{c.stream})
-	records, err := c.segmentRepo.ListByProject(projectID, c.stream)
+	records, err := c.segmentRepo.ListCompactable(projectID, c.stream)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list segments: %w", err)
 	}
@@ -103,11 +103,12 @@ func (c *LogCompactor) CompactSmallSegments(projectID uuid.UUID) (*CompactionRes
 	result := &CompactionResult{}
 
 	plan := segments.PlanCompaction(segments.Compactable(records), time.Now().UTC())
-	if err := c.segmentRepo.SetLevel(idsOf(plan.Promote), segments.LevelCompacted); err != nil {
+	if err := c.segmentRepo.SetLevel(plan.Promote, segments.LevelCompacted); err != nil {
 		return result, fmt.Errorf("failed to promote segments: %w", err)
 	}
 
 	var mergeErrs []error
+	var sourceRollups []*segments.SegmentRecord // listed at the pass's first cold merge
 	for _, planned := range plan.Merges {
 		group := planned.Records
 		ready, err := segments.EnsureLocalFiles(context.Background(), c.objectStore, group)
@@ -119,7 +120,10 @@ func (c *LogCompactor) CompactSmallSegments(projectID uuid.UUID) (*CompactionRes
 			continue
 		}
 
-		if err := c.segmentRepo.RecordCompactionAttempt(idsOf(group)); err != nil {
+		if err := c.segmentRepo.LoadStats(group); err != nil {
+			return result, err
+		}
+		if err := c.segmentRepo.RecordCompactionAttempt(group); err != nil {
 			return result, fmt.Errorf("failed to record compaction attempt: %w", err)
 		}
 		merged, err := c.compactor.MergeSegmentsAt(group, c.dataDir, planned.Level)
@@ -130,8 +134,9 @@ func (c *LogCompactor) CompactSmallSegments(projectID uuid.UUID) (*CompactionRes
 			continue
 		}
 
+		mergedRecord := segments.FromSegment(*merged)
 		committed, err := segments.CommitMerge(context.Background(), c.segmentRepo, c.publisher,
-			c.discardSegmentData, c.deleteSegmentData, group, segments.FromSegment(*merged))
+			c.discardSegmentData, c.deleteSegmentData, group, mergedRecord)
 		if errors.Is(err, segments.ErrMergeNotPublished) {
 			mergeErrs = append(mergeErrs, err)
 			continue
@@ -146,6 +151,15 @@ func (c *LogCompactor) CompactSmallSegments(projectID uuid.UUID) (*CompactionRes
 		result.MergedGroups++
 		result.SegmentsRemoved += len(group)
 		result.SegmentsCreated++
+
+		if planned.Level == segments.LevelCold && c.stream == logs_core.StreamLogs {
+			if sourceRollups == nil {
+				if sourceRollups, err = c.segmentRepo.ListSlim(projectID, logs_core.StreamLogsRollup); err != nil {
+					return result, fmt.Errorf("failed to list log rollups: %w", err)
+				}
+			}
+			c.rollupFromSources(group, mergedRecord, sourceRollups)
+		}
 	}
 
 	return result, errors.Join(mergeErrs...)
@@ -166,16 +180,9 @@ func (c *LogCompactor) EnforceRetention(projectID uuid.UUID, maxLifeDays int) (i
 // DeleteSegmentsOlderThan deletes every segment for a project whose newest
 // row is older than cutoff.
 func (c *LogCompactor) DeleteSegmentsOlderThan(projectID uuid.UUID, cutoff time.Time) (int, error) {
-	records, err := c.segmentRepo.ListByProject(projectID, c.stream)
+	expired, err := c.segmentRepo.ListExpired(projectID, c.stream, cutoff)
 	if err != nil {
 		return 0, fmt.Errorf("failed to list segments: %w", err)
-	}
-
-	var expired []*segments.SegmentRecord
-	for _, record := range records {
-		if record.MaxTime.Before(cutoff) {
-			expired = append(expired, record)
-		}
 	}
 	if len(expired) == 0 {
 		return 0, nil
@@ -268,7 +275,7 @@ func (c *LogCompactor) EnforceSizeQuota(projectID uuid.UUID, maxLogsSizeMB int) 
 // file breaks every later query for the project, while a file outliving its
 // row is only an orphan (queries enumerate the catalog).
 func (c *LogCompactor) deleteSegments(records []*segments.SegmentRecord) error {
-	if err := c.segmentRepo.DeleteByIDs(idsOf(records)); err != nil {
+	if err := c.segmentRepo.DeleteRecords(records); err != nil {
 		return err
 	}
 
@@ -279,37 +286,17 @@ func (c *LogCompactor) deleteSegments(records []*segments.SegmentRecord) error {
 // whose catalog rows are already gone, after segments.DeleteGrace: queries
 // planned before the rows went may still read them.
 func (c *LogCompactor) deleteSegmentData(records []*segments.SegmentRecord) error {
-	return segments.DeleteLater(c.compactor, c.objectStore, records, withBloom)
-}
-
-// withBloom is a segment's object and its token bloom's.
-func withBloom(record *segments.SegmentRecord) []string {
-	if record.ObjectKey == "" {
-		return nil
-	}
-	keys := []string{record.ObjectKey}
-	if record.Stats != nil && record.Stats.TokenBloom {
-		keys = append(keys, record.ObjectKey+segments.BloomSuffix)
-	}
-	return keys
+	return segments.DeleteLater(c.compactor, c.objectStore, records, nil)
 }
 
 // discardSegmentData removes data no catalog row ever listed (a merge
 // dropped before it replaced its sources) at once.
 func (c *LogCompactor) discardSegmentData(records []*segments.SegmentRecord) error {
-	return segments.DeleteNow(context.Background(), c.compactor, c.objectStore, records, withBloom)
+	return segments.DeleteNow(context.Background(), c.compactor, c.objectStore, records, nil)
 }
 
-func idsOf(records []*segments.SegmentRecord) []uuid.UUID {
-	ids := make([]uuid.UUID, len(records))
-	for i, record := range records {
-		ids[i] = record.ID
-	}
-	return ids
-}
-
-// calculateCleanupPercentage is the size-quota cleanup target, matching
-// logs/cleanup: smaller quotas are cleaned harder.
+// calculateCleanupPercentage is the size-quota cleanup target: smaller quotas
+// are cleaned harder.
 func calculateCleanupPercentage(quotaSizeMB int) float64 {
 	switch {
 	case quotaSizeMB <= 10:

@@ -5,6 +5,7 @@ import (
 
 	"obzly/internal/cache"
 	projects_services "obzly/internal/features/projects/services"
+	"obzly/internal/query/resultcache"
 	"obzly/internal/util/querylimit"
 )
 
@@ -13,6 +14,7 @@ import (
 var metricQueryService = &MetricQueryService{
 	projects_services.GetProjectService(),
 	querylimit.New(cache.GetCache(), "promql", 12, 30*time.Second),
+	resultcache.New(cache.GetCache()),
 }
 
 var metricQueryController = &MetricQueryController{

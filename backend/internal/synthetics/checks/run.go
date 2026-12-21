@@ -37,12 +37,6 @@ type Runner struct {
 const refusedPrefix = "refusing "
 
 var (
-	// Cloud metadata and host services outside 169.254/16: AWS IMDS over
-	// IPv6, Azure WireServer, Alibaba Cloud metadata, Oracle's IMDS alias.
-	metadataAddresses = []net.IP{
-		net.ParseIP("fd00:ec2::254"), net.ParseIP("168.63.129.16"), net.ParseIP("100.100.100.200"),
-		net.ParseIP("192.0.0.192"),
-	}
 	// ipv4Literal and ipv6Literal find addresses in error text to scrub.
 	ipv4Literal      = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
 	ipv6Literal      = regexp.MustCompile(`[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}`)
@@ -285,10 +279,8 @@ func probeRefuses(ip net.IP, deny []*net.IPNet) error {
 		ip.IsUnspecified() || ip.IsMulticast() {
 		return fmt.Errorf("address %s is not allowed", ip)
 	}
-	for _, metadata := range metadataAddresses {
-		if metadata.Equal(ip) {
-			return fmt.Errorf("address %s is not allowed (cloud metadata)", ip)
-		}
+	if egress.IsMetadata(ip) {
+		return fmt.Errorf("address %s is not allowed (cloud metadata)", ip)
 	}
 	for _, network := range deny {
 		if network.Contains(ip) {

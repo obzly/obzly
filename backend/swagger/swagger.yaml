@@ -1748,6 +1748,10 @@ definitions:
     type: object
   api_keys.CreateApiKeyRequestDTO:
     properties:
+      mfaCode:
+        description: MFACode is the step-up code, required when the caller has MFA
+          enabled.
+        type: string
       name:
         maxLength: 100
         minLength: 1
@@ -1770,6 +1774,11 @@ definitions:
     type: object
   api_keys.UpdateApiKeyRequestDTO:
     properties:
+      mfaCode:
+        description: |-
+          MFACode is the step-up code for a status or scope change, required when
+          the caller has MFA enabled.
+        type: string
       name:
         maxLength: 100
         minLength: 1
@@ -1831,10 +1840,18 @@ definitions:
         type: array
       limit:
         type: integer
+      nextCursor:
+        description: NextCursor fetches the next page (sorted by createdAt); empty
+          on the last.
+        type: string
       offset:
         type: integer
       total:
+        description: 'Total counts the matching entries up to 10,000; TotalCapped:
+          there are more.'
         type: integer
+      totalCapped:
+        type: boolean
     type: object
   audit_logs.MCPUsagePointDTO:
     properties:
@@ -4960,6 +4977,13 @@ definitions:
     type: object
   metrics_querying.PromQLQueryRequestDTO:
     properties:
+      alignSeconds:
+        description: |-
+          AlignSeconds, for instant queries: evaluate at End rounded down to a
+          multiple of it (10 to 300) and share the result across requests and
+          replicas until the next multiple (QUERY_RESULT_CACHE). For values over
+          a day or a week, such as a monitor's p95, where minutes don't matter.
+        type: integer
       end:
         type: string
       instant:
@@ -5126,6 +5150,10 @@ definitions:
       code_challenge:
         type: string
       code_challenge_method:
+        type: string
+      mfaCode:
+        description: MFACode is the step-up code for an approval, required when the
+          user has MFA enabled.
         type: string
       projects:
         items:
@@ -6314,6 +6342,13 @@ definitions:
         description: ViewID nil clears the default.
         type: string
     type: object
+  savedviews.OrgOption:
+    properties:
+      id:
+        type: string
+      name:
+        type: string
+    type: object
   savedviews.ViewDTO:
     properties:
       id:
@@ -6323,6 +6358,12 @@ definitions:
       mine:
         type: boolean
       name:
+        type: string
+      orgId:
+        description: 'OrgID and OrgName: the organization a shared view is shared
+          with.'
+        type: string
+      orgName:
         type: string
       owner:
         type: string
@@ -6337,6 +6378,10 @@ definitions:
     properties:
       defaultId:
         type: string
+      shareOrgs:
+        items:
+          $ref: '#/definitions/savedviews.OrgOption'
+        type: array
       views:
         items:
           $ref: '#/definitions/savedviews.ViewDTO'
@@ -6347,6 +6392,10 @@ definitions:
       kind:
         type: string
       name:
+        type: string
+      orgId:
+        description: 'OrgID: the organization to share with; needed only for a user
+          in several.'
         type: string
       shared:
         type: boolean
@@ -7599,6 +7648,10 @@ definitions:
         type: string
       issuerUrl:
         type: string
+      mfaCode:
+        description: MFACode is the step-up code, required when the caller has MFA
+          enabled.
+        type: string
       mfaTrust:
         allOf:
         - $ref: '#/definitions/sso_models.MFATrustMode'
@@ -7691,6 +7744,12 @@ definitions:
         type: string
       buttonLabel:
         type: string
+      codeVerifier:
+        description: |-
+          CodeVerifier is the PKCE verifier for AuthorizeURL's code_challenge: the
+          browser keeps it and sends it back with the callback, so a code caught
+          on its way back can't be redeemed elsewhere.
+        type: string
       id:
         type: string
       name:
@@ -7701,6 +7760,12 @@ definitions:
   sso_dto.SSOCallbackRequestDTO:
     properties:
       code:
+        type: string
+      codeVerifier:
+        description: |-
+          CodeVerifier is PublicConnectorDTO.CodeVerifier. Optional for a sign-in
+          started before PKCE; the provider refuses a code issued with a challenge
+          but redeemed without it.
         type: string
       redirectUri:
         type: string
@@ -7727,6 +7792,10 @@ definitions:
         maxLength: 100
         type: string
       issuerUrl:
+        type: string
+      mfaCode:
+        description: MFACode is the step-up code, required when the caller has MFA
+          enabled.
         type: string
       mfaTrust:
         allOf:
@@ -8488,6 +8557,10 @@ definitions:
         type: number
       rowsLost:
         type: number
+      untrustedForwarded:
+        description: 'UntrustedForwarded: requests with X-Forwarded-For from a peer
+          not in TRUSTED_PROXIES.'
+        type: number
       valkeyUnreachable:
         type: number
     type: object
@@ -9053,6 +9126,10 @@ definitions:
     type: object
   users_dto.ChangeUserRoleRequestDTO:
     properties:
+      mfaCode:
+        description: MFACode is the step-up code, required when the caller has MFA
+          enabled.
+        type: string
       role:
         $ref: '#/definitions/users_enums.UserRole'
     required:
@@ -9180,8 +9257,15 @@ definitions:
       userId:
         type: string
     type: object
+  users_dto.ResetUserMFARequestDTO:
+    properties:
+      mfaCode:
+        type: string
+    type: object
   users_dto.SetUserPasswordRequestDTO:
     properties:
+      mfaCode:
+        type: string
       password:
         minLength: 8
         type: string
@@ -9308,6 +9392,11 @@ definitions:
         type: string
       email:
         type: string
+      emailVerified:
+        description: |-
+          EmailVerified is set in the admin list only: false when nobody vouched for
+          the email, which can block the real owner's first SSO sign-in.
+        type: boolean
       id:
         type: string
       isActive:
@@ -10677,6 +10766,11 @@ paths:
         in: query
         name: offset
         type: integer
+      - description: The previous page's nextCursor (createdAt sort only); offset
+          is then ignored
+        in: query
+        name: cursor
+        type: string
       - description: Filter logs created before this date (RFC3339 format)
         format: date-time
         in: query
@@ -10816,6 +10910,10 @@ paths:
         in: query
         name: offset
         type: integer
+      - description: The previous page's nextCursor; offset is then ignored
+        in: query
+        name: cursor
+        type: string
       - description: Filter logs created before this date (RFC3339 format)
         format: date-time
         in: query
@@ -10876,6 +10974,12 @@ paths:
             additionalProperties:
               type: string
             type: object
+        "429":
+          description: Rate limit exceeded
+          schema:
+            additionalProperties:
+              type: string
+            type: object
         "501":
           description: Not Implemented
           schema:
@@ -10906,6 +11010,12 @@ paths:
             $ref: '#/definitions/users_dto.OAuthCallbackResponseDTO'
         "400":
           description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "429":
+          description: Rate limit exceeded
           schema:
             additionalProperties:
               type: string
@@ -11042,7 +11152,8 @@ paths:
     get:
       description: Read-only access to AWS accounts and Azure subscriptions, scanned
         by probe groups. Identifiers only, never keys; the role or client ID, external
-        ID and tenant ID for admins only
+        ID and tenant ID for admins only. Non-admins see only connections whose project
+        they can read
       produces:
       - application/json
       responses:
@@ -13050,6 +13161,12 @@ paths:
             additionalProperties:
               type: string
             type: object
+        "503":
+          description: 'The result is still being saved: retry in a few seconds'
+          schema:
+            additionalProperties:
+              type: string
+            type: object
       security:
       - BearerAuth: []
       summary: Get a query job's status, or a page of its rows
@@ -13100,6 +13217,18 @@ paths:
             type: object
         "409":
           description: Conflict
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "410":
+          description: Gone
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "503":
+          description: 'The result is still being saved: retry in a few seconds'
           schema:
             additionalProperties:
               type: string
@@ -13819,8 +13948,9 @@ paths:
     post:
       consumes:
       - application/json
-      description: allowWrite grants mcp:write only when the client requested it and
-        the session passed MFA; otherwise the grant is read-only.
+      description: |-
+        allowWrite grants mcp:write only when the client requested it and the session passed MFA; otherwise the grant is read-only.
+        An approval needs mfaCode when the user has MFA enabled (422 with mfaRequired otherwise), or a recent sign-in for an identity-provider MFA session (403 with reauthRequired).
       parameters:
       - description: Authorization request parameters, decision, write toggle, and
           the sites, projects and toolsets granted
@@ -16887,6 +17017,11 @@ paths:
         in: query
         name: offset
         type: integer
+      - description: The previous page's nextCursor (createdAt sort only); offset
+          is then ignored
+        in: query
+        name: cursor
+        type: string
       - description: Filter logs created before this date (RFC3339 format)
         format: date-time
         in: query
@@ -18186,7 +18321,8 @@ paths:
     post:
       consumes:
       - application/json
-      description: Create a new API key for the project
+      description: Create a new API key for the project. mfaCode is required when
+        the caller has MFA enabled.
       parameters:
       - description: Project ID
         in: path
@@ -18220,6 +18356,12 @@ paths:
             type: object
         "403":
           description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "422":
+          description: MFA code required or invalid
           schema:
             additionalProperties:
               type: string
@@ -18276,7 +18418,9 @@ paths:
     put:
       consumes:
       - application/json
-      description: Update API key name, status or scopes (scope changes are audited)
+      description: |-
+        Update API key name, status (ACTIVE or DISABLED) or scopes (scope changes are audited).
+        A status or scope change needs mfaCode when the caller has MFA enabled.
       parameters:
       - description: Project ID
         in: path
@@ -18317,6 +18461,12 @@ paths:
             type: object
         "403":
           description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "422":
+          description: MFA code required or invalid
           schema:
             additionalProperties:
               type: string
@@ -18424,17 +18574,26 @@ paths:
       - api-keys
   /projects/dashboards/{projectId}:
     get:
+      description: With view=summary each dashboard comes without its tabs and variables
+        (GET the dashboard for them); without it, whole dashboards as before.
       parameters:
       - description: Project ID
         in: path
         name: projectId
         required: true
         type: string
+      - description: 'summary: leave out tabs and variables'
+        enum:
+        - summary
+        in: query
+        name: view
+        type: string
       produces:
       - application/json
       responses:
         "200":
-          description: OK
+          description: Whole dashboards, or dashboards_dto.ListDashboardSummariesResponseDTO
+            with view=summary
           schema:
             $ref: '#/definitions/dashboards_dto.ListDashboardsResponseDTO'
         "401":
@@ -19485,7 +19644,8 @@ paths:
     post:
       consumes:
       - application/json
-      description: Private, or shared read-only with everyone
+      description: Private, or shared read-only with one organization of the owner
+        (orgId; needed only for a member of several)
       parameters:
       - description: View
         in: body
@@ -20639,8 +20799,9 @@ paths:
     put:
       consumes:
       - application/json
-      description: Admins. An empty password keeps the stored one. A control plane's
-        relay is sent to its Sites
+      description: Admins. An empty password keeps the stored one while host, port,
+        TLS mode and username stay the same (400 otherwise). A control plane's relay
+        is sent to its Sites
       parameters:
       - description: Relay
         in: body
@@ -20836,6 +20997,10 @@ paths:
         name: X-Obzly-Site-Auth
         required: true
         type: string
+      - description: 'The applied version again: 304 when it is still current'
+        in: header
+        name: If-None-Match
+        type: string
       produces:
       - text/plain
       responses:
@@ -20843,6 +21008,8 @@ paths:
           description: OK
           schema:
             type: string
+        "304":
+          description: Not modified
         "401":
           description: Unauthorized
           schema:
@@ -20943,8 +21110,9 @@ paths:
     post:
       consumes:
       - application/json
-      description: Configure a new OIDC SSO connector (admin only) - validates the
-        issuer via live OIDC discovery
+      description: Configure a new OIDC SSO connector (root admin only) - validates
+        the issuer via live OIDC discovery; mfaCode is required when the caller has
+        MFA enabled
       parameters:
       - description: Connector configuration
         in: body
@@ -20973,6 +21141,12 @@ paths:
             type: object
         "403":
           description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "422":
+          description: MFA code required or invalid
           schema:
             additionalProperties:
               type: string
@@ -21038,8 +21212,9 @@ paths:
     put:
       consumes:
       - application/json
-      description: Update an existing OIDC SSO connector (admin only) - leave clientSecret
-        empty to keep the existing one
+      description: Update an existing OIDC SSO connector (root admin only) - leave
+        clientSecret empty to keep the existing one; mfaCode is required when the
+        caller has MFA enabled
       parameters:
       - description: Connector ID
         in: path
@@ -21079,6 +21254,12 @@ paths:
             type: object
         "404":
           description: Not Found
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "422":
+          description: MFA code required or invalid
           schema:
             additionalProperties:
               type: string
@@ -21170,7 +21351,8 @@ paths:
   /synthetics/checks:
     get:
       description: Admins get whole definitions; other users a summary (no request
-        headers, body, assertions or secret names)
+        headers, body, assertions or secret names) of the monitors whose project they
+        can read
       produces:
       - application/json
       responses:
@@ -21261,7 +21443,8 @@ paths:
       tags:
       - synthetics
     get:
-      description: Admins get the whole definition; other users a summary
+      description: Admins get the whole definition; other users a summary, 404 unless
+        they can read its project
       parameters:
       - description: Monitor ID
         in: path
@@ -21641,7 +21824,8 @@ paths:
   /synthetics/maintenance:
     get:
       description: Every window with its state (active, upcoming, past, paused), current
-        or next occurrence and the monitors it covers
+        or next occurrence and the monitors it covers. Non-admins see only windows
+        covering monitors whose project they can read
       produces:
       - application/json
       responses:
@@ -23232,6 +23416,49 @@ paths:
       summary: Activate user
       tags:
       - user-management
+  /users/{id}/clear-lockouts:
+    post:
+      description: Ends the user's MFA code lockout (and its escalation) and the email-wide
+        slowdown of password sign-ins, for an owner who was locked out by someone
+        else's guesses
+      parameters:
+      - description: User ID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Clear a user's sign-in lockouts (admin only)
+      tags:
+      - user-management
   /users/{id}/deactivate:
     post:
       description: Deactivate a user account (admin only)
@@ -23329,6 +23556,8 @@ paths:
       - user-management
   /users/{id}/reset-mfa:
     post:
+      consumes:
+      - application/json
       description: Clears a user's MFA so they can sign in and set it up again - the
         safety valve for a lost authenticator device
       parameters:
@@ -23337,6 +23566,11 @@ paths:
         name: id
         required: true
         type: string
+      - description: mfaCode - required when the caller has MFA enabled
+        in: body
+        name: request
+        schema:
+          $ref: '#/definitions/users_dto.ResetUserMFARequestDTO'
       produces:
       - application/json
       responses:
@@ -23360,6 +23594,12 @@ paths:
             type: object
         "403":
           description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "422":
+          description: MFA code required or invalid
           schema:
             additionalProperties:
               type: string
@@ -23413,6 +23653,12 @@ paths:
             additionalProperties:
               type: string
             type: object
+        "422":
+          description: MFA code required or invalid
+          schema:
+            additionalProperties:
+              type: string
+            type: object
       security:
       - BearerAuth: []
       summary: Change user role
@@ -23461,6 +23707,12 @@ paths:
             type: object
         "403":
           description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "422":
+          description: MFA code required or invalid
           schema:
             additionalProperties:
               type: string
@@ -23601,6 +23853,37 @@ paths:
       security:
       - BearerAuth: []
       summary: Log out
+      tags:
+      - users
+  /users/logout-all:
+    post:
+      description: 'Ends every session of the caller, this one included: other browsers
+        and devices are signed out within seconds. Personal access tokens and OAuth
+        apps are not sessions and keep working; revoke them on their own pages.'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "500":
+          description: Internal Server Error
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Sign out of every session
       tags:
       - users
   /users/me:
@@ -23869,6 +24152,62 @@ paths:
       summary: Get the current user's MFA status
       tags:
       - mfa
+  /users/session/end:
+    post:
+      description: 'For the web UI''s sign-out: revokes the refresh cookie''s session
+        and the presented access token, and clears the cookie.'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      summary: End a browser session
+      tags:
+      - users
+  /users/session/refresh:
+    post:
+      description: 'For the web UI: rotates the refresh cookie and returns a new short-lived
+        access token. Requires the X-Obzly-Session: cookie header. Without a cookie,
+        a bearer token from before browser sessions is exchanged once for one (and
+        stops working).'
+      parameters:
+      - description: cookie
+        in: header
+        name: X-Obzly-Session
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/users_dto.SignInResponseDTO'
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "503":
+          description: Service Unavailable
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      summary: Renew a browser session
+      tags:
+      - users
   /users/settings:
     get:
       description: Get global users settings - readable by any authenticated

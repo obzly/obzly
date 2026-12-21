@@ -19,6 +19,7 @@ import (
 	"obzly/internal/util/logger"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 )
 
 type UserController struct {
@@ -28,6 +29,9 @@ type UserController struct {
 
 func (c *UserController) RegisterRoutes(router *gin.RouterGroup) {
 	router.POST("/users/signup", c.SignUp)
+	// Browser sessions: authorized by the refresh cookie, not a bearer token.
+	router.POST("/users/session/refresh", c.RefreshSession)
+	router.POST("/users/session/end", c.EndSession)
 	router.POST("/users/signin", c.SignIn)
 
 	// Admin password setup (no auth required)
@@ -52,6 +56,7 @@ func (c *UserController) RegisterRoutes(router *gin.RouterGroup) {
 // sign out. Behind the MFA gate, such a session could never be revoked.
 func (c *UserController) RegisterSessionRoutes(router *gin.RouterGroup) {
 	router.POST("/users/logout", c.SignOut)
+	router.POST("/users/logout-all", c.SignOutEverywhere)
 }
 
 func (c *UserController) RegisterProtectedRoutes(router *gin.RouterGroup) {
@@ -120,6 +125,10 @@ func (c *UserController) SignIn(ctx *gin.Context) {
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	if response.Token, err = user_middleware.DeliverSession(ctx, c.userService, response.Token); err != nil {
+		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to start the session"})
+		return
+	}
 
 	ctx.JSON(http.StatusOK, response)
 }
@@ -142,6 +151,102 @@ func (c *UserController) SignOut(ctx *gin.Context) {
 		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to log out"})
 		return
 	}
+
+	ctx.JSON(http.StatusOK, gin.H{"message": "Logged out successfully"})
+}
+
+// SignOutEverywhere
+// @Summary Sign out of every session
+// @Description Ends every session of the caller, this one included: other browsers and devices are signed out within seconds. Personal access tokens and OAuth apps are not sessions and keep working; revoke them on their own pages.
+// @Tags users
+// @Produce json
+// @Security BearerAuth
+// @Success 200 {object} map[string]string
+// @Failure 401 {object} map[string]string
+// @Failure 500 {object} map[string]string
+// @Router /users/logout-all [post]
+func (c *UserController) SignOutEverywhere(ctx *gin.Context) {
+	user, ok := user_middleware.GetUserFromContext(ctx)
+	if !ok {
+		ctx.JSON(http.StatusUnauthorized, gin.H{"error": "User not authenticated"})
+		return
+	}
+
+	if err := c.userService.SignOutEverywhere(user, bearerToken(ctx)); err != nil {
+		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to sign out everywhere"})
+		return
+	}
+	user_middleware.ClearRefreshCookie(ctx)
+
+	ctx.JSON(http.StatusOK, gin.H{"message": "Signed out of every session"})
+}
+
+// RefreshSession
+// @Summary Renew a browser session
+// @Description For the web UI: rotates the refresh cookie and returns a new short-lived access token. Requires the X-Obzly-Session: cookie header. Without a cookie, a bearer token from before browser sessions is exchanged once for one (and stops working).
+// @Tags users
+// @Produce json
+// @Param X-Obzly-Session header string true "cookie"
+// @Success 200 {object} users_dto.SignInResponseDTO
+// @Failure 401 {object} map[string]string
+// @Failure 403 {object} map[string]string
+// @Failure 503 {object} map[string]string
+// @Router /users/session/refresh [post]
+func (c *UserController) RefreshSession(ctx *gin.Context) {
+	if !user_middleware.WantsBrowserSession(ctx) || !user_middleware.SameOriginRequest(ctx) {
+		ctx.JSON(http.StatusForbidden, gin.H{"error": "Session refresh is only for the web UI"})
+		return
+	}
+
+	var session *users_services.BrowserSession
+	var err error
+	if cookie := user_middleware.RefreshCookie(ctx); cookie != "" {
+		session, err = c.userService.RefreshBrowserSession(cookie)
+	} else if token := bearerToken(ctx); token != "" {
+		session, err = c.userService.StartBrowserSession(token, true)
+	} else {
+		err = users_services.ErrRefreshInvalid
+	}
+	if errors.Is(err, users_services.ErrAuthUnavailable) {
+		ctx.Header("Retry-After", "5")
+		ctx.JSON(http.StatusServiceUnavailable, gin.H{"error": "Sign-in check is temporarily unavailable"})
+		return
+	}
+	if err != nil {
+		user_middleware.ClearRefreshCookie(ctx)
+		ctx.JSON(http.StatusUnauthorized, gin.H{"error": users_services.ErrRefreshInvalid.Error()})
+		return
+	}
+
+	user_middleware.SetRefreshCookie(ctx, session)
+	ctx.JSON(http.StatusOK, user_dto.SignInResponseDTO{
+		UserID: session.UserID, Email: session.Email, Token: session.AccessToken,
+	})
+}
+
+// EndSession
+// @Summary End a browser session
+// @Description For the web UI's sign-out: revokes the refresh cookie's session and the presented access token, and clears the cookie.
+// @Tags users
+// @Produce json
+// @Success 200 {object} map[string]string
+// @Router /users/session/end [post]
+func (c *UserController) EndSession(ctx *gin.Context) {
+	if !user_middleware.WantsBrowserSession(ctx) || !user_middleware.SameOriginRequest(ctx) {
+		ctx.JSON(http.StatusForbidden, gin.H{"error": "Session sign-out is only for the web UI"})
+		return
+	}
+	if err := c.userService.EndBrowserSession(user_middleware.RefreshCookie(ctx)); err != nil {
+		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to log out"})
+		return
+	}
+	if token := bearerToken(ctx); token != "" {
+		if err := c.userService.SignOut(token); err != nil {
+			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to log out"})
+			return
+		}
+	}
+	user_middleware.ClearRefreshCookie(ctx)
 
 	ctx.JSON(http.StatusOK, gin.H{"message": "Logged out successfully"})
 }
@@ -236,7 +341,8 @@ func (c *UserController) ChangePassword(ctx *gin.Context) {
 		return
 	}
 
-	ctx.JSON(http.StatusOK, gin.H{"message": "Password changed successfully"})
+	// The change ended every session; the caller, who just proved the password, keeps theirs.
+	c.respondWithNewSession(ctx, user.ID, "Password changed successfully")
 }
 
 // InviteUser
@@ -355,7 +461,8 @@ func (c *UserController) UpdateUserInfo(ctx *gin.Context) {
 		return
 	}
 
-	if err := c.userService.UpdateUserInfo(user.ID, &request); err != nil {
+	emailChanged, err := c.userService.UpdateUserInfo(user.ID, &request)
+	if err != nil {
 		switch {
 		case errors.Is(err, users_services.ErrCurrentPasswordIncorrect):
 			ctx.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
@@ -370,6 +477,11 @@ func (c *UserController) UpdateUserInfo(ctx *gin.Context) {
 		return
 	}
 
+	if emailChanged {
+		// Every other session ended with the email change; this one continues.
+		c.respondWithNewSession(ctx, user.ID, "User info updated successfully")
+		return
+	}
 	ctx.JSON(http.StatusOK, gin.H{"message": "User info updated successfully"})
 }
 
@@ -445,6 +557,7 @@ func (c *UserController) GenerateOAuthState(ctx *gin.Context) {
 // @Success 200 {object} users_dto.OAuthCallbackResponseDTO
 // @Failure 400 {object} map[string]string
 // @Failure 501 {object} map[string]string
+// @Failure 429 {object} map[string]string "Rate limit exceeded"
 // @Router /auth/github/callback [post]
 func (c *UserController) HandleGitHubOAuth(ctx *gin.Context) {
 	env := config.GetEnv()
@@ -459,9 +572,18 @@ func (c *UserController) HandleGitHubOAuth(ctx *gin.Context) {
 		return
 	}
 
+	if err := c.userService.CheckOAuthCallbackRate("github", ctx.ClientIP()); err != nil {
+		writeOAuthCallbackRateError(ctx, err)
+		return
+	}
+
 	response, err := c.userService.HandleGitHubOAuth(request.Code, request.RedirectUri, request.State)
 	if err != nil {
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if response.Token, err = user_middleware.DeliverSession(ctx, c.userService, response.Token); err != nil {
+		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to start the session"})
 		return
 	}
 
@@ -478,6 +600,7 @@ func (c *UserController) HandleGitHubOAuth(ctx *gin.Context) {
 // @Success 200 {object} users_dto.OAuthCallbackResponseDTO
 // @Failure 400 {object} map[string]string
 // @Failure 501 {object} map[string]string
+// @Failure 429 {object} map[string]string "Rate limit exceeded"
 // @Router /auth/google/callback [post]
 func (c *UserController) HandleGoogleOAuth(ctx *gin.Context) {
 	env := config.GetEnv()
@@ -492,9 +615,18 @@ func (c *UserController) HandleGoogleOAuth(ctx *gin.Context) {
 		return
 	}
 
+	if err := c.userService.CheckOAuthCallbackRate("google", ctx.ClientIP()); err != nil {
+		writeOAuthCallbackRateError(ctx, err)
+		return
+	}
+
 	response, err := c.userService.HandleGoogleOAuth(request.Code, request.RedirectUri, request.State)
 	if err != nil {
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if response.Token, err = user_middleware.DeliverSession(ctx, c.userService, response.Token); err != nil {
+		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to start the session"})
 		return
 	}
 
@@ -553,6 +685,10 @@ func (c *UserController) HandleSSOCallback(ctx *gin.Context) {
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	if response.Token, err = user_middleware.DeliverSession(ctx, c.userService, response.Token); err != nil {
+		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to start the session"})
+		return
+	}
 
 	ctx.JSON(http.StatusOK, response)
 }
@@ -601,12 +737,51 @@ func (c *UserController) ExchangeCentralAssertion(ctx *gin.Context) {
 	ctx.JSON(http.StatusOK, response)
 }
 
+// respondWithNewSession answers a request that ended all of the user's
+// sessions (password or email change) with a new one for this client, carrying
+// over how the current session satisfied MFA.
+func (c *UserController) respondWithNewSession(ctx *gin.Context, userID uuid.UUID, message string) {
+	user, err := c.userService.GetUserByID(userID)
+	if err == nil {
+		var response *user_dto.SignInResponseDTO
+		response, err = c.userService.GenerateAccessTokenWithOptions(user, users_services.AccessTokenOptions{
+			ExtraClaims: user_middleware.SessionExtraClaims(ctx), NotASignIn: true,
+		})
+		if err == nil {
+			var token string
+			if token, err = user_middleware.DeliverSession(ctx, c.userService, response.Token); err == nil {
+				ctx.JSON(http.StatusOK, gin.H{"message": message, "token": token, "userId": user.ID})
+				return
+			}
+		}
+	}
+	logger.GetLogger().Warn("Failed to issue a new session after ending the others", "user", userID, "error", err)
+	ctx.JSON(http.StatusOK, gin.H{"message": message + "; sign in again"})
+}
+
+func bearerToken(ctx *gin.Context) string {
+	token := ctx.GetHeader("Authorization")
+	if len(token) > 7 && strings.EqualFold(token[:7], "Bearer ") {
+		return token[7:]
+	}
+	return ""
+}
+
 // inviteLink builds the emailed link on PUBLIC_URL only. The request's Host would let
 // whoever sends the invite pick where the token goes, in a mail from this deployment.
+// The token is in the fragment, which browsers never send to a server or proxy.
 func inviteLink(publicURL, token, email string) (string, bool) {
 	if publicURL == "" {
 		return "", false
 	}
-	return fmt.Sprintf("%s/?invite=%s&email=%s", strings.TrimRight(publicURL, "/"),
+	return fmt.Sprintf("%s/#invite=%s&email=%s", strings.TrimRight(publicURL, "/"),
 		url.QueryEscape(token), url.QueryEscape(email)), true
+}
+
+func writeOAuthCallbackRateError(ctx *gin.Context, err error) {
+	if errors.Is(err, users_services.ErrLoginRateLimited) {
+		ctx.JSON(http.StatusTooManyRequests, gin.H{"error": err.Error()})
+		return
+	}
+	ctx.JSON(http.StatusServiceUnavailable, gin.H{"error": "Sign-in is temporarily unavailable, try again shortly"})
 }

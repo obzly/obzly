@@ -34,8 +34,9 @@ interface PanelFrame {
 const baseUrl = (projectId: string) => `${getApiBase()}/projects/dashboards/${projectId}`;
 
 export const dashboardApi = {
+  /** Summaries without panels: get() reads one dashboard whole. */
   async list(projectId: string): Promise<ListDashboardsResponse> {
-    return apiHelper.fetchGetJson(baseUrl(projectId), new RequestOptions());
+    return apiHelper.fetchGetJson(`${baseUrl(projectId)}?view=summary`, new RequestOptions());
   },
 
   async get(projectId: string, dashboardId: string): Promise<Dashboard> {

@@ -15,6 +15,9 @@ export interface UserProfile {
   lastActiveAt?: string | null;
   /** An authenticator is set up. */
   mfaEnabled?: boolean;
+  /** Admin list only: false when nobody vouched for the email (self sign-up or a
+   * self-service change). Such an account can block the real owner's first SSO sign-in. */
+  emailVerified?: boolean;
   plan?: UserPlan;
   /** The bootstrap super-admin ("admin", "superadmin" on a control plane, or ADMIN_EMAIL). */
   isRootAdmin?: boolean;

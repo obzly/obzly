@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	metrics_core "obzly/internal/features/metrics/core"
 	"obzly/internal/storage"
 
 	"github.com/google/uuid"
@@ -100,4 +101,71 @@ func Test_UpdateLabelIndex_WhenEntriesLeftOut_RecordsTheGap(t *testing.T) {
 	}))
 	_, to = gap()
 	require.WithinDuration(t, start.Add(25*time.Minute), *to, time.Second, "a known value refreshed")
+}
+
+// Every flush used to move last_seen on every active value, rewriting the
+// row and its index entries; now only a sighting LabelIndexLastSeenStep newer
+// (or an earlier first sighting) changes the row.
+func Test_UpdateLabelIndex_SeenAgainWithinTheStep_LeavesTheRowAlone(t *testing.T) {
+	projectID := uuid.New()
+	t.Cleanup(func() {
+		storage.GetDb().Exec(`DELETE FROM metric_label_index WHERE project_id = ?`, projectID)
+		storage.GetDb().Exec(`DELETE FROM metric_name_index WHERE project_id = ?`, projectID)
+	})
+	start := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	flush := func(seen time.Time) {
+		require.NoError(t, updateLabelIndex(projectID, map[uint64]*seriesEntry{1: {
+			metricName: "http_requests", labels: `{"pod":"web-1"}`, metricType: "counter",
+			firstSeen: seen, lastSeen: seen,
+		}}))
+	}
+	type row struct {
+		LastSeen time.Time
+		Xmin     string
+	}
+	read := func(table string) row {
+		var r row
+		require.NoError(t, storage.GetDb().Raw(`SELECT last_seen, xmin::text AS xmin FROM `+table+
+			` WHERE project_id = ?`, projectID).Scan(&r).Error)
+		return r
+	}
+
+	flush(start)
+	label, name := read("metric_label_index"), read("metric_name_index")
+
+	flush(start.Add(time.Minute))
+	require.Equal(t, label, read("metric_label_index"), "not rewritten")
+	require.Equal(t, name, read("metric_name_index"), "not rewritten")
+
+	later := start.Add(metrics_core.LabelIndexLastSeenStep + time.Minute)
+	flush(later)
+	require.WithinDuration(t, later, read("metric_label_index").LastSeen, time.Second)
+	require.WithinDuration(t, later, read("metric_name_index").LastSeen, time.Second)
+}
+
+// The cap check counted up to 2M rows on every flush; a recent count now
+// answers until the rows written since may reach the cap.
+func Test_IndexFull_RecentCount_AnswersUntilWritesMayReachTheCap(t *testing.T) {
+	projectID := uuid.New()
+	t.Cleanup(func() { storage.GetDb().Exec(`DELETE FROM metric_name_index WHERE project_id = ?`, projectID) })
+	insert := func(name string) {
+		require.NoError(t, storage.GetDb().Exec(`INSERT INTO metric_name_index
+			(project_id, metric_name, metric_type, first_seen, last_seen) VALUES (?, ?, 'gauge', now(), now())`,
+			projectID, name).Error)
+	}
+
+	full, err := indexFull("metric_name_index", projectID, 2)
+	require.NoError(t, err)
+	require.False(t, full)
+
+	insert("a")
+	insert("b")
+	full, err = indexFull("metric_name_index", projectID, 2)
+	require.NoError(t, err)
+	require.False(t, full, "answered from the count, which saw no rows")
+
+	indexGrew("metric_name_index", projectID, 2)
+	full, err = indexFull("metric_name_index", projectID, 2)
+	require.NoError(t, err)
+	require.True(t, full, "writes may have reached the cap, so it counts again")
 }

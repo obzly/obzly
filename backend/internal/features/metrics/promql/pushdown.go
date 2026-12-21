@@ -20,7 +20,6 @@ import (
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/parser"
 	"github.com/prometheus/prometheus/storage"
-	"github.com/prometheus/prometheus/tsdb/chunks"
 )
 
 // pushdownPrefix names the series that stand in for pushed-down results.
@@ -122,11 +121,16 @@ func pushDown(
 		return base, expression, nil
 	}
 	var requests []*metrics_core.RangeFunctionRequestDTO
-	walkPushable(expr, func(node parser.Expr, request *metrics_core.RangeFunctionRequestDTO) parser.Expr {
-		request.StartMs, request.EndMs, request.StepMs = startMs, endMs, stepMs
-		requests = append(requests, request)
-		return node
-	})
+	top := evalWindow{startMs: startMs, endMs: endMs, stepMs: stepMs}
+	walkPushable(
+		expr,
+		top,
+		func(node parser.Expr, request *metrics_core.RangeFunctionRequestDTO, at evalWindow) parser.Expr {
+			request.StartMs, request.EndMs, request.StepMs = at.startMs, at.endMs, at.stepMs
+			requests = append(requests, request)
+			return node
+		},
+	)
 	if len(requests) == 0 {
 		telemetry.PromQLPushdown.WithLabelValues("unsupported").Inc()
 		return base, expression, nil
@@ -136,34 +140,37 @@ func pushDown(
 		return nil, "", &StorageError{Err: err}
 	}
 
-	results := map[string]*metrics_core.RangeFunctionResponseDTO{}
+	results := map[string]pushedResult{}
 	next := 0
-	rewritten := walkPushable(expr, func(node parser.Expr, _ *metrics_core.RangeFunctionRequestDTO) parser.Expr {
-		outcome := outcomes[next]
-		next++
-		if !outcome.ok {
-			return node
-		}
-		name := pushdownPrefix + strconv.Itoa(len(results)) + "__"
-		results[name] = outcome.response
-		return &parser.ParenExpr{Expr: &parser.BinaryExpr{
-			Op: parser.ADD,
-			LHS: &parser.VectorSelector{
-				Name: name,
-				LabelMatchers: []*labels.Matcher{
-					labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, name),
+	rewritten := walkPushable(
+		expr,
+		top,
+		func(node parser.Expr, _ *metrics_core.RangeFunctionRequestDTO, at evalWindow) parser.Expr {
+			outcome := outcomes[next]
+			next++
+			if !outcome.ok {
+				return node
+			}
+			name := pushdownPrefix + strconv.Itoa(len(results)) + "__"
+			results[name] = pushedResult{response: outcome.response, at: at}
+			return &parser.ParenExpr{Expr: &parser.BinaryExpr{
+				Op: parser.ADD,
+				LHS: &parser.VectorSelector{
+					Name: name,
+					LabelMatchers: []*labels.Matcher{
+						labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, name),
+					},
 				},
-			},
-			RHS: &parser.NumberLiteral{Val: 0},
-		}}
-	})
+				RHS: &parser.NumberLiteral{Val: 0},
+			}}
+		},
+	)
 	if len(results) == 0 {
 		telemetry.PromQLPushdown.WithLabelValues("fallback").Inc()
 		return base, expression, nil
 	}
 	telemetry.PromQLPushdown.WithLabelValues("pushed").Inc()
-	return &pushdownQueryable{base: base, results: results, startMs: startMs, endMs: endMs, stepMs: stepMs},
-		rewritten.String(), nil
+	return &pushdownQueryable{base: base, results: results}, rewritten.String(), nil
 }
 
 // pushableRequest is node as a storage request, or nil: a supported range
@@ -258,33 +265,68 @@ func unwrapParens(node parser.Expr) parser.Expr {
 }
 
 // walkPushable passes each pushable subtree of node, in a fixed order, to
-// visit and puts what it returns in its place. Subqueries are left alone:
-// they evaluate at their own steps.
+// visit with the steps the engine evaluates it at, and puts what it
+// returns in its place. A subquery's expression is evaluated at the
+// subquery's own steps (the Synthetics p95 over a week); one with an
+// offset, @ or the engine's default step is left alone.
 func walkPushable(
-	node parser.Expr, visit func(parser.Expr, *metrics_core.RangeFunctionRequestDTO) parser.Expr,
+	node parser.Expr,
+	at evalWindow,
+	visit func(parser.Expr, *metrics_core.RangeFunctionRequestDTO, evalWindow) parser.Expr,
 ) parser.Expr {
 	if request := pushableRequest(node); request != nil {
-		return visit(node, request)
+		return visit(node, request, at)
 	}
 	switch n := node.(type) {
 	case *parser.AggregateExpr:
-		n.Expr = walkPushable(n.Expr, visit)
+		n.Expr = walkPushable(n.Expr, at, visit)
 		if n.Param != nil {
-			n.Param = walkPushable(n.Param, visit)
+			n.Param = walkPushable(n.Param, at, visit)
 		}
 	case *parser.BinaryExpr:
-		n.LHS = walkPushable(n.LHS, visit)
-		n.RHS = walkPushable(n.RHS, visit)
+		n.LHS = walkPushable(n.LHS, at, visit)
+		n.RHS = walkPushable(n.RHS, at, visit)
 	case *parser.Call:
 		for i, arg := range n.Args {
-			n.Args[i] = walkPushable(arg, visit)
+			n.Args[i] = walkPushable(arg, at, visit)
 		}
 	case *parser.ParenExpr:
-		n.Expr = walkPushable(n.Expr, visit)
+		n.Expr = walkPushable(n.Expr, at, visit)
 	case *parser.UnaryExpr:
-		n.Expr = walkPushable(n.Expr, visit)
+		n.Expr = walkPushable(n.Expr, at, visit)
+	case *parser.SubqueryExpr:
+		if inner, ok := subqueryWindow(n, at); ok {
+			n.Expr = walkPushable(n.Expr, inner, visit)
+		}
 	}
 	return node
+}
+
+// subqueryWindow is when the engine evaluates subquery's expression inside
+// outer, as promql's subqueryEvaluationTimes: outer's end truncated to its
+// last step, from the first multiple of the subquery's step after
+// outer's start minus the range. false for an offset, @, no explicit step
+// (its default comes from the engine's options), or a step that isn't
+// whole minutes: storage answers whole-minute steps from its partials,
+// while a step near the sample interval returns as many rows as the
+// samples and the engine reads those faster (a week at 30 s: 1.1 s pushed
+// down, 0.6 s in the engine).
+func subqueryWindow(subquery *parser.SubqueryExpr, outer evalWindow) (evalWindow, bool) {
+	if subquery.Step <= 0 || subquery.Step%time.Minute != 0 || subquery.Range <= 0 ||
+		subquery.OriginalOffset != 0 || subquery.Offset != 0 || subquery.Timestamp != nil || subquery.StartOrEnd != 0 {
+		return evalWindow{}, false
+	}
+	interval := subquery.Step.Milliseconds()
+	rangeMs := subquery.Range.Milliseconds()
+	end := outer.endMs
+	if outer.stepMs > 0 {
+		end = outer.startMs + (outer.endMs-outer.startMs)/outer.stepMs*outer.stepMs
+	}
+	start := interval * ((outer.startMs - rangeMs) / interval)
+	if start <= outer.startMs-rangeMs {
+		start += interval
+	}
+	return evalWindow{startMs: start, endMs: end, stepMs: interval}, true
 }
 
 // evaluatePushdowns asks storage for every request, at most
@@ -339,8 +381,20 @@ func evaluatePushdowns(
 // pushdownQueryable serves the pushed-down results by name and everything
 // else from base.
 type pushdownQueryable struct {
-	base                   storage.Queryable
-	results                map[string]*metrics_core.RangeFunctionResponseDTO
+	base    storage.Queryable
+	results map[string]pushedResult
+}
+
+// pushedResult is storage's answer for one subtree and the steps it was
+// evaluated at.
+type pushedResult struct {
+	response *metrics_core.RangeFunctionResponseDTO
+	at       evalWindow
+}
+
+// evalWindow is when the engine evaluates an expression: every stepMs from
+// startMs to endMs (0: once, at startMs).
+type evalWindow struct {
 	startMs, endMs, stepMs int64
 }
 
@@ -364,18 +418,19 @@ func (q *pushdownQuerier) Select(
 		if matcher.Name != model.MetricNameLabel || matcher.Type != labels.MatchEqual {
 			continue
 		}
-		if response, ok := q.results.results[matcher.Value]; ok {
-			return q.results.seriesSet(matcher.Value, response)
+		if result, ok := q.results.results[matcher.Value]; ok {
+			return result.seriesSet(matcher.Value)
 		}
 	}
 	return q.Querier.Select(ctx, sortSeries, hints, matchers...)
 }
 
-// seriesSet is response as series with a point at every step: the value,
-// or a stale marker so the engine's lookback doesn't carry the previous
-// step's value into one storage left empty.
-func (q *pushdownQueryable) seriesSet(name string, response *metrics_core.RangeFunctionResponseDTO) storage.SeriesSet {
-	step := q.stepMs
+// seriesSet is the response as series with a point at every step: the
+// value, or a stale marker so the engine's lookback doesn't carry the
+// previous step's value into one storage left empty.
+func (r pushedResult) seriesSet(name string) storage.SeriesSet {
+	response := r.response
+	step := r.at.stepMs
 	if step <= 0 {
 		step = 1
 	}
@@ -387,9 +442,9 @@ func (q *pushdownQueryable) seriesSet(name string, response *metrics_core.RangeF
 			withName[key] = label
 		}
 		withName[model.MetricNameLabel] = name
-		samples := make([]chunks.Sample, 0, (q.endMs-q.startMs)/step+1)
+		values := make([]float64, 0, (r.at.endMs-r.at.startMs)/step+1)
 		next := 0
-		for t := q.startMs; t <= q.endMs; t += step {
+		for t := r.at.startMs; t <= r.at.endMs; t += step {
 			f := stale
 			for next < len(result.Points) && result.Points[next].TimestampMs < t {
 				next++
@@ -397,9 +452,9 @@ func (q *pushdownQueryable) seriesSet(name string, response *metrics_core.RangeF
 			if next < len(result.Points) && result.Points[next].TimestampMs == t {
 				f = result.Points[next].Value
 			}
-			samples = append(samples, floatSample{t: t, f: f})
+			values = append(values, f)
 		}
-		series = append(series, storage.NewListSeries(labels.FromMap(withName), samples))
+		series = append(series, newStepSeries(labels.FromMap(withName), r.at.startMs, step, values))
 	}
 	sortByLabels(series)
 	return &sliceSeriesSet{series: series, idx: -1}

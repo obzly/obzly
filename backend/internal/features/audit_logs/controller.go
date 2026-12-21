@@ -74,6 +74,7 @@ func (c *AuditLogController) GetMCPUsage(ctx *gin.Context) {
 // @Security BearerAuth
 // @Param limit query int false "Limit number of results" default(100)
 // @Param offset query int false "Offset for pagination" default(0)
+// @Param cursor query string false "The previous page's nextCursor (createdAt sort only); offset is then ignored"
 // @Param beforeDate query string false "Filter logs created before this date (RFC3339 format)" format(date-time)
 // @Param user query string false "Search user name or email (case-insensitive substring)"
 // @Param action query string false "Search the log message (case-insensitive substring)"
@@ -105,7 +106,7 @@ func (c *AuditLogController) GetGlobalAuditLogs(ctx *gin.Context) {
 			ctx.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
 			return
 		}
-		if errors.Is(err, ErrInvalidTokenFilter) {
+		if errors.Is(err, ErrInvalidTokenFilter) || errors.Is(err, ErrInvalidCursor) {
 			ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
@@ -126,6 +127,7 @@ func (c *AuditLogController) GetGlobalAuditLogs(ctx *gin.Context) {
 // @Param userId path string true "User ID"
 // @Param limit query int false "Limit number of results" default(100)
 // @Param offset query int false "Offset for pagination" default(0)
+// @Param cursor query string false "The previous page's nextCursor; offset is then ignored"
 // @Param beforeDate query string false "Filter logs created before this date (RFC3339 format)" format(date-time)
 // @Success 200 {object} GetAuditLogsResponse
 // @Failure 400 {object} map[string]string
@@ -156,6 +158,10 @@ func (c *AuditLogController) GetUserAuditLogs(ctx *gin.Context) {
 	if err != nil {
 		if err.Error() == "insufficient permissions to view user audit logs" {
 			ctx.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+			return
+		}
+		if errors.Is(err, ErrInvalidCursor) {
+			ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
 		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to retrieve audit logs"})

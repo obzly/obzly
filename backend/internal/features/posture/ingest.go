@@ -130,6 +130,7 @@ func (s *Service) merge(tx *gorm.DB, projectID, connectionID uuid.UUID, batch sp
 	}
 	seen := map[string]bool{}
 	var events []Event
+	var created, updated []*Finding
 	for _, incoming := range batch.Findings {
 		key := findingKey(incoming.Control, incoming.ResourceKey)
 		if seen[key] {
@@ -141,9 +142,7 @@ func (s *Service) merge(tx *gorm.DB, projectID, connectionID uuid.UUID, batch sp
 			finding = &Finding{ID: uuid.New(), ProjectID: projectID, ConnectionID: connectionID, FirstSeen: scanned,
 				Status: StatusOpen}
 			fill(finding, batch, incoming, scanned)
-			if err := tx.Create(finding).Error; err != nil {
-				return err
-			}
+			created = append(created, finding)
 			events = append(events, event(finding, EventOpened, scanned, "", ""))
 			continue
 		}
@@ -153,24 +152,40 @@ func (s *Service) merge(tx *gorm.DB, projectID, connectionID uuid.UUID, batch sp
 			finding.Status, finding.ResolvedAt = StatusOpen, nil
 			events = append(events, event(finding, EventReopened, scanned, "", ""))
 		}
-		if err := tx.Save(finding).Error; err != nil {
+		updated = append(updated, finding)
+	}
+	// A few statements per batch, not one per finding: a scan of a large account carries
+	// thousands of findings.
+	if len(created) > 0 {
+		if err := tx.CreateInBatches(created, 500).Error; err != nil {
+			return err
+		}
+	}
+	if len(updated) > 0 {
+		if err := tx.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "id"}},
+			DoUpdates: clause.AssignmentColumns(mergedColumns),
+		}).CreateInBatches(updated, 500).Error; err != nil {
 			return err
 		}
 	}
 
 	resolvers := okRuns(runs)
+	var resolved []uuid.UUID
 	for i := range existing {
 		finding := &existing[i]
 		if finding.Status != StatusOpen || seen[findingKey(finding.Control, finding.ResourceKey)] ||
 			!resolves(resolvers, finding) {
 			continue
 		}
-		resolvedAt := scanned
-		if err := tx.Model(&Finding{}).Where("id = ?", finding.ID).
-			Updates(map[string]any{"status": StatusResolved, "resolved_at": resolvedAt}).Error; err != nil {
+		resolved = append(resolved, finding.ID)
+		events = append(events, event(finding, EventResolved, scanned, "", ""))
+	}
+	for chunk := range slices.Chunk(resolved, 1000) {
+		if err := tx.Model(&Finding{}).Where("id IN ?", chunk).
+			Updates(map[string]any{"status": StatusResolved, "resolved_at": scanned}).Error; err != nil {
 			return err
 		}
-		events = append(events, event(finding, EventResolved, scanned, "", ""))
 	}
 	if len(events) > 0 {
 		if err := tx.CreateInBatches(events, 500).Error; err != nil {
@@ -291,6 +306,14 @@ func validateBatch(batch spec.PostureBatch) error {
 func dropStaleChunks(ctx context.Context, now time.Time) error {
 	return storage.GetDb().WithContext(ctx).
 		Exec(`DELETE FROM posture_batches WHERE received_at < ?`, now.Add(-staleChunksAfter)).Error
+}
+
+// mergedColumns are what a batch sets on a finding it carries again; suppression is the
+// user's and stays.
+var mergedColumns = []string{
+	"connection_name", "provider", "account", "region", "source", "control", "check_id", "title", "severity",
+	"resource_key", "resource_type", "standards", "evidence", "remediation_url", "status", "last_seen",
+	"resolved_at",
 }
 
 func findingKey(control, resource string) string { return control + "\x00" + resource }

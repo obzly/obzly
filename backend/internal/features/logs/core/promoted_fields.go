@@ -44,6 +44,11 @@ var SourceIndexFields = []string{
 // sources didn't log in the search window.
 const RecentValuesWindow = 36 * time.Hour
 
+// SourceLastSeenStep: a flush moves a log_source_index row's last_seen only
+// once it is this much newer, instead of rewriting every active source's row
+// (and its index entries) on each flush. Readers widen their windows by it.
+const SourceLastSeenStep = 10 * time.Minute
+
 // IsSourceIndexField reports whether field (normalized) is in SourceIndexFields.
 func IsSourceIndexField(field string) bool {
 	return slices.Contains(SourceIndexFields, field)

@@ -103,7 +103,12 @@ func (c *MetricCompactor) CompactSmallSegments(projectID uuid.UUID) (*Compaction
 			return result, err
 		}
 	}
-	return result, errors.Join(c.RollupColdSegments(projectID), c.BuildPartials(projectID))
+	// One listing (after the merges) serves both.
+	records, err := c.segmentRepo.ListSlim(projectID, "metrics")
+	if err != nil {
+		return result, fmt.Errorf("failed to list segments: %w", err)
+	}
+	return result, errors.Join(c.rollupColdSegments(projectID, records), c.buildPartials(projectID, records))
 }
 
 // RollupColdSegments builds the 5m and 1h rollups of cold (L2) metrics
@@ -111,10 +116,14 @@ func (c *MetricCompactor) CompactSmallSegments(projectID uuid.UUID) (*Compaction
 // segment is final, so its rollups never go stale; a missing one is built
 // on a later pass.
 func (c *MetricCompactor) RollupColdSegments(projectID uuid.UUID) error {
-	records, err := c.segmentRepo.ListByProject(projectID, "metrics")
+	records, err := c.segmentRepo.ListSlim(projectID, "metrics")
 	if err != nil {
 		return fmt.Errorf("failed to list segments: %w", err)
 	}
+	return c.rollupColdSegments(projectID, records)
+}
+
+func (c *MetricCompactor) rollupColdSegments(projectID uuid.UUID, records []*segments.SegmentRecord) error {
 	built, err := c.rollupsBySource(projectID)
 	if err != nil {
 		return err
@@ -153,7 +162,16 @@ func (c *MetricCompactor) AgeOut(projectID uuid.UUID, rawBefore, rollupsBefore t
 	partials1mBefore := segments.MetricPartials1mCutoff(time.Now().UTC())
 	var expired, aging []*segments.SegmentRecord
 	for _, stream := range allStreams {
-		records, err := c.segmentRepo.ListByProject(projectID, stream)
+		// Only rows the switch below can pick: the newest bound it uses
+		// for stream.
+		before := rollupsBefore
+		if stream == "metrics" || isPartials(stream) {
+			before = rawBefore
+		}
+		if stream == segments.MetricPartials1mStream {
+			before = latest(before, partials1mBefore.Add(time.Microsecond))
+		}
+		records, err := c.segmentRepo.ListExpired(projectID, stream, before)
 		if err != nil {
 			return 0, fmt.Errorf("failed to list segments: %w", err)
 		}
@@ -204,7 +222,7 @@ var errNotReadable = errors.New("neither local nor uploaded yet")
 func (c *MetricCompactor) rollupsBySource(projectID uuid.UUID) (map[string]map[string]*segments.SegmentRecord, error) {
 	built := map[string]map[string]*segments.SegmentRecord{}
 	for stream := range segments.RollupStreams {
-		rollups, err := c.segmentRepo.ListByProject(projectID, stream)
+		rollups, err := c.segmentRepo.ListSlim(projectID, stream)
 		if err != nil {
 			return nil, fmt.Errorf("failed to list rollups: %w", err)
 		}
@@ -279,13 +297,13 @@ func (c *MetricCompactor) rollUp(record *segments.SegmentRecord, missing []strin
 }
 
 func (c *MetricCompactor) compactStream(projectID uuid.UUID, stream string, result *CompactionResult) error {
-	records, err := c.segmentRepo.ListByProject(projectID, stream)
+	records, err := c.segmentRepo.ListCompactable(projectID, stream)
 	if err != nil {
 		return fmt.Errorf("failed to list segments: %w", err)
 	}
 
 	plan := segments.PlanCompaction(segments.Compactable(records), time.Now().UTC())
-	if err := c.segmentRepo.SetLevel(idsOf(plan.Promote), segments.LevelCompacted); err != nil {
+	if err := c.segmentRepo.SetLevel(plan.Promote, segments.LevelCompacted); err != nil {
 		return fmt.Errorf("failed to promote segments: %w", err)
 	}
 
@@ -301,7 +319,10 @@ func (c *MetricCompactor) compactStream(projectID uuid.UUID, stream string, resu
 			continue
 		}
 
-		if err := c.segmentRepo.RecordCompactionAttempt(idsOf(group)); err != nil {
+		if err := c.segmentRepo.LoadStats(group); err != nil {
+			return err
+		}
+		if err := c.segmentRepo.RecordCompactionAttempt(group); err != nil {
 			return fmt.Errorf("failed to record compaction attempt: %w", err)
 		}
 		merged, err := c.compactor.MergeSegmentsAt(group, c.dataDir, planned.Level)
@@ -364,7 +385,7 @@ func (c *MetricCompactor) DeleteAllForProject(projectID uuid.UUID) (int, error) 
 // deleteSegments removes catalog rows before files: a stale catalog row
 // fails every future query, a stale file only leaks disk.
 func (c *MetricCompactor) deleteSegments(records []*segments.SegmentRecord) error {
-	if err := c.segmentRepo.DeleteByIDs(idsOf(records)); err != nil {
+	if err := c.segmentRepo.DeleteRecords(records); err != nil {
 		return err
 	}
 
@@ -384,14 +405,6 @@ func (c *MetricCompactor) discardSegmentData(records []*segments.SegmentRecord) 
 	return segments.DeleteNow(context.Background(), c.compactor, c.objectStore, records, nil)
 }
 
-func idsOf(records []*segments.SegmentRecord) []uuid.UUID {
-	ids := make([]uuid.UUID, len(records))
-	for i, record := range records {
-		ids[i] = record.ID
-	}
-	return ids
-}
-
 // MigrateLegacySegment rewrites one version 1 segment with normalized names
 // (see segments.MigrateLegacySegment).
 func (c *MetricCompactor) MigrateLegacySegment(ctx context.Context, record *segments.SegmentRecord) error {
@@ -405,4 +418,11 @@ func isPartials(stream string) bool {
 		}
 	}
 	return false
+}
+
+func latest(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
 }

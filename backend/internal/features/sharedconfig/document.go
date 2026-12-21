@@ -56,7 +56,9 @@ var (
 	// be read.
 	ErrSiteKeyUnavailable = errors.New("the Site's key could not be read")
 	ErrNoPendingKey       = errors.New("this Site has no changed key to accept")
-	ErrKeyMismatch        = errors.New("the Site's changed key is not the one shown; reload and check again")
+	// ErrNotModified: the Site already applied the version it would get.
+	ErrNotModified = errors.New("the Site already has this version")
+	ErrKeyMismatch = errors.New("the Site's changed key is not the one shown; reload and check again")
 
 	appliedVersionPattern = regexp.MustCompile(`^[0-9a-f]{1,64}$`)
 )
@@ -66,6 +68,9 @@ type SiteAuth struct {
 	Time    string
 	Applied string
 	MAC     string
+	// IfNoneMatch is the version the Site holds (If-None-Match): with the
+	// signed Applied equal to it, an unchanged document is answered 304.
+	IfNoneMatch string
 }
 
 // SharedChannel is a channel defined on the control plane. Config is the
@@ -299,9 +304,13 @@ func Document(ctx context.Context, siteID string, auth SiteAuth) (string, error)
 		recheckKey(ctx, &site)
 		return "", ErrSiteUnauthenticated
 	}
-	plain, version, err := (&payloadSource{}).payloadFor(siteID)
+	plain, version, err := payloads.get(siteID, &payloadSource{}, now)
 	if err != nil {
 		return "", err
+	}
+	if auth.IfNoneMatch != "" && auth.IfNoneMatch == auth.Applied && auth.Applied == version {
+		recordFetch(ctx, siteID, auth, version, now)
+		return "", ErrNotModified
 	}
 	sealed, err := Seal(key, plain)
 	if err != nil {
@@ -312,22 +321,7 @@ func Document(ctx context.Context, siteID string, auth SiteAuth) (string, error)
 	if err != nil {
 		return "", err
 	}
-	// A replayed request still gets the document (sealed to the Site, so useless to
-	// anyone else) but must not move the Site's reported state. A twin replica signing
-	// the same second and version lands here too; the first one already reported it.
-	if !firstUse(ctx, siteID, auth.MAC) {
-		return raw, nil
-	}
-	// The Site proved it holds the pinned key, so a different key read from
-	// its address since is not its own.
-	updates := map[string]any{
-		"shared_config_version": version, "shared_config_fetched_at": now, "shared_config_pending_key": "",
-	}
-	if appliedVersionPattern.MatchString(auth.Applied) {
-		updates["shared_config_applied_version"] = auth.Applied
-		updates["shared_config_applied_reported_at"] = now
-	}
-	_ = storage.GetDb().Model(&control_plane_models.Site{}).Where("id = ?", siteID).Updates(updates).Error
+	recordFetch(ctx, siteID, auth, version, now)
 	return raw, nil
 }
 
@@ -338,9 +332,10 @@ func SyncStatus() ([]SiteSync, error) {
 		return nil, err
 	}
 	source := &payloadSource{}
+	now := time.Now().UTC()
 	statuses := make([]SiteSync, 0, len(sites))
 	for _, site := range sites {
-		_, version, err := source.payloadFor(site.ID)
+		_, version, err := payloads.get(site.ID, source, now)
 		if err != nil {
 			return nil, err
 		}
@@ -584,6 +579,26 @@ func readSiteKey(ctx context.Context, site *control_plane_models.Site) (string, 
 		return "", errors.New("the Site publishes no shared-config key (it is older than this control plane)")
 	}
 	return info.SharedConfigKey, nil
+}
+
+// recordFetch stores what siteID was served and reports it applied. A
+// replayed request must not move the Site's reported state; a twin replica
+// signing the same second and version lands here too, after the first one
+// already reported it.
+func recordFetch(ctx context.Context, siteID string, auth SiteAuth, version string, now time.Time) {
+	if !firstUse(ctx, siteID, auth.MAC) {
+		return
+	}
+	// The Site proved it holds the pinned key, so a different key read from
+	// its address since is not its own.
+	updates := map[string]any{
+		"shared_config_version": version, "shared_config_fetched_at": now, "shared_config_pending_key": "",
+	}
+	if appliedVersionPattern.MatchString(auth.Applied) {
+		updates["shared_config_applied_version"] = auth.Applied
+		updates["shared_config_applied_reported_at"] = now
+	}
+	_ = storage.GetDb().Model(&control_plane_models.Site{}).Where("id = ?", siteID).Updates(updates).Error
 }
 
 // firstUse records a signed request's MAC for longer than the accepted time window and

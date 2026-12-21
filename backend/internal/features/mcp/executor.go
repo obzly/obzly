@@ -61,8 +61,13 @@ var (
 	centralCallAllowlist = &callAllowlist{}
 )
 
+// limitedTokenCentralCalls: central endpoints with no site or project data
+// beyond what scopedResponse narrows, open to a limited token.
+var limitedTokenCentralCalls = &callAllowlist{}
+
 func init() {
 	allowCentralCalls(http.MethodGet, "/control-plane/sites", "/site/info")
+	limitedTokenCentralCalls.add(http.MethodGet, "/control-plane/sites", "/site/info")
 
 	allowSiteCalls(http.MethodGet,
 		"/projects", "/users/me",
@@ -150,13 +155,21 @@ func (e *apiExecutor) siteCall(
 }
 
 // centralCall calls an endpoint served by this server itself (identity, site list).
+// A token limited to some sites or projects reaches only the endpoints whose
+// answer is narrowed to them (scopedResponse) or holds no site or project
+// data (limitedTokenCentralCalls): central data spans every site.
 func (e *apiExecutor) centralCall(
 	ctx context.Context, user *users_models.User, method, path string, query url.Values, out any,
 ) error {
 	if err := centralCallAllowlist.check(method, path); err != nil {
 		return err
 	}
-	if filter := scopedResponse(ctx, true, method, path); filter != nil {
+	filter := scopedResponse(ctx, true, method, path)
+	if grant := grantFrom(ctx); grant.limited() && filter == nil && !limitedTokenCentralCalls.matches(method, path) {
+		return &scopeError{"this token is limited to some sites or projects, and " + path +
+			" spans all of them: use a token without site or project limits"}
+	}
+	if filter != nil {
 		var raw json.RawMessage
 		if err := e.call(ctx, user, method, "/api/v1"+path, query, nil, &raw); err != nil {
 			return err

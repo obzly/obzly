@@ -319,7 +319,10 @@ export const statusRows = (
   const byGroup = new Map<string, AggregationBucket[]>();
   for (const bucket of buckets) {
     const key = bucket.groupKey || '(none)';
-    byGroup.set(key, [...(byGroup.get(key) ?? []), bucket]);
+    // Appended in place: copying the list per bucket was quadratic in a group's points.
+    const group = byGroup.get(key);
+    if (group) group.push(bucket);
+    else byGroup.set(key, [bucket]);
   }
   const { first } = gridOf(grid);
 

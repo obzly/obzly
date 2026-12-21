@@ -64,11 +64,11 @@ var sortKeys = map[string][]sortKey{
 	SortHealth:    {{healthOrderSQL, true}},
 	SortKind:      {{kindOrderSQL, true}},
 	SortName:      {},
-	SortCPU:       {{"COALESCE((metrics->>'cpuPercent')::float8, -1)", true}},
-	SortMemory:    {{"COALESCE((metrics->>'memoryPercent')::float8, -1)", true}},
-	SortRestarts:  {{"COALESCE((metrics->>'restarts24h')::float8, -1)", true}},
+	SortCPU:       {{"COALESCE((" + liveMetricsSQL + "->>'cpuPercent')::float8, -1)", true}},
+	SortMemory:    {{"COALESCE((" + liveMetricsSQL + "->>'memoryPercent')::float8, -1)", true}},
+	SortRestarts:  {{"COALESCE((" + liveMetricsSQL + "->>'restarts24h')::float8, -1)", true}},
 	SortAge:       {{"first_seen", false}},
-	SortLastSeen:  {{"last_seen", false}},
+	SortLastSeen:  {{liveLastSeenSQL, false}},
 	SortAttention: {{healthOrderSQL, true}, {leafOrderSQL, true}},
 }
 

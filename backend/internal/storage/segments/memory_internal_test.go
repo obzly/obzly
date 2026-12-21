@@ -64,10 +64,12 @@ func Test_NewWriter_WritersShareOneCappedHandle_AndFlushAfterItsSpillDirectoryWa
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = second.Close() })
 
-	require.Same(t, first.db, second.db, "every writer flushes through one database")
-	limit, threads := handleSettings(t, first.db)
+	db, err := writerHandle.acquire(first.spillRoot)
+	require.NoError(t, err)
+	limit, threads := handleSettings(t, db)
 	require.Equal(t, "366.2 MiB", limit, "WriterMemoryLimit, not 80% of RAM")
 	require.Equal(t, "2", threads)
+	require.NoError(t, writerHandle.release())
 	require.NoError(t, first.Close())
 
 	// The query tail empties its directory after opening its writers, and the
@@ -160,9 +162,49 @@ func Test_NewTokenBlooms_LogsAndAILogsShareOneDatabase(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = aiLogs.Close() })
 
-	require.Same(t, logs.db, aiLogs.db)
-	limit, _ := handleSettings(t, logs.db)
+	db, err := bloomHandle.acquire(logs.spillRoot)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = bloomHandle.release() })
+	other, err := bloomHandle.acquire(aiLogs.spillRoot)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = bloomHandle.release() })
+	require.Same(t, db, other)
+	limit, _ := handleSettings(t, db)
 	require.Equal(t, "366.2 MiB", limit)
+}
+
+// A quiet worker kept its writer and token filter databases, and what
+// DuckDB had cached in them, open for good; they close once idle, and
+// return freed memory after each task.
+func Test_SharedHandle_IdleAfterTheLastRelease_ClosesUnlessAcquiredAgain(t *testing.T) {
+	handle := &sharedHandle{kind: "test_idle", limit: "64MB", threads: 1, idleAfter: 100 * time.Millisecond}
+	root := filepath.Join(t.TempDir(), "spill")
+	db, err := handle.acquire(root)
+	require.NoError(t, err)
+	var flush, background string
+	require.NoError(t, db.QueryRow(`SELECT current_setting('allocator_flush_threshold'),
+		current_setting('allocator_background_threads')::VARCHAR`).Scan(&flush, &background))
+	require.Equal(t, "30.5 MiB", flush)
+	require.Equal(t, "true", background)
+
+	require.NoError(t, handle.release())
+	again, err := handle.acquire(root)
+	require.NoError(t, err)
+	time.Sleep(200 * time.Millisecond)
+	require.Same(t, db, again, "reused while idle")
+	require.NoError(t, db.Ping(), "an acquire cancels the idle close")
+	spillDir := handle.spillDirectory()
+	require.NoError(t, handle.release())
+
+	// The idle close removes the spill directory just after closing the database.
+	require.Eventually(t, func() bool {
+		_, statErr := os.Stat(spillDir)
+		return db.Ping() != nil && os.IsNotExist(statErr)
+	}, 2*time.Second, 20*time.Millisecond, "closed once idle, its spill directory gone")
+	reopened, err := handle.acquire(root)
+	require.NoError(t, err)
+	require.NoError(t, reopened.Ping())
+	require.NoError(t, handle.release())
 }
 
 func Test_ConfigureMemory_CapsTheHandle(t *testing.T) {

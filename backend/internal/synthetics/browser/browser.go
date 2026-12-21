@@ -150,7 +150,26 @@ type session struct {
 func (s *session) close() { s.closed() }
 
 // lost reports whether the shared browser went away under the page, as when its container restarts.
-func (s *session) lost() bool { return s.shared && s.ctx.Err() != nil }
+// A call can fail with the lost connection before chromedp cancels the page's context, so the
+// connection's own signal is checked too.
+func (s *session) lost() bool {
+	if !s.shared {
+		return false
+	}
+	if s.ctx.Err() != nil {
+		return true
+	}
+	c := chromedp.FromContext(s.ctx)
+	if c == nil || c.Browser == nil {
+		return false
+	}
+	select {
+	case <-c.Browser.LostConnection:
+		return true
+	default:
+		return false
+	}
+}
 
 // start opens a page whose only way out is the proxy.
 func (r *Runner) start(

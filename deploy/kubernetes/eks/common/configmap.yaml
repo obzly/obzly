@@ -20,6 +20,10 @@ data:
   # on the Deployment.
   LOGS_DATA_DIR: "/obzly-data/segments"
 
+  # The root filesystem is read-only: runtime-config.js (served at
+  # /runtime-config.js) is written to the /tmp emptyDir instead.
+  RUNTIME_CONFIG_FILE: "/tmp/obzly/runtime-config.js"
+
   # Cold-tier object storage (ARCHITECTURE.md). Real AWS S3 needs only the
   # bucket name and region - no endpoint/use_path_style/credentials (those
   # are MinIO-specific, see config.go's doc comment). Credentials come

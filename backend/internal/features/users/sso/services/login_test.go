@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	mfa_services "obzly/internal/features/users/mfa/services"
 	sso_dto "obzly/internal/features/users/sso/dto"
 	sso_models "obzly/internal/features/users/sso/models"
 
@@ -27,7 +28,7 @@ func setUpConnector(t *testing.T, fake *fakeOIDCServer) *sso_models.Connector {
 		ClientSecret: "fake-client-secret",
 		ButtonLabel:  "Continue with Test",
 		Enabled:      true,
-	}, adminUserForTest())
+	}, adminUserForTest(), mfa_services.StepUp{})
 	require.NoError(t, err)
 
 	connector, err := connectorRepository.GetByID(response.ID)
@@ -85,7 +86,7 @@ func setUpConnectorWithClientID(t *testing.T, fake *fakeOIDCServer, connectorCli
 		ClientSecret: "fake-client-secret",
 		ButtonLabel:  "Continue with Test",
 		Enabled:      true,
-	}, adminUserForTest())
+	}, adminUserForTest(), mfa_services.StepUp{})
 	require.NoError(t, err)
 
 	connector, err := connectorRepository.GetByID(response.ID)
@@ -143,7 +144,7 @@ func setUpConnectorOfType(
 		GroupsClaim:  groupsClaim,
 		ButtonLabel:  "Continue with Test",
 		Enabled:      true,
-	}, adminUserForTest())
+	}, adminUserForTest(), mfa_services.StepUp{})
 	require.NoError(t, err)
 
 	connector, err := connectorRepository.GetByID(response.ID)

@@ -66,7 +66,7 @@ func (q *LogQuerier) ExecutePatternsContext(
 		limit:      limit,
 		sampleRows: request.SampleRows,
 		scanBudget: request.ScanBudget,
-		tokens:     requiredTokens(request.Query),
+		skips:      requiredSkips(request.Query),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute patterns query: %w", err)

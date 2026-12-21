@@ -1,8 +1,6 @@
 import { CopyOutlined } from '@ant-design/icons';
 import { Alert, Button, Checkbox, Input, Modal, Select } from 'antd';
 import React, { useEffect, useState } from 'react';
-import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
-import { tomorrow } from 'react-syntax-highlighter/dist/esm/styles/prism';
 
 import { IS_CONTROL_PLANE, getCurrentSiteId } from '../../../../constants';
 import { type ApiKey, apiKeyApi } from '../../../../entity/api-keys';
@@ -10,6 +8,8 @@ import { ApiKeyScope } from '../../../../entity/api-keys/model/ApiKeyScope';
 import { ApiKeyStatus } from '../../../../entity/api-keys/model/ApiKeyStatus';
 import { sitesApi } from '../../../../entity/sites';
 import { copyToClipboard } from '../../../../shared/lib';
+import { CodeHighlighter } from '../../../../shared/ui/CodeHighlighter';
+import { isStepUpCancelled, useStepUp } from '../../../../shared/ui/useStepUp';
 import { requestScopes, withScope } from '../../lib/apiKeyScopes';
 import { DataSourceIcon } from './DataSourceIcon';
 import type { DataSourceBuildContext, DataSourceDefinition } from './types';
@@ -48,6 +48,7 @@ export const DataSourceConfigModal = ({
   onClose,
   onApiKeyCreated,
 }: Props): React.JSX.Element => {
+  const { withStepUp, stepUpModal } = useStepUp();
   const [keyName, setKeyName] = useState(`${definition.name} OTel Collector`);
   const [baseUrl, setBaseUrl] = useState(initialEndpoint);
   const [fieldValues, setFieldValues] = useState<Record<string, string>>(() =>
@@ -167,23 +168,40 @@ export const DataSourceConfigModal = ({
           return;
         }
         if (useRelay && !(validation.scopes ?? []).includes(ApiKeyScope.RELAY)) {
-          await apiKeyApi.updateApiKey(projectId, selectedKey.id, {
-            scopes: requestScopes(withScope(validation.scopes, ApiKeyScope.RELAY, true)),
-          });
+          await withStepUp(
+            {
+              title: 'Confirm key change',
+              action: `adding the relay scope to "${selectedKey.name}"`,
+            },
+            (mfaCode) =>
+              apiKeyApi.updateApiKey(projectId, selectedKey.id, {
+                scopes: requestScopes(withScope(validation.scopes, ApiKeyScope.RELAY, true)),
+                mfaCode,
+              }),
+          );
           setRelayScopeAdded(true);
         }
         setExistingKeyToken(token);
         return;
       }
 
-      const newApiKey = await apiKeyApi.createApiKey(projectId, {
-        name: keyName.trim(),
-        ...(useRelay ? { scopes: [ApiKeyScope.RELAY] } : {}),
-      });
+      const newApiKey = await withStepUp(
+        {
+          title: 'Confirm new API key',
+          action: `creating the API key "${keyName.trim()}"`,
+          confirmText: 'Create API key',
+        },
+        (mfaCode) =>
+          apiKeyApi.createApiKey(projectId, {
+            name: keyName.trim(),
+            ...(useRelay ? { scopes: [ApiKeyScope.RELAY] } : {}),
+            mfaCode,
+          }),
+      );
       setCreatedApiKey(newApiKey);
       onApiKeyCreated(newApiKey);
     } catch (e) {
-      setError((e as Error).message);
+      if (!isStepUpCancelled(e)) setError((e as Error).message);
     } finally {
       setIsGenerating(false);
     }
@@ -415,13 +433,12 @@ export const DataSourceConfigModal = ({
               </div>
 
               <div className="max-h-[40vh] overflow-auto rounded-xl border border-gray-200 dark:border-gray-700">
-                <SyntaxHighlighter
+                <CodeHighlighter
                   language={file.language}
-                  style={tomorrow}
                   customStyle={{ margin: 0, fontSize: '12px' }}
                 >
                   {file.content}
-                </SyntaxHighlighter>
+                </CodeHighlighter>
               </div>
             </div>
           ))}
@@ -431,6 +448,7 @@ export const DataSourceConfigModal = ({
           </div>
         </div>
       )}
+      {stepUpModal}
     </Modal>
   );
 };

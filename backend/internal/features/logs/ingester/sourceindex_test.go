@@ -76,12 +76,39 @@ func Test_StoreLogs_ThenFlush_RecordsEachSourceInIndex(t *testing.T) {
 
 	// A clock-skewed sender's future timestamp counts as seen now.
 	require.NoError(t, ingester.StoreLogsBatch(map[uuid.UUID][]*logs_core.LogItem{projectID: {
-		logItem(projectID, now.Add(24*time.Hour), podFields("checkout-7d9f8b6c5-fghij")),
+		logItem(projectID, now.Add(24*time.Hour), podFields("checkout-7d9f8b6c5-klmno")),
 	}}))
 	_, err = ingester.FlushAll()
 	require.NoError(t, err)
-	pod = sourceFor(t, readSources(t, projectID), "checkout-7d9f8b6c5-fghij")
+	pod = sourceFor(t, readSources(t, projectID), "checkout-7d9f8b6c5-klmno")
 	assert.WithinDuration(t, time.Now().UTC(), pod.LastSeen, 5*time.Second)
+}
+
+// Each flush used to move last_seen on every active source; now a row only
+// changes once its sighting is SourceLastSeenStep newer (or starts earlier).
+func Test_StoreLogs_SourceSeenAgainWithinTheStep_LeavesItsRowAlone(t *testing.T) {
+	ingester := newTestIngester(t)
+	projectID := uuid.New()
+	start := time.Now().UTC().Add(-time.Hour).Truncate(time.Millisecond)
+	flush := func(at time.Time) {
+		require.NoError(t, ingester.StoreLogsBatch(map[uuid.UUID][]*logs_core.LogItem{projectID: {
+			logItem(projectID, at, map[string]any{"service_name": "checkout"}),
+		}}))
+		_, err := ingester.FlushAll()
+		require.NoError(t, err)
+	}
+
+	flush(start)
+	flush(start.Add(time.Minute))
+	sources := readSources(t, projectID)
+	require.Len(t, sources, 1)
+	assert.WithinDuration(t, start, sources[0].LastSeen, time.Millisecond, "not rewritten")
+
+	later := start.Add(logs_core.SourceLastSeenStep + time.Minute)
+	flush(later)
+	sources = readSources(t, projectID)
+	require.Len(t, sources, 1)
+	assert.WithinDuration(t, later, sources[0].LastSeen, time.Millisecond)
 }
 
 func Test_StoreLogs_WhenNotTheLogsStreamOrNotRecorded_RecordsNoSources(t *testing.T) {

@@ -250,14 +250,22 @@ own columns: search rows as `timestamp, level, message, fields…`, SQL rows as 
 
 - **With object storage:** `query-results/<project>/<job>.parquet` in the Site's bucket.
   - Any api replica can read it.
+  - The upload runs after the job is reported done, so the answer doesn't wait for object
+    storage. Until it ends, another replica asked for the result waits for it (up to 30 s, then
+    503 "still being saved"); a failed upload leaves the result on the replica that ran the job
+    (410 elsewhere).
   - Reconcile and the orphan check list only stream prefixes, so they never see it.
 - **Without object storage:** the replica's data directory. A single-replica install has only that
   one, so that's enough.
 
 **Reading:**
 
-- Pages and `query_result_sql` read the file, or the cached local copy if this replica already
-  downloaded it. Object storage is read at most once per replica.
+- The replica that ran a job keeps its first rows (up to 1,000 rows or 1 MiB) in memory for 2
+  minutes: the answer that waited for the job, and the next pages, come from there.
+- Other pages and `query_result_sql` read the file, or the cached local copy if this replica
+  already downloaded it. Object storage is read at most once per replica.
+- A wait for a job running on the same replica ends as soon as the job does; a job on another
+  replica is checked every 500 ms.
 - They hold no query slot: they are bounded by the result's size, at most 100,000 rows, about
   50-200 MB.
 

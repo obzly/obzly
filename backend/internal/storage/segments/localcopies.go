@@ -37,7 +37,7 @@ func VerifyUploaded(
 		cancel()
 		if err == nil && !exists {
 			var cataloged bool
-			cataloged, err = repo.Exists(record.ID)
+			cataloged, err = repo.Exists(record)
 			if err == nil && !cataloged {
 				continue
 			}

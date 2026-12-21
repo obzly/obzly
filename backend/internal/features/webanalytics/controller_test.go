@@ -250,7 +250,7 @@ func Test_BuildProject_WhenAWholeHourTimesOut_SplitsItAndStartsTheNextHoursAtTha
 }
 
 func Test_SplitMemory_KeepsTheShortestSliceForADay(t *testing.T) {
-	memory := newSplitMemory()
+	memory := newSharedSplitMemory(nil)
 	projectID := uuid.New()
 	now := time.Now().UTC()
 
@@ -371,14 +371,14 @@ func newTestEnv(t *testing.T) *testEnv {
 	now := func() time.Time { return time.Now().UTC() }
 	geoOff := newCountryDB(func() string { return "" }, slog.Default())
 	testService := &Service{repo, logs_core.GetLogCoreRepository, geoOff, audit_logs.GetAuditLogService(), now,
-		newLiveCache(now)}
+		newLiveCache(now), newSharedSplitMemory(nil), nil}
 	router := projects_testing.CreateTestRouter(projects_controllers.GetProjectController(),
 		projects_controllers.GetMembershipController(), &Controller{testService})
 	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	project, token := projects_testing.CreateTestProjectWithToken("Web analytics "+uuid.NewString()[:8], owner.Token,
 		router)
 	return &testEnv{router: router, project: project, ownerToken: token, now: now,
-		builder: &Builder{repo, logs_core.GetLogCoreRepository, geoOff, slog.Default(), now, newSplitMemory()},
+		builder: &Builder{repo, logs_core.GetLogCoreRepository, geoOff, slog.Default(), now, newSharedSplitMemory(nil)},
 		service: testService}
 }
 

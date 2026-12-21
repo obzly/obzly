@@ -356,7 +356,8 @@ func Test_ChangeUserRole_WhenUserIsRootAdmin_RoleChanged(t *testing.T) {
 	targetUser := users_testing.CreateTestUser(users_enums.UserRoleMember)
 
 	request := users_dto.ChangeUserRoleRequestDTO{
-		Role: users_enums.UserRoleAdmin,
+		Role:    users_enums.UserRoleAdmin,
+		MFACode: users_testing.StepUpCodeForToken(rootAdmin.Token),
 	}
 
 	resp := test_utils.MakePutRequest(
@@ -527,7 +528,8 @@ func Test_ChangeUserRole_WhenRootAdminPromotesToAdmin_RoleChanged(t *testing.T) 
 	targetUser := users_testing.CreateTestUser(users_enums.UserRoleMember)
 
 	request := users_dto.ChangeUserRoleRequestDTO{
-		Role: users_enums.UserRoleAdmin,
+		Role:    users_enums.UserRoleAdmin,
+		MFACode: users_testing.StepUpCodeForToken(rootAdmin.Token),
 	}
 
 	resp := test_utils.MakePutRequest(
@@ -548,7 +550,8 @@ func Test_ChangeUserRole_WhenRootAdminDemotesAdmin_RoleChanged(t *testing.T) {
 	adminTargetUser := users_testing.CreateTestUser(users_enums.UserRoleAdmin)
 
 	request := users_dto.ChangeUserRoleRequestDTO{
-		Role: users_enums.UserRoleMember,
+		Role:    users_enums.UserRoleMember,
+		MFACode: users_testing.StepUpCodeForToken(rootAdmin.Token),
 	}
 
 	resp := test_utils.MakePutRequest(
@@ -769,6 +772,7 @@ func Test_SetUserPassword_WhenUserIsAdmin_PasswordSet(t *testing.T) {
 
 	request := users_dto.SetUserPasswordRequestDTO{
 		Password: "brand-new-password-123",
+		MFACode:  users_testing.StepUpCodeForToken(adminUser.Token),
 	}
 
 	resp := test_utils.MakePostRequest(
@@ -853,6 +857,7 @@ func Test_SetUserPassword_WhenRootAdminTargetsAdmin_PasswordSet(t *testing.T) {
 
 	request := users_dto.SetUserPasswordRequestDTO{
 		Password: "brand-new-password-123",
+		MFACode:  users_testing.StepUpCodeForToken(rootAdmin.Token),
 	}
 
 	resp := test_utils.MakePostRequest(
@@ -887,6 +892,7 @@ func Test_SetUserPassword_ForInvitedUser_ActivatesAndAllowsSignIn(t *testing.T) 
 
 	setPasswordRequest := users_dto.SetUserPasswordRequestDTO{
 		Password: "admin-assigned-password-123",
+		MFACode:  users_testing.StepUpCodeForToken(adminUser.Token),
 	}
 	resp := test_utils.MakePostRequest(
 		t,

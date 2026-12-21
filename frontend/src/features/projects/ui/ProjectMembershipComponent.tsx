@@ -39,7 +39,11 @@ import type { UserProfile } from '../../../entity/users';
 import { userManagementApi } from '../../../entity/users/api/userManagementApi';
 import { ProjectRole } from '../../../entity/users/model/ProjectRole';
 import { UserRole } from '../../../entity/users/model/UserRole';
-import { StringUtils, copyToClipboard } from '../../../shared/lib';
+import {
+  StringUtils,
+  copyToClipboard,
+  buildInviteLink as inviteLinkFor,
+} from '../../../shared/lib';
 import { getUserShortTimeFormat } from '../../../shared/time';
 import { Card } from '../../../shared/ui/v2';
 import {
@@ -162,7 +166,7 @@ export function ProjectMembershipComponent({
   }, [searchInputValue, isAddMemberModalOpen]);
 
   const buildInviteLink = (email: string, token: string): string =>
-    `${window.location.origin}/?invite=${encodeURIComponent(token)}&email=${encodeURIComponent(email)}`;
+    inviteLinkFor(window.location.origin, email, token);
 
   const handleCopyInviteLink = async (email: string, token: string) => {
     if (await copyToClipboard(buildInviteLink(email, token))) {

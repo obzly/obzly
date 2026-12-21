@@ -51,7 +51,7 @@ func (c *Controller) List(ctx *gin.Context) {
 
 // Create
 // @Summary Save a view
-// @Description Private, or shared read-only with everyone
+// @Description Private, or shared read-only with one organization of the owner (orgId; needed only for a member of several)
 // @Tags saved-views
 // @Accept json
 // @Produce json

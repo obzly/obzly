@@ -61,6 +61,10 @@ func (unavailableRepository) GetWatermark(uuid.UUID) (time.Time, error) {
 	return time.Time{}, errRepositoryUnavailable
 }
 
+func (unavailableRepository) ProjectsToScan(time.Time, time.Duration) ([]uuid.UUID, error) {
+	return nil, errRepositoryUnavailable
+}
+
 func (unavailableRepository) SetWatermark(uuid.UUID, time.Time) error {
 	return errRepositoryUnavailable
 }

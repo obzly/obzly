@@ -122,6 +122,17 @@ export function ProjectSettingsComponent({
     user.role === UserRole.ADMIN ||
     projectResponse.userRole === ProjectRole.OWNER ||
     projectResponse.userRole === ProjectRole.ADMIN;
+  // The plan's limits only apply with rate limiting on, so only a global admin
+  // may switch it off (the server refuses anyone else).
+  const planLocksLimits = !!(
+    project?.plan &&
+    (project.plan.logsPerSecondLimit ||
+      project.plan.maxLogsAmount ||
+      project.plan.maxLogsSizeMb ||
+      project.plan.maxLogSizeKb)
+  );
+  const rateLimitingLocked =
+    planLocksLimits && user.role !== UserRole.ADMIN && !!project?.isRateLimitingEnabled;
 
   useEffect(() => {
     loadProject();
@@ -867,12 +878,20 @@ export function ProjectSettingsComponent({
                     </>
                   }
                   control={
-                    <Switch
-                      aria-label="Rate limiting & quotas"
-                      checked={formProject.isRateLimitingEnabled ?? true}
-                      onChange={(checked) => handleFieldChange('isRateLimitingEnabled', checked)}
-                      disabled={!canEdit}
-                    />
+                    <Tooltip
+                      title={
+                        rateLimitingLocked
+                          ? "This project's plan sets its limits; only an administrator can switch them off"
+                          : undefined
+                      }
+                    >
+                      <Switch
+                        aria-label="Rate limiting & quotas"
+                        checked={formProject.isRateLimitingEnabled ?? true}
+                        onChange={(checked) => handleFieldChange('isRateLimitingEnabled', checked)}
+                        disabled={!canEdit || rateLimitingLocked}
+                      />
+                    </Tooltip>
                   }
                 />
 

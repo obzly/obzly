@@ -49,12 +49,14 @@ export const oauthApi = {
     approve: boolean,
     allowWrite = false,
     scope?: TokenScope,
+    mfaCode?: string,
   ): Promise<string> {
     const { ok, json } = await postConsent('/authorize/decision', {
       ...params,
       approve,
       allowWrite,
       ...scope,
+      mfaCode,
     });
     if (!ok || typeof json.redirectTo !== 'string') {
       throw new Error(String(json.error ?? 'Authorization failed'));

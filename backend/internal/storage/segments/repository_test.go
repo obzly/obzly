@@ -120,7 +120,7 @@ func Test_ListPendingUpload_ThenMarkUploaded_RemovesItFromPending(t *testing.T) 
 	require.Len(t, pending, 1)
 	require.Equal(t, record.ID, pending[0].ID)
 
-	require.NoError(t, repo.MarkUploaded(record.ID, "s3://bucket/"+record.Path))
+	require.NoError(t, repo.MarkUploaded(record, "s3://bucket/"+record.Path))
 
 	pending, err = repo.ListPendingUpload(stream, 10)
 	require.NoError(t, err)
@@ -138,7 +138,7 @@ func Test_AggregateStatsForProject_SplitsObjectStorageFromLocalOnly(t *testing.T
 	fresh.SizeBytes = 1000
 	require.NoError(t, repo.Create(uploaded))
 	require.NoError(t, repo.Create(fresh))
-	require.NoError(t, repo.MarkUploaded(uploaded.ID, "logs/"+uploaded.ID.String()+".parquet"))
+	require.NoError(t, repo.MarkUploaded(uploaded, "logs/"+uploaded.ID.String()+".parquet"))
 
 	stats, err := repo.AggregateStatsForProject(projectID, "logs")
 	require.NoError(t, err)
@@ -146,7 +146,7 @@ func Test_AggregateStatsForProject_SplitsObjectStorageFromLocalOnly(t *testing.T
 	require.Equal(t, int64(3000), stats.UploadedSizeBytes)
 }
 
-func Test_DeleteByIDs_RemovesRecords(t *testing.T) {
+func Test_DeleteRecords_RemovesRecords(t *testing.T) {
 	repo := &segments.SegmentRepository{}
 	projectID := uuid.New()
 	base := time.Now().UTC().Truncate(time.Second)
@@ -155,17 +155,17 @@ func Test_DeleteByIDs_RemovesRecords(t *testing.T) {
 	record := segments.FromSegment(sampleSegment(projectID, stream, base, base.Add(time.Hour)))
 	require.NoError(t, repo.Create(record))
 
-	require.NoError(t, repo.DeleteByIDs([]uuid.UUID{record.ID}))
+	require.NoError(t, repo.DeleteRecords([]*segments.SegmentRecord{record}))
 
 	remaining, err := repo.ListByProject(projectID, stream)
 	require.NoError(t, err)
 	require.Empty(t, remaining)
 }
 
-func Test_DeleteByIDs_EmptySlice_NoError(t *testing.T) {
+func Test_DeleteRecords_EmptySlice_NoError(t *testing.T) {
 	repo := &segments.SegmentRepository{}
 
-	require.NoError(t, repo.DeleteByIDs(nil))
+	require.NoError(t, repo.DeleteRecords(nil))
 }
 
 func Test_ReplaceSegments_SwapsSourcesForMerged(t *testing.T) {
@@ -178,7 +178,7 @@ func Test_ReplaceSegments_SwapsSourcesForMerged(t *testing.T) {
 	require.NoError(t, repo.Create(b))
 
 	merged := segments.FromSegment(sampleSegment(projectID, "logs", base, base.Add(2*time.Minute)))
-	require.NoError(t, repo.ReplaceSegments([]uuid.UUID{a.ID, b.ID}, merged))
+	require.NoError(t, repo.ReplaceSegments([]*segments.SegmentRecord{a, b}, merged))
 
 	remaining, err := repo.ListByProject(projectID, "logs")
 	require.NoError(t, err)
@@ -196,10 +196,10 @@ func Test_ReplaceSegments_WhenASourceWasDeleted_ChangesNothing(t *testing.T) {
 	b := segments.FromSegment(sampleSegment(projectID, "logs", base.Add(time.Minute), base.Add(2*time.Minute)))
 	require.NoError(t, repo.Create(a))
 	require.NoError(t, repo.Create(b))
-	require.NoError(t, repo.DeleteByIDs([]uuid.UUID{b.ID}))
+	require.NoError(t, repo.DeleteRecords([]*segments.SegmentRecord{b}))
 
 	merged := segments.FromSegment(sampleSegment(projectID, "logs", base, base.Add(2*time.Minute)))
-	err := repo.ReplaceSegments([]uuid.UUID{a.ID, b.ID}, merged)
+	err := repo.ReplaceSegments([]*segments.SegmentRecord{a, b}, merged)
 	require.ErrorIs(t, err, segments.ErrSegmentsGone)
 
 	remaining, err := repo.ListByProject(projectID, "logs")

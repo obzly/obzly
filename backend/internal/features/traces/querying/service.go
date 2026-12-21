@@ -176,6 +176,7 @@ func (s *TraceQueryService) GetServiceErrors(
 }
 
 func (s *TraceQueryService) GetTrace(
+	ctx context.Context,
 	projectID uuid.UUID,
 	traceID string,
 	timeRange *spans_core.TimeRangeDTO,
@@ -184,12 +185,12 @@ func (s *TraceQueryService) GetTrace(
 	if err := s.requireAccess(projectID, user); err != nil {
 		return nil, err
 	}
-	release, err := s.queryLimiter.Acquire(context.Background(), user.ID)
+	release, err := s.queryLimiter.Acquire(ctx, user.ID)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
-	return spans_core.GetSpanCoreRepository().GetTrace(projectID, traceID, timeRange)
+	return spans_core.GetSpanCoreRepository().GetTrace(ctx, projectID, traceID, timeRange)
 }
 
 // ListServices is the services seen in the range, at most the last

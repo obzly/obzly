@@ -7,13 +7,14 @@ import {
   PlusCircleOutlined,
 } from '@ant-design/icons';
 import { Button, Segmented, Tooltip } from 'antd';
-import React, { useState } from 'react';
-import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
-import { tomorrow } from 'react-syntax-highlighter/dist/esm/styles/prism';
+import React, { useMemo, useState } from 'react';
 
 import type { LogItem } from '../../../entity/query';
 import { copyToClipboard } from '../../../shared/lib';
+import { formatLogMessage } from '../../../shared/lib/formatLogMessage';
 import { LOCAL_TIMEZONE, formatInTimezone, getUserTimeFormatWithMs } from '../../../shared/time';
+import { CodeHighlighter } from '../../../shared/ui/CodeHighlighter';
+import { LogMessageComponent } from '../../../shared/ui/LogMessageComponent';
 import { LevelPillComponent } from './LevelPillComponent';
 
 export type DetailViewMode = 'json' | 'table';
@@ -59,6 +60,7 @@ export const LogDetailPanelComponent = ({
   onIncludePattern,
 }: Props): React.JSX.Element => {
   const [isCopying, setIsCopying] = useState(false);
+  const formattedMessage = useMemo(() => formatLogMessage(log.message), [log.message]);
 
   const timeFormat = getUserTimeFormatWithMs();
   const formattedTimestamp = formatInTimezone(log.timestamp, timeFormat.format, timezone);
@@ -89,7 +91,7 @@ export const LogDetailPanelComponent = ({
   const rows: DetailRow[] = [
     { key: 'timestamp', value: formattedTimestamp, isCustomField: false },
     { key: 'level', value: log.level, isCustomField: false },
-    { key: 'message', value: log.message, isCustomField: false },
+    { key: 'message', value: formattedMessage.text, isCustomField: false },
     ...(log.clientIp ? [{ key: 'client_ip', value: log.clientIp, isCustomField: false }] : []),
     // Filterable like a field (trace_id:<id> finds the trace's other logs).
     ...(log.traceId ? [{ key: 'trace_id', value: log.traceId, isCustomField: true }] : []),
@@ -207,13 +209,9 @@ export const LogDetailPanelComponent = ({
       <div
         className={`overflow-auto rounded-xl border border-gray-200 dark:border-gray-700 ${isInline ? 'max-h-80' : 'max-h-[70vh]'}`}
       >
-        <SyntaxHighlighter
-          language="json"
-          style={tomorrow}
-          customStyle={{ margin: 0, fontSize: '12px' }}
-        >
+        <CodeHighlighter language="json" customStyle={{ margin: 0, fontSize: '12px' }}>
           {jsonText}
-        </SyntaxHighlighter>
+        </CodeHighlighter>
       </div>
     </div>
   );
@@ -255,6 +253,10 @@ export const LogDetailPanelComponent = ({
             />
           </div>
         </div>
+        {/* The record's JSON holds the message as one escaped string. */}
+        {viewMode === 'json' && formattedMessage.isJson && (
+          <LogMessageComponent message={log.message} maxHeightClass="max-h-80" />
+        )}
         {viewMode === 'json' ? json : table}
       </div>
     );
@@ -287,9 +289,7 @@ export const LogDetailPanelComponent = ({
           </Tooltip>
         </span>
       </div>
-      <div className="max-h-48 overflow-auto rounded-xl bg-gray-50 p-3 font-mono text-xs leading-relaxed break-all whitespace-pre-wrap text-gray-800 dark:bg-gray-900/60 dark:text-gray-100">
-        {log.message}
-      </div>
+      <LogMessageComponent message={log.message} />
       {actions}
       <div>{viewSwitch}</div>
       {viewMode === 'json' ? json : table}

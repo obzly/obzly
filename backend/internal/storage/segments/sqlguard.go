@@ -21,9 +21,16 @@
 // The scanner knows only '...' strings and "..." identifiers. DuckDB also
 // lexes E'...' and $$...$$ / $tag$...$tag$ strings, which end elsewhere, so
 // those forms, unterminated quotes and comments are refused, not parsed.
+// Outside quotes only printable ASCII, ASCII whitespace and non-ASCII
+// letters and digits are allowed: DuckDB turns Unicode spaces into plain
+// ones, which the ASCII-only scans would not see as a separator.
+//
+// DuckDB's parser drops a named window no OVER uses, so ParsesAsSingleSelect
+// also parses each WINDOW clause on its own (checkWindowClauses).
 package segments
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -59,6 +66,14 @@ const blockedFunctionNames = `duckdb_\w+|pragma_\w+|current_setting|which_secret
 	`parquet_\w+|sniff_csv|query|query_table|json_execute_serialized_sql`
 
 var blockedFunctionName = regexp.MustCompile(`(?i)^(?:` + blockedFunctionNames + `)$`)
+
+// AllowedTableFunctions are the only table functions user SQL may call. A
+// blocklist alone misses table macros such as histogram('pg_settings', name),
+// which reads a catalog view.
+var AllowedTableFunctions = map[string]bool{
+	"range": true, "generate_series": true, "unnest": true, "json_each": true, "json_tree": true,
+	"repeat": true, "repeat_row": true, "pg_timezone_names": true, "icu_calendar_names": true,
+}
 
 var errNotSelect = errors.New("query must be a single SELECT statement")
 
@@ -148,7 +163,30 @@ func ParsesAsSingleSelect(db *sql.DB, statement string, tables ...string) error 
 	if err := json.Unmarshal(parsed.Statements[0], &tree); err != nil {
 		return fmt.Errorf("failed to parse query: %w", err)
 	}
-	return checkReferences(tree, tables)
+	if err := checkReferences(tree, tables); err != nil {
+		return err
+	}
+	return checkWindowClauses(db, statement, append(slices.Clone(tables), allCTENames(tree)...))
+}
+
+// SandboxStatements lock a DuckDB handle that runs user SQL, once its
+// tables are loaded: no file or network access, no extension loaded or
+// installed on demand, and no later SET. lock_configuration goes last.
+var SandboxStatements = []string{
+	"SET autoinstall_known_extensions = false",
+	"SET autoload_known_extensions = false",
+	"SET enable_external_access = false",
+	"SET lock_configuration = true",
+}
+
+// LockSandbox runs SandboxStatements on db.
+func LockSandbox(ctx context.Context, db *sql.DB) error {
+	for _, statement := range SandboxStatements {
+		if _, err := db.ExecContext(ctx, statement); err != nil {
+			return fmt.Errorf("failed to sandbox the query handle (%s): %w", statement, err)
+		}
+	}
+	return nil
 }
 
 // checkReferences walks a serialized parse tree: every BASE_TABLE must be
@@ -179,6 +217,13 @@ func walkReferences(node any, visible map[string]bool) error {
 		if typed["type"] == "BASE_TABLE" {
 			if err := checkTable(typed, visible); err != nil {
 				return err
+			}
+		}
+		if typed["type"] == "TABLE_FUNCTION" {
+			function, _ := typed["function"].(map[string]any)
+			name, _ := function["function_name"].(string)
+			if !AllowedTableFunctions[strings.ToLower(name)] {
+				return fmt.Errorf("query calls a disallowed function %q", name)
 			}
 		}
 		for _, child := range typed {
@@ -228,6 +273,188 @@ func cteNames(node map[string]any) []string {
 		}
 	}
 	return names
+}
+
+// allCTENames are the CTEs defined anywhere in tree.
+func allCTENames(node any) []string {
+	var names []string
+	switch typed := node.(type) {
+	case map[string]any:
+		names = append(names, cteNames(typed)...)
+		for _, child := range typed {
+			names = append(names, allCTENames(child)...)
+		}
+	case []any:
+		for _, child := range typed {
+			names = append(names, allCTENames(child)...)
+		}
+	}
+	return names
+}
+
+// windowClause is one WINDOW clause: its window names as written and the
+// definitions' text ("w AS (...), w2 AS (w ...)").
+type windowClause struct {
+	names       []string
+	definitions string
+}
+
+// checkWindowClauses parses every WINDOW clause of statement as a query that
+// uses each of its windows, and checks that query like the statement itself:
+// an unused window never runs, but its definition is still the user's SQL.
+// visible holds the statement's tables and CTEs.
+func checkWindowClauses(db *sql.DB, statement string, visible []string) error {
+	clauses, err := windowClauses(statement)
+	if err != nil {
+		return err
+	}
+	for _, clause := range clauses {
+		uses := make([]string, len(clause.names))
+		for i, name := range clause.names {
+			uses[i] = "count(*) OVER " + name
+		}
+		probe := "SELECT " + strings.Join(uses, ", ") + " WINDOW " + clause.definitions
+		var serialized string
+		if err := db.QueryRow("SELECT json_serialize_sql(?::VARCHAR)::VARCHAR", probe).Scan(&serialized); err != nil {
+			return fmt.Errorf("failed to parse query: %w", err)
+		}
+		var parsed struct {
+			Error        bool              `json:"error"`
+			ErrorMessage string            `json:"error_message"`
+			Statements   []json.RawMessage `json:"statements"`
+		}
+		if err := json.Unmarshal([]byte(serialized), &parsed); err != nil {
+			return fmt.Errorf("failed to parse query: %w", err)
+		}
+		if parsed.Error || len(parsed.Statements) != 1 {
+			return fmt.Errorf("query has a WINDOW clause that does not parse on its own: %s", parsed.ErrorMessage)
+		}
+		var tree any
+		if err := json.Unmarshal(parsed.Statements[0], &tree); err != nil {
+			return fmt.Errorf("failed to parse query: %w", err)
+		}
+		if err := checkReferences(tree, visible); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// windowClauses finds each "WINDOW name AS (...)[, name AS (...)]" outside
+// quotes. Parentheses are matched on the scan copy with strings and quoted
+// identifiers blanked, so a ')' inside a string can't end a definition.
+func windowClauses(statement string) ([]windowClause, error) {
+	statements, err := scanStatements(statement)
+	if err != nil {
+		return nil, err
+	}
+	var clauses []windowClause
+	for _, scanned := range statements {
+		text, blank := []rune(scanned.text), []rune(scanned.redacted)
+		for i := range blank {
+			if !wordAt(blank, i, "window") {
+				continue
+			}
+			start := i + len("window")
+			end, names := windowDefinitions(text, blank, start)
+			if len(names) > 0 {
+				clauses = append(clauses, windowClause{names, string(text[start:end])})
+			}
+		}
+	}
+	return clauses, nil
+}
+
+// windowDefinitions reads "name AS (...)" definitions from i on; it returns
+// where they end and the names read.
+func windowDefinitions(text, blank []rune, i int) (int, []string) {
+	var names []string
+	end := i
+	for {
+		j := skipSpaces(blank, i)
+		nameEnd := identifierEnd(blank, j)
+		if nameEnd == j {
+			return end, names
+		}
+		k := skipSpaces(blank, nameEnd)
+		if !wordAt(blank, k, "as") {
+			return end, names
+		}
+		k = skipSpaces(blank, k+len("as"))
+		if k >= len(blank) || blank[k] != '(' {
+			return end, names
+		}
+		closing := matchingParen(blank, k)
+		if closing < 0 {
+			return end, names
+		}
+		names = append(names, string(text[j:nameEnd]))
+		end = closing + 1
+		next := skipSpaces(blank, end)
+		if next >= len(blank) || blank[next] != ',' {
+			return end, names
+		}
+		i = next + 1
+	}
+}
+
+// wordAt: word (lowercase) starts at runes[i] as a whole, case-insensitive
+// token outside quotes.
+func wordAt(runes []rune, i int, word string) bool {
+	if i < 0 || i+len(word) > len(runes) {
+		return false
+	}
+	if i > 0 && (isIdentifierRune(runes[i-1]) || runes[i-1] == '"') {
+		return false
+	}
+	if !strings.EqualFold(string(runes[i:i+len(word)]), word) {
+		return false
+	}
+	return i+len(word) == len(runes) || !isIdentifierRune(runes[i+len(word)])
+}
+
+func skipSpaces(runes []rune, i int) int {
+	for i < len(runes) && unicode.IsSpace(runes[i]) {
+		i++
+	}
+	return i
+}
+
+// identifierEnd is where a plain or "quoted" identifier at runes[i] ends
+// (i when there is none).
+func identifierEnd(runes []rune, i int) int {
+	if i >= len(runes) {
+		return i
+	}
+	if runes[i] == '"' {
+		for j := i + 1; j < len(runes); j++ {
+			if runes[j] == '"' {
+				return j + 1
+			}
+		}
+		return i
+	}
+	j := i
+	for j < len(runes) && isIdentifierRune(runes[j]) {
+		j++
+	}
+	return j
+}
+
+func matchingParen(runes []rune, open int) int {
+	depth := 0
+	for i := open; i < len(runes); i++ {
+		switch runes[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 func allowedList(allowed map[string]bool) string {
@@ -289,6 +516,9 @@ func scanStatements(sqlText string) ([]scannedStatement, error) {
 		case c == '-' && i+1 < len(runes) && runes[i+1] == '-',
 			c == '/' && i+1 < len(runes) && runes[i+1] == '*':
 			return nil, errors.New("comments (-- or /* */) are not allowed in this query")
+		case c > unicode.MaxASCII && !unicode.IsLetter(c) && !unicode.IsDigit(c),
+			unicode.IsControl(c) && !strings.ContainsRune("\t\n\r\f", c):
+			return nil, fmt.Errorf("the character %U is only allowed inside quotes in this query", c)
 		case c == ';':
 			statements = append(statements, scannedStatement{text.String(), redacted.String(), code.String()})
 			text.Reset()

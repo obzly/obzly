@@ -10,6 +10,7 @@ import (
 	logs_core "obzly/internal/features/logs/core"
 	logs_ingester "obzly/internal/features/logs/ingester"
 	logs_uploader "obzly/internal/features/logs/uploader"
+	"obzly/internal/storage"
 	"obzly/internal/storage/segments"
 	test_utils "obzly/internal/util/testing"
 
@@ -30,11 +31,7 @@ func resetUploadedLogsSegments(t *testing.T) {
 		return
 	}
 
-	ids := make([]uuid.UUID, len(uploaded))
-	for i, record := range uploaded {
-		ids[i] = record.ID
-	}
-	require.NoError(t, repo.DeleteByIDs(ids))
+	require.NoError(t, repo.DeleteRecords(uploaded))
 }
 
 // seedOneSegment ingests one log item that flushes to its own segment (maxRows=1) and returns
@@ -252,6 +249,9 @@ func Test_Upload_WithTokenBlooms_UploadsTheFilterAndMarksTheSegment(t *testing.T
 	repo := &segments.SegmentRepository{}
 	records, err := repo.ListByProject(projectID, "logs")
 	require.NoError(t, err)
+	records[0].Level = segments.LevelCompacted
+	require.NoError(t, storage.GetDb().Model(&segments.SegmentRecord{}).Where("id = ?", records[0].ID).
+		Update("level", segments.LevelCompacted).Error)
 
 	require.NoError(t, uploader.Upload(context.Background(), records[0]))
 
@@ -265,6 +265,36 @@ func Test_Upload_WithTokenBlooms_UploadsTheFilterAndMarksTheSegment(t *testing.T
 	require.FileExists(t, segments.BloomPath(records[0].Path))
 }
 
+// A first-level flush goes up without a filter: it is merged within hours,
+// and building one held its batches' acks. The backfill leaves it alone.
+func Test_Upload_FirstLevelFlushWithTokenBlooms_UploadsNoFilter(t *testing.T) {
+	dataDir := t.TempDir()
+	projectID := seedOneSegment(t, dataDir)
+	store := newMemStore(t)
+	uploader := logs_uploader.NewLogUploader(store)
+	blooms, err := segments.NewTokenBlooms(filepath.Join(dataDir, "spill"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = blooms.Close() })
+	uploader.SetTokenBlooms(blooms)
+	repo := &segments.SegmentRepository{}
+	records, err := repo.ListByProject(projectID, "logs")
+	require.NoError(t, err)
+	require.Equal(t, segments.LevelFlush, records[0].Level)
+
+	require.NoError(t, uploader.Upload(context.Background(), records[0]))
+
+	records, err = repo.ListByProject(projectID, "logs")
+	require.NoError(t, err)
+	require.NotNil(t, records[0].UploadedAt)
+	require.False(t, records[0].Stats != nil && records[0].Stats.TokenBloom)
+	require.NoFileExists(t, segments.BloomPath(records[0].Path))
+	queue, err := repo.ListUploadedWithoutTokenBloom("logs", 100_000)
+	require.NoError(t, err)
+	for _, queued := range queue {
+		require.NotEqual(t, records[0].ID, queued.ID, "not queued for the backfill")
+	}
+}
+
 // A segment uploaded before token filters existed gets one from the
 // backfill - from object storage when its file is gone locally.
 func Test_BackfillTokenBlooms_GivesAnUploadedSegmentWithoutAFilterOne(t *testing.T) {
@@ -275,6 +305,8 @@ func Test_BackfillTokenBlooms_GivesAnUploadedSegmentWithoutAFilterOne(t *testing
 	repo := &segments.SegmentRepository{}
 	records, err := repo.ListByProject(projectID, "logs")
 	require.NoError(t, err)
+	require.NoError(t, storage.GetDb().Model(&segments.SegmentRecord{}).Where("id = ?", records[0].ID).
+		Update("level", segments.LevelCompacted).Error)
 	require.NoError(t, plain.Upload(context.Background(), records[0]))
 	require.NoError(t, os.Remove(records[0].Path))
 	withBlooms := logs_uploader.NewLogUploader(store)

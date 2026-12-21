@@ -54,7 +54,7 @@ func seedRollupFixture(t *testing.T) rollupFixture {
 	records, err := repo.ListByProject(projectID, logs_core.StreamLogs)
 	require.NoError(t, err)
 	require.Len(t, records, 1)
-	require.NoError(t, repo.SetLevel([]uuid.UUID{records[0].ID}, segments.LevelCompacted))
+	require.NoError(t, repo.SetLevel([]*segments.SegmentRecord{records[0]}, segments.LevelCompacted))
 
 	compactor, err := logs_compactor.NewLogCompactor(t.TempDir())
 	require.NoError(t, err)
@@ -142,7 +142,7 @@ func Test_RollupSegments_DeletesOrphans_AndProjectDeletionDeletesAll(t *testing.
 	require.NoError(t, f.compactor.RollupSegments(f.projectID))
 	assert.Len(t, f.rollups(t), 1, "built once")
 
-	require.NoError(t, (&segments.SegmentRepository{}).DeleteByIDs([]uuid.UUID{f.source.ID}))
+	require.NoError(t, (&segments.SegmentRepository{}).DeleteRecords([]*segments.SegmentRecord{f.source}))
 	require.NoError(t, f.compactor.RollupSegments(f.projectID))
 	assert.Empty(t, f.rollups(t), "orphan deleted")
 	assert.FileExists(t, rollups[0].Path, "kept for queries already planned")

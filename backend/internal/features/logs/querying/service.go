@@ -90,11 +90,10 @@ func (s *LogQueryService) prepareQuery(
 	request *logs_core.LogQueryRequestDTO,
 	user *users_models.User,
 ) (func(), error) {
-	queryID := uuid.New().String()
-	if err := s.concurrentQueryLimiter.AcquireQuerySlot(user.ID, queryID); err != nil {
+	release, err := s.concurrentQueryLimiter.AcquireQuerySlot(user.ID, projectID)
+	if err != nil {
 		return nil, err
 	}
-	release := func() { s.concurrentQueryLimiter.ReleaseQuerySlot(user.ID, queryID) }
 	return s.checkQuery(projectID, request, user, release)
 }
 
@@ -147,7 +146,7 @@ func (s *LogQueryService) ExecutePatterns(
 	request *logs_core.PatternsRequestDTO,
 	user *users_models.User,
 ) (*logs_core.PatternsResponseDTO, error) {
-	release, err := s.querySlot(ctx, user.ID)
+	release, err := s.querySlot(ctx, user.ID, projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -181,12 +180,11 @@ func (s *LogQueryService) ExecuteFieldValues(
 	request *logs_core.FieldValuesRequestDTO,
 	user *users_models.User,
 ) (*logs_core.FieldValuesResponseDTO, error) {
-	queryID := uuid.New().String()
-
-	if err := s.concurrentQueryLimiter.AcquireQuerySlot(user.ID, queryID); err != nil {
+	release, err := s.concurrentQueryLimiter.AcquireQuerySlot(user.ID, projectID)
+	if err != nil {
 		return nil, err
 	}
-	defer s.concurrentQueryLimiter.ReleaseQuerySlot(user.ID, queryID)
+	defer release()
 
 	decision, err := authz.Authorize(ctx, user, authz.ProjectRead, authz.Project(projectID))
 	if err != nil {
@@ -241,11 +239,11 @@ func (s *LogQueryService) ExecutePatternChanges(
 	user *users_models.User,
 ) (*logs_core.PatternChangesResponseDTO, error) {
 	if !request.CountOnly {
-		queryID := uuid.New().String()
-		if err := s.concurrentQueryLimiter.AcquireQuerySlot(user.ID, queryID); err != nil {
+		release, err := s.concurrentQueryLimiter.AcquireQuerySlot(user.ID, projectID)
+		if err != nil {
 			return nil, err
 		}
-		defer s.concurrentQueryLimiter.ReleaseQuerySlot(user.ID, queryID)
+		defer release()
 	}
 
 	decision, err := authz.Authorize(ctx, user, authz.ProjectRead, authz.Project(projectID))
@@ -277,11 +275,11 @@ func (s *LogQueryService) ExecuteDeploys(
 	request *logs_core.DeploysRequestDTO,
 	user *users_models.User,
 ) (*logs_core.DeploysResponseDTO, error) {
-	queryID := uuid.New().String()
-	if err := s.concurrentQueryLimiter.AcquireQuerySlot(user.ID, queryID); err != nil {
+	release, err := s.concurrentQueryLimiter.AcquireQuerySlot(user.ID, projectID)
+	if err != nil {
 		return nil, err
 	}
-	defer s.concurrentQueryLimiter.ReleaseQuerySlot(user.ID, queryID)
+	defer release()
 
 	decision, err := authz.Authorize(ctx, user, authz.ProjectRead, authz.Project(projectID))
 	if err != nil {
@@ -323,11 +321,11 @@ func (s *LogQueryService) ExecuteContext(
 		}
 	}
 
-	queryID := uuid.New().String()
-	if err := s.concurrentQueryLimiter.AcquireQuerySlot(user.ID, queryID); err != nil {
+	release, err := s.concurrentQueryLimiter.AcquireQuerySlot(user.ID, projectID)
+	if err != nil {
 		return nil, err
 	}
-	defer s.concurrentQueryLimiter.ReleaseQuerySlot(user.ID, queryID)
+	defer release()
 
 	decision, err := authz.Authorize(ctx, user, authz.ProjectRead, authz.Project(projectID))
 	if err != nil {
@@ -356,16 +354,21 @@ func (s *LogQueryService) ExecuteSQLQuery(
 	request *logs_core.ExecuteSQLQueryRequestDTO,
 	user *users_models.User,
 ) (*logs_core.SQLQueryResponseDTO, error) {
-	queryID := uuid.New().String()
-
-	if err := s.concurrentQueryLimiter.AcquireQuerySlot(user.ID, queryID); err != nil {
+	release, err := s.concurrentQueryLimiter.AcquireQuerySlot(user.ID, projectID)
+	if err != nil {
 		return nil, err
 	}
-	defer s.concurrentQueryLimiter.ReleaseQuerySlot(user.ID, queryID)
+	defer release()
 
 	if err := s.checkSQLQuery(projectID, request, user); err != nil {
 		return nil, err
 	}
+	// After the access check: a refused user must not hold a project's slot.
+	releaseSQL, err := s.concurrentQueryLimiter.AcquireSQLSlot(ctx, user.ID, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseSQL()
 	request.StatementTimeout = logs_core.InteractiveSQLStatementTimeout
 	return logs_core.GetLogCoreRepository().ExecuteSQLQueryContext(ctx, projectID, request)
 }
@@ -429,6 +432,7 @@ func (s *LogQueryService) checkSQLQuery(
 }
 
 func (s *LogQueryService) GetQueryableFields(
+	ctx context.Context,
 	projectID uuid.UUID,
 	request *logs_core.GetQueryableFieldsRequestDTO,
 	user *users_models.User,
@@ -441,7 +445,7 @@ func (s *LogQueryService) GetQueryableFields(
 		return nil, errors.New("insufficient permissions to view project fields")
 	}
 
-	discoveredFieldNames, err := logs_core.GetLogCoreRepository().DiscoverFields(projectID)
+	discoveredFieldNames, err := fieldNames.get(ctx, projectID)
 	if err != nil {
 		s.logger.Warn("Failed to discover fields from logs storage, using predefined fields only",
 			slog.String("error", err.Error()),
@@ -667,14 +671,6 @@ func (s *LogQueryService) isInternalField(fieldName string) bool {
 
 func (s *LogQueryService) GetUserActiveQueryCount(userID uuid.UUID) (int, error) {
 	return s.concurrentQueryLimiter.GetActiveQueryCount(userID)
-}
-
-func (s *LogQueryService) CleanupPendingQueries() error {
-	if err := s.concurrentQueryLimiter.CleanupAllQuerySlots(); err != nil {
-		return fmt.Errorf("failed to cleanup query slots on startup: %w", err)
-	}
-
-	return nil
 }
 
 func (s *LogQueryService) validateTimeRange(timeRange *logs_core.TimeRangeDTO) error {

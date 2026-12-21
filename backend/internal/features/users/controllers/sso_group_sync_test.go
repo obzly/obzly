@@ -46,6 +46,7 @@ func Test_SSOCallback_GroupMapping_GrantsThenRevokesProjectAccessAcrossLogins(t 
 			GroupsClaim:  "cognito:groups",
 			ButtonLabel:  "Continue with Cognito",
 			Enabled:      true,
+			MFACode:      stepUp(admin.Token),
 		},
 		http.StatusOK, &connector,
 	)
@@ -133,6 +134,7 @@ func createCognitoConnectorWithMFATrust(
 			TrustIdPMFA:  trustIdPMFA,
 			ButtonLabel:  "Continue with Cognito",
 			Enabled:      true,
+			MFACode:      stepUp(admin.Token),
 		},
 		http.StatusOK, &connector,
 	)

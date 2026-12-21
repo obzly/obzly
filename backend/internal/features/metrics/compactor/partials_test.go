@@ -54,7 +54,7 @@ func Test_BuildPartials_FoldsClosedHours_AndRefoldsWhenTheirSegmentsChange(t *te
 	require.Len(t, perMinute, 1)
 	require.Equal(t, partials[0].Stats.Source, perMinute[0].Stats.Source)
 
-	require.NoError(t, repository.DeleteByIDs([]uuid.UUID{folded[0].ID}))
+	require.NoError(t, repository.DeleteRecords([]*segments.SegmentRecord{folded[0]}))
 	seedTinySegments(t, dataDir, projectID, 1, hour.Add(50*time.Minute))
 	require.NoError(t, compactor.BuildPartials(projectID))
 	refolded, err := repository.ListByProject(projectID, segments.MetricPartialsStream)
@@ -69,7 +69,7 @@ func Test_BuildPartials_FoldsClosedHours_AndRefoldsWhenTheirSegmentsChange(t *te
 	require.Equal(t, refolded[0].Stats.Source, perMinute[0].Stats.Source)
 
 	// A tier missing (as before 1-minute partials existed) refolds both.
-	require.NoError(t, repository.DeleteByIDs([]uuid.UUID{perMinute[0].ID}))
+	require.NoError(t, repository.DeleteRecords([]*segments.SegmentRecord{perMinute[0]}))
 	require.NoError(t, compactor.BuildPartials(projectID))
 	again, err := repository.ListByProject(projectID, segments.MetricPartialsStream)
 	require.NoError(t, err)

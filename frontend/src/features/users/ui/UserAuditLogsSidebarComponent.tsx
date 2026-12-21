@@ -21,11 +21,14 @@ export function UserAuditLogsSidebarComponent({ user }: Props) {
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [hasMore, setHasMore] = useState(true);
   const [total, setTotal] = useState(0);
+  const [totalCapped, setTotalCapped] = useState(false);
 
   const pageSize = 50;
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const loadingRef = useRef(false);
+  // Each page reads on from the last one's cursor instead of an offset.
+  const nextCursorRef = useRef<string | undefined>(undefined);
 
   useEffect(() => {
     loadAuditLogs(true);
@@ -65,11 +68,10 @@ export function UserAuditLogsSidebarComponent({ user }: Props) {
     }
 
     try {
-      const offset = isInitialLoad ? 0 : auditLogs.length;
-      const request: GetAuditLogsRequest = {
-        limit: pageSize,
-        offset: offset,
-      };
+      const request: GetAuditLogsRequest = isInitialLoad
+        ? { limit: pageSize }
+        : { limit: pageSize, cursor: nextCursorRef.current };
+      if (!isInitialLoad && !request.cursor) return;
 
       const response = await auditLogApi.getUserAuditLogs(user.id, request);
 
@@ -84,7 +86,9 @@ export function UserAuditLogsSidebarComponent({ user }: Props) {
       }
 
       setTotal(response.total);
-      setHasMore(response.auditLogs.length === pageSize);
+      setTotalCapped(!!response.totalCapped);
+      nextCursorRef.current = response.nextCursor;
+      setHasMore(!!response.nextCursor);
     } catch (error: unknown) {
       const errorMessage = error instanceof Error ? error.message : 'Failed to load audit logs';
       message.error(errorMessage);
@@ -146,7 +150,7 @@ export function UserAuditLogsSidebarComponent({ user }: Props) {
             {isLoading ? (
               <Spin indicator={<LoadingOutlined spin />} />
             ) : (
-              `${auditLogs.length} of ${total} logs`
+              `${auditLogs.length} of ${total}${totalCapped ? '+' : ''} logs`
             )}
           </div>
         </div>
@@ -178,7 +182,7 @@ export function UserAuditLogsSidebarComponent({ user }: Props) {
 
             {!hasMore && auditLogs.length > 0 && (
               <div className="py-4 text-center text-sm text-gray-500 dark:text-gray-300">
-                All logs loaded ({total} total)
+                All logs loaded ({auditLogs.length} total)
               </div>
             )}
 

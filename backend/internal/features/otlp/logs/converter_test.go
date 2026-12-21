@@ -281,3 +281,37 @@ func Test_ConvertResourceLogs_WithAttributesWithoutAValue_LeavesThemOut(t *testi
 	require.Len(t, items, 1)
 	assert.Equal(t, map[string]any{"host_name": "vm-1", "note": ""}, items[0].Fields)
 }
+
+// The resource's and scope's attributes are renamed once per scope; a record's
+// own attribute of the same name still wins over the resource's.
+func Test_ConvertResourceLogs_SameNameAtEveryLevel_MostSpecificWins(t *testing.T) {
+	resourceLogs := []*logsv1.ResourceLogs{{
+		Resource: &resourcev1.Resource{Attributes: []*commonv1.KeyValue{
+			{Key: "service.name", Value: stringValue("from-resource")},
+			{Key: "deployment", Value: stringValue("from-resource")},
+			{Key: "k8s.pod.name", Value: stringValue("checkout-1")},
+		}},
+		ScopeLogs: []*logsv1.ScopeLogs{{
+			Scope: &commonv1.InstrumentationScope{Name: "app", Attributes: []*commonv1.KeyValue{
+				{Key: "deployment", Value: stringValue("from-scope")},
+			}},
+			LogRecords: []*logsv1.LogRecord{
+				{Body: stringValue("one"), Attributes: []*commonv1.KeyValue{
+					{Key: "service.name", Value: stringValue("from-record")},
+				}},
+				{Body: stringValue("two")},
+			},
+		}},
+	}}
+
+	items := ConvertResourceLogs(resourceLogs)
+
+	require.Len(t, items, 2)
+	assert.Equal(t, "from-record", items[0].Fields["service_name"])
+	assert.Equal(t, "from-resource", items[1].Fields["service_name"])
+	assert.Equal(t, "from-resource", items[0].Fields["deployment"])
+	assert.Equal(t, "from-scope", items[0].Fields["scope_deployment"])
+	assert.Equal(t, "checkout-1", items[1].Fields["k8s_pod_name"])
+	items[0].Fields["k8s_pod_name"] = "changed"
+	assert.Equal(t, "checkout-1", items[1].Fields["k8s_pod_name"], "each record has its own fields")
+}

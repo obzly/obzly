@@ -20,13 +20,16 @@ const (
 	minDownloadReserve   int64 = 1 << 30
 )
 
+// diskSpaceOf is diskSpace; a test fakes a nearly full disk with it.
+var diskSpaceOf = diskSpace
+
 // makeRoomMu: one eviction at a time when downloads run short of room.
 var makeRoomMu sync.Mutex
 
 // ColdCacheLimit is maxBytes, or coldCacheVolumeShare of the volume holding
 // cacheDir when that is less.
 func ColdCacheLimit(cacheDir string, maxBytes int64) int64 {
-	if total, _, ok := diskSpace(existingDir(cacheDir)); ok && total > 0 {
+	if total, _, ok := diskSpaceOf(existingDir(cacheDir)); ok && total > 0 {
 		return min(maxBytes, int64(float64(total)*coldCacheVolumeShare))
 	}
 	return maxBytes
@@ -54,7 +57,7 @@ func makeRoom(cacheDir string, need int64) {
 // shortOfRoom is how many bytes must go for need to fit and leave the
 // reserve free (0 or less: it fits, or the disk can't be read).
 func shortOfRoom(cacheDir string, need int64) int64 {
-	total, free, ok := diskSpace(existingDir(cacheDir))
+	total, free, ok := diskSpaceOf(existingDir(cacheDir))
 	if !ok {
 		return 0
 	}

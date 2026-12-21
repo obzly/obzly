@@ -46,8 +46,9 @@ func Test_ProcessLogItems_WithEmptyMessage_OnlyThatItemRefused(t *testing.T) {
 		{Level: "gold", Message: "kept"},
 	}}
 
+	sizes, ids := encodeRequest(projectID, request.Logs)
 	stored, errors, _, _ := service.processLogItems(
-		request.Logs, &projects_models.Project{}, projectID, "", requestRowIDs(projectID, request),
+		request.Logs, sizes, &projects_models.Project{}, projectID, "", ids,
 	)
 
 	require.Len(t, stored, 1)
@@ -171,9 +172,8 @@ func processOne(t *testing.T, project *projects_models.Project, item LogItemRequ
 	projectID := uuid.New()
 	request := &SubmitLogsRequestDTO{Logs: []LogItemRequestDTO{item}}
 
-	stored, errors, _, _ := service.processLogItems(
-		request.Logs, project, projectID, "", requestRowIDs(projectID, request),
-	)
+	sizes, ids := encodeRequest(projectID, request.Logs)
+	stored, errors, _, _ := service.processLogItems(request.Logs, sizes, project, projectID, "", ids)
 
 	require.Empty(t, errors)
 	require.Len(t, stored, 1, "the item is kept")

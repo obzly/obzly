@@ -253,6 +253,11 @@ func scopedResponse(ctx context.Context, central bool, method, path string) func
 	return nil
 }
 
+// limited: the token reaches only some sites or projects (nil: no token limits).
+func (g *tokenGrant) limited() bool {
+	return g != nil && (len(g.sites) > 0 || len(g.projects) > 0)
+}
+
 func (g *tokenGrant) enables(toolset string) bool {
 	return slices.Contains(g.enabled, toolset)
 }

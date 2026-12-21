@@ -152,7 +152,7 @@ func (c *OAuthController) Register(ctx *gin.Context) {
 		ctx.JSON(http.StatusBadRequest, TokenError{"invalid_client_metadata", "invalid JSON client metadata"})
 		return
 	}
-	response, tokenErr := c.service.Register(&request)
+	response, tokenErr := c.service.Register(&request, ctx.ClientIP())
 	if tokenErr != nil {
 		status := http.StatusBadRequest
 		switch tokenErr.Code {
@@ -211,6 +211,8 @@ type DecisionRequest struct {
 	Approve    bool `json:"approve"`
 	AllowWrite bool `json:"allowWrite"`
 	ScopeChoice
+	// MFACode is the step-up code for an approval, required when the user has MFA enabled.
+	MFACode *string `json:"mfaCode,omitempty"`
 }
 
 // Decide
@@ -219,6 +221,7 @@ type DecisionRequest struct {
 // @Accept json
 // @Produce json
 // @Description allowWrite grants mcp:write only when the client requested it and the session passed MFA; otherwise the grant is read-only.
+// @Description An approval needs mfaCode when the user has MFA enabled (422 with mfaRequired otherwise), or a recent sign-in for an identity-provider MFA session (403 with reauthRequired).
 // @Security BearerAuth
 // @Param request body DecisionRequest true "Authorization request parameters, decision, write toggle, and the sites, projects and toolsets granted"
 // @Success 200 {object} map[string]string
@@ -237,11 +240,19 @@ func (c *OAuthController) Decide(ctx *gin.Context) {
 	}
 
 	base := publicurl.BaseURL(ctx.Request)
-	redirectTo, authErr := c.service.Decide(ctx.Request.Context(), user, &request.AuthorizeRequest,
-		request.Approve, request.AllowWrite, base, base+"/mcp", users_middleware.SessionSatisfiesMFA(ctx),
+	redirectTo, err := c.service.Decide(ctx.Request.Context(), user, &request.AuthorizeRequest,
+		request.Approve, request.AllowWrite, base, base+"/mcp", users_middleware.StepUpFrom(ctx, request.MFACode),
 		request.ScopeChoice)
-	if authErr != nil {
-		ctx.JSON(http.StatusBadRequest, gin.H{"error": authErr.Description, "fatal": true})
+	if err != nil {
+		if users_middleware.WriteStepUpError(ctx, err) {
+			return
+		}
+		description := "authorization failed"
+		var authErr *AuthorizeError
+		if errors.As(err, &authErr) {
+			description = authErr.Description
+		}
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": description, "fatal": true})
 		return
 	}
 	ctx.JSON(http.StatusOK, gin.H{"redirectTo": redirectTo})

@@ -174,6 +174,12 @@ log line rather than in metric labels, to keep metric cardinality low.
 - **Data:** charts and lists read the destination Site through the existing proxy:
   - `POST /sites/{site}/api/v1/metrics/query/promql/{project}` for metrics;
   - `/logs/query/...` for run history and run detail.
+- **Loading:** status, strips, uptime and certificate days show as soon as they're back; the p95
+  (and in the detail p50/p95/p99), the slowest query over a week, loads on its own and shows `…`
+  until it arrives, or `—` if it fails, which leaves the rest shown. One p95 query per destination
+  (and 250 monitors). Values over the range are evaluated at the end rounded down to a minute (1 h)
+  or 5 minutes (24 h, 7 days) and shared by every viewer and api replica until the next one
+  (`alignSeconds` on instant queries, `QUERY_RESULT_CACHE`).
 
 ## Health status
 

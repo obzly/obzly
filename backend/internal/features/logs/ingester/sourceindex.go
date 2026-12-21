@@ -135,9 +135,11 @@ func (x *sourceIndex) flush(projectID uuid.UUID) error {
 			FROM unnest(?::text[], ?::text[], ?::timestamptz[], ?::timestamptz[]) AS s(key, attrs, first, last)
 			ON CONFLICT (project_id, source_key) DO UPDATE SET
 				first_seen = LEAST(log_source_index.first_seen, EXCLUDED.first_seen),
-				last_seen = GREATEST(log_source_index.last_seen, EXCLUDED.last_seen)`,
+				last_seen = GREATEST(log_source_index.last_seen, EXCLUDED.last_seen)
+			WHERE EXCLUDED.first_seen < log_source_index.first_seen
+				OR EXCLUDED.last_seen > log_source_index.last_seen + make_interval(secs => ?)`,
 			projectID, storage.TextArray(keys), storage.TextArray(attributes),
-			storage.TimeArray(firsts), storage.TimeArray(lasts),
+			storage.TimeArray(firsts), storage.TimeArray(lasts), logs_core.SourceLastSeenStep.Seconds(),
 		).Error
 		keys, attributes, firsts, lasts = nil, nil, nil, nil
 		if err != nil {
