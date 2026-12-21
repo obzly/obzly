@@ -2,13 +2,17 @@ package segments_test
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"obzly/internal/storage"
 	"obzly/internal/storage/segments"
+	"obzly/internal/storage/segments/storetest"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -167,4 +171,75 @@ func requireObject(t *testing.T, store *segments.ObjectStore, key string, want b
 	exists, err := store.Exists(context.Background(), key)
 	require.NoError(t, err)
 	require.Equal(t, want, exists)
+}
+
+// One object under a legal hold kept every deletion queued with it, and all
+// later ones, from ever finishing.
+func Test_SweepDeletions_StoreRefusesOneObject_DeletesTheOthers(t *testing.T) {
+	stores := map[string]func(t *testing.T) *segments.ObjectStore{
+		"s3": func(t *testing.T) *segments.ObjectStore {
+			return openStore(t, s3URL(newBatchDeleteS3(t, "logs/held.parquet").server.URL, "lab-bucket"))
+		},
+		"gcs": func(t *testing.T) *segments.ObjectStore {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.Contains(r.URL.Path, "held") {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			t.Cleanup(server.Close)
+			storetest.UseGCSEndpoint(t, strings.TrimPrefix(server.URL, "http://"))
+			return openStore(t, "gs://segments")
+		},
+	}
+	for name, open := range stores {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			store := open(t)
+			stream, now := queueDeletions(t, "logs/held.parquet", "logs/a.parquet", "logs/b.parquet")
+
+			swept, err := segments.SweepDeletions(ctx, store, []string{stream}, now)
+
+			require.ErrorContains(t, err, "failed to delete 1 of 3 objects")
+			assert.Equal(t, 2, swept)
+			var left []segments.SegmentDeletion
+			require.NoError(t, storage.GetDb().Where("stream = ?", stream).Find(&left).Error)
+			require.Len(t, left, 1)
+			assert.Equal(t, "logs/held.parquet", left[0].ObjectKey)
+			assert.True(t, left[0].DeleteAfter.After(now), "it no longer takes a place in every sweep")
+
+			swept, err = segments.SweepDeletions(ctx, store, []string{stream}, now.Add(2*time.Hour))
+			require.ErrorContains(t, err, "held.parquet", "tried again later")
+			assert.Zero(t, swept)
+		})
+	}
+}
+
+func Test_SweepDeletions_BucketMissing_KeepsTheQueueAsItIs(t *testing.T) {
+	store := openStore(t, missingS3Bucket(t))
+	stream, now := queueDeletions(t, "logs/a.parquet", "logs/b.parquet")
+
+	swept, err := segments.SweepDeletions(context.Background(), store, []string{stream}, now)
+
+	require.ErrorContains(t, err, "NoSuchBucket")
+	assert.Zero(t, swept)
+	var due int64
+	require.NoError(t, storage.GetDb().Model(&segments.SegmentDeletion{}).
+		Where("stream = ? AND delete_after <= ?", stream, now).Count(&due).Error)
+	assert.Equal(t, int64(2), due)
+}
+
+// queueDeletions queues keys, all due at now, under a stream of their own.
+func queueDeletions(t *testing.T, keys ...string) (stream string, now time.Time) {
+	t.Helper()
+	stream = "test-" + uuid.NewString()
+	now = time.Now().UTC()
+	t.Cleanup(func() { storage.GetDb().Exec("DELETE FROM segment_deletions WHERE stream = ?", stream) })
+	for _, key := range keys {
+		require.NoError(t, storage.GetDb().Create(&segments.SegmentDeletion{
+			ID: uuid.New(), Stream: stream, ObjectKey: key, DeleteAfter: now.Add(-time.Minute), CreatedAt: now,
+		}).Error)
+	}
+	return stream, now
 }

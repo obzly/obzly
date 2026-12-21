@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -250,6 +251,61 @@ func Test_ObjectStore_MissingBucket_IsNotAMissingObject(t *testing.T) {
 			require.ErrorContains(t, store.Delete(context.Background(), "logs/a.parquet"), "404")
 		})
 	}
+}
+
+// A HEAD's 404 has no body, so on S3 a missing bucket looks like a missing
+// object. Reconcile checks the rows before it lists, so the failing list came
+// after the damage: --apply had already retired the stream's live segments.
+func Test_Reconcile_S3BucketMissing_StopsAndRetiresNothing(t *testing.T) {
+	project := uuid.New()
+	record := writeSegment(t, t.TempDir(), project, time.Now().UTC().Add(-48*time.Hour).Truncate(time.Hour))
+	require.NoError(t, storage.GetDb().Create(record).Error)
+	t.Cleanup(func() {
+		storage.GetDb().Exec("DELETE FROM stream_segments WHERE project_id = ?", project)
+		storage.GetDb().Exec("DELETE FROM lost_segments WHERE project_id = ?", project)
+	})
+	require.NoError(t, os.Remove(record.Path))
+
+	_, err := segments.Reconcile(context.Background(), openStore(t, missingS3Bucket(t)), segments.ReconcileOptions{
+		Apply: true, Streams: []string{"logs"}, Projects: []uuid.UUID{project}, DataDir: t.TempDir(),
+	})
+
+	require.ErrorContains(t, err, "NoSuchBucket")
+	require.True(t, rowExists(t, record.ID), "a segment in a bucket that isn't there isn't lost")
+	require.ErrorContains(t, err, "nothing was changed")
+}
+
+// Taken as already deleted, the queued deletions would be cleared and their
+// objects stay in the right bucket for good.
+func Test_ObjectStore_S3BucketMissing_DeletesAndReadsFail(t *testing.T) {
+	ctx := context.Background()
+	store := openStore(t, missingS3Bucket(t))
+
+	require.ErrorContains(t, store.DeleteBatch(ctx, []string{"logs/a.parquet"}), "NoSuchBucket")
+	require.ErrorContains(t, store.Delete(ctx, "logs/a.parquet"), "NoSuchBucket")
+	_, err := store.ReadRange(ctx, "logs/a.parquet", 0, -1)
+	require.ErrorContains(t, err, "NoSuchBucket")
+	require.False(t, segments.IsNotFound(err))
+}
+
+// missingS3Bucket is the URL of a bucket its server doesn't have.
+func missingS3Bucket(t *testing.T) (bucketURL string) {
+	t.Helper()
+	t.Setenv("AWS_ACCESS_KEY_ID", "test")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
+	// net/http sends a HEAD's status without the body, as S3 does.
+	endpoint := denyingServer(t, func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchBucket</Code>`+
+			`<Message>The specified bucket does not exist</Message></Error>`)
+	})
+	return s3URL("http://"+endpoint, "no-such-bucket")
+}
+
+func s3URL(endpoint, bucket string) string {
+	return "s3://" + bucket + "?endpoint=" + url.QueryEscape(endpoint) +
+		"&region=us-east-1&use_path_style=true&disable_https=true&hostname_immutable=true"
 }
 
 // By default the GCS client gives up on a delete after one 503.

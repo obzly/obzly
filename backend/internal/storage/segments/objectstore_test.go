@@ -2,11 +2,11 @@ package segments_test
 
 import (
 	"context"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -201,8 +201,91 @@ func newNoBatchDeleteS3(t *testing.T) *noBatchDeleteS3 {
 }
 
 func (f *noBatchDeleteS3) bucketURL() string {
-	return "s3://lab-bucket?endpoint=" + url.QueryEscape(f.server.URL) +
-		"&region=us-east-1&use_path_style=true&disable_https=true&hostname_immutable=true"
+	return s3URL(f.server.URL, "lab-bucket")
+}
+
+// blob adds the URL's ?prefix= to its own requests only. Deletes, which bypass
+// it, asked for the key without it, and S3 calls deleting nothing a success.
+func Test_Delete_OnS3WithAPrefix_DeletesTheObjectUploaded(t *testing.T) {
+	ctx := context.Background()
+	fake := newNoBatchDeleteS3(t)
+	store := openStore(t, fake.bucketURL()+"&prefix=site-a/")
+	local := writeLocalFile(t, "rows")
+	require.NoError(t, store.Upload(ctx, "logs/one.parquet", local))
+	require.True(t, fake.has("site-a/logs/one.parquet"))
+
+	require.NoError(t, store.Delete(ctx, "logs/one.parquet"))
+
+	require.False(t, fake.has("site-a/logs/one.parquet"))
+}
+
+func Test_DeleteBatch_OnS3WithAPrefix_NamesPrefixedKeysAndReportsPlainOnes(t *testing.T) {
+	fake := newBatchDeleteS3(t, "site-a/logs/held.parquet")
+	store := openStore(t, s3URL(fake.server.URL, "lab-bucket")+"&prefix=site-a/")
+
+	err := store.DeleteBatch(context.Background(), []string{"logs/one.parquet", "logs/held.parquet"})
+
+	require.Equal(t, []string{"site-a/logs/one.parquet"}, fake.deletedKeys())
+	var refused *segments.RefusedDeletesError
+	require.ErrorAs(t, err, &refused)
+	require.Len(t, refused.Refused, 1)
+	require.ErrorContains(t, refused.Refused["logs/held.parquet"], "Access Denied")
+}
+
+func (f *noBatchDeleteS3) has(key string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.objects[key]
+}
+
+// batchDeleteS3 answers DeleteObjects as S3 does, refusing the held keys.
+type batchDeleteS3 struct {
+	server  *httptest.Server
+	mu      sync.Mutex
+	held    map[string]bool
+	deleted []string
+}
+
+func newBatchDeleteS3(t *testing.T, held ...string) *batchDeleteS3 {
+	t.Helper()
+	t.Setenv("AWS_ACCESS_KEY_ID", "test")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
+	fake := &batchDeleteS3{held: map[string]bool{}}
+	for _, key := range held {
+		fake.held[key] = true
+	}
+	fake.server = httptest.NewServer(http.HandlerFunc(fake.serve))
+	t.Cleanup(fake.server.Close)
+	return fake
+}
+
+func (f *batchDeleteS3) deletedKeys() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.deleted
+}
+
+func (f *batchDeleteS3) serve(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		Objects []struct{ Key string } `xml:"Object"`
+	}
+	if err := xml.NewDecoder(r.Body).Decode(&request); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var refused strings.Builder
+	for _, object := range request.Objects {
+		if f.held[object.Key] {
+			refused.WriteString("<Error><Key>" + object.Key +
+				"</Key><Code>AccessDenied</Code><Message>Access Denied</Message></Error>")
+			continue
+		}
+		f.deleted = append(f.deleted, object.Key)
+	}
+	w.Header().Set("Content-Type", "application/xml")
+	_, _ = io.WriteString(w, "<DeleteResult>"+refused.String()+"</DeleteResult>")
 }
 
 func (f *noBatchDeleteS3) batchAttempts() int {

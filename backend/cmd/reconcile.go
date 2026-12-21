@@ -23,6 +23,8 @@ import (
 func runReconcile(args []string) int {
 	flags := flag.NewFlagSet("reconcile", flag.ContinueOnError)
 	apply := flags.Bool("apply", false, "repair: re-upload, mark lost, adopt orphans (default: report only)")
+	force := flags.Bool("force", false,
+		"with --apply: repair even when most segments are missing, which usually means the wrong bucket")
 	streams := flags.String("streams", "", "comma-separated streams (default: all)")
 	projects := flags.String("projects", "", "comma-separated project ids (default: all)")
 	orphanMinAge := flags.Duration("orphan-min-age", time.Hour,
@@ -41,7 +43,7 @@ func runReconcile(args []string) int {
 		return 1
 	}
 	options := segments.ReconcileOptions{
-		Apply: *apply, OrphanMinAge: *orphanMinAge, DataDir: env.LogsDataDir,
+		Apply: *apply, Force: *force, OrphanMinAge: *orphanMinAge, DataDir: env.LogsDataDir,
 	}
 	options.Streams = append(options.Streams, splitList(*streams)...)
 	if *adoptSince != "" {

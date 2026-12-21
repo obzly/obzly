@@ -23,6 +23,10 @@ const DeleteGrace = 15 * time.Minute
 // sweepBatch: deletions done per sweep.
 const sweepBatch = 1000
 
+// refusedRetryAfter: when a sweep tries an object again that the store refused
+// to delete. Kept at the head of the queue, such objects would fill every sweep.
+const refusedRetryAfter = time.Hour
+
 // SegmentDeletion is one object or local file to delete once DeleteAfter
 // has passed.
 type SegmentDeletion struct {
@@ -112,7 +116,8 @@ func DeleteNow(
 // SweepDeletions deletes the queued files of streams whose grace has
 // passed by now, up to sweepBatch, and returns how many. Every replica may
 // sweep: deleting a missing object or file is not an error, so two sweeps
-// of one row only repeat a delete.
+// of one row only repeat a delete. An object the store refuses to delete (a
+// legal hold, a retention lock) waits refusedRetryAfter; the rest still go.
 func SweepDeletions(ctx context.Context, store *ObjectStore, streams []string, now time.Time) (int, error) {
 	var due []SegmentDeletion
 	rows := storage.GetDb().Where("stream IN ? AND delete_after <= ?", streams, now)
@@ -130,6 +135,7 @@ func SweepDeletions(ctx context.Context, store *ObjectStore, streams []string, n
 	var keys []string
 	var errs []error
 	done := make([]uuid.UUID, 0, len(due))
+	var refused []uuid.UUID
 	for _, deletion := range due {
 		if deletion.Path != "" {
 			if err := os.Remove(deletion.Path); err != nil && !os.IsNotExist(err) {
@@ -145,8 +151,21 @@ func SweepDeletions(ctx context.Context, store *ObjectStore, streams []string, n
 		done = append(done, deletion.ID)
 	}
 	if len(keys) > 0 {
-		if err := store.DeleteBatch(ctx, keys); err != nil {
+		err := store.DeleteBatch(ctx, keys)
+		var partial *RefusedDeletesError
+		if err != nil && !errors.As(err, &partial) {
 			return 0, fmt.Errorf("failed to delete %d segment objects: %w", len(keys), err)
+		}
+		if partial != nil {
+			errs = append(errs, err)
+			done, refused = splitRefused(due, done, partial)
+		}
+	}
+	if len(refused) > 0 {
+		err := storage.GetDb().Model(&SegmentDeletion{}).Where("id IN ?", refused).
+			Update("delete_after", now.Add(refusedRetryAfter)).Error
+		if err != nil {
+			errs = append(errs, fmt.Errorf("failed to postpone refused segment deletions: %w", err))
 		}
 	}
 	if len(done) > 0 {
@@ -177,6 +196,27 @@ func pendingDeletionKeys() (map[string]bool, error) {
 		pending[key] = true
 	}
 	return pending, nil
+}
+
+// splitRefused parts the deletions in done whose object the store refused to
+// delete from the others.
+func splitRefused(
+	due []SegmentDeletion,
+	done []uuid.UUID,
+	partial *RefusedDeletesError,
+) (deleted, refused []uuid.UUID) {
+	keyOf := make(map[uuid.UUID]string, len(due))
+	for _, deletion := range due {
+		keyOf[deletion.ID] = deletion.ObjectKey
+	}
+	for _, id := range done {
+		if _, ok := partial.Refused[keyOf[id]]; ok {
+			refused = append(refused, id)
+		} else {
+			deleted = append(deleted, id)
+		}
+	}
+	return deleted, refused
 }
 
 // objectKeyOf is record's object and the filters uploaded beside it.

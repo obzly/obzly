@@ -14,6 +14,8 @@ import (
 	"cloud.google.com/go/storage"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"gocloud.dev/blob"
 	"gocloud.dev/gcerrors"
 	"gocloud.dev/gcp"
@@ -32,6 +34,9 @@ const (
 	// azureBlobNotFound is Azure's code for a missing blob, as opposed to a
 	// missing container or account.
 	azureBlobNotFound = "BlobNotFound"
+	// S3's codes for a missing bucket and a missing object.
+	s3NoSuchBucket = "NoSuchBucket"
+	s3NoSuchKey    = "NoSuchKey"
 )
 
 // urlQuery is the query string of a URL in an error message.
@@ -68,6 +73,7 @@ func NewObjectStore(ctx context.Context, bucketURL string) (*ObjectStore, error)
 		var client *s3.Client
 		if bucket.As(&client) {
 			store.s3Client, store.s3Bucket = client, parsed.Host
+			store.s3Prefix = parsed.Query().Get("prefix")
 		}
 	case schemeGCS:
 		// By default the client doesn't retry an upload or a delete, as neither
@@ -97,11 +103,12 @@ func checkGoogleCredentials(ctx context.Context, query url.Values) error {
 }
 
 // IsNotFound reports whether err says that the object doesn't exist. The
-// drivers' own NotFound is wider: gs:// uses it for 403 Forbidden and azblob://
-// for a missing container or a failed DNS lookup. Reading those as "gone" would
-// have reconcile retire live segments and deletes drop objects still there.
-// One gap: a gs:// read of a missing bucket still counts, as the client keeps
-// no detail of it; metadata and deletes, which those two use, tell it apart.
+// drivers' own NotFound is wider: gs:// uses it for 403 Forbidden, azblob:// for
+// a missing container or a failed DNS lookup, and s3:// for a missing bucket.
+// Reading those as "gone" would have reconcile retire live segments and deletes
+// drop objects still there. Two gaps, where the answer has no detail: a gs://
+// read, and S3 metadata (a HEAD's 404 has no body), of a missing bucket. Check
+// the bucket (CheckBucket) before acting on S3 metadata.
 func IsNotFound(err error) bool {
 	if gcerrors.Code(err) != gcerrors.NotFound {
 		return false
@@ -114,8 +121,30 @@ func IsNotFound(err error) bool {
 	if errors.As(err, &azureErr) {
 		return azureErr.ErrorCode == azureBlobNotFound
 	}
+	var s3Err smithy.APIError
+	if errors.As(err, &s3Err) && s3Err.ErrorCode() == s3NoSuchBucket {
+		return false
+	}
 	var dnsErr *net.DNSError
 	return !errors.As(err, &dnsErr)
+}
+
+// deleteRefused tells a store that won't delete an object (a legal hold, a
+// retention lock, a lease) from one that is missing, down or out of reach.
+func deleteRefused(err error) bool {
+	var status int
+	var googleErr *googleapi.Error
+	var azureErr *azcore.ResponseError
+	var s3Err *smithyhttp.ResponseError
+	switch {
+	case errors.As(err, &googleErr):
+		status = googleErr.Code
+	case errors.As(err, &azureErr):
+		status = azureErr.StatusCode
+	case errors.As(err, &s3Err):
+		status = s3Err.HTTPStatusCode()
+	}
+	return status == http.StatusForbidden || status == http.StatusConflict || status == http.StatusPreconditionFailed
 }
 
 func (e *queryHiddenError) Error() string {
