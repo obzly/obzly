@@ -8,13 +8,13 @@ import (
 	"runtime"
 	"testing"
 
+	"obzly/internal/storage/segments/storetest"
 	"obzly/internal/telemetry"
 
 	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	_ "gocloud.dev/blob/memblob"
 )
 
 // A cold segment read for a few columns is fetched column by column: the
@@ -22,10 +22,14 @@ import (
 // fraction of its disk, and gains columns as later queries need them; a
 // query needing most of the file downloads it whole instead.
 func Test_ResolvePartial_FetchesOnlyTheColumnsRead(t *testing.T) {
+	storetest.Each(t, testResolvePartial)
+}
+
+func testResolvePartial(t *testing.T, bucketURL string) {
 	partialMinSize = 0
 	t.Cleanup(func() { partialMinSize = defaultPartialMinSize })
 	ctx := context.Background()
-	store, err := NewObjectStore(ctx, "mem://")
+	store, err := NewObjectStore(ctx, bucketURL)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = store.Close() })
 

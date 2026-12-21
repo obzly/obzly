@@ -165,10 +165,10 @@ type EnvVariables struct {
 	// logs storage engine (ARCHITECTURE.md); LogsDataDir has a default.
 	LogsDataDir string `env:"LOGS_DATA_DIR"`
 	// ObjectStorageURL is a gocloud.dev/blob bucket URL ("s3://bucket", "gs://bucket",
-	// "azblob://container", "file:///data/cold"). Empty means local disk only, no cold
+	// "azblob://container?storage_account=account", "file:///data/cold"). Empty means local disk only, no cold
 	// tier. For MinIO or another S3-compatible endpoint, use s3:// with query params, e.g.
 	//   s3://obzly-segments?endpoint=http://minio:9000&region=us-east-1&use_path_style=true&disable_https=true&hostname_immutable=true
-	// Credentials come from the standard AWS SDK v2 chain.
+	// Credentials come from each cloud's SDK (docs/configuration.md).
 	ObjectStorageURL string `env:"OBJECT_STORAGE_URL"`
 	// ColdCacheMaxSizeMB caps the local cache of cold-tier segments downloaded from
 	// object storage (enforced by segments.EvictColdCache); has a default.

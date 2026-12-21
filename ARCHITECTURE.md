@@ -1514,7 +1514,7 @@ embedded in `api` replicas in HA.
   flush, 1 = compaction output (`max(1, highest input level)`); rows from before read 0.
   `ObjectStore.DeleteBatch` deletes up to 1,000 keys per S3 `DeleteObjects` request on `s3://`
   buckets (AWS, MinIO - via the s3blob client, as gocloud blob has no batch delete) and runs 8
-  parallel single deletes elsewhere; compaction and retention use it.
+  parallel single deletes elsewhere (`gs://`, `azblob://`); compaction and retention use it.
 - **Deferred deletes (2026-12-09).** A query lists its segments when it starts and reads them over
   the next minutes, so compaction and retention no longer delete a segment's data with its row:
   `segments.DeleteLater` queues it in `segment_deletions` for `segments.DeleteGrace` (15 min) -

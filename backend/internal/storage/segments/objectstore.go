@@ -23,11 +23,10 @@ import (
 	"github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"gocloud.dev/blob"
-	"gocloud.dev/gcerrors"
 	"golang.org/x/sync/errgroup"
 
 	// fileblob (file:// URLs) needs no cloud SDK, so it is always available.
-	// Cloud providers are blank-imported at the application entry point.
+	// Cloud drivers are blank-imported in cmd/main.go.
 	_ "gocloud.dev/blob/fileblob"
 )
 
@@ -61,6 +60,9 @@ const (
 	transferStallTimeout = 2 * time.Minute
 )
 
+// defaultUploadChunk is the GCS client's own chunk size.
+const defaultUploadChunk = 16 << 20
+
 var errTransferStalled = errors.New("object storage transfer stalled")
 
 // readOptions keep the AWS SDK from logging "Skipped validation of multipart
@@ -87,27 +89,15 @@ type ObjectStore struct {
 	// batchDeleteRefused: the S3-compatible store doesn't do DeleteObjects
 	// (Incus buckets, GCS's S3 interop), so DeleteBatch deletes one by one.
 	batchDeleteRefused atomic.Bool
+	// sizeUploadBuffer: the driver allocates a whole upload chunk (16 MB on
+	// GCS) for every object, however small, so Upload asks for less.
+	sizeUploadBuffer bool
 }
 
 // progressReader calls progress on every read that returns bytes.
 type progressReader struct {
 	reader   io.Reader
 	progress func()
-}
-
-func NewObjectStore(ctx context.Context, bucketURL string) (*ObjectStore, error) {
-	bucket, err := blob.OpenBucket(ctx, bucketURL)
-	if err != nil {
-		return nil, fmt.Errorf("failed to open object storage bucket %q: %w", bucketURL, err)
-	}
-	store := &ObjectStore{bucket: bucket}
-	if parsed, err := url.Parse(bucketURL); err == nil && parsed.Scheme == "s3" {
-		var client *s3.Client
-		if bucket.As(&client) {
-			store.s3Client, store.s3Bucket = client, parsed.Host
-		}
-	}
-	return store, nil
 }
 
 func (o *ObjectStore) Close() error {
@@ -126,9 +116,20 @@ func (o *ObjectStore) Upload(ctx context.Context, key, localPath string) (err er
 
 	ctx, progress, stop := watchTransfer(ctx, transferStallTimeout)
 	defer stop()
-	writer, err := o.bucket.NewWriter(ctx, key, writerOptions(key))
+	options := writerOptions(key)
+	if o.sizeUploadBuffer {
+		info, err := file.Stat()
+		if err != nil {
+			return fmt.Errorf("failed to read the size of %q: %w", localPath, err)
+		}
+		if options == nil {
+			options = &blob.WriterOptions{}
+		}
+		options.BufferSize = uploadBufferSize(info.Size())
+	}
+	writer, err := o.bucket.NewWriter(ctx, key, options)
 	if err != nil {
-		return fmt.Errorf("failed to open object storage writer for %q: %w", key, err)
+		return fmt.Errorf("failed to open object storage writer for %q: %w", key, hideQuery(err))
 	}
 
 	written, err := io.Copy(writer, &progressReader{reader: file, progress: progress})
@@ -159,7 +160,7 @@ func (o *ObjectStore) Download(ctx context.Context, key, localPath string) (err 
 	defer stop()
 	reader, err := o.bucket.NewReader(ctx, key, readOptions)
 	if err != nil {
-		return fmt.Errorf("failed to open object storage reader for %q: %w", key, err)
+		return fmt.Errorf("failed to open object storage reader for %q: %w", key, hideQuery(err))
 	}
 	defer func() { _ = reader.Close() }()
 
@@ -257,13 +258,8 @@ func (o *ObjectStore) downloadRanges(ctx context.Context, key, localPath string,
 }
 
 func (o *ObjectStore) Exists(ctx context.Context, key string) (bool, error) {
-	start := time.Now()
-	exists, err := o.bucket.Exists(ctx, key)
-	observeObjectStoreOp(opExists, start, &err)
-	if err != nil {
-		return false, fmt.Errorf("failed to check existence of %q: %w", key, err)
-	}
-	return exists, nil
+	_, found, err := o.Size(ctx, key)
+	return found, err
 }
 
 // ObjectInfo is one listed object.
@@ -283,7 +279,7 @@ func (o *ObjectStore) CopyRange(ctx context.Context, key string, offset, length 
 	defer stop()
 	reader, err := o.bucket.NewRangeReader(ctx, key, offset, length, readOptions)
 	if err != nil {
-		return fmt.Errorf("failed to open a range of %q: %w", key, err)
+		return fmt.Errorf("failed to open a range of %q: %w", key, hideQuery(err))
 	}
 	defer func() { _ = reader.Close() }()
 	written, err := io.Copy(io.NewOffsetWriter(file, offset), &progressReader{reader: reader, progress: progress})
@@ -303,32 +299,27 @@ func (o *ObjectStore) ReadRange(ctx context.Context, key string, offset, length 
 	defer observeObjectStoreOp(opDownload, time.Now(), &err)
 	reader, err := o.bucket.NewRangeReader(ctx, key, offset, length, readOptions)
 	if err != nil {
-		return nil, fmt.Errorf("failed to open a range of %q: %w", key, err)
+		return nil, fmt.Errorf("failed to open a range of %q: %w", key, hideQuery(err))
 	}
 	defer func() { _ = reader.Close() }()
 	data, err = io.ReadAll(reader)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read a range of %q: %w", key, err)
+		return nil, fmt.Errorf("failed to read a range of %q: %w", key, hideQuery(err))
 	}
 	telemetry.ObjectStoreBytes.WithLabelValues(opDownload).Add(float64(len(data)))
 	return data, nil
-}
-
-// IsNotFound reports whether err is an object storage "no such key".
-func IsNotFound(err error) bool {
-	return err != nil && gcerrors.Code(err) == gcerrors.NotFound
 }
 
 // Size is key's size; found is false when it doesn't exist.
 func (o *ObjectStore) Size(ctx context.Context, key string) (size int64, found bool, err error) {
 	start := time.Now()
 	attrs, err := o.bucket.Attributes(ctx, key)
-	if err != nil && gcerrors.Code(err) == gcerrors.NotFound {
+	if IsNotFound(err) {
 		return 0, false, nil
 	}
 	observeObjectStoreOp(opExists, start, &err)
 	if err != nil {
-		return 0, false, fmt.Errorf("failed to read attributes of %q: %w", key, err)
+		return 0, false, fmt.Errorf("failed to read attributes of %q: %w", key, hideQuery(err))
 	}
 	return attrs.Size, true, nil
 }
@@ -342,7 +333,7 @@ func (o *ObjectStore) List(ctx context.Context, prefix string, fn func(ObjectInf
 			return nil
 		}
 		if err != nil {
-			return fmt.Errorf("failed to list %q: %w", prefix, err)
+			return fmt.Errorf("failed to list %q: %w", prefix, hideQuery(err))
 		}
 		if object.IsDir {
 			continue
@@ -358,12 +349,12 @@ func (o *ObjectStore) List(ctx context.Context, prefix string, fn func(ObjectInf
 func (o *ObjectStore) Delete(ctx context.Context, key string) error {
 	start := time.Now()
 	err := o.bucket.Delete(ctx, key)
-	if err != nil && gcerrors.Code(err) == gcerrors.NotFound {
+	if IsNotFound(err) {
 		err = nil
 	}
 	observeObjectStoreOp(opDelete, start, &err)
 	if err != nil {
-		return fmt.Errorf("failed to delete %q: %w", key, err)
+		return fmt.Errorf("failed to delete %q: %w", key, hideQuery(err))
 	}
 	return nil
 }
@@ -475,7 +466,8 @@ func (o *ObjectStore) deleteObjects(ctx context.Context, keys []string) (err err
 
 // ObjectTags are a segment object's tags for S3 lifecycle rules, read from its
 // key. A bucket allows 1,000 rules, so per-project schedules filter on tags,
-// not prefixes. None for a key in another layout.
+// not prefixes. None for a key in another layout. S3 only: GCS lifecycle rules
+// can't filter on metadata, and writing Azure's index tags needs a wider role.
 func ObjectTags(key string) map[string]string {
 	parts := strings.Split(key, "/")
 	if len(parts) != 7 || !strings.HasSuffix(parts[6], ".parquet") {
@@ -486,6 +478,12 @@ func ObjectTags(key string) map[string]string {
 		"obzly-project": parts[1],
 		"obzly-level":   parts[5],
 	}
+}
+
+// uploadBufferSize fits an object of size bytes in one upload chunk (one byte
+// over, as a full chunk means that more may follow), up to defaultUploadChunk.
+func uploadBufferSize(size int64) int {
+	return int(min(size+1, defaultUploadChunk))
 }
 
 // writerOptions tags an S3 upload with ObjectTags; other stores ignore it.
@@ -541,8 +539,9 @@ func watchTransfer(ctx context.Context, stall time.Duration) (context.Context, f
 	return ctx, progress, stop
 }
 
-// stalledOr names a stall as the cause of err.
+// stalledOr names a stall as the cause of err, the driver's.
 func stalledOr(ctx context.Context, err error) error {
+	err = hideQuery(err)
 	if errors.Is(context.Cause(ctx), errTransferStalled) {
 		return fmt.Errorf("%w (no bytes moved for %s): %w", errTransferStalled, transferStallTimeout, err)
 	}

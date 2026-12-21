@@ -21,7 +21,11 @@ serviceAccount:
   # Identity trust policy names it. Defaults to <fullname>. Brokers get
   # their own (<fullname>-broker) without annotations.
   name: ""
-  # e.g. eks.amazonaws.com/role-arn for S3 access through IRSA.
+  # Object storage access without keys, one of (README "Object storage"):
+  #   eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/obzly-s3
+  #   iam.gke.io/gcp-service-account: obzly@example-project.iam.gserviceaccount.com
+  #   azure.workload.identity/client-id: 00000000-0000-0000-0000-000000000000
+  #     (with podLabels azure.workload.identity/use: "true")
   annotations: {}
   # ha mode: an account per tier (<fullname>-api, -worker, -querier) instead
   # of the shared one, each with annotations merged with tierAnnotations.
@@ -68,8 +72,9 @@ secrets:
 # Non-secret settings shared by every pod (backend/.env.production.example).
 config:
   # Required in ha mode: replicas read segments other replicas wrote.
-  # Real S3 needs only bucket and region; credentials come from the
-  # service account (IRSA) or the node role.
+  # s3://bucket?region=eu-west-1, gs://bucket or
+  # azblob://container?storage_account=account. Credentials come from the
+  # service account (serviceAccount.annotations) or the node's identity.
   objectStorageUrl: ""
   # CIDRs of the load balancer / ingress whose X-Forwarded-For is trusted.
   # Unset behind a proxy, every client shares the proxy's IP (sign-in limits,
@@ -234,6 +239,9 @@ nodeSelector: {}
 tolerations: []
 affinity: {}
 podAnnotations: {}
+# Extra labels for every pod except brokers and Valkey, e.g.
+# azure.workload.identity/use: "true" for AKS workload identity.
+podLabels: {}
 # The app runs as the image's obzly user (uid/gid 1000) from the start, with
 # no capabilities and a read-only root filesystem: /tmp, and /obzly-data on
 # pods without a data volume, are emptyDirs, and runtime-config.js goes to

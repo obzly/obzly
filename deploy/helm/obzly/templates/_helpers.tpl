@@ -130,6 +130,17 @@ affinity:
 {{- define "obzly.podMetadata" -}}
 labels:
   {{- include "obzly.selectorLabels" . | nindent 2 }}
+  {{- /* Not on brokers: they never touch object storage. */}}
+  {{- if ne .component "broker" }}
+  {{- with .root.Values.podLabels }}
+  {{- range $label := list "name" "instance" "component" }}
+  {{- if hasKey $.root.Values.podLabels (printf "app.kubernetes.io/%s" $label) }}
+  {{- fail (printf "podLabels can't set app.kubernetes.io/%s: Services and Deployments select pods by it" $label) }}
+  {{- end }}
+  {{- end }}
+  {{- toYaml . | nindent 2 }}
+  {{- end }}
+  {{- end }}
 annotations:
   checksum/config: {{ include (print .root.Template.BasePath "/configmap.yaml") .root | sha256sum }}
   {{- if and .root.Values.metrics.enabled .root.Values.metrics.podAnnotations .metrics }}

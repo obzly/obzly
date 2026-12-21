@@ -298,6 +298,8 @@ jobs:
           # "0" = let Docker assign any free host port.
           DEV_DB_HOST_PORT: "0"
           DEV_VALKEY_HOST_PORT: "0"
+          DEV_GCS_HOST_PORT: "0"
+          DEV_AZURITE_HOST_PORT: "0"
         run: |
           cd backend
           docker compose -f docker-compose.yml.example up -d
@@ -311,6 +313,11 @@ jobs:
           echo "Valkey assigned host port: $valkey_port"
           echo "DB_HOST_PORT=$db_port" >> "$GITHUB_ENV"
           echo "VALKEY_HOST_PORT=$valkey_port" >> "$GITHUB_ENV"
+          # The gs:// and azblob:// tests skip without these.
+          gcs_port=$(docker compose -f docker-compose.yml.example port dev-gcs 4443 | cut -d: -f2)
+          azurite_port=$(docker compose -f docker-compose.yml.example port dev-azurite 10000 | cut -d: -f2)
+          echo "OBZLY_TEST_GCS_ENDPOINT=localhost:${gcs_port:?}" >> "$GITHUB_ENV"
+          echo "OBZLY_TEST_AZURE_ENDPOINT=localhost:${azurite_port:?}" >> "$GITHUB_ENV"
 
       - name: Append port-dependent values to .env
         run: |
