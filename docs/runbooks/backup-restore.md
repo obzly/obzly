@@ -85,8 +85,9 @@ original key in `secret_keys` until it is retired, plus any key supplied through
    /app/main reconcile --apply --adopt-since 2026-10-06T11:00:00Z # repair; the restore point
    ```
    It stops without changing anything when the bucket in `OBJECT_STORAGE_URL` doesn't exist or
-   can't be listed. It can't tell a wrong bucket that does exist, so read the report before
-   `--apply`: nearly every segment `lost` means the wrong bucket.
+   can't be listed. `--apply` also stops when more than half of the segments are missing, which
+   usually means that the URL names the wrong bucket: check it, and add `--force` only if they
+   really are gone. Read the report before `--apply` either way.
    - `lost`: the catalog names a segment whose object (and local copy) is gone - restored to a
      point before a compaction whose inputs were then deleted, without bucket versioning. `--apply`
      moves the row to `lost_segments` so queries stop failing on it; restore the object version

@@ -133,6 +133,56 @@ func testReconcile(t *testing.T, bucketURL string) {
 	assert.Equal(t, segments.FindingSizeMismatch, kinds[resized.ID.String()].Kind)
 }
 
+// Taken at its word, an existing but wrong bucket would retire every segment,
+// and get the ones still on this disk uploaded to it.
+func Test_Reconcile_MostSegmentsMissing_ChangesNothingWithoutForce(t *testing.T) {
+	test_utils.AcquireExclusiveGlobalQueue(t, "logs-uploaded-queue")
+	ctx := context.Background()
+	store := newMemObjectStore(t)
+	project := uuid.New()
+	t.Cleanup(func() {
+		storage.GetDb().Exec("DELETE FROM stream_segments WHERE project_id = ?", project)
+		storage.GetDb().Exec("DELETE FROM lost_segments WHERE project_id = ?", project)
+	})
+	day := time.Now().UTC().Add(-48 * time.Hour).Truncate(time.Hour)
+	var records []*segments.SegmentRecord
+	for i := range 3 {
+		record := writeSegment(t, t.TempDir(), project, day.Add(time.Duration(i)*time.Hour))
+		require.NoError(t, storage.GetDb().Create(record).Error)
+		records = append(records, record)
+	}
+	local, lost := records[0], records[1:]
+	for _, record := range lost {
+		require.NoError(t, os.Remove(record.Path))
+	}
+	options := segments.ReconcileOptions{
+		Apply: true, Streams: []string{"logs"}, Projects: []uuid.UUID{project}, DataDir: t.TempDir(),
+	}
+
+	_, err := segments.Reconcile(ctx, store, options)
+
+	require.ErrorContains(t, err, "nothing was changed: 3 of 3 segments")
+	require.ErrorContains(t, err, "--force")
+	for _, record := range lost {
+		assert.True(t, rowExists(t, record.ID))
+	}
+	requireObject(t, store, local.ObjectKey, false)
+
+	options.Apply = false
+	report, err := segments.Reconcile(ctx, store, options)
+	require.NoError(t, err, "a report always works")
+	assert.Len(t, report.Findings, 3)
+
+	options.Apply, options.Force = true, true
+	_, err = segments.Reconcile(ctx, store, options)
+	require.NoError(t, err)
+	for _, record := range lost {
+		assert.False(t, rowExists(t, record.ID))
+	}
+	assert.True(t, rowExists(t, local.ID))
+	requireObject(t, store, local.ObjectKey, true)
+}
+
 // writeSegment writes five log rows from start and returns the catalog row
 // it would have once uploaded.
 func writeSegment(t *testing.T, dir string, project uuid.UUID, start time.Time) *segments.SegmentRecord {

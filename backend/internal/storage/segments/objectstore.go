@@ -5,11 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -84,8 +87,10 @@ type ObjectStore struct {
 	bucket *blob.Bucket
 	// s3Client and s3Bucket are set for s3:// buckets (AWS, MinIO), whose
 	// deletes bypass gocloud blob - it has no batch delete (DeleteObjects).
+	// s3Prefix is the URL's ?prefix=, which blob adds to its own keys only.
 	s3Client *s3.Client
 	s3Bucket string
+	s3Prefix string
 	// batchDeleteRefused: the S3-compatible store doesn't do DeleteObjects
 	// (Incus buckets, GCS's S3 interop), so DeleteBatch deletes one by one.
 	batchDeleteRefused atomic.Bool
@@ -94,10 +99,27 @@ type ObjectStore struct {
 	sizeUploadBuffer bool
 }
 
+// RefusedDeletesError: the store refused to delete some of a batch's objects,
+// such as ones under a legal hold or a retention lock. The others are gone.
+type RefusedDeletesError struct {
+	Refused map[string]error // by key
+	Total   int              // keys in the batch
+}
+
 // progressReader calls progress on every read that returns bytes.
 type progressReader struct {
 	reader   io.Reader
 	progress func()
+}
+
+func (e *RefusedDeletesError) Error() string {
+	const named = 5 // a batch can have 1,000
+	keys := slices.Sorted(maps.Keys(e.Refused))
+	reasons := make([]string, 0, named)
+	for _, key := range keys[:min(len(keys), named)] {
+		reasons = append(reasons, e.Refused[key].Error())
+	}
+	return fmt.Sprintf("failed to delete %d of %d objects: %s", len(keys), e.Total, strings.Join(reasons, "; "))
 }
 
 func (o *ObjectStore) Close() error {
@@ -328,7 +350,7 @@ func (o *ObjectStore) Size(ctx context.Context, key string) (size int64, found b
 // IsAccessible drops the reason.
 func (o *ObjectStore) CheckBucket(ctx context.Context) error {
 	if _, _, err := o.bucket.ListPage(ctx, blob.FirstPageToken, 1, nil); err != nil {
-		return fmt.Errorf("failed to list the bucket: %w", err)
+		return fmt.Errorf("failed to list the bucket: %w", hideQuery(err))
 	}
 	return nil
 }
@@ -365,58 +387,22 @@ func (o *ObjectStore) Delete(ctx context.Context, key string) error {
 	return nil
 }
 
-func (o *ObjectStore) deleteObject(ctx context.Context, key string) error {
-	if o.s3Client == nil {
-		if err := o.bucket.Delete(ctx, key); !IsNotFound(err) {
-			return err
-		}
-		return nil
-	}
-	// Not blob's Delete: its HEAD first makes a missing bucket look like a
-	// missing object.
-	_, err := o.s3Client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(o.s3Bucket), Key: aws.String(key)})
-	var apiErr smithy.APIError
-	if errors.As(err, &apiErr) && apiErr.ErrorCode() == s3NoSuchKey {
-		return nil
-	}
-	return err
-}
-
 // DeleteBatch removes keys; already-missing ones are not an error, as with
 // Delete. One DeleteObjects request per 1,000 keys on S3, parallel single
-// deletes elsewhere.
+// deletes elsewhere. A RefusedDeletesError names the keys still there, all
+// others being gone; after any other error, any of them may be.
 func (o *ObjectStore) DeleteBatch(ctx context.Context, keys []string) error {
-	if len(keys) == 0 {
-		return nil
-	}
-	if o.s3Client != nil && !o.batchDeleteRefused.Load() {
-		for start := 0; start < len(keys); start += deleteBatchSize {
-			err := o.deleteObjects(ctx, keys[start:min(start+deleteBatchSize, len(keys))])
-			if err == nil {
-				continue
-			}
-			if !batchDeleteUnsupported(err) {
-				return err
-			}
-			if o.batchDeleteRefused.CompareAndSwap(false, true) {
-				logger.GetLogger().
-					Warn("object storage refuses batch deletes (DeleteObjects), deleting objects one at a time",
-						"error", err)
-			}
-			return o.deleteEach(ctx, keys[start:])
+	refused := map[string]error{}
+	for start := 0; start < len(keys); start += deleteBatchSize {
+		err := o.deleteChunk(ctx, keys[start:min(start+deleteBatchSize, len(keys))])
+		var partial *RefusedDeletesError
+		if errors.As(err, &partial) {
+			maps.Copy(refused, partial.Refused)
+		} else if err != nil {
+			return err
 		}
-		return nil
 	}
-	return o.deleteEach(ctx, keys)
-}
-
-func (o *ObjectStore) deleteEach(ctx context.Context, keys []string) error {
-	group, groupCtx := errgroup.WithContext(ctx)
-	group.SetLimit(deleteParallelism)
-	for _, key := range keys {
-		group.Go(func() error { return o.Delete(groupCtx, key) })
-	}
-	return group.Wait()
+	return refusedDeletes(refused, len(keys))
 }
 
 // ObjectKeyFor builds a new upload's key:
@@ -430,6 +416,67 @@ func ObjectKeyFor(record *SegmentRecord) string {
 		record.Stream, record.ProjectID, day.Year(), int(day.Month()), day.Day(), record.Level, record.ID)
 }
 
+func (o *ObjectStore) deleteObject(ctx context.Context, key string) error {
+	if o.s3Client == nil {
+		if err := o.bucket.Delete(ctx, key); !IsNotFound(err) {
+			return err
+		}
+		return nil
+	}
+	// Not blob's Delete: its HEAD first makes a missing bucket look like a
+	// missing object.
+	_, err := o.s3Client.DeleteObject(ctx, &s3.DeleteObjectInput{
+		Bucket: aws.String(o.s3Bucket), Key: aws.String(o.s3Prefix + key),
+	})
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) && apiErr.ErrorCode() == s3NoSuchKey {
+		return nil
+	}
+	return err
+}
+
+// deleteChunk deletes up to deleteBatchSize keys.
+func (o *ObjectStore) deleteChunk(ctx context.Context, keys []string) error {
+	if o.s3Client == nil || o.batchDeleteRefused.Load() {
+		return o.deleteEach(ctx, keys)
+	}
+	err := o.deleteObjects(ctx, keys)
+	if err == nil || !batchDeleteUnsupported(err) {
+		return err
+	}
+	if o.batchDeleteRefused.CompareAndSwap(false, true) {
+		logger.GetLogger().
+			Warn("object storage refuses batch deletes (DeleteObjects), deleting objects one at a time",
+				"error", err)
+	}
+	return o.deleteEach(ctx, keys)
+}
+
+// deleteEach goes on past objects the store refuses to delete, but stops at
+// any other error: with the store down, each key would wait out its retries.
+func (o *ObjectStore) deleteEach(ctx context.Context, keys []string) error {
+	var mu sync.Mutex
+	refused := map[string]error{}
+	group, groupCtx := errgroup.WithContext(ctx)
+	group.SetLimit(deleteParallelism)
+	for _, key := range keys {
+		group.Go(func() error {
+			err := o.Delete(groupCtx, key)
+			if !deleteRefused(err) {
+				return err
+			}
+			mu.Lock()
+			refused[key] = err
+			mu.Unlock()
+			return nil
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return err
+	}
+	return refusedDeletes(refused, len(keys))
+}
+
 // observeObjectStoreOp takes err by pointer so a deferred call sees the
 // function's final return value.
 func observeObjectStoreOp(op string, start time.Time, err *error) {
@@ -439,6 +486,14 @@ func observeObjectStoreOp(op string, start time.Time, err *error) {
 	}
 	telemetry.ObjectStoreRequests.WithLabelValues(op, result).Inc()
 	telemetry.ObjectStoreDuration.WithLabelValues(op).Observe(time.Since(start).Seconds())
+}
+
+// refusedDeletes is nil when nothing was refused.
+func refusedDeletes(refused map[string]error, total int) error {
+	if len(refused) == 0 {
+		return nil
+	}
+	return &RefusedDeletesError{Refused: refused, Total: total}
 }
 
 // batchDeleteUnsupported tells a store that has no DeleteObjects from a
@@ -465,7 +520,7 @@ func (o *ObjectStore) deleteObjects(ctx context.Context, keys []string) (err err
 
 	objects := make([]s3types.ObjectIdentifier, len(keys))
 	for i, key := range keys {
-		objects[i] = s3types.ObjectIdentifier{Key: aws.String(key)}
+		objects[i] = s3types.ObjectIdentifier{Key: aws.String(o.s3Prefix + key)}
 	}
 	out, err := o.s3Client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
 		Bucket: aws.String(o.s3Bucket),
@@ -474,17 +529,15 @@ func (o *ObjectStore) deleteObjects(ctx context.Context, keys []string) (err err
 	if err != nil {
 		return fmt.Errorf("failed to delete %d objects: %w", len(keys), err)
 	}
-	var failures []error
+	refused := map[string]error{}
 	for _, failure := range out.Errors {
 		if aws.ToString(failure.Code) == s3NoSuchKey {
 			continue
 		}
-		failures = append(failures, fmt.Errorf("%s: %s", aws.ToString(failure.Key), aws.ToString(failure.Message)))
+		key := strings.TrimPrefix(aws.ToString(failure.Key), o.s3Prefix)
+		refused[key] = fmt.Errorf("%s: %s", key, aws.ToString(failure.Message))
 	}
-	if len(failures) > 0 {
-		return fmt.Errorf("failed to delete %d of %d objects: %w", len(failures), len(keys), errors.Join(failures...))
-	}
-	return nil
+	return refusedDeletes(refused, len(keys))
 }
 
 // ObjectTags are a segment object's tags for S3 lifecycle rules, read from its

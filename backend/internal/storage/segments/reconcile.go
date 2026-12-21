@@ -48,7 +48,10 @@ const (
 
 // ReconcileOptions: what to check and whether to change anything.
 type ReconcileOptions struct {
-	Apply   bool
+	Apply bool
+	// Force applies even when most segments are missing, which usually means
+	// that the bucket is the wrong one.
+	Force   bool
 	Streams []string
 	// Only these projects (all when empty).
 	Projects []uuid.UUID
@@ -91,7 +94,9 @@ type orphanSegment struct {
 
 // Reconcile compares the catalog with object storage, both ways. Without
 // Apply it only reports. It stops before either when the bucket can't be
-// listed: in a missing S3 bucket every object looks lost.
+// listed: in a missing S3 bucket every object looks lost. An existing but wrong
+// bucket looks the same, so without Force it repairs nothing either when more
+// than half of the segments are missing.
 func Reconcile(ctx context.Context, store *ObjectStore, opts ReconcileOptions) (*ReconcileReport, error) {
 	if len(opts.Streams) == 0 {
 		opts.Streams = PartitionedStreams
@@ -112,10 +117,26 @@ func Reconcile(ctx context.Context, store *ObjectStore, opts ReconcileOptions) (
 		report.Findings = append(report.Findings, finding)
 		mu.Unlock()
 	}
+	var missing []*SegmentRecord
 	for _, stream := range opts.Streams {
-		if err := reconcileRows(ctx, store, opts, stream, report, add); err != nil {
+		gone, err := reconcileRows(ctx, store, opts, stream, report, add)
+		if err != nil {
 			return report, err
 		}
+		missing = append(missing, gone...)
+	}
+	if opts.Apply && !opts.Force && len(missing)*2 > report.RowsChecked {
+		return report, fmt.Errorf(
+			"nothing was changed: %d of %d segments aren't in the bucket, so OBJECT_STORAGE_URL may name the wrong one; "+
+				"run without --apply to list them, or add --force if they really are gone",
+			len(missing),
+			report.RowsChecked,
+		)
+	}
+	if err := reconcileMissing(ctx, store, opts, missing, add); err != nil {
+		return report, err
+	}
+	for _, stream := range opts.Streams {
 		if err := reconcileObjects(ctx, store, opts, stream, report, add); err != nil {
 			return report, err
 		}
@@ -123,20 +144,22 @@ func Reconcile(ctx context.Context, store *ObjectStore, opts ReconcileOptions) (
 	return report, nil
 }
 
-// reconcileRows checks every uploaded row's object.
+// reconcileRows checks every uploaded row's object, and returns the rows
+// without one. It changes nothing.
 func reconcileRows(
 	ctx context.Context, store *ObjectStore, opts ReconcileOptions, stream string,
 	report *ReconcileReport, add func(ReconcileFinding),
-) error {
+) (missing []*SegmentRecord, err error) {
 	var rows []SegmentRecord
 	query := storage.GetDb().Where("stream = ? AND uploaded_at IS NOT NULL AND object_key <> ''", stream)
 	if len(opts.Projects) > 0 {
 		query = query.Where("project_id IN ?", opts.Projects)
 	}
 	if err := query.Find(&rows).Error; err != nil {
-		return fmt.Errorf("failed to list %s segments: %w", stream, err)
+		return nil, fmt.Errorf("failed to list %s segments: %w", stream, err)
 	}
 	report.RowsChecked += len(rows)
+	var mu sync.Mutex
 	group, groupCtx := errgroup.WithContext(ctx)
 	group.SetLimit(opts.Concurrency)
 	for i := range rows {
@@ -146,15 +169,40 @@ func reconcileRows(
 			if err != nil {
 				return err
 			}
-			finding := ReconcileFinding{Stream: stream, SegmentID: row.ID.String(), ObjectKey: row.ObjectKey}
-			switch {
-			case found && size != row.SizeBytes:
-				finding.Kind = FindingSizeMismatch
-				finding.Detail = fmt.Sprintf("object %d bytes, catalog %d", size, row.SizeBytes)
-			case found:
+			if !found {
+				mu.Lock()
+				missing = append(missing, row)
+				mu.Unlock()
 				return nil
-			case fileExists(row.Path):
-				finding.Kind = FindingReuploadable
+			}
+			if size != row.SizeBytes {
+				finding := findingFor(row, FindingSizeMismatch)
+				finding.Detail = fmt.Sprintf("object %d bytes, catalog %d", size, row.SizeBytes)
+				add(finding)
+			}
+			return nil
+		})
+	}
+	err = group.Wait()
+	return missing, err
+}
+
+// reconcileMissing re-uploads the segments still on this disk and marks the
+// others lost.
+func reconcileMissing(
+	ctx context.Context, store *ObjectStore, opts ReconcileOptions, missing []*SegmentRecord,
+	add func(ReconcileFinding),
+) error {
+	group, groupCtx := errgroup.WithContext(ctx)
+	group.SetLimit(opts.Concurrency)
+	for _, row := range missing {
+		group.Go(func() error {
+			// A merge running meanwhile deletes the row, then the object.
+			if cataloged, err := (&SegmentRepository{}).Exists(row); err != nil || !cataloged {
+				return err
+			}
+			if fileExists(row.Path) {
+				finding := findingFor(row, FindingReuploadable)
 				if opts.Apply {
 					if err := store.Upload(groupCtx, row.ObjectKey, row.Path); err != nil {
 						finding.Detail = err.Error()
@@ -162,26 +210,27 @@ func reconcileRows(
 						finding.Fixed = true
 					}
 				}
-			default:
-				// A merge running meanwhile deletes the row, then the object.
-				if cataloged, err := (&SegmentRepository{}).Exists(row); err != nil || !cataloged {
+				add(finding)
+				return nil
+			}
+			finding := findingFor(row, FindingLost)
+			finding.Detail = fmt.Sprintf("%d rows, %s to %s", row.RowCount,
+				row.MinTime.UTC().Format(time.RFC3339), row.MaxTime.UTC().Format(time.RFC3339))
+			if opts.Apply {
+				if err := markLost(row, "object missing"); err != nil {
 					return err
 				}
-				finding.Kind = FindingLost
-				finding.Detail = fmt.Sprintf("%d rows, %s to %s", row.RowCount,
-					row.MinTime.UTC().Format(time.RFC3339), row.MaxTime.UTC().Format(time.RFC3339))
-				if opts.Apply {
-					if err := markLost(row, "object missing"); err != nil {
-						return err
-					}
-					finding.Fixed = true
-				}
+				finding.Fixed = true
 			}
 			add(finding)
 			return nil
 		})
 	}
 	return group.Wait()
+}
+
+func findingFor(row *SegmentRecord, kind string) ReconcileFinding {
+	return ReconcileFinding{Kind: kind, Stream: row.Stream, SegmentID: row.ID.String(), ObjectKey: row.ObjectKey}
 }
 
 // reconcileObjects finds objects no catalog row knows and adopts those it
