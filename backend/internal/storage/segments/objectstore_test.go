@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -201,8 +200,7 @@ func newNoBatchDeleteS3(t *testing.T) *noBatchDeleteS3 {
 }
 
 func (f *noBatchDeleteS3) bucketURL() string {
-	return "s3://lab-bucket?endpoint=" + url.QueryEscape(f.server.URL) +
-		"&region=us-east-1&use_path_style=true&disable_https=true&hostname_immutable=true"
+	return s3URL(f.server.URL, "lab-bucket")
 }
 
 func (f *noBatchDeleteS3) batchAttempts() int {

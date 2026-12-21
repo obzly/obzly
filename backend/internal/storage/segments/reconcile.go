@@ -90,7 +90,8 @@ type orphanSegment struct {
 }
 
 // Reconcile compares the catalog with object storage, both ways. Without
-// Apply it only reports.
+// Apply it only reports. It stops before either when the bucket can't be
+// listed: in a missing S3 bucket every object looks lost.
 func Reconcile(ctx context.Context, store *ObjectStore, opts ReconcileOptions) (*ReconcileReport, error) {
 	if len(opts.Streams) == 0 {
 		opts.Streams = PartitionedStreams
@@ -99,6 +100,12 @@ func Reconcile(ctx context.Context, store *ObjectStore, opts ReconcileOptions) (
 		opts.Concurrency = 16
 	}
 	report := &ReconcileReport{Applied: opts.Apply, Findings: []ReconcileFinding{}}
+	if err := store.CheckBucket(ctx); err != nil {
+		return report, fmt.Errorf(
+			"nothing was changed: check that OBJECT_STORAGE_URL's bucket exists and its credentials may list it: %w",
+			err,
+		)
+	}
 	var mu sync.Mutex
 	add := func(finding ReconcileFinding) {
 		mu.Lock()

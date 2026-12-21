@@ -83,7 +83,7 @@ var readOptions = &blob.ReaderOptions{BeforeRead: func(as func(any) bool) error 
 type ObjectStore struct {
 	bucket *blob.Bucket
 	// s3Client and s3Bucket are set for s3:// buckets (AWS, MinIO), whose
-	// DeleteBatch uses DeleteObjects - gocloud blob has no batch delete.
+	// deletes bypass gocloud blob - it has no batch delete (DeleteObjects).
 	s3Client *s3.Client
 	s3Bucket string
 	// batchDeleteRefused: the S3-compatible store doesn't do DeleteObjects
@@ -324,6 +324,15 @@ func (o *ObjectStore) Size(ctx context.Context, key string) (size int64, found b
 	return attrs.Size, true, nil
 }
 
+// CheckBucket fails unless the bucket exists and can be listed. blob's own
+// IsAccessible drops the reason.
+func (o *ObjectStore) CheckBucket(ctx context.Context) error {
+	if _, _, err := o.bucket.ListPage(ctx, blob.FirstPageToken, 1, nil); err != nil {
+		return fmt.Errorf("failed to list the bucket: %w", err)
+	}
+	return nil
+}
+
 // List calls fn for every object under prefix.
 func (o *ObjectStore) List(ctx context.Context, prefix string, fn func(ObjectInfo) error) error {
 	iter := o.bucket.List(&blob.ListOptions{Prefix: prefix})
@@ -348,15 +357,29 @@ func (o *ObjectStore) List(ctx context.Context, prefix string, fn func(ObjectInf
 // that never finished) is not an error.
 func (o *ObjectStore) Delete(ctx context.Context, key string) error {
 	start := time.Now()
-	err := o.bucket.Delete(ctx, key)
-	if IsNotFound(err) {
-		err = nil
-	}
+	err := o.deleteObject(ctx, key)
 	observeObjectStoreOp(opDelete, start, &err)
 	if err != nil {
 		return fmt.Errorf("failed to delete %q: %w", key, hideQuery(err))
 	}
 	return nil
+}
+
+func (o *ObjectStore) deleteObject(ctx context.Context, key string) error {
+	if o.s3Client == nil {
+		if err := o.bucket.Delete(ctx, key); !IsNotFound(err) {
+			return err
+		}
+		return nil
+	}
+	// Not blob's Delete: its HEAD first makes a missing bucket look like a
+	// missing object.
+	_, err := o.s3Client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(o.s3Bucket), Key: aws.String(key)})
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) && apiErr.ErrorCode() == s3NoSuchKey {
+		return nil
+	}
+	return err
 }
 
 // DeleteBatch removes keys; already-missing ones are not an error, as with
@@ -453,7 +476,7 @@ func (o *ObjectStore) deleteObjects(ctx context.Context, keys []string) (err err
 	}
 	var failures []error
 	for _, failure := range out.Errors {
-		if aws.ToString(failure.Code) == "NoSuchKey" {
+		if aws.ToString(failure.Code) == s3NoSuchKey {
 			continue
 		}
 		failures = append(failures, fmt.Errorf("%s: %s", aws.ToString(failure.Key), aws.ToString(failure.Message)))
