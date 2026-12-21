@@ -10,8 +10,9 @@ behind each tier.
 | `single` | one `SERVICE_MODE=all` pod on a PersistentVolumeClaim |
 | `control-plane` | the multi-site control plane |
 
-Postgres and object storage are always yours (RDS/Aurora, S3 or any S3-compatible store). Valkey
-runs in the release unless `valkey.enabled: false` points at your own.
+Postgres and object storage are always yours (RDS/Aurora, Cloud SQL, Azure Database; S3 or any
+S3-compatible store, Google Cloud Storage, Azure Blob). Valkey runs in the release unless
+`valkey.enabled: false` points at your own.
 
 ## Install
 
@@ -27,8 +28,64 @@ helm install obzly deploy/helm/obzly -n obzly \
 Then find the bootstrap admin's token (`NOTES.txt` prints the command) and open the UI through
 `kubectl port-forward` or `ingress.enabled`.
 
-On AWS, the service account's role (`serviceAccount.annotations`, IRSA) needs `s3:PutObject`,
+### Object storage
+
+`config.objectStorageUrl` names the bucket. The api, worker and querier pods reach it as their
+service account, without keys:
+
+**AWS (IRSA).** The role in `serviceAccount.annotations` needs `s3:PutObject`,
 `s3:PutObjectTagging`, `s3:GetObject`, `s3:ListBucket` and `s3:DeleteObject` on the bucket.
+
+**Google Cloud (Workload Identity Federation for GKE).** Grant `roles/storage.objectUser` on the
+bucket to an IAM service account and let the Kubernetes one act as it:
+
+```bash
+gcloud storage buckets add-iam-policy-binding gs://my-bucket \
+  --member=serviceAccount:obzly@example-project.iam.gserviceaccount.com \
+  --role=roles/storage.objectUser
+gcloud iam service-accounts add-iam-policy-binding obzly@example-project.iam.gserviceaccount.com \
+  --member='serviceAccount:example-project.svc.id.goog[obzly/obzly]' \
+  --role=roles/iam.workloadIdentityUser
+```
+
+```yaml
+config:
+  objectStorageUrl: gs://my-bucket
+serviceAccount:
+  annotations:
+    iam.gke.io/gcp-service-account: obzly@example-project.iam.gserviceaccount.com
+```
+
+Pods stop at start when they get no Google credentials.
+
+**Azure (AKS workload identity).** The cluster needs the OIDC issuer and workload identity enabled.
+Grant `Storage Blob Data Contributor` on the container to a managed identity and trust the
+service account:
+
+```bash
+az role assignment create --assignee-object-id "$IDENTITY_PRINCIPAL_ID" \
+  --assignee-principal-type ServicePrincipal --role 'Storage Blob Data Contributor' \
+  --scope "$STORAGE_ACCOUNT_ID/blobServices/default/containers/my-container"
+az identity federated-credential create --name obzly --identity-name obzly \
+  --resource-group my-group --issuer "$AKS_OIDC_ISSUER" \
+  --subject system:serviceaccount:obzly:obzly --audiences api://AzureADTokenExchange
+```
+
+```yaml
+config:
+  objectStorageUrl: azblob://my-container?storage_account=myaccount
+serviceAccount:
+  annotations:
+    azure.workload.identity/client-id: 00000000-0000-0000-0000-000000000000   # the identity's
+podLabels:
+  azure.workload.identity/use: "true"
+```
+
+`obzly/obzly` and `obzly:obzly` above are the namespace and the service account
+(`<fullname>`); with `serviceAccount.perTier`, trust each tier's account. Keys work too, through
+`secrets.extra` (e.g. `AZURE_STORAGE_KEY`). Account settings worth checking on Google Cloud and
+Azure (soft delete, storage class, account type) are in
+[docs/configuration.md](../../../docs/configuration.md#object-storage).
 
 ### Service accounts
 

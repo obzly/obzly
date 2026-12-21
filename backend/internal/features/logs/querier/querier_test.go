@@ -11,12 +11,12 @@ import (
 	logs_querier "obzly/internal/features/logs/querier"
 	logs_uploader "obzly/internal/features/logs/uploader"
 	"obzly/internal/storage/segments"
+	"obzly/internal/storage/segments/storetest"
 	test_utils "obzly/internal/util/testing"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	_ "gocloud.dev/blob/memblob"
 )
 
 // seedProject ingests logItems for a fresh project through the real ingester
@@ -566,6 +566,10 @@ func Test_DiscoverFields_NoSegments_ReturnsEmptySlice(t *testing.T) {
 }
 
 func Test_ExecuteQuery_SegmentUploadedAndReclaimed_DownloadsFromObjectStore(t *testing.T) {
+	storetest.Each(t, testColdQuery)
+}
+
+func testColdQuery(t *testing.T, bucketURL string) {
 	test_utils.UseIsolatedSegmentWriter(t)
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	dataDir := t.TempDir()
@@ -583,7 +587,7 @@ func Test_ExecuteQuery_SegmentUploadedAndReclaimed_DownloadsFromObjectStore(t *t
 	require.NoError(t, ingester.Close())
 
 	// Upload and reclaim the local copy: a segment only in cold storage.
-	store, err := segments.NewObjectStore(context.Background(), "mem://")
+	store, err := segments.NewObjectStore(context.Background(), bucketURL)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = store.Close() })
 

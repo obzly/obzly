@@ -115,11 +115,11 @@ import (
 	"obzly/internal/util/tlsutil"
 	_ "obzly/swagger" // swagger docs
 
-	// Object storage drivers: s3blob covers AWS S3 and S3-compatible endpoints
-	// (MinIO). GCS/Azure need their driver blank-imported here too:
+	// Object storage drivers: azblob://, gs:// and s3:// (AWS S3 and
+	// S3-compatible endpoints such as MinIO).
+	_ "gocloud.dev/blob/azureblob"
+	_ "gocloud.dev/blob/gcsblob"
 	_ "gocloud.dev/blob/s3blob"
-	//   _ "gocloud.dev/blob/gcsblob"
-	//   _ "gocloud.dev/blob/azureblob"
 
 	"github.com/gin-contrib/cors"
 	"github.com/gin-contrib/gzip"

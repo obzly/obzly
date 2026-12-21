@@ -11,6 +11,7 @@ import (
 
 	"obzly/internal/storage"
 	"obzly/internal/storage/segments"
+	"obzly/internal/storage/segments/storetest"
 	test_utils "obzly/internal/util/testing"
 
 	"github.com/google/uuid"
@@ -23,11 +24,15 @@ import (
 // disk copy isn't, one with the wrong size, an orphan from after a
 // database restore, an orphan overlapping cataloged data, and junk.
 func Test_Reconcile_FindsAndRepairsEachKindOnce(t *testing.T) {
+	storetest.Each(t, testReconcile)
+}
+
+func testReconcile(t *testing.T, bucketURL string) {
 	// Its rows are uploaded logs segments: hold the lock the uploader tests take
 	// before resetting every uploaded logs segment.
 	test_utils.AcquireExclusiveGlobalQueue(t, "logs-uploaded-queue")
 	ctx := context.Background()
-	store := newMemObjectStore(t)
+	store := openStore(t, bucketURL)
 	dir := t.TempDir()
 	project := uuid.New()
 	t.Cleanup(func() {
@@ -54,9 +59,8 @@ func Test_Reconcile_FindsAndRepairsEachKindOnce(t *testing.T) {
 	// Retired long ago but never deleted: before the restore point.
 	old := writeSegment(t, dir, project, day.Add(-24*time.Hour))
 	require.NoError(t, store.Upload(ctx, old.ObjectKey, old.Path))
-	time.Sleep(20 * time.Millisecond)
-	restorePoint := time.Now()
-	time.Sleep(20 * time.Millisecond)
+	time.Sleep(1100 * time.Millisecond) // S3 and Azure date objects to the second
+	restorePoint := time.Now().Truncate(time.Second)
 	orphan := writeSegment(t, dir, project, day.Add(10*time.Hour))
 	orphan.Level = 1
 	orphan.ObjectKey = segments.ObjectKeyFor(orphan)

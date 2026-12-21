@@ -44,7 +44,9 @@ key up apart from the database, and keep every key a retained backup was made un
 Turn on **versioning** on the segment bucket with a noncurrent-version expiry longer than your
 Postgres backup retention (e.g. 14 days), so a restored catalog can still find every object it
 names - compaction deletes inputs once their merged output is cataloged, and a catalog restored to
-before that merge needs them back. For regional DR add cross-region replication. Lifecycle rules
+before that merge needs them back. On Google Cloud Storage and Azure Blob, versioning or soft delete
+with the same window does this; after a restore, undelete the objects before running `reconcile`.
+For regional DR add cross-region replication. Lifecycle rules
 by upload tag or date prefix (retention policies) are unaffected.
 
 ## Key material

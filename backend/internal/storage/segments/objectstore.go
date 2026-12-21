@@ -23,11 +23,10 @@ import (
 	"github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"gocloud.dev/blob"
-	"gocloud.dev/gcerrors"
 	"golang.org/x/sync/errgroup"
 
 	// fileblob (file:// URLs) needs no cloud SDK, so it is always available.
-	// Cloud providers are blank-imported at the application entry point.
+	// Cloud drivers are blank-imported in cmd/main.go.
 	_ "gocloud.dev/blob/fileblob"
 )
 
@@ -93,21 +92,6 @@ type ObjectStore struct {
 type progressReader struct {
 	reader   io.Reader
 	progress func()
-}
-
-func NewObjectStore(ctx context.Context, bucketURL string) (*ObjectStore, error) {
-	bucket, err := blob.OpenBucket(ctx, bucketURL)
-	if err != nil {
-		return nil, fmt.Errorf("failed to open object storage bucket %q: %w", bucketURL, err)
-	}
-	store := &ObjectStore{bucket: bucket}
-	if parsed, err := url.Parse(bucketURL); err == nil && parsed.Scheme == "s3" {
-		var client *s3.Client
-		if bucket.As(&client) {
-			store.s3Client, store.s3Bucket = client, parsed.Host
-		}
-	}
-	return store, nil
 }
 
 func (o *ObjectStore) Close() error {
@@ -257,13 +241,8 @@ func (o *ObjectStore) downloadRanges(ctx context.Context, key, localPath string,
 }
 
 func (o *ObjectStore) Exists(ctx context.Context, key string) (bool, error) {
-	start := time.Now()
-	exists, err := o.bucket.Exists(ctx, key)
-	observeObjectStoreOp(opExists, start, &err)
-	if err != nil {
-		return false, fmt.Errorf("failed to check existence of %q: %w", key, err)
-	}
-	return exists, nil
+	_, found, err := o.Size(ctx, key)
+	return found, err
 }
 
 // ObjectInfo is one listed object.
@@ -314,16 +293,11 @@ func (o *ObjectStore) ReadRange(ctx context.Context, key string, offset, length 
 	return data, nil
 }
 
-// IsNotFound reports whether err is an object storage "no such key".
-func IsNotFound(err error) bool {
-	return err != nil && gcerrors.Code(err) == gcerrors.NotFound
-}
-
 // Size is key's size; found is false when it doesn't exist.
 func (o *ObjectStore) Size(ctx context.Context, key string) (size int64, found bool, err error) {
 	start := time.Now()
 	attrs, err := o.bucket.Attributes(ctx, key)
-	if err != nil && gcerrors.Code(err) == gcerrors.NotFound {
+	if IsNotFound(err) {
 		return 0, false, nil
 	}
 	observeObjectStoreOp(opExists, start, &err)
@@ -358,7 +332,7 @@ func (o *ObjectStore) List(ctx context.Context, prefix string, fn func(ObjectInf
 func (o *ObjectStore) Delete(ctx context.Context, key string) error {
 	start := time.Now()
 	err := o.bucket.Delete(ctx, key)
-	if err != nil && gcerrors.Code(err) == gcerrors.NotFound {
+	if IsNotFound(err) {
 		err = nil
 	}
 	observeObjectStoreOp(opDelete, start, &err)
@@ -475,7 +449,8 @@ func (o *ObjectStore) deleteObjects(ctx context.Context, keys []string) (err err
 
 // ObjectTags are a segment object's tags for S3 lifecycle rules, read from its
 // key. A bucket allows 1,000 rules, so per-project schedules filter on tags,
-// not prefixes. None for a key in another layout.
+// not prefixes. None for a key in another layout. S3 only: GCS lifecycle rules
+// can't filter on metadata, and writing Azure's index tags needs a wider role.
 func ObjectTags(key string) map[string]string {
 	parts := strings.Split(key, "/")
 	if len(parts) != 7 || !strings.HasSuffix(parts[6], ".parquet") {

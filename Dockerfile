@@ -91,6 +91,8 @@ RUN swag init -d . -g cmd/main.go -o swagger
 
 # Compile the backend. CGO_ENABLED=1 for DuckDB (internal/storage/segments);
 # natively the image's own gcc, otherwise the cross toolchain above.
+# disable_grpc_modules leaves out the Cloud Storage client's gRPC transport
+# (gs:// uses HTTP), 20 MB of the binary.
 RUN set -e; \
     cc=gcc; cxx=g++; \
     if [ "$TARGETARCH" != "$BUILDARCH" ]; then \
@@ -100,7 +102,7 @@ RUN set -e; \
       esac; \
     fi; \
     CC=$cc CXX=$cxx CGO_ENABLED=1 GOOS=$TARGETOS GOARCH=$TARGETARCH \
-    go build -o /app/main ./cmd
+    go build -tags disable_grpc_modules -o /app/main ./cmd
 
 
 # ========= GEOIP DATABASE =========

@@ -1,0 +1,111 @@
+package segments
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+
+	"cloud.google.com/go/storage"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"gocloud.dev/blob"
+	"gocloud.dev/gcerrors"
+	"gocloud.dev/gcp"
+	"google.golang.org/api/googleapi"
+)
+
+const (
+	schemeS3    = "s3"
+	schemeGCS   = "gs"
+	schemeAzure = "azblob"
+	// supportedSchemes is what OBJECT_STORAGE_URL may start with (mem:// is
+	// for tests).
+	supportedSchemes = "s3://, gs://, azblob:// or file://"
+	// gcsMaxAttempts: how often one GCS request is tried, about 15 s in all.
+	gcsMaxAttempts = 5
+	// azureBlobNotFound is Azure's code for a missing blob, as opposed to a
+	// missing container or account.
+	azureBlobNotFound = "BlobNotFound"
+)
+
+// NewObjectStore opens OBJECT_STORAGE_URL's bucket. Nothing is requested from
+// it yet, so a wrong bucket name or missing permission shows on first use.
+func NewObjectStore(ctx context.Context, bucketURL string) (*ObjectStore, error) {
+	parsed, err := url.Parse(bucketURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid object storage URL: %w", err)
+	}
+	if !blob.DefaultURLMux().ValidBucketScheme(parsed.Scheme) {
+		return nil, fmt.Errorf("unsupported object storage URL %q: it must start with %s", bucketURL, supportedSchemes)
+	}
+	if parsed.Scheme == schemeGCS {
+		if err := checkGoogleCredentials(ctx, parsed.Query()); err != nil {
+			return nil, fmt.Errorf("failed to open object storage bucket %q: %w", bucketURL, err)
+		}
+	}
+	bucket, err := blob.OpenBucket(ctx, bucketURL)
+	if err != nil {
+		if parsed.Scheme == schemeAzure {
+			err = fmt.Errorf("%w (AZURE_STORAGE_ACCOUNT or ?storage_account= names the storage account)", err)
+		}
+		return nil, fmt.Errorf("failed to open object storage bucket %q: %w", bucketURL, err)
+	}
+	store := &ObjectStore{bucket: bucket}
+	switch parsed.Scheme {
+	case schemeS3:
+		var client *s3.Client
+		if bucket.As(&client) {
+			store.s3Client, store.s3Bucket = client, parsed.Host
+		}
+	case schemeGCS:
+		// By default the client doesn't retry an upload or a delete, as neither
+		// is idempotent in general. Obzly's are: a key's contents never change
+		// and a repeated delete is fine.
+		var client *storage.Client
+		if bucket.As(&client) {
+			client.SetRetry(storage.WithPolicy(storage.RetryAlways), storage.WithMaxAttempts(gcsMaxAttempts))
+		}
+	}
+	return store, nil
+}
+
+// checkGoogleCredentials fails without Application Default Credentials. The
+// gs:// driver only prints a warning and keeps empty ones for the process's
+// life, so a pod that started before its metadata server answered would never
+// reach the bucket; failing here restarts it instead.
+func checkGoogleCredentials(ctx context.Context, query url.Values) error {
+	if query.Get("anonymous") == "true" || query.Get("access_id") == "-" || os.Getenv("STORAGE_EMULATOR_HOST") != "" {
+		return nil
+	}
+	if _, err := gcp.DefaultCredentials(ctx); err != nil {
+		return fmt.Errorf("no Google Cloud credentials (Workload Identity or GOOGLE_APPLICATION_CREDENTIALS): %w", err)
+	}
+	return nil
+}
+
+// IsNotFound reports whether err says that the object doesn't exist. The
+// drivers' own NotFound is wider: gs:// uses it for 403 Forbidden and azblob://
+// for a missing container or a failed DNS lookup. Reading those as "gone" would
+// have reconcile retire live segments and deletes drop objects still there.
+// One gap: a gs:// read of a missing bucket still counts, as the client keeps
+// no detail of it; metadata and deletes, which those two use, tell it apart.
+func IsNotFound(err error) bool {
+	if gcerrors.Code(err) != gcerrors.NotFound {
+		return false
+	}
+	var googleErr *googleapi.Error
+	if errors.As(err, &googleErr) {
+		return googleErr.Code == http.StatusNotFound && !strings.Contains(googleErr.Error(), "bucket does not exist")
+	}
+	var azureErr *azcore.ResponseError
+	if errors.As(err, &azureErr) {
+		return azureErr.ErrorCode == azureBlobNotFound
+	}
+	var dnsErr *net.DNSError
+	return !errors.As(err, &dnsErr)
+}

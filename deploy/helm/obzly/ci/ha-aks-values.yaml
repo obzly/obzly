@@ -1,0 +1,10 @@
+mode: ha
+config:
+  objectStorageUrl: azblob://obzly-ci?storage_account=obzlyci
+serviceAccount:
+  annotations:
+    azure.workload.identity/client-id: 00000000-0000-0000-0000-000000000000
+podLabels:
+  azure.workload.identity/use: "true"
+secrets:
+  databaseDsn: host=pg user=obzly password=x dbname=obzly port=5432 sslmode=require

@@ -273,8 +273,8 @@ one for its load.
 configurable retention policies and limits to help manage disk space while keeping your most
 important data accessible.
 
-Optionally, older segments can be offloaded to S3-compatible object storage (AWS S3, MinIO, GCS,
-Azure Blob) to keep local disk usage down - segments are compacted before upload, and are
+Optionally, older segments can be offloaded to object storage (AWS S3 or S3-compatible such as
+MinIO, Google Cloud Storage, Azure Blob) to keep local disk usage down - segments are compacted before upload, and are
 transparently downloaded back on demand if a query needs one that's no longer local. See the
 commented-out `minio`/`minio-init` services and `OBJECT_STORAGE_URL` in
 [`deploy/docker/docker-compose.yml.example`](deploy/docker/docker-compose.yml.example) to enable

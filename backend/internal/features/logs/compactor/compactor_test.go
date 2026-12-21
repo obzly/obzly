@@ -16,11 +16,11 @@ import (
 	logs_uploader "obzly/internal/features/logs/uploader"
 	"obzly/internal/storage"
 	"obzly/internal/storage/segments"
+	"obzly/internal/storage/segments/storetest"
 	test_utils "obzly/internal/util/testing"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
-	_ "gocloud.dev/blob/memblob"
 )
 
 // seedTinySegments ingests count items with maxRows(1), one segment each,
@@ -299,10 +299,14 @@ func uploadOneSegment(t *testing.T, dataDir string, projectID uuid.UUID, store *
 }
 
 func Test_EnforceRetention_WithObjectStore_DeletesObjectStorageCopyAfterGrace(t *testing.T) {
+	storetest.Each(t, testRetentionDeletesObject)
+}
+
+func testRetentionDeletesObject(t *testing.T, bucketURL string) {
 	dataDir := t.TempDir()
 	projectID := uuid.New()
 
-	store, err := segments.NewObjectStore(context.Background(), "mem://")
+	store, err := segments.NewObjectStore(context.Background(), bucketURL)
 	require.NoError(t, err)
 	defer func() { _ = store.Close() }()
 
@@ -358,8 +362,12 @@ func requireDeletedAfterGrace(t *testing.T, store *segments.ObjectStore, objectK
 	require.NoError(t, err)
 	require.True(t, exists, "a sweep inside the grace should keep the object")
 
-	_, err = segments.SweepDeletions(ctx, store, []string{"logs"}, time.Now().UTC().Add(segments.DeleteGrace))
-	require.NoError(t, err)
+	// Other tests' queued deletions can fill a whole sweep.
+	afterGrace := time.Now().UTC().Add(segments.DeleteGrace)
+	for swept := 1; swept > 0; {
+		swept, err = segments.SweepDeletions(ctx, store, []string{"logs"}, afterGrace)
+		require.NoError(t, err)
+	}
 	exists, err = store.Exists(ctx, objectKey)
 	require.NoError(t, err)
 	require.False(t, exists, "the sweep after the grace should delete the object")
@@ -410,11 +418,15 @@ func Test_EnforceRetention_WithObjectStore_AlreadyMissingObject_DoesNotError(t *
 // Another replica wrote and uploaded one of the segments, so its file is not
 // on this disk: the merge must download it.
 func Test_CompactSmallSegments_InputOnlyInObjectStorage_DownloadsItAndMerges(t *testing.T) {
+	storetest.Each(t, testCompactionDownloadsInput)
+}
+
+func testCompactionDownloadsInput(t *testing.T, bucketURL string) {
 	test_utils.UseIsolatedSegmentWriter(t)
 	dataDir := t.TempDir()
 	projectID := uuid.New()
 	seedTinySegments(t, dataDir, projectID, 3, time.Now().UTC())
-	store, err := segments.NewObjectStore(context.Background(), "mem://")
+	store, err := segments.NewObjectStore(context.Background(), bucketURL)
 	require.NoError(t, err)
 	defer func() { _ = store.Close() }()
 	uploaded, err := logs_uploader.NewLogUploader(store).UploadPending(context.Background(), 10)
@@ -555,15 +567,22 @@ func Test_CompactSmallSegments_OneGroupFails_OtherGroupsStillMerge(t *testing.T)
 // A worker's disk is not durable: a merge that replaced its sources before
 // it was uploaded lost its rows when the worker restarted in between.
 func Test_CompactSmallSegments_WithPublisher_MergeIsUploadedBeforeItReplacesItsSources(t *testing.T) {
+	storetest.Each(t, testCompactionUploadsMerge)
+}
+
+func testCompactionUploadsMerge(t *testing.T, bucketURL string) {
 	test_utils.UseIsolatedSegmentWriter(t)
 	dataDir := t.TempDir()
 	projectID := uuid.New()
 	seedTinySegments(t, dataDir, projectID, 3, time.Now().UTC())
-	store, err := segments.NewObjectStore(context.Background(), "mem://")
+	store, err := segments.NewObjectStore(context.Background(), bucketURL)
 	require.NoError(t, err)
 	defer func() { _ = store.Close() }()
 	uploader := logs_uploader.NewLogUploader(store)
 	_, err = uploader.UploadPending(context.Background(), 10)
+	require.NoError(t, err)
+	repo := &segments.SegmentRepository{}
+	sources, err := repo.ListByProject(projectID, "logs")
 	require.NoError(t, err)
 	compactor, err := logs_compactor.NewLogCompactor(dataDir, logs_compactor.WithObjectStore(store))
 	require.NoError(t, err)
@@ -575,7 +594,6 @@ func Test_CompactSmallSegments_WithPublisher_MergeIsUploadedBeforeItReplacesItsS
 
 	require.NoError(t, err)
 	require.Equal(t, 1, result.MergedGroups)
-	repo := &segments.SegmentRepository{}
 	after, err := repo.ListByProject(projectID, "logs")
 	require.NoError(t, err)
 	require.Len(t, after, 1)
@@ -583,6 +601,13 @@ func Test_CompactSmallSegments_WithPublisher_MergeIsUploadedBeforeItReplacesItsS
 	exists, err := store.Exists(context.Background(), after[0].ObjectKey)
 	require.NoError(t, err)
 	require.True(t, exists, "the merge's rows survive losing this worker's disk")
+	require.Len(t, sources, 3)
+	requireDeletedAfterGrace(t, store, sources[0].ObjectKey)
+	for _, source := range sources[1:] {
+		exists, err := store.Exists(context.Background(), source.ObjectKey)
+		require.NoError(t, err)
+		require.False(t, exists, "the merged-away sources' objects are deleted")
+	}
 }
 
 func Test_CompactSmallSegments_PublishFails_KeepsTheSources(t *testing.T) {
