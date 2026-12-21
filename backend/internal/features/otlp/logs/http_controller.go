@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 
+	logs_receiving "obzly/internal/features/logs/receiving"
 	"obzly/internal/features/otlp"
 
 	"github.com/gin-gonic/gin"
@@ -54,7 +55,9 @@ func (c *HTTPController) Export(ctx *gin.Context) {
 		}
 	}
 
-	accepted, rejected, err := c.service.ExportForProject(projectID, apiKey, ctx.ClientIP(), request.GetResourceLogs())
+	accepted, rejected, err := c.service.ExportForProject(
+		projectID, apiKey, ctx.ClientIP(), logs_receiving.OriginHost(ctx.Request.Header), request.GetResourceLogs(),
+	)
 	if err != nil {
 		c.writeError(ctx, err, isJSON)
 		return

@@ -48,8 +48,9 @@ var rejectedKeySecret = func() []byte {
 // relayKeyPattern is a project API key's shape (api_keys: "lb_" + 32 hex).
 var relayKeyPattern = regexp.MustCompile(`^lb_[0-9a-f]{32}$`)
 
-// relayHeaders are the only request headers forwarded to the Site.
-var relayHeaders = []string{"Content-Type", "Content-Encoding", "X-Api-Key"}
+// relayHeaders are the only request headers forwarded to the Site. Origin is
+// for the project's domain filter, which lets a request without one through.
+var relayHeaders = []string{"Content-Type", "Content-Encoding", "X-Api-Key", "Origin"}
 
 // relayResponseHeaders are the only Site response headers passed back.
 var relayResponseHeaders = map[string]bool{

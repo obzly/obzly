@@ -74,8 +74,29 @@ func (s *LogReceivingService) SubmitLogs(
 	request *SubmitLogsRequestDTO,
 	clientIP, apiKey, origin string,
 ) (*SubmitLogsResponseDTO, error) {
+	return s.submit(projectID, request, clientIP, apiKey, origin, true)
+}
+
+// SubmitKeyedLogs is SubmitLogs for a caller that already resolved apiKey to
+// projectID (OTLP). The project's domain filter then judges only a request
+// that names an origin: collectors and server SDKs send none, and refusing
+// them dropped every OTLP log of a project with the filter on.
+func (s *LogReceivingService) SubmitKeyedLogs(
+	projectID uuid.UUID,
+	request *SubmitLogsRequestDTO,
+	clientIP, apiKey, origin string,
+) (*SubmitLogsResponseDTO, error) {
+	return s.submit(projectID, request, clientIP, apiKey, origin, false)
+}
+
+func (s *LogReceivingService) submit(
+	projectID uuid.UUID,
+	request *SubmitLogsRequestDTO,
+	clientIP, apiKey, origin string,
+	originRequired bool,
+) (*SubmitLogsResponseDTO, error) {
 	limitsErr := s.validateBasicBatchLimits(request)
-	project, authErr := s.authorize(projectID, clientIP, apiKey, origin)
+	project, authErr := s.authorize(projectID, clientIP, apiKey, origin, originRequired)
 	if limitsErr != nil {
 		if authErr == nil {
 			s.countRefused(projectID, limitsErr, len(request.Logs))
@@ -97,8 +118,9 @@ func (s *LogReceivingService) SubmitLogs(
 func (s *LogReceivingService) authorize(
 	projectID uuid.UUID,
 	clientIP, apiKey, origin string,
+	originRequired bool,
 ) (*projects_models.Project, error) {
-	project, err := s.validateBasicProjectConstraints(projectID, origin, clientIP)
+	project, err := s.validateBasicProjectConstraints(projectID, origin, clientIP, originRequired)
 	if err != nil {
 		return nil, err
 	}
@@ -471,6 +493,7 @@ func (s *LogReceivingService) validateBasicBatchLimits(request *SubmitLogsReques
 func (s *LogReceivingService) validateBasicProjectConstraints(
 	projectID uuid.UUID,
 	origin, clientIP string,
+	originRequired bool,
 ) (*projects_models.Project, error) {
 	project, err := s.projectService.GetProjectWithCache(projectID)
 	if errors.Is(err, projects_services.ErrProjectNotFound) {
@@ -488,7 +511,7 @@ func (s *LogReceivingService) validateBasicProjectConstraints(
 		}
 	}
 
-	if err := s.validateDomainFilter(project, origin); err != nil {
+	if err := s.validateDomainFilter(project, origin, originRequired); err != nil {
 		return nil, err
 	}
 
@@ -529,8 +552,16 @@ func (s *LogReceivingService) validateApiKey(project *projects_models.Project, a
 	return nil
 }
 
-func (s *LogReceivingService) validateDomainFilter(project *projects_models.Project, origin string) error {
+func (s *LogReceivingService) validateDomainFilter(
+	project *projects_models.Project,
+	origin string,
+	originRequired bool,
+) error {
 	if !project.IsFilterByDomain {
+		return nil
+	}
+
+	if origin == "" && !originRequired {
 		return nil
 	}
 

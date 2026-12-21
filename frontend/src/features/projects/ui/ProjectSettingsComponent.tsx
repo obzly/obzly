@@ -741,7 +741,7 @@ export function ProjectSettingsComponent({
 
                 <SwitchRow
                   label="Filter by domain"
-                  description="When enabled, only requests from allowed domains will be accepted"
+                  description="When enabled, logs sent from web pages are accepted only from allowed domains"
                   control={
                     <Switch
                       aria-label="Filter by domain"
@@ -780,8 +780,10 @@ export function ProjectSettingsComponent({
                       </div>
                     )}
                     <div className="text-xs text-gray-500 dark:text-gray-400">
-                      Press Enter or comma to add multiple domains. Only requests from these domains
-                      will be accepted.
+                      Press Enter or comma to add multiple domains. OTLP logs from collectors and
+                      SDKs that send no Origin header are still accepted with a valid API key; the
+                      HTTP log API refuses requests without one. Traces and metrics aren&apos;t
+                      filtered by domain.
                     </div>
                   </div>
                 )}

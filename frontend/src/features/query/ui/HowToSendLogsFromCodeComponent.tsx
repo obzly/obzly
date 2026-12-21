@@ -73,6 +73,10 @@ export const HowToSendLogsFromCodeComponent = ({
                   🌐 Domain Filtering: This project filters by domain. Allowed domains:{' '}
                   {project.allowedDomains.join(', ')}
                 </strong>
+                <div className="mt-1 text-cyan-900 dark:text-cyan-200">
+                  Requests to the HTTP log API need an Origin header from one of these domains. OTLP
+                  logs sent without one, as collectors do, only need a valid API key.
+                </div>
               </div>
             )}
 
