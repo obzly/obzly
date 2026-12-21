@@ -200,7 +200,7 @@ func seedParitySeries(t *testing.T, now time.Time) (uuid.UUID, []*metrics_core.M
 	require.NoError(t, err)
 	require.Len(t, records, 4)
 	for _, record := range records {
-		require.NoError(t, repo.MarkUploaded(record.ID, "metrics/"+record.ID.String()+".parquet"))
+		require.NoError(t, repo.MarkUploaded(record, "metrics/"+record.ID.String()+".parquet"))
 	}
 	return projectID, all
 }
@@ -615,11 +615,7 @@ func Test_SelectSeries_CoarseStep_ReadsRollupsOfColdSegments(t *testing.T) {
 	repo := &segments.SegmentRepository{}
 	records, err := repo.ListByProject(projectID, "metrics")
 	require.NoError(t, err)
-	ids := make([]uuid.UUID, len(records))
-	for i, record := range records {
-		ids[i] = record.ID
-	}
-	require.NoError(t, repo.SetLevel(ids, segments.LevelCold))
+	require.NoError(t, repo.SetLevel(records, segments.LevelCold))
 	compactor, err := metrics_compactor.NewMetricCompactor(t.TempDir())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = compactor.Close() })
@@ -700,5 +696,44 @@ func Test_RollupFor_NeedsBucketsInTheRangeWindow(t *testing.T) {
 		{5 * minute, 25 * minute, "metrics_5m"},
 	} {
 		require.Equal(t, c.want, rollupFor(c.step, c.window), "step %dm window %dm", c.step/minute, c.window/minute)
+	}
+}
+
+// A select the catalog says could pass the cap is counted first: one past
+// it is refused before a single row is read into the API process, and one
+// at the cap still answers in full.
+func Test_SelectSeries_PastTheRowCap_IsRefusedFromACountBeforeReadingRows(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	projectID, all := seedParitySeries(t, now)
+	original := maxSeriesRows
+	t.Cleanup(func() { maxSeriesRows = original })
+	from, to := now.Add(-time.Hour), now.Add(time.Hour)
+	request := &metrics_core.SelectSeriesRequestDTO{
+		Matchers:  []metrics_core.MatcherDTO{{Name: "__name__", Type: metrics_core.MatchRegexp, Value: ".+"}},
+		TimeRange: &metrics_core.TimeRangeDTO{From: &from, To: &to},
+	}
+	executors := func(q *MetricQuerier) []query.Executor {
+		return []query.Executor{
+			query.NewLocalExecutor("e0", q.db, nil, "", nil), query.NewLocalExecutor("e1", q.db, nil, "", nil),
+		}
+	}
+
+	for name, q := range map[string]*MetricQuerier{
+		"in-process": newParityQuerier(t, nil), "spread": newParityQuerier(t, executors),
+	} {
+		maxSeriesRows = len(all) - 1
+		before := rowsScanned.Load()
+		_, err := q.SelectSeries(context.Background(), projectID, request)
+		require.ErrorContains(t, err, "more than", name)
+		require.Zero(t, rowsScanned.Load()-before, "%s: no row read into Go", name)
+
+		maxSeriesRows = len(all)
+		response, err := q.SelectSeries(context.Background(), projectID, request)
+		require.NoError(t, err, name)
+		samples := 0
+		for _, series := range response.Series {
+			samples += len(series.Samples)
+		}
+		require.Equal(t, len(all), samples, name)
 	}
 }

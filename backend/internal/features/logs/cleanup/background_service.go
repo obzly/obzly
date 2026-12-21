@@ -14,6 +14,7 @@ import (
 	projects_models "obzly/internal/features/projects/models"
 	projects_services "obzly/internal/features/projects/services"
 	"obzly/internal/storage"
+	"obzly/internal/storage/segments"
 	"obzly/internal/util/leaderlock"
 
 	"github.com/google/uuid"
@@ -41,7 +42,9 @@ func leaderLockTTL(interval time.Duration) time.Duration {
 }
 
 const (
-	quotaEnforcementInterval = 5 * time.Second
+	// quotaEnforcementInterval: a pass is a catalog sum per project, and a
+	// project over quota loses whole segments, so a minute's overshoot is noise.
+	quotaEnforcementInterval = 1 * time.Minute
 	retentionCleanupInterval = 1 * time.Minute
 	// compactionInterval is well above the 30s flush so each pass has a real
 	// backlog of small segments to merge.
@@ -49,7 +52,14 @@ const (
 	// reconciliationInterval is independent: reconciliation only restores
 	// missing local copies, so it has no ordering hazard with compaction/upload.
 	reconciliationInterval = 10 * time.Minute
+	// compactionPassBudget: a pass starts no project after this, so this
+	// replica's uploads, which follow it, wait at most about an interval.
+	compactionPassBudget = 4 * time.Minute
 )
+
+// compactionQueue orders passes by backlog and carries the projects a pass
+// had no time for into the next.
+var compactionQueue = segments.NewCompactionQueue(compactionPassBudget, logs_core.StreamLogs, logs_core.StreamAILogs)
 
 func (s *LogCleanupBackgroundService) StartWorkers() {
 	s.ctx, s.cancel = context.WithCancel(context.Background())
@@ -249,22 +259,22 @@ func (s *LogCleanupBackgroundService) compactAllProjects(owned func(uuid.UUID) b
 	}
 
 	compactionFailures := 0
-	processedProjects := 0
-
+	ids := make([]uuid.UUID, 0, len(projects))
 	for _, project := range projects {
-		if owned != nil && !owned(project.ID) {
-			continue
+		if owned == nil || owned(project.ID) {
+			ids = append(ids, project.ID)
 		}
+	}
+	processedProjects := compactionQueue.Run(ids, func(projectID uuid.UUID) {
 		for _, repository := range logs_core.GetAllRepositories() {
-			if err := repository.CompactSmallSegments(project.ID); err != nil {
+			if err := repository.CompactSmallSegments(projectID); err != nil {
 				compactionFailures++
 				s.logger.Error("Failed to compact segments for project",
-					slog.String("projectId", project.ID.String()),
+					slog.String("projectId", projectID.String()),
 					slog.String("error", err.Error()))
 			}
 		}
-		processedProjects++
-	}
+	})
 
 	s.logger.Debug("Compaction completed",
 		slog.Int("processedProjects", processedProjects),
@@ -459,6 +469,8 @@ func (s *LogCleanupBackgroundService) enforceAIContentRetention(projects []*proj
 	return nil
 }
 
+// enforceProjectQuotas deletes the project's oldest log segments over its
+// row-count and size quotas, from catalog sums: no log is read.
 func (s *LogCleanupBackgroundService) enforceProjectQuotas(
 	projectID uuid.UUID,
 	project *projects_models.Project,
@@ -471,60 +483,17 @@ func (s *LogCleanupBackgroundService) enforceProjectQuotas(
 		return nil
 	}
 
-	cleanupPercentage := s.calculateCleanupPercentage(maxLogsSizeMB)
-
-	stats, err := logs_core.GetLogCoreRepository().GetProjectLogStats(projectID)
-	if err != nil {
-		return fmt.Errorf("failed to get project log stats: %w", err)
-	}
-
-	quotaViolated := false
-
-	if maxLogsAmount > 0 && stats.TotalLogs > maxLogsAmount {
-		logsToDelete := stats.TotalLogs - maxLogsAmount
-
-		if logsToDelete > 0 {
-			cutoffTime, err := s.calculateCutoffTimeForLogCount(projectID, logsToDelete, stats)
-			if err != nil {
-				s.logger.Error(
-					"Failed to calculate cutoff time for count quota - skipping this pass rather than guessing",
-					slog.String("projectId", projectID.String()),
-					slog.String("error", err.Error()),
-				)
-				quotaViolated = true
-			} else if err := logs_core.GetLogCoreRepository().DeleteOldLogs(projectID, cutoffTime); err != nil {
-				s.logger.Error("Failed to delete old logs for count quota",
-					slog.String("projectId", projectID.String()),
-					slog.String("error", err.Error()))
-				quotaViolated = true
-			}
-		}
-	}
-
-	if maxLogsSizeMB > 0 && stats.TotalSizeMB > float64(maxLogsSizeMB) {
-		s.logger.Info("Project exceeds storage size quota, cleanup needed",
+	deleted, err := logs_core.GetLogCoreRepository().EnforceQuotas(projectID, maxLogsAmount, maxLogsSizeMB)
+	if deleted > 0 {
+		s.logger.Info("Deleted the oldest log segments of a project over its quota",
 			slog.String("projectId", projectID.String()),
-			slog.Float64("currentSizeMB", stats.TotalSizeMB),
+			slog.Int("segments", deleted),
+			slog.Int64("maxLogs", maxLogsAmount),
 			slog.Int("maxSizeMB", maxLogsSizeMB))
-
-		targetSizeMB := float64(maxLogsSizeMB) * cleanupPercentage
-		excessSizeMB := stats.TotalSizeMB - targetSizeMB
-
-		if excessSizeMB > 0 {
-			cutoffTime := s.calculateCutoffTimeForSize(excessSizeMB, stats)
-			if err := logs_core.GetLogCoreRepository().DeleteOldLogs(projectID, cutoffTime); err != nil {
-				s.logger.Error("Failed to delete old logs for size quota",
-					slog.String("projectId", projectID.String()),
-					slog.String("error", err.Error()))
-				quotaViolated = true
-			}
-		}
 	}
-
-	if quotaViolated {
-		return fmt.Errorf("quota enforcement failed for project %s", projectID.String())
+	if err != nil {
+		return fmt.Errorf("quota enforcement failed for project %s: %w", projectID, err)
 	}
-
 	return nil
 }
 
@@ -542,93 +511,6 @@ func (s *LogCleanupBackgroundService) enforceLogRetention(projectID uuid.UUID, m
 	}
 
 	return nil
-}
-
-// calculateCutoffTimeForLogCount returns an error rather than guess a cutoff:
-// DeleteOldLogs deletes everything older than it, so a fallback of time.Now()
-// once wiped whole projects on a transient query error. Callers skip deletion
-// and retry next pass.
-func (s *LogCleanupBackgroundService) calculateCutoffTimeForLogCount(
-	projectID uuid.UUID,
-	logsToDelete int64,
-	stats *logs_core.LogsStatsDTO,
-) (time.Time, error) {
-	if stats.TotalLogs == 0 {
-		return time.Time{}, fmt.Errorf("no logs to compute a cutoff from for project %s", projectID)
-	}
-
-	if logsToDelete <= 0 {
-		return stats.OldestLogTime, nil
-	}
-
-	if logsToDelete >= stats.TotalLogs {
-		return stats.NewestLogTime, nil
-	}
-
-	queryRequest := &logs_core.LogQueryRequestDTO{
-		Limit:          2,
-		Offset:         int(logsToDelete - 1),
-		SortBy:         "timestamp",
-		SortOrder:      "asc",
-		TimestampsOnly: true,
-	}
-
-	response, err := logs_core.GetLogCoreRepository().ExecuteQueryForProject(projectID, queryRequest)
-	if err != nil {
-		return time.Time{}, fmt.Errorf(
-			"failed to query log at offset %d for project %s: %w",
-			logsToDelete-1, projectID, err,
-		)
-	}
-
-	if len(response.Logs) < 2 {
-		if len(response.Logs) == 1 {
-			return response.Logs[0].Timestamp.Add(1 * time.Nanosecond), nil
-		}
-		return time.Time{}, fmt.Errorf(
-			"expected at least 1 log at offset %d for project %s, found 0",
-			logsToDelete-1, projectID,
-		)
-	}
-
-	lastLogToDelete := response.Logs[0]
-	firstLogToKeep := response.Logs[1]
-	timeDiff := firstLogToKeep.Timestamp.Sub(lastLogToDelete.Timestamp)
-	cutoffTime := lastLogToDelete.Timestamp.Add(timeDiff / 2)
-
-	return cutoffTime, nil
-}
-
-func (s *LogCleanupBackgroundService) calculateCutoffTimeForSize(
-	sizeMBToDelete float64,
-	stats *logs_core.LogsStatsDTO,
-) time.Time {
-	if stats.TotalSizeMB == 0 {
-		return time.Now().UTC()
-	}
-
-	logLifespan := stats.NewestLogTime.Sub(stats.OldestLogTime)
-	if logLifespan <= 0 {
-		return time.Now().UTC().Add(-24 * time.Hour)
-	}
-
-	percentageToDelete := sizeMBToDelete / stats.TotalSizeMB
-	timeToDelete := time.Duration(float64(logLifespan) * percentageToDelete)
-
-	return stats.OldestLogTime.Add(timeToDelete)
-}
-
-func (s *LogCleanupBackgroundService) calculateCleanupPercentage(quotaSizeMB int) float64 {
-	switch {
-	case quotaSizeMB <= 10:
-		return 0.85 // Small quotas: 85% target (more aggressive cleanup)
-	case quotaSizeMB <= 100:
-		return 0.90 // Medium quotas: 90% target (current behavior)
-	case quotaSizeMB <= 500:
-		return 0.95 // Large quotas: 95% target (gentler cleanup)
-	default:
-		return 0.98 // Very large quotas: 98% target (minimal deletion)
-	}
 }
 
 func ownedProject(projectID uuid.UUID) bool {

@@ -44,9 +44,9 @@ func (w *DurableWriter) Flush(projectID uuid.UUID, ingestSeqs segments.IngestSeq
 	return w.ingester.FlushProject(projectID, ingestSeqs)
 }
 
-// Acked records that the batches of segments ids are acked.
-func (w *DurableWriter) Acked(ids []uuid.UUID) error {
-	return w.segmentRepo.ClearIngestSeqs(ids)
+// Acked records that the batches of records are acked.
+func (w *DurableWriter) Acked(records []*segments.SegmentRecord) error {
+	return w.segmentRepo.ClearIngestSeqs(records)
 }
 
 // Upload makes a flushed segment durable in object storage. Without object
@@ -61,7 +61,7 @@ func (w *DurableWriter) Upload(ctx context.Context, record *segments.SegmentReco
 	if err == nil {
 		return nil
 	}
-	exists, existsErr := w.segmentRepo.Exists(record.ID)
+	exists, existsErr := w.segmentRepo.Exists(record)
 	if existsErr == nil && !exists {
 		return nil
 	}

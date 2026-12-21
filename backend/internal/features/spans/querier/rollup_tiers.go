@@ -72,6 +72,7 @@ func tiersFor(tiers rollupTiers, grain time.Duration) rollupTiers {
 // segment among tiers. The first input is always the raw one over the whole
 // ranges, holding the tail; the others read only what their kind covers.
 func (q *SpanQuerier) statsInputs(
+	ctx context.Context,
 	projectID uuid.UUID,
 	ranges []interval,
 	hints segments.PruningHints,
@@ -82,7 +83,7 @@ func (q *SpanQuerier) statsInputs(
 	if err != nil {
 		return nil, fmt.Errorf("failed to list segments for project: %w", err)
 	}
-	tail := segments.AppendTail(context.Background(), q.tail, projectID, spans_core.StreamSpans, records, from, to,
+	tail := segments.AppendTail(ctx, q.tail, projectID, spans_core.StreamSpans, records, from, to,
 		nil)
 	if tiers.minute == "" && tiers.hour == "" {
 		return []statsInput{{stream: spans_core.StreamSpans, records: records, tail: tail, kind: wholeRange}}, nil

@@ -45,8 +45,9 @@ const (
 type Writer struct {
 	dataDir string
 	schema  Schema
-	// db is the process's shared writer database (writerHandle).
-	db *sql.DB
+	// spillRoot: where the shared writer database (writerHandle) spills
+	// when a flush opens it.
+	spillRoot string
 
 	maxRows  int
 	maxBytes int64
@@ -116,19 +117,22 @@ func NewWriter(dataDir string, schema Schema, opts ...Option) (*Writer, error) {
 		return nil, fmt.Errorf("failed to create segment directory %q: %w", streamDir, err)
 	}
 
-	db, err := writerHandle.acquire(filepath.Join(dataDir, "spill", "writer"))
-	if err != nil {
+	spillRoot := filepath.Join(dataDir, "spill", "writer")
+	if _, err := writerHandle.acquire(spillRoot); err != nil {
 		return nil, fmt.Errorf("failed to open duckdb handle: %w", err)
+	}
+	if err := writerHandle.release(); err != nil {
+		return nil, err
 	}
 
 	w := &Writer{
-		dataDir:  dataDir,
-		schema:   schema,
-		db:       db,
-		maxRows:  DefaultMaxRows,
-		maxBytes: DefaultMaxBytes,
-		maxAge:   DefaultMaxAge,
-		metrics:  newWriterMetrics(schema.Stream),
+		dataDir:   dataDir,
+		schema:    schema,
+		spillRoot: spillRoot,
+		maxRows:   DefaultMaxRows,
+		maxBytes:  DefaultMaxBytes,
+		maxAge:    DefaultMaxAge,
+		metrics:   newWriterMetrics(schema.Stream),
 	}
 	for _, opt := range opts {
 		opt(w)
@@ -346,8 +350,8 @@ func (w *Writer) CleanupStaleTempFiles() (removed int, err error) {
 	return removed, nil
 }
 
-// Close flushes every buffered project and closes the underlying DuckDB
-// handle, even when a flush fails. Safe to call once during shutdown.
+// Close flushes every buffered project. Safe to call once during shutdown;
+// the shared database closes when idle.
 func (w *Writer) Close() error {
 	_, flushErr := w.FlushAll()
 	if flushErr != nil {
@@ -356,7 +360,7 @@ func (w *Writer) Close() error {
 		logger.GetLogger().Error("final segment flush failed, unflushed rows are lost",
 			"stream", w.schema.Stream, "droppedRows", dropped, "error", flushErr)
 	}
-	return errors.Join(flushErr, writerHandle.release())
+	return flushErr
 }
 
 func newWriterMetrics(stream string) writerMetrics {
@@ -464,6 +468,11 @@ func (w *Writer) writeSegment(
 	minTime, maxTime time.Time,
 ) (*Segment, error) {
 	tempTable := "flush_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	db, err := writerHandle.acquire(w.spillRoot)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open duckdb handle: %w", err)
+	}
+	defer func() { _ = writerHandle.release() }()
 	// The query tail empties its directory after opening its writers, and the
 	// shared spill directory may be in it; DuckDB creates only the last level.
 	if err := os.MkdirAll(writerHandle.spillDirectory(), 0o755); err != nil {
@@ -471,19 +480,19 @@ func (w *Writer) writeSegment(
 	}
 
 	ddl := w.createTableDDL(tempTable)
-	if _, err := w.db.Exec(ddl); err != nil {
+	if _, err := db.Exec(ddl); err != nil {
 		return nil, fmt.Errorf("failed to create temp table: %w", err)
 	}
 	defer func() {
-		_, _ = w.db.Exec("DROP TABLE IF EXISTS " + tempTable)
+		_, _ = db.Exec("DROP TABLE IF EXISTS " + tempTable)
 	}()
 
-	appended, err := w.appendRows(tempTable, rows)
+	appended, err := w.appendRows(db, tempTable, rows)
 	if err != nil {
 		return nil, err
 	}
 
-	stats, err := computeStats(w.db, w.schema.Stream, tempTable, nil)
+	stats, err := computeStats(db, w.schema.Stream, tempTable, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -502,7 +511,7 @@ func (w *Writer) writeSegment(
 	// (swept at startup), never a truncated file at a name the catalog may point to.
 	tempPath := segmentPath + ".tmp"
 	copySQL := copyToParquetSQL("SELECT * FROM "+tempTable, tempPath)
-	if _, err := w.db.Exec(copySQL); err != nil {
+	if _, err := db.Exec(copySQL); err != nil {
 		_ = os.Remove(tempPath)
 		return nil, fmt.Errorf("failed to export segment to parquet: %w", err)
 	}
@@ -542,8 +551,8 @@ func (w *Writer) createTableDDL(tableName string) string {
 // appendRows loads rows into tableName and returns how many it took. A row
 // the appender refuses is dropped and counted rather than failing the
 // segment; only when it refuses every row is that an error.
-func (w *Writer) appendRows(tableName string, rows [][]any) (int, error) {
-	conn, err := w.db.Conn(context.Background())
+func (w *Writer) appendRows(db *sql.DB, tableName string, rows [][]any) (int, error) {
+	conn, err := db.Conn(context.Background())
 	if err != nil {
 		return 0, fmt.Errorf("failed to get connection for appender: %w", err)
 	}

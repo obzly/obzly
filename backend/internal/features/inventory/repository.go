@@ -2,11 +2,13 @@ package inventory
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"strings"
 	"time"
 
 	"obzly/internal/storage"
+	retention_util "obzly/internal/util/retention"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -23,25 +25,20 @@ func (r *repository) projectIDs() ([]uuid.UUID, error) {
 
 func (r *repository) assets(ctx context.Context, projectID uuid.UUID) ([]Asset, error) {
 	var assets []Asset
-	err := storage.GetDb().WithContext(ctx).Where("project_id = ?", projectID).Find(&assets).Error
+	err := withLive(storage.GetDb().WithContext(ctx)).Where("project_id = ?", projectID).Find(&assets).Error
 	return assets, err
 }
 
 // save writes a build's result in one transaction: upserts of the assets
-// that changed, last_seen of those only seen again, the changes, and the
-// deletions past retention.
-func (r *repository) save(ctx context.Context, assets, seen []*Asset, changes []Change, stale []uuid.UUID) error {
+// whose row changed, the metrics and last sighting of those that moved
+// (inventory_asset_metrics), the changes, and the deletions past retention.
+func (r *repository) save(ctx context.Context, assets, live []*Asset, changes []Change, stale []uuid.UUID) error {
 	return storage.GetDb().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if len(stale) > 0 {
 			for batch := range slices.Chunk(stale, 1000) {
 				if err := tx.Where("id IN ?", batch).Delete(&Asset{}).Error; err != nil {
 					return err
 				}
-			}
-		}
-		for batch := range slices.Chunk(seen, 1000) {
-			if err := touchLastSeen(tx, batch); err != nil {
-				return err
 			}
 		}
 		if len(assets) > 0 {
@@ -57,6 +54,11 @@ func (r *repository) save(ctx context.Context, assets, seen []*Asset, changes []
 				return err
 			}
 		}
+		for batch := range slices.Chunk(live, 1000) {
+			if err := saveLive(tx, batch); err != nil {
+				return err
+			}
+		}
 		if len(changes) > 0 {
 			return tx.Omit("id").CreateInBatches(changes, 500).Error
 		}
@@ -64,8 +66,9 @@ func (r *repository) save(ctx context.Context, assets, seen []*Asset, changes []
 	})
 }
 
-func (r *repository) deleteChangesBefore(before time.Time) error {
-	return storage.GetDb().Where("at < ?", before).Delete(&Change{}).Error
+func (r *repository) deleteChangesBefore(ctx context.Context, before time.Time) error {
+	_, err := retention_util.DeleteBatched(ctx, "inventory_changes", "at < ?", before)
+	return err
 }
 
 // saveCounts replaces the project's counts of the hour: a later build in the hour wins.
@@ -78,8 +81,9 @@ func (r *repository) saveCounts(ctx context.Context, projectID uuid.UUID, hour t
 	})
 }
 
-func (r *repository) deleteCountsBefore(before time.Time) error {
-	return storage.GetDb().Where("hour < ?", before).Delete(&countRow{}).Error
+func (r *repository) deleteCountsBefore(ctx context.Context, before time.Time) error {
+	_, err := retention_util.DeleteBatched(ctx, "inventory_counts_hourly", "hour < ?", before)
+	return err
 }
 
 // counts sums the projects' hourly counts since, by hour, kind and health, oldest first.
@@ -132,7 +136,7 @@ func (r *repository) listAssets(projectIDs []uuid.UUID, filter assetFilter, page
 		return nil, 0, err
 	}
 	var assets []Asset
-	err := query.Order(orderBy(page.sort, page.descending)).Offset(page.offset).Limit(page.limit).
+	err := withLive(query).Order(orderBy(page.sort, page.descending)).Offset(page.offset).Limit(page.limit).
 		Find(&assets).Error
 	return assets, total, err
 }
@@ -165,7 +169,7 @@ func (r *repository) assetsByKey(projectIDs []uuid.UUID, keys []string) ([]Asset
 	var assets []Asset
 	for batch := range slices.Chunk(keys, 1000) {
 		var found []Asset
-		if err := storage.GetDb().Where("project_id IN ? AND key IN ?", projectIDs, batch).
+		if err := withLive(storage.GetDb()).Where("project_id IN ? AND key IN ?", projectIDs, batch).
 			Find(&found).Error; err != nil {
 			return nil, err
 		}
@@ -197,7 +201,7 @@ func (r *repository) idsByKey(projectIDs []uuid.UUID, keys []string) (map[projec
 
 func (r *repository) asset(id uuid.UUID) (*Asset, error) {
 	var asset Asset
-	if err := storage.GetDb().Where("id = ?", id).First(&asset).Error; err != nil {
+	if err := withLive(storage.GetDb()).Where("inventory_assets.id = ?", id).Take(&asset).Error; err != nil {
 		return nil, err
 	}
 	return &asset, nil
@@ -205,7 +209,7 @@ func (r *repository) asset(id uuid.UUID) (*Asset, error) {
 
 func (r *repository) assetByKey(projectID uuid.UUID, key string) (*Asset, error) {
 	var asset Asset
-	err := storage.GetDb().Where("project_id = ? AND key = ?", projectID, key).First(&asset).Error
+	err := withLive(storage.GetDb()).Where("project_id = ? AND key = ?", projectID, key).Take(&asset).Error
 	if err != nil {
 		return nil, err
 	}
@@ -214,7 +218,7 @@ func (r *repository) assetByKey(projectID uuid.UUID, key string) (*Asset, error)
 
 func (r *repository) children(projectID uuid.UUID, key string, limit int) ([]Asset, error) {
 	var assets []Asset
-	err := storage.GetDb().Where("project_id = ? AND (parent_key = ? OR node_key = ?)", projectID, key, key).
+	err := withLive(storage.GetDb()).Where("project_id = ? AND (parent_key = ? OR node_key = ?)", projectID, key, key).
 		Order("CASE health WHEN 'critical' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END, name").
 		Limit(limit).Find(&assets).Error
 	return assets, err
@@ -281,17 +285,43 @@ type summaryRow struct {
 	Count     int64
 }
 
-// touchLastSeen moves last_seen of assets in one statement.
-func touchLastSeen(tx *gorm.DB, assets []*Asset) error {
-	ids := make([]string, len(assets))
-	times := make([]string, len(assets))
+// The columns an asset is read with: its metrics and last sighting from
+// inventory_asset_metrics, or from the row itself for an asset an older
+// replica wrote during an upgrade.
+const (
+	liveMetricsSQL  = "COALESCE(m.metrics, inventory_assets.metrics)"
+	liveLastSeenSQL = "COALESCE(m.last_seen, inventory_assets.last_seen)"
+	liveJoin        = "LEFT JOIN inventory_asset_metrics AS m ON m.asset_id = inventory_assets.id"
+	liveColumns     = "inventory_assets.id, inventory_assets.project_id, kind, key, name, subtype, parent_key, " +
+		"node_key, cluster, namespace, node, attributes, sources, first_seen, state, health, reasons, " +
+		"inventory_assets.updated_at, " + liveLastSeenSQL + " AS last_seen, " + liveMetricsSQL + " AS metrics"
+)
+
+// withLive reads assets with their live metrics and last sighting.
+func withLive(db *gorm.DB) *gorm.DB {
+	return db.Model(&Asset{}).Select(liveColumns).Joins(liveJoin)
+}
+
+// saveLive upserts assets' metrics and last sighting, matched by project
+// and key so new assets find the ids the insert gave them.
+func saveLive(tx *gorm.DB, assets []*Asset) error {
+	projects := make([]string, len(assets))
+	keys := make([]string, len(assets))
+	metrics := make([]string, len(assets))
+	seen := make([]time.Time, len(assets))
 	for i, a := range assets {
-		ids[i] = a.ID.String()
-		times[i] = `"` + a.LastSeen.UTC().Format(time.RFC3339Nano) + `"`
+		encoded, err := json.Marshal(a.Metrics)
+		if err != nil {
+			return err
+		}
+		projects[i], keys[i], metrics[i], seen[i] = a.ProjectID.String(), a.Key, string(encoded), a.LastSeen
 	}
-	return tx.Exec(`UPDATE inventory_assets AS a SET last_seen = u.last_seen
-		FROM unnest(?::uuid[], ?::timestamptz[]) AS u(id, last_seen) WHERE a.id = u.id`,
-		"{"+strings.Join(ids, ",")+"}", "{"+strings.Join(times, ",")+"}").Error
+	return tx.Exec(`INSERT INTO inventory_asset_metrics (asset_id, metrics, last_seen)
+		SELECT a.id, u.metrics::jsonb, u.last_seen
+		FROM unnest(?::uuid[], ?::text[], ?::text[], ?::timestamptz[]) AS u(project_id, key, metrics, last_seen)
+		JOIN inventory_assets AS a ON a.project_id = u.project_id AND a.key = u.key
+		ON CONFLICT (asset_id) DO UPDATE SET metrics = EXCLUDED.metrics, last_seen = EXCLUDED.last_seen`,
+		storage.TextArray(projects), storage.TextArray(keys), storage.TextArray(metrics), storage.TimeArray(seen)).Error
 }
 
 // orderBy sorts like the Assets table: ascending is how the table sorts a column first (worst
@@ -302,7 +332,7 @@ func orderBy(sort string, descending bool) string {
 	if !ok {
 		keys = sortKeys[SortHealth]
 	}
-	keys = append(slices.Clone(keys), sortKey{"name COLLATE \"C\"", true}, sortKey{"id", true})
+	keys = append(slices.Clone(keys), sortKey{"name COLLATE \"C\"", true}, sortKey{"inventory_assets.id", true})
 	parts := make([]string, len(keys))
 	for i, key := range keys {
 		direction := "ASC"

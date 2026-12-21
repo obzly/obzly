@@ -1,6 +1,7 @@
 package aiusage
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,6 +35,7 @@ type AIUsageService struct {
 	spendSource    spendSource
 	// scanBudget is QUERY_MAX_SCAN_GB in bytes (0: none).
 	scanBudget func() int64
+	rollups    *usageRollups
 }
 
 // WithScanBudget is this service with a scan limit of bytes (tests).
@@ -44,6 +46,7 @@ func (s *AIUsageService) WithScanBudget(bytes int64) *AIUsageService {
 }
 
 func (s *AIUsageService) GetOverview(
+	ctx context.Context,
 	projectID uuid.UUID,
 	request *OverviewRequest,
 	user *users_models.User,
@@ -63,12 +66,11 @@ func (s *AIUsageService) GetOverview(
 		return nil, fmt.Errorf("%w: bucketSeconds gives more than %d buckets", ErrInvalidRequest, maxBuckets)
 	}
 
-	results, err := logs_core.GetAIRepository().ExecuteScopedSQL(projectID, &logs_core.ScopedSQLRequestDTO{
-		From:          request.From,
-		To:            request.To,
-		MessagePrefix: eventPrefix,
-		Statements:    overviewStatements(request),
-	})
+	s.rollups.noteRequested(projectID, rollupKindEvents)
+	results, err := s.eventResults(ctx, projectID, &request.UsageFilter, request.BucketSeconds,
+		overviewStatements(request), func(state *eventsState) []*logs_core.SQLQueryResponseDTO {
+			return state.overviewResults(request)
+		})
 	if err != nil {
 		return nil, err
 	}
@@ -119,7 +121,7 @@ func (s *AIUsageService) GetOverview(
 	}
 
 	if request.Compare == ComparePrevious {
-		previous, err := s.previousSummary(projectID, &request.UsageFilter)
+		previous, err := s.previousSummary(ctx, projectID, &request.UsageFilter)
 		if err != nil {
 			return nil, err
 		}
@@ -149,6 +151,7 @@ func (s *AIUsageService) GetSessions(
 		To:            request.To,
 		MessagePrefix: eventPrefix,
 		Statements:    sessionsStatements(request),
+		ScanBudget:    s.scanBudget(),
 	})
 	if err != nil {
 		return nil, err
@@ -188,6 +191,7 @@ func (s *AIUsageService) GetSessionEvents(
 		To:            filter.To,
 		MessagePrefix: eventPrefix,
 		Statements:    []logs_core.ScopedSQLStatement{sessionEventsStatement(sessionID)},
+		ScanBudget:    s.scanBudget(),
 	})
 	if err != nil {
 		return nil, err
@@ -219,6 +223,7 @@ func (s *AIUsageService) GetEvents(
 		To:            request.To,
 		MessagePrefix: eventPrefix,
 		Statements:    eventsStatements(request),
+		ScanBudget:    s.scanBudget(),
 	})
 	if err != nil {
 		return nil, err
@@ -255,14 +260,15 @@ func (s *AIUsageService) authorize(projectID uuid.UUID, user *users_models.User,
 }
 
 // previousSummary is the overview's total over the equally long window just before filter's.
-func (s *AIUsageService) previousSummary(projectID uuid.UUID, filter *UsageFilter) (*UsageSummaryDTO, error) {
+func (s *AIUsageService) previousSummary(
+	ctx context.Context, projectID uuid.UUID, filter *UsageFilter,
+) (*UsageSummaryDTO, error) {
 	previous := previousWindow(filter)
-	results, err := logs_core.GetAIRepository().ExecuteScopedSQL(projectID, &logs_core.ScopedSQLRequestDTO{
-		From:          previous.From,
-		To:            previous.To,
-		MessagePrefix: eventPrefix,
-		Statements:    []logs_core.ScopedSQLStatement{summaryStatement(&previous)},
-	})
+	results, err := s.eventResults(ctx, projectID, &previous, 0,
+		[]logs_core.ScopedSQLStatement{summaryStatement(&previous)},
+		func(state *eventsState) []*logs_core.SQLQueryResponseDTO {
+			return []*logs_core.SQLQueryResponseDTO{rowsResult(summaryRow(state.filtered(&previous)))}
+		})
 	if err != nil {
 		return nil, err
 	}

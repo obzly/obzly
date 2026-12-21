@@ -217,6 +217,7 @@ func (s *UserManagementService) ChangeUserRole(
 	userID uuid.UUID,
 	newRole user_enums.UserRole,
 	changedBy *user_models.User,
+	proof mfa_services.StepUp,
 ) error {
 	if !changedBy.CanManageUsers() {
 		return errors.New("insufficient permissions to change user roles")
@@ -237,6 +238,10 @@ func (s *UserManagementService) ChangeUserRole(
 
 	if (newRole == user_enums.UserRoleAdmin || user.Role == user_enums.UserRoleAdmin) && !changedBy.IsRootAdmin {
 		return errors.New("only the root admin user can promote users to admin or demote admin users")
+	}
+
+	if err := mfa_services.GetMFAService().RequireStepUp(changedBy, proof); err != nil {
+		return err
 	}
 
 	if err := s.userRepository.UpdateUserRole(userID, newRole); err != nil {
@@ -269,7 +274,11 @@ func (s *UserManagementService) CountByPlan(planID uuid.UUID, requester *user_mo
 
 // ResetUserMFA clears a user's MFA after a lost device; Admin-role targets are
 // prompted to set it up again.
-func (s *UserManagementService) ResetUserMFA(userID uuid.UUID, actingAdmin *user_models.User) error {
+func (s *UserManagementService) ResetUserMFA(
+	userID uuid.UUID,
+	actingAdmin *user_models.User,
+	proof mfa_services.StepUp,
+) error {
 	if !actingAdmin.CanManageUsers() {
 		return errors.New("insufficient permissions to reset MFA")
 	}
@@ -283,6 +292,9 @@ func (s *UserManagementService) ResetUserMFA(userID uuid.UUID, actingAdmin *user
 	if targetUser.Role == user_enums.UserRoleAdmin && !actingAdmin.IsRootAdmin {
 		return errors.New("only the root admin user can reset an admin account's MFA")
 	}
+	if err := mfa_services.GetMFAService().RequireStepUp(actingAdmin, proof); err != nil {
+		return err
+	}
 
 	return mfa_services.GetMFAService().AdminReset(targetUser, actingAdmin)
 }
@@ -293,6 +305,7 @@ func (s *UserManagementService) SetUserPassword(
 	userID uuid.UUID,
 	newPassword string,
 	actingAdmin *user_models.User,
+	proof mfa_services.StepUp,
 ) error {
 	if !actingAdmin.CanManageUsers() {
 		return errors.New("insufficient permissions to set user passwords")
@@ -305,6 +318,9 @@ func (s *UserManagementService) SetUserPassword(
 
 	if targetUser.Role == user_enums.UserRoleAdmin && !actingAdmin.IsRootAdmin {
 		return errors.New("only the root admin user can set an admin account's password")
+	}
+	if err := mfa_services.GetMFAService().RequireStepUp(actingAdmin, proof); err != nil {
+		return err
 	}
 
 	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
@@ -334,6 +350,31 @@ func (s *UserManagementService) SetUserPassword(
 	}
 
 	return nil
+}
+
+// ErrClearLockoutsForbidden: only admins clear lockouts, and only the root
+// admin clears an admin's.
+var ErrClearLockoutsForbidden = errors.New("only the root admin user can clear an admin account's lockouts")
+
+// ClearSignInLockouts ends targetUser's MFA lockout and email-wide sign-in
+// slowdown. Admin targets need the root admin, like an MFA reset.
+func (s *UserManagementService) ClearSignInLockouts(userID uuid.UUID, actingAdmin *user_models.User) error {
+	if !actingAdmin.CanManageUsers() {
+		return ErrClearLockoutsForbidden
+	}
+
+	targetUser, err := s.userRepository.GetUserByID(userID)
+	if err != nil {
+		return fmt.Errorf("failed to get user: %w", err)
+	}
+	if targetUser.Role == user_enums.UserRoleAdmin && !actingAdmin.IsRootAdmin {
+		return ErrClearLockoutsForbidden
+	}
+
+	if err := ClearSignInLockouts(targetUser.Email); err != nil {
+		return err
+	}
+	return mfa_services.GetMFAService().ClearLockout(targetUser, actingAdmin)
 }
 
 func validateUserListFilter(filter user_repositories.UserListFilter) error {

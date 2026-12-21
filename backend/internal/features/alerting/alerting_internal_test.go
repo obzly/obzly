@@ -239,7 +239,8 @@ func Test_Dispatch_SendsSilencesRetriesAndRefusesPrivateReceivers(t *testing.T) 
 	refused.advanceWith(t, refusedRule, sample{labels: Labels{}, value: 1})
 	_, err = refused.dispatcher.dispatchOnce(context.Background())
 	require.NoError(t, err)
-	require.Contains(t, refused.outbox(t)[0].LastError, "not public")
+	require.Contains(t, refused.outbox(t)[0].LastError, "address isn't allowed")
+	require.NotContains(t, refused.outbox(t)[0].LastError, "127.0.0.1", "no address in what owners see")
 	require.Len(t, rec.payloads(), before)
 }
 

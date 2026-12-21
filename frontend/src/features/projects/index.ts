@@ -1,10 +1,4 @@
-export { CreateProjectDialogComponent } from './ui/CreateProjectDialogComponent';
-export { ProjectSettingsComponent } from './ui/ProjectSettingsComponent';
-export { ProjectMembershipComponent } from './ui/ProjectMembershipComponent';
-export { ProjectApiKeysComponent } from './ui/ProjectApiKeysComponent';
-export { DataSourcesComponent } from './ui/dataSources/DataSourcesComponent';
+// Tab pages are not exported here: they load on demand (widgets/main/ui/tabPages.ts),
+// and re-exporting one would pull it into every chunk that imports this file.
 export { IngestionStatusComponent } from './ui/dataSources/IngestionStatusComponent';
-export {
-  ProjectSettingsGroupComponent,
-  type ProjectSettingsSection,
-} from './ui/ProjectSettingsGroupComponent';
+export type { ProjectSettingsSection } from './ui/ProjectSettingsGroupComponent';

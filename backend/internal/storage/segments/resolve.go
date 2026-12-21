@@ -29,7 +29,7 @@ var errFileMissing = errors.New("segment file is missing")
 
 // SegmentCatalog tells which segments the catalog still lists.
 type SegmentCatalog interface {
-	Listed(ids []uuid.UUID) (map[uuid.UUID]bool, error)
+	Listed(records []*SegmentRecord) (map[uuid.UUID]bool, error)
 }
 
 // resolveConcurrency: cold segments are fetched this many at a time. One by
@@ -85,21 +85,21 @@ func ResolveFilesChecked(
 	catalog SegmentCatalog,
 ) ([]ResolvedFile, error) {
 	files, failed := resolveFiles(ctx, store, cacheDir, records, columns)
-	var missing []uuid.UUID
+	var missing []*SegmentRecord
 	for _, failure := range failed {
 		switch {
 		case errors.Is(failure.err, ErrNotUploadedYet):
 			logSkipped(failure)
 		case errors.Is(failure.err, errFileMissing):
-			missing = append(missing, failure.record.ID)
+			missing = append(missing, failure.record)
 		default:
 			return nil, fmt.Errorf("segment %s: %w", failure.record.ID, failure.err)
 		}
 	}
 	listed := map[uuid.UUID]bool{}
 	if len(missing) > 0 && catalog == nil {
-		for _, id := range missing {
-			listed[id] = true
+		for _, record := range missing {
+			listed[record.ID] = true
 		}
 	} else if len(missing) > 0 {
 		var err error
@@ -154,6 +154,10 @@ func resolveFiles(
 			defer wg.Done()
 			slots <- struct{}{}
 			defer func() { <-slots }()
+			// Held before fetching: a file downloaded for this query must not
+			// be evicted by a sibling download before the query holds it.
+			hold(wholeCachePath(cacheDir, record))
+			hold(partialCachePath(cacheDir, record))
 			path, source, err := resolveDetached(ctx, func(fetchCtx context.Context) (string, string, error) {
 				return resolveFileReading(fetchCtx, store, cacheDir, record, columns)
 			})
@@ -213,7 +217,7 @@ func EnsureLocalFiles(ctx context.Context, store *ObjectStore, records []*Segmen
 		// Download is not atomic; the rename keeps a partial file from
 		// passing for the segment. CleanupStaleTempFiles sweeps leftovers.
 		tempPath := record.Path + ".tmp"
-		if err := store.Download(ctx, record.ObjectKey, tempPath); err != nil {
+		if err := store.DownloadSized(ctx, record.ObjectKey, tempPath, record.SizeBytes); err != nil {
 			_ = os.Remove(tempPath)
 			return false, fmt.Errorf("failed to download segment %s: %w", record.ID, err)
 		}
@@ -232,7 +236,7 @@ func resolveFileReading(
 ) (string, string, error) {
 	if columns != nil && store != nil && record.ObjectKey != "" {
 		if _, err := os.Stat(record.Path); err != nil {
-			whole := filepath.Join(cacheDir, record.Stream, record.ProjectID.String(), record.ID.String()+".parquet")
+			whole := wholeCachePath(cacheDir, record)
 			if info, err := os.Stat(whole); err != nil || (record.SizeBytes > 0 && info.Size() != record.SizeBytes) {
 				path, err := resolvePartial(ctx, store, cacheDir, record, columns)
 				if err == nil {
@@ -268,17 +272,19 @@ func resolveFile(
 		return "", telemetry.SourcePending, fmt.Errorf("segment %s: %w", record.ID, ErrNotUploadedYet)
 	}
 
-	cachePath := filepath.Join(cacheDir, record.Stream, record.ProjectID.String(), record.ID.String()+".parquet")
+	cachePath := wholeCachePath(cacheDir, record)
 	lock, _ := downloadLocks.LoadOrStore(cachePath, &sync.Mutex{})
 	mutex, _ := lock.(*sync.Mutex)
 	mutex.Lock()
 	defer mutex.Unlock()
+	defer holdWhile(cachePath)()
 	if info, err := os.Stat(cachePath); err == nil {
 		if record.SizeBytes <= 0 || info.Size() == record.SizeBytes {
 			// mtime is the cache's recency (EvictColdCache): a file read
 			// now must not be the first evicted while the query opens it.
 			now := time.Now()
 			_ = os.Chtimes(cachePath, now, now)
+			noteCacheUse(cacheDir, cachePath, now)
 			return cachePath, telemetry.SourceCache, nil
 		}
 		// A copy cut short by a restart mid-download fails every query; refetch it.
@@ -288,7 +294,7 @@ func resolveFile(
 	}
 
 	makeRoom(cacheDir, record.SizeBytes)
-	if err := store.Download(ctx, record.ObjectKey, cachePath); err != nil {
+	if err := store.DownloadSized(ctx, record.ObjectKey, cachePath, record.SizeBytes); err != nil {
 		if IsNotFound(err) {
 			err = fmt.Errorf("%w: %w", errFileMissing, err)
 		}
@@ -296,6 +302,7 @@ func resolveFile(
 			"failed to download segment %s from object storage: %w", record.ID, err,
 		)
 	}
+	noteCacheUse(cacheDir, cachePath, time.Now())
 
 	return cachePath, telemetry.SourceObjectStore, nil
 }
@@ -337,4 +344,14 @@ func resolveDetached(
 		cancel()
 	}
 	return "", telemetry.SourceMissing, ctx.Err()
+}
+
+// wholeCachePath is where record's whole file is cached.
+func wholeCachePath(cacheDir string, record *SegmentRecord) string {
+	return filepath.Join(cacheDir, record.Stream, record.ProjectID.String(), record.ID.String()+".parquet")
+}
+
+// partialCachePath is where record's column-only file is cached.
+func partialCachePath(cacheDir string, record *SegmentRecord) string {
+	return filepath.Join(cacheDir, record.Stream, record.ProjectID.String(), record.ID.String()+partialSuffix)
 }

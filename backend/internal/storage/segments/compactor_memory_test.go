@@ -58,7 +58,7 @@ func Test_MergeSegmentsAt_ColdMerge_StreamsUnderASmallMemoryLimit(t *testing.T) 
 }
 
 // writeMergeInputs writes files of rows ~150 B each (incompressible text).
-func writeMergeInputs(t *testing.T, compactor *Compactor, dir string, files, rows int) []*SegmentRecord {
+func writeMergeInputs(t testing.TB, compactor *Compactor, dir string, files, rows int) []*SegmentRecord {
 	t.Helper()
 	projectID := uuid.New()
 	var records []*SegmentRecord

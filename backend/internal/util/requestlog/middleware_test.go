@@ -37,6 +37,22 @@ func Test_Middleware_RedactsApiKeyQueryParam(t *testing.T) {
 	assert.Contains(t, logOutput, "service=checkout", "non-sensitive query params should still be logged")
 }
 
+// Invite tokens, OAuth codes and states and other secrets in the query are redacted too.
+func Test_Middleware_RedactsInviteCodeStateAndTokenQueryParams(t *testing.T) {
+	var logBuf bytes.Buffer
+	router := testRouter(&logBuf)
+
+	req, _ := http.NewRequest(http.MethodGet,
+		"/ping?invite=invite-secret&code=code-secret&state=state-secret&Token=token-secret&page=2", nil)
+	router.ServeHTTP(httptest.NewRecorder(), req)
+
+	logOutput := logBuf.String()
+	for _, secret := range []string{"invite-secret", "code-secret", "state-secret", "token-secret"} {
+		assert.NotContains(t, logOutput, secret)
+	}
+	assert.Contains(t, logOutput, "page=2")
+}
+
 // A path containing an encoded newline must not inject a second, fake log line.
 func Test_Middleware_NewlineInPathDoesNotForgeLogLines(t *testing.T) {
 	var logBuf bytes.Buffer

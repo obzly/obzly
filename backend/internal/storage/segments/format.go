@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // parquetCopyOptions is how every segment file is written: ZSTD, row groups of
@@ -22,9 +23,9 @@ const compactionCopyOptions = parquetCopyOptions + ", ROW_GROUP_SIZE_BYTES '64MB
 // CompactionSortColumns orders the rows of every compacted file, per stream,
 // so row-group min/max stats can skip data. Nothing relies on file order -
 // queries always ORDER BY. project_id is constant per file, so not a key.
-// Rows are sorted within hour buckets of CompactionTimeColumn so a row group
-// covers about an hour; sorting by service first made each row group of a
-// multi-day file span all of it.
+// Rows are sorted within CompactionTimeBucket buckets of CompactionTimeColumn
+// so a row group covers about a bucket; sorting by service first made each
+// row group of a multi-day file span all of it.
 var CompactionSortColumns = map[string][]string{
 	"logs":    {"service_name", "timestamp"},
 	"ai_logs": {"service_name", "timestamp"},
@@ -54,12 +55,25 @@ var CompactionUniqueColumn = map[string]string{
 }
 
 // CompactionTimeColumn is each stream's row time, the first sort key in
-// hour buckets.
+// CompactionTimeBucket buckets.
 var CompactionTimeColumn = map[string]string{
 	"logs":    "timestamp",
 	"ai_logs": "timestamp",
 	"spans":   "start_time",
 	"metrics": "timestamp",
+}
+
+// CompactionTimeBucket is each stream's first sort key width. With hour
+// buckets a busy project's row groups each spanned the hour, so a
+// 15-minute search read the whole hour; 10 minutes cuts that to about two
+// row groups. Metrics keep the hour: their queries filter on metric_name
+// over hours, and short buckets would scatter a metric across row groups.
+// Only file order changes; old files read the same.
+var CompactionTimeBucket = map[string]time.Duration{
+	"logs":    10 * time.Minute,
+	"ai_logs": 10 * time.Minute,
+	"spans":   10 * time.Minute,
+	"metrics": time.Hour,
 }
 
 // copyToParquetSQL builds the COPY statement that writes query's rows to
@@ -101,7 +115,12 @@ func sortedSelect(db *sql.DB, stream, fromExpr string, args []any, fillSeriesID 
 
 	var orderBy []string
 	if timeColumn := CompactionTimeColumn[stream]; present[timeColumn] {
-		orderBy = append(orderBy, `date_trunc('hour', "`+timeColumn+`")`)
+		bucket := CompactionTimeBucket[stream]
+		if bucket <= 0 {
+			bucket = time.Hour
+		}
+		orderBy = append(orderBy, fmt.Sprintf(`time_bucket(INTERVAL '%d seconds', "%s"::TIMESTAMP)`,
+			int64(bucket.Seconds()), timeColumn))
 	}
 	for _, column := range wanted {
 		if present[column] {

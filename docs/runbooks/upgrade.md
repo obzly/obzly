@@ -960,6 +960,100 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
     says when the start is in the future), and DuckDB's `Malformed JSON` error suggests
     `json_valid(...)` or `TRY_CAST(... AS JSON)`.
 
+- **v1.3.5** - Security and performance release. Nine migrations (`users.sessions_valid_after`,
+  session refresh tokens, a saved-view organization, `oauth_clients.registered_from`,
+  `deleted_sites`, segment-catalog indexes, `inventory_asset_metrics`, an audit-log search index,
+  AI usage rollups) run on start. Upgrade the Sites first, then the control plane, then probes.
+  - **Segment-catalog indexes** are built without `CONCURRENTLY`, so ingest uploads pause while
+    they build on a large catalog (seconds to a few minutes). The audit-log search index is skipped
+    above 2M rows; build it by hand as `docs/configuration.md` shows.
+  - **Retention now runs once a day** on tables that grew forever: audit entries other than MCP
+    activity after 365 days (`AUDIT_LOG_RETENTION_DAYS`), incident sessions and cost anomalies
+    after 90, resolved posture findings after 90 (Posture Trends older than that count fewer
+    resolved findings), cloud cost and posture scores after 1900. `0` keeps a table forever; set
+    `AUDIT_LOG_RETENTION_DAYS=0` **before** upgrading if every audit entry must stay.
+  - **Upgrade the Helm chart and the image together.** Pods now run as user 1000 with all
+    capabilities dropped and a read-only root filesystem (`fsGroup: 1000`,
+    `fsGroupChangePolicy: OnRootMismatch`). The UI's `runtime-config.js` is written to
+    `RUNTIME_CONFIG_FILE` (`/tmp/obzly/runtime-config.js` in the manifests), which an older image
+    can't do. Data written by Obzly is already owned by 1000; files copied into a volume by hand as
+    root need a `chown 1000:1000`. Docker Compose still starts as root and drops to 1000.
+  - **Browser sessions**: the UI keeps a 15-minute access token in memory and renews it with an
+    HttpOnly cookie (`obzly_session`, path `/api/v1/users/session`). Browsers already signed in
+    stay signed in. API, MCP and CLI bearer tokens are unchanged. Profile has **Sign out
+    everywhere**; changing an email or password signs out the user's other sessions.
+  - **Your authenticator code is asked for** when creating an API key or changing its status or
+    scopes, changing a user's role, resetting MFA, setting a password, saving an SSO connector and
+    approving an AI app (OAuth consent). SSO users without local MFA need a sign-in from the last 10
+    minutes for these.
+  - **Sign-in lockouts** count per email and client IP (10 failures), so failures from other
+    addresses only slow an account down. Repeated MFA lockouts grow from 10 minutes to 24 hours;
+    **Users → Clear lockouts** ends them. Behind a load balancer set `TRUSTED_PROXIES`: Site health
+    now warns ("Client IPs") when `X-Forwarded-For` comes from a peer it doesn't trust.
+  - **Bootstrap token**: valid for 24 hours. A root admin with no password gets a new token logged
+    at each start (or with `./main --reset-bootstrap-token`).
+  - **Root admin only**: removing a Site, re-registering a removed Site id, switching the
+    control-plane relay, and adding members to a team that holds Site-wide Admin (SCIM can't add
+    them either). A re-registered Site keeps its old shared-config key pinned.
+  - **Visibility**: shared saved views are shared with one organization (existing ones move to their
+    owner's). Users who aren't admins see only the monitors, maintenance windows and cloud
+    connections of projects they can read. MCP tokens limited to some Sites or projects can't read
+    saved views.
+  - **SMTP**: changing the host, port or TLS mode needs the password typed again.
+  - **SQL mode** reads the window's files directly instead of copying them into memory first, and
+    loads only the columns the query uses. `QUERY_SQL_STREAMING=false` restores the old way. Only
+    these table functions are allowed in user SQL: `range`, `generate_series`, `unnest`,
+    `json_each`, `json_tree`, `repeat`, `repeat_row`, `pg_timezone_names`, `icu_calendar_names`.
+  - **Prometheus-compatible API**: 30 s timeout (`PROMETHEUS_API_TIMEOUT_SECONDS`), 6 queries at
+    once per reader (`PROMETHEUS_API_CONCURRENCY`), 16 per api replica
+    (`PROMETHEUS_API_REPLICA_CONCURRENCY`); more get 429.
+  - **Queriers** size their slots and DuckDB threads from the pod's CPU limit, not the node's cores,
+    so a querier with a CPU limit runs fewer fragments at once. Set `querier.concurrency` /
+    `querier.threads` to keep the old numbers.
+  - **Postgres**: statements are cancelled after 5 minutes (`DATABASE_STATEMENT_TIMEOUT_SECONDS`,
+    0 = off; migrations are exempt). Pool sizes and lifetimes are settable per tier (Helm
+    `database:` block).
+  - **Bundled Valkey** gets `maxmemory 384mb` (`volatile-lru`), a 512Mi limit and no snapshots.
+    **Workers** get 180 s to shut down. The probe installer refuses to install without cosign
+    unless `OBZLY_PROBE_SKIP_SIGNATURE=1`. A new Compose install needs its passwords set in `.env`.
+  - **Live Tail** stops when access to the project is removed and reconnects every 4 hours. Overly
+    complex log filters are refused when a panel or alert rule is saved.
+  - **Workers** hold at most an eighth of their memory limit in unwritten rows
+    (`INGEST_BUFFER_MAX_BYTES`) and write them after 10 minutes instead of an hour, so expect more,
+    smaller first-level segments. Shard consumers hold at most 50,000 unacked batches
+    (`INGEST_MAX_ACK_PENDING`). The chart's worker memory request now equals its limit.
+    JSON log messages are stored as sent rather than re-indented (`INGEST_COMPACT_JSON_MESSAGES`,
+    on; `false` restores the old behaviour): the log detail view shows them indented and their
+    patterns don't change, but a `message contains` filter written with the indented spacing
+    (`"status": 500`) may stop matching new logs whose sender writes `"status":500`. For the minutes
+    that workers still run 1.3.4 beside 1.3.5 api replicas, the JSON logs they write get a pattern
+    of their own.
+  - **Queries**: aggregate SQL runs on the queriers (`QUERY_SQL_DISTRIBUTED`), large queries run in
+    pieces of at most `QUERY_FRAGMENT_MAX_MB` (512), and dashboard SQL, span and metric panels and
+    Grafana range queries are shared across viewers for one step (`QUERY_RESULT_CACHE`), so a panel
+    can be up to one step (at most 5 minutes) behind. Each project runs at most 24 log queries
+    (`QUERY_PROJECT_CONCURRENCY`) and 8 SQL queries (`QUERY_SQL_PROJECT_CONCURRENCY`) at once; a
+    panel over the limit waits 30 s, then gets 429. Percentiles over windows larger than one piece
+    are approximate (within 1%) and say so.
+  - **Compaction** sorts with up to 4 threads (`COMPACTION_THREADS`) and takes the busiest projects
+    first; new log and trace files are ordered in 10-minute blocks.
+  - **MCP query results** are uploaded in the background; during a rolling upgrade another replica
+    answers 503 while an upload is pending and 410 if it failed (run the query again).
+  - **Sites** download shared config only when it changed (`If-None-Match`); older Sites keep
+    downloading it every time. The audit log list counts to 10,000 ("10,000+") and pages by cursor.
+    Long traces and the Infrastructure tree scroll in their own box, and dashboards run 4 panel
+    queries at once, the visible ones first.
+  - **AI usage**: a worker builds hourly rollups for projects whose AI usage or LLM page was opened
+    in the last 14 days (backfilling 31 days), and the overviews read closed hours from them.
+    `AI_USAGE_ROLLUPS=false` reads raw rows as before.
+  - **Trace filters**: new log, AI log and span segments get a trace-id filter file beside the
+    segment (`<key>.traces`), and existing ones get it gradually, 20 segments per reconcile pass.
+    Opening a trace or its logs reads only the segments that can hold it.
+  - **Synthetics** shows uptime first and loads p95 on its own. Uptime and p95 over a day or a week
+    are shared across viewers for up to 5 minutes (`QUERY_RESULT_CACHE`).
+  - **Querier cache**: on a disk below its free-space reserve, a download no longer evicts files
+    another download of the same query just fetched (queries failed with "No files found").
+
 ## Order
 
 1. **Each Site first**, then the control plane last: the control plane ships the UI and must not

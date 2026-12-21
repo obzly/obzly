@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	metrics_core "obzly/internal/features/metrics/core"
@@ -37,6 +38,10 @@ var maxSeriesRows = 2_000_000
 // refuse the query, where each fragment used to write out every matching
 // row first.
 const rowLimit = " LIMIT ?"
+
+// rowsScanned counts the raw rows selects read into Go (tests check a
+// refused select read none).
+var rowsScanned atomic.Int64
 
 // maxSeriesIDs: a larger selection reads samples by matchers - its ids
 // would pass the broker's message size limit as an executor argument.
@@ -174,7 +179,7 @@ func (q *MetricQuerier) SelectSeries(
 	if err != nil {
 		return nil, err
 	}
-	tail, records, err := q.inputs(projectID, from, to, nameEqualityOf(request.Matchers))
+	tail, records, err := q.inputs(ctx, projectID, from, to, nameEqualityOf(request.Matchers))
 	if err != nil {
 		return nil, err
 	}
@@ -192,11 +197,15 @@ func (q *MetricQuerier) SelectSeries(
 		labels     map[string]string
 		samples    []metrics_core.SampleDTO
 	}
+	if err := q.checkRowCount(ctx, sources, where, args); err != nil {
+		return nil, err
+	}
 	order := make([]string, 0)
 	bySeries := make(map[string]*seriesAccumulator)
 	ordered := " ORDER BY metric_name, labels, timestamp ASC"
 	found := false
 	seen := 0
+	defer func() { rowsScanned.Add(int64(seen)) }()
 	for _, source := range sources {
 		rowsSQL := "SELECT metric_name, labels, timestamp, value FROM " + source.from + " WHERE " + where
 		limitedArgs := append(append([]any{}, args...), maxSeriesRows+1)
@@ -299,7 +308,7 @@ func (q *MetricQuerier) selectByID(
 	if err != nil {
 		return nil, false, fmt.Errorf("failed to list segments for project: %w", err)
 	}
-	tail := segments.AppendTail(context.Background(), q.tail, projectID, "metrics", records, from, to, nil)
+	tail := segments.AppendTail(ctx, q.tail, projectID, "metrics", records, from, to, nil)
 	sources, err := q.sampleSources(
 		projectID,
 		from,
@@ -318,8 +327,12 @@ func (q *MetricQuerier) selectByID(
 		" AND metric_name IN (SELECT unnest(string_split(?, ',')))" +
 		" AND series_id IN (SELECT CAST(unnest(string_split(?, ',')) AS UBIGINT))"
 	args := []any{projectID.String(), from, to, strings.Join(names, ","), strings.Join(ids, ",")}
+	if err := q.checkRowCount(ctx, sources, where, args); err != nil {
+		return nil, false, err
+	}
 	ordered := " ORDER BY series_id, timestamp ASC"
 	seen := 0
+	defer func() { rowsScanned.Add(int64(seen)) }()
 	for _, source := range sources {
 		rowsSQL := "SELECT series_id, timestamp, value FROM " + source.from + " WHERE " + where
 		limitedArgs := append(append([]any{}, args...), maxSeriesRows+1)
@@ -396,13 +409,13 @@ func (q *MetricQuerier) ListMetricNames(
 		if err := namesFromIndex(latest, projectID, from, to); err != nil {
 			return nil, err
 		}
-		tail := segments.AppendTail(context.Background(), q.tail, projectID, "metrics", nil, from, to, nil)
+		tail := segments.AppendTail(ctx, q.tail, projectID, "metrics", nil, from, to, nil)
 		if err := q.namesInto(ctx, latest, query.Request{LocalFiles: tail},
 			"timestamp", "timestamp >= ? AND timestamp <= ?", []any{projectID.String(), from, to}); err != nil {
 			return nil, err
 		}
 	} else {
-		tail, records, err := q.inputs(projectID, from, to, "")
+		tail, records, err := q.inputs(ctx, projectID, from, to, "")
 		if err != nil {
 			return nil, err
 		}
@@ -519,7 +532,7 @@ func (q *MetricQuerier) tailSeries(
 	from, to time.Time,
 	matchers []metrics_core.MatcherDTO,
 ) ([]distinctSeriesRow, error) {
-	tail := segments.AppendTail(context.Background(), q.tail, projectID, "metrics", nil, from, to, nil)
+	tail := segments.AppendTail(ctx, q.tail, projectID, "metrics", nil, from, to, nil)
 	if len(tail) == 0 {
 		return nil, nil
 	}
@@ -561,9 +574,11 @@ func indexableMatchers(matchers []metrics_core.MatcherDTO) (string, bool) {
 	}
 }
 
+// indexWindow: a stored last_seen can trail the real one by
+// LabelIndexLastSeenStep.
 func indexWindow(projectID uuid.UUID, from, to time.Time, metricName string) (string, []any) {
 	where := "project_id = ? AND first_seen <= ? AND last_seen >= ?"
-	args := []any{projectID, to, from}
+	args := []any{projectID, to, from.Add(-metrics_core.LabelIndexLastSeenStep)}
 	if metricName != "" {
 		where += " AND metric_name = ?"
 		args = append(args, metricName)
@@ -587,6 +602,57 @@ type sampleSource struct {
 	records []*segments.SegmentRecord
 	tail    []segments.ResolvedFile
 	from    string
+}
+
+// checkRowCount refuses a select whose rows pass maxSeriesRows before any
+// is read into Go: counted where the files are, and only when the catalog
+// says the planned segments could hold that many (most selects skip it).
+// Without it a refused select first read up to the cap - 2M rows - into
+// the API process.
+func (q *MetricQuerier) checkRowCount(ctx context.Context, sources []sampleSource, where string, args []any) error {
+	var catalogRows int64
+	for _, source := range sources {
+		perRow := int64(1)
+		if source.from == rollupPoints {
+			perRow = 4
+		}
+		for _, record := range source.records {
+			catalogRows += record.RowCount * perRow
+		}
+	}
+	if catalogRows <= int64(maxSeriesRows) {
+		return nil
+	}
+	var total int64
+	for _, source := range sources {
+		countSQL := "SELECT count(*) AS n FROM " + source.from + " WHERE " + where
+		_, err := q.run(ctx, query.Request{
+			Stream:       source.stream,
+			Segments:     source.records,
+			LocalFiles:   source.tail,
+			FragmentSQL:  countSQL,
+			FragmentArgs: args,
+			FinalSQL:     "SELECT coalesce(sum(n), 0)::BIGINT FROM " + query.ResultsPlaceholder,
+			SingleSQL:    countSQL,
+			SingleArgs:   args,
+		}, func(rows *sql.Rows) error {
+			for rows.Next() {
+				var n int64
+				if err := rows.Scan(&n); err != nil {
+					return fmt.Errorf("failed to scan metric row count: %w", err)
+				}
+				total += n
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	if total > int64(maxSeriesRows) {
+		return tooManySamples()
+	}
+	return nil
 }
 
 // rollupPoints presents a rollup stream as samples: each bucket's first,
@@ -817,7 +883,7 @@ func (q *MetricQuerier) fetchDistinctSeries(
 	if err != nil {
 		return nil, err
 	}
-	tail, records, err := q.inputs(projectID, from, to, nameEqualityOf(matchers))
+	tail, records, err := q.inputs(ctx, projectID, from, to, nameEqualityOf(matchers))
 	if err != nil {
 		return nil, err
 	}
@@ -889,7 +955,7 @@ func (q *MetricQuerier) distinctFromSeriesStream(
 		return nil, fmt.Errorf("failed to list series: %w", err)
 	}
 
-	tail := segments.AppendTail(context.Background(), q.tail, projectID, "metrics", nil, from, to, nil)
+	tail := segments.AppendTail(ctx, q.tail, projectID, "metrics", nil, from, to, nil)
 	if len(tail) == 0 {
 		return result, nil
 	}
@@ -1028,6 +1094,7 @@ func (q *MetricQuerier) whereFor(
 // inputs: a metric name equality lets the catalog skip segments without
 // that metric.
 func (q *MetricQuerier) inputs(
+	ctx context.Context,
 	projectID uuid.UUID,
 	from, to time.Time,
 	nameEquals string,
@@ -1040,7 +1107,7 @@ func (q *MetricQuerier) inputs(
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to list segments for project: %w", err)
 	}
-	tail := segments.AppendTail(context.Background(), q.tail, projectID, "metrics", records, from, to, nil)
+	tail := segments.AppendTail(ctx, q.tail, projectID, "metrics", records, from, to, nil)
 	return tail, records, nil
 }
 

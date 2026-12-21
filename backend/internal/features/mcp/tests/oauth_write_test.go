@@ -122,7 +122,9 @@ func decideAndExchange(
 	params map[string]any, allowWrite bool,
 ) map[string]any {
 	t.Helper()
-	decision := map[string]any{"approve": true, "allowWrite": allowWrite}
+	decision := map[string]any{
+		"approve": true, "allowWrite": allowWrite, "mfaCode": users_testing.StepUpCodeForToken(user.Token),
+	}
 	for key, value := range params {
 		decision[key] = value
 	}

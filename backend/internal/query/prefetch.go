@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"sync"
 	"time"
 
 	"obzly/internal/storage/segments"
@@ -22,6 +23,11 @@ const UploadedSubject = "obzly.segments.uploaded"
 // backlog this deep is older than what the warm-up already covers).
 const prefetchQueue = 4096
 
+// prefetchWorkers: notices fetched at once. One at a time, a burst of
+// compaction uploads (L2 files up to 1 GB) queued minutes behind one
+// download while queries fetched the same files themselves.
+const prefetchWorkers = 4
+
 type uploadNotice struct {
 	ID        uuid.UUID `json:"id"`
 	ProjectID uuid.UUID `json:"projectId"`
@@ -30,8 +36,10 @@ type uploadNotice struct {
 	SizeBytes int64     `json:"sizeBytes"`
 	MinTime   time.Time `json:"minTime"`
 	MaxTime   time.Time `json:"maxTime"`
-	// TokenBloom: a token filter was uploaded with it, fetched too.
+	// TokenBloom / TraceBloom: a token / trace filter was uploaded with it,
+	// fetched too.
 	TokenBloom bool `json:"tokenBloom,omitempty"`
+	TraceBloom bool `json:"traceBloom,omitempty"`
 }
 
 // PublishUploaded announces record (uploaded under its ObjectKey) on conn.
@@ -39,7 +47,7 @@ func PublishUploaded(conn *nats.Conn, record *segments.SegmentRecord) {
 	data, err := json.Marshal(uploadNotice{
 		ID: record.ID, ProjectID: record.ProjectID, Stream: record.Stream, ObjectKey: record.ObjectKey,
 		SizeBytes: record.SizeBytes, MinTime: record.MinTime, MaxTime: record.MaxTime,
-		TokenBloom: record.Stats != nil && record.Stats.TokenBloom,
+		TokenBloom: record.Stats.HasTokenBloom(), TraceBloom: record.Stats.HasTraceBloom(),
 	})
 	if err == nil {
 		_ = conn.Publish(UploadedSubject, data)
@@ -47,7 +55,8 @@ func PublishUploaded(conn *nats.Conn, record *segments.SegmentRecord) {
 }
 
 // ServePrefetch hands fetch every uploaded segment this executor (affinity)
-// owns among registry's executors, one at a time, until ctx ends.
+// owns among registry's executors, prefetchWorkers at a time, until ctx
+// ends.
 func ServePrefetch(
 	ctx context.Context,
 	conn *nats.Conn,
@@ -66,8 +75,11 @@ func ServePrefetch(
 			ID: notice.ID, ProjectID: notice.ProjectID, Stream: notice.Stream, ObjectKey: notice.ObjectKey,
 			SizeBytes: notice.SizeBytes, MinTime: notice.MinTime, MaxTime: notice.MaxTime,
 		}
-		if notice.TokenBloom {
-			record.Stats = &segments.SegmentStats{TokenBloom: true}
+		if notice.TokenBloom || notice.TraceBloom {
+			record.Stats = &segments.SegmentStats{TokenBloom: notice.TokenBloom}
+			if notice.TraceBloom {
+				record.Stats.TraceBloom = new(true)
+			}
 		}
 		select {
 		case queue <- record:
@@ -80,14 +92,21 @@ func ServePrefetch(
 	defer func() { _ = subscription.Unsubscribe() }()
 	log.Info("Pre-fetching uploaded segments into the query cache")
 
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case record := <-queue:
-			if len(Owned([]*segments.SegmentRecord{record}, registry.Executors(), affinity)) == 1 {
-				fetch(record)
+	var workers sync.WaitGroup
+	for range prefetchWorkers {
+		workers.Go(func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case record := <-queue:
+					if len(Owned([]*segments.SegmentRecord{record}, registry.Executors(), affinity)) == 1 {
+						fetch(record)
+					}
+				}
 			}
-		}
+		})
 	}
+	workers.Wait()
+	return nil
 }

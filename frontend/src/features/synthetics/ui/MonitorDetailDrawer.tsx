@@ -24,6 +24,7 @@ import { formatInterval, formatMs, formatPercent, targetOf } from '../lib/format
 import { heatmapGrid, hourLabel, hourWindow } from '../lib/heatmap';
 import { heatmapTooltip } from '../lib/heatmapTooltip';
 import { durationText, intervalsFor, markMaintenance } from '../lib/maintenance';
+import { rangeAlign } from '../lib/monitorDataLoader';
 import { failedStep } from '../lib/multiStep';
 import { PHASES, PHASE_LABELS, phaseColor } from '../lib/phases';
 import {
@@ -64,7 +65,7 @@ import { MaintenanceBanner } from './MaintenanceBanner';
 import { MonitorStepsPanel, RunSteps } from './MonitorStepsPanel';
 import { RunDetail, TestResults } from './RunDetailParts';
 import { WebVitalsPanel } from './WebVitalsPanel';
-import { IconAction, Panel, StatusBadge, StatusDot, Strip, TypeTag } from './parts';
+import { IconAction, LateValue, Panel, StatusBadge, StatusDot, Strip, TypeTag } from './parts';
 
 interface Props {
   check: CheckView;
@@ -115,6 +116,10 @@ interface RangeDetail {
   heatFrom: number;
   heat: PromQLSeries[];
   uptimeByLocation: Map<string, number>;
+}
+
+/** Quantiles over the whole range: the slow queries, shown when they arrive. */
+interface RangeQuantiles {
   p50ByLocation: Map<string, number>;
   p95ByLocation: Map<string, number>;
   p99ByLocation: Map<string, number>;
@@ -134,6 +139,7 @@ const SINCE = new Intl.DateTimeFormat(undefined, {
 // Shared by every drawer opened, so reopening a monitor within 5 minutes
 // doesn't query the range again.
 const rangeDetails = rangeCache<RangeDetail>();
+const rangeQuantiles = rangeCache<RangeQuantiles>();
 
 export const MonitorDetailDrawer = ({
   check,
@@ -156,6 +162,8 @@ export const MonitorDetailDrawer = ({
   const { chartColors } = useTheme();
   const [detail, setDetail] = useState<DetailData>();
   const [rangeDetail, setRangeDetail] = useState<RangeDetail>();
+  const [quantileDetail, setQuantileDetail] = useState<RangeQuantiles>();
+  const [quantilesFailed, setQuantilesFailed] = useState(false);
   const [error, setError] = useState<string>();
   const shownRange = useRef<RangeKey>(undefined);
   const [location, setLocation] = useState<string>();
@@ -211,8 +219,14 @@ export const MonitorDetailDrawer = ({
         },
         controller.signal,
       );
+    // Values over the range may be evaluated a few minutes back and shared (rangeAlign).
     const instant = (query: string) =>
-      syntheticsApi.promql(siteId, projectId, { query, instant: true }, controller.signal);
+      syntheticsApi.promql(
+        siteId,
+        projectId,
+        { query, instant: true, alignSeconds: rangeAlign(seconds) },
+        controller.signal,
+      );
     const runs = (limit: number, failuresOnly: boolean) =>
       syntheticsApi.runs(
         siteId,
@@ -230,30 +244,47 @@ export const MonitorDetailDrawer = ({
       shownRange.current = range;
       setDetail(undefined);
       setRangeDetail(undefined);
+      setQuantileDetail(undefined);
+      setQuantilesFailed(false);
       setError(undefined);
     }
+    const rangeKey = `${check.id}|${check.version}|${siteId}/${projectId}|${range}`;
 
     const loadRange = async (): Promise<RangeDetail> => {
       const hours = hourWindow(seconds, now);
-      const resolution = quantileResolution(check.intervalSeconds);
-      const quantile = (value: number) =>
-        instant(mergedQuantile(value, 'location', duration, seconds, resolution));
-      const [heat, uptime, p50, p95, p99] = await Promise.all([
+      const [heat, uptime] = await Promise.all([
         ranged(passRatio('location', only, 3600), 3600, hours.from, hours.to),
         instant(passRatio('location', only, seconds)),
-        quantile(0.5),
-        quantile(0.95),
-        quantile(0.99),
       ]);
       return {
         heatFrom: hours.from,
         heat: heat.series,
         uptimeByLocation: latestBy(uptime.series, 'location'),
+      };
+    };
+    const loadQuantiles = async (): Promise<RangeQuantiles> => {
+      const resolution = quantileResolution(check.intervalSeconds);
+      const quantile = (value: number) =>
+        instant(mergedQuantile(value, 'location', duration, seconds, resolution));
+      const [p50, p95, p99] = await Promise.all([quantile(0.5), quantile(0.95), quantile(0.99)]);
+      return {
         p50ByLocation: latestBy(p50.series, 'location'),
         p95ByLocation: latestBy(p95.series, 'location'),
         p99ByLocation: latestBy(p99.series, 'location'),
       };
     };
+    // Apart from the rest: the status, charts and runs don't wait for them,
+    // and their failing leaves the rest shown.
+    rangeQuantiles.load(rangeKey, loadQuantiles).then(
+      (values) => {
+        if (controller.signal.aborted) return;
+        setQuantileDetail(values);
+        setQuantilesFailed(false);
+      },
+      () => {
+        if (!controller.signal.aborted) setQuantilesFailed(true);
+      },
+    );
 
     Promise.all([
       ranged(
@@ -278,7 +309,7 @@ export const MonitorDetailDrawer = ({
       ),
       runs(RUN_LIMIT, false),
       runs(FAILURE_LIMIT, true),
-      rangeDetails.load(`${check.id}|${check.version}|${siteId}/${projectId}|${range}`, loadRange),
+      rangeDetails.load(rangeKey, loadRange),
     ])
       .then(
         ([
@@ -363,12 +394,14 @@ export const MonitorDetailDrawer = ({
     list.length ? SINCE.format(Date.parse(list[list.length - 1].startedAt)) : '';
   const quantiles = useMemo(
     () => ({
-      p50: msOf(highest(rangeDetail?.p50ByLocation)),
-      p95: msOf(highest(rangeDetail?.p95ByLocation)),
-      p99: msOf(highest(rangeDetail?.p99ByLocation)),
+      p50: msOf(highest(quantileDetail?.p50ByLocation)),
+      p95: msOf(highest(quantileDetail?.p95ByLocation)),
+      p99: msOf(highest(quantileDetail?.p99ByLocation)),
     }),
-    [rangeDetail],
+    [quantileDetail],
   );
+  // A refresh keeps the shown quantiles; a new range waits for its own.
+  const quantileState = quantileDetail ? undefined : quantilesFailed ? 'failed' : 'loading';
 
   const runNow = async () => {
     setTesting(true);
@@ -763,9 +796,18 @@ export const MonitorDetailDrawer = ({
               : undefined
           }
         />
-        <Stat label="p50" value={formatMs(quantiles.p50)} />
-        <Stat label="p95" value={formatMs(quantiles.p95)} />
-        <Stat label="p99" value={formatMs(quantiles.p99)} />
+        <Stat
+          label="p50"
+          value={<LateValue state={quantileState}>{formatMs(quantiles.p50)}</LateValue>}
+        />
+        <Stat
+          label="p95"
+          value={<LateValue state={quantileState}>{formatMs(quantiles.p95)}</LateValue>}
+        />
+        <Stat
+          label="p99"
+          value={<LateValue state={quantileState}>{formatMs(quantiles.p99)}</LateValue>}
+        />
         <Stat
           label="Certificate"
           value={monitor?.certDays === undefined ? '—' : `${Math.floor(monitor.certDays)} days`}
@@ -1012,8 +1054,11 @@ export const MonitorDetailDrawer = ({
                     title: 'p95',
                     key: 'p95',
                     align: 'right',
-                    render: (_, row) =>
-                      formatMs(msOf(rangeDetail?.p95ByLocation.get(row.location))),
+                    render: (_, row) => (
+                      <LateValue state={quantileState}>
+                        {formatMs(msOf(quantileDetail?.p95ByLocation.get(row.location)))}
+                      </LateValue>
+                    ),
                   },
                   {
                     title: 'Last problem',

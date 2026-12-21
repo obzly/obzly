@@ -60,8 +60,9 @@ const (
 const LookupUnavailableMessage = "API key lookup is unavailable, retry later"
 
 var (
-	ErrMFACodeRequired = errors.New("MFA code required to confirm this action")
-	ErrMFACodeInvalid  = errors.New("invalid MFA code")
+	ErrMFACodeRequired = mfa_services.ErrStepUpCodeRequired
+	ErrMFACodeInvalid  = mfa_services.ErrStepUpCodeInvalid
+	ErrInvalidStatus   = errors.New("status must be ACTIVE or DISABLED")
 	// ErrLookupUnavailable: the key could not be checked. Not the same as an
 	// invalid key: a sender drops data on 401 but retries on 503.
 	ErrLookupUnavailable = errors.New("API key lookup is unavailable")
@@ -71,6 +72,7 @@ func (s *ApiKeyService) CreateApiKey(
 	projectID uuid.UUID,
 	request *CreateApiKeyRequestDTO,
 	creator *users_models.User,
+	proof mfa_services.StepUp,
 ) (*ApiKey, error) {
 	canManage, err := s.projectService.CanUserManageProject(projectID, creator)
 	if err != nil {
@@ -82,6 +84,11 @@ func (s *ApiKeyService) CreateApiKey(
 
 	scopes, err := NormalizeScopes(request.Scopes)
 	if err != nil {
+		return nil, err
+	}
+
+	// A new key outlives the session that made it.
+	if err := s.mfaService.RequireStepUp(creator, proof); err != nil {
 		return nil, err
 	}
 
@@ -151,6 +158,7 @@ func (s *ApiKeyService) UpdateApiKey(
 	apiKeyID uuid.UUID,
 	request *UpdateApiKeyRequestDTO,
 	updater *users_models.User,
+	proof mfa_services.StepUp,
 ) error {
 	canManage, err := s.projectService.CanUserManageProject(projectID, updater)
 	if err != nil {
@@ -169,6 +177,23 @@ func (s *ApiKeyService) UpdateApiKey(
 		return errors.New("API key does not belong to this project")
 	}
 
+	if request.Status != nil && *request.Status != ApiKeyStatusActive && *request.Status != ApiKeyStatusDisabled {
+		return ErrInvalidStatus
+	}
+	var scopes Scopes
+	if request.Scopes != nil {
+		if scopes, err = NormalizeScopes(*request.Scopes); err != nil {
+			return err
+		}
+	}
+
+	// Re-enabling or widening a key mints access; disabling one stops ingest. A rename needs nothing.
+	if request.Status != nil || request.Scopes != nil {
+		if err := s.mfaService.RequireStepUp(updater, proof); err != nil {
+			return err
+		}
+	}
+
 	if request.Name != nil {
 		apiKey.Name = *request.Name
 	}
@@ -179,10 +204,6 @@ func (s *ApiKeyService) UpdateApiKey(
 
 	previousScopes := apiKey.Scopes
 	if request.Scopes != nil {
-		scopes, err := NormalizeScopes(*request.Scopes)
-		if err != nil {
-			return err
-		}
 		apiKey.Scopes = scopes
 	}
 
@@ -214,7 +235,7 @@ func (s *ApiKeyService) DeleteApiKey(
 	projectID uuid.UUID,
 	apiKeyID uuid.UUID,
 	deleter *users_models.User,
-	mfaCode *string,
+	proof mfa_services.StepUp,
 ) error {
 	canManage, err := s.projectService.CanUserManageProject(projectID, deleter)
 	if err != nil {
@@ -224,7 +245,7 @@ func (s *ApiKeyService) DeleteApiKey(
 		return errors.New("insufficient permissions to delete API keys")
 	}
 
-	if err := s.requireMFAIfEnabled(deleter, mfaCode); err != nil {
+	if err := s.mfaService.RequireStepUp(deleter, proof); err != nil {
 		return err
 	}
 
@@ -258,7 +279,7 @@ func (s *ApiKeyService) BulkDeleteApiKeys(
 	projectID uuid.UUID,
 	apiKeyIDs []uuid.UUID,
 	deleter *users_models.User,
-	mfaCode *string,
+	proof mfa_services.StepUp,
 ) (int, error) {
 	canManage, err := s.projectService.CanUserManageProject(projectID, deleter)
 	if err != nil {
@@ -268,7 +289,7 @@ func (s *ApiKeyService) BulkDeleteApiKeys(
 		return 0, errors.New("insufficient permissions to delete API keys")
 	}
 
-	if err := s.requireMFAIfEnabled(deleter, mfaCode); err != nil {
+	if err := s.mfaService.RequireStepUp(deleter, proof); err != nil {
 		return 0, err
 	}
 
@@ -305,24 +326,6 @@ func (s *ApiKeyService) BulkDeleteApiKeys(
 	)
 
 	return len(ownedIDs), nil
-}
-
-// requireMFAIfEnabled is the step-up check for sensitive key actions, enforced
-// only when the user has MFA enabled (always, for admins).
-func (s *ApiKeyService) requireMFAIfEnabled(user *users_models.User, code *string) error {
-	if !user.MFAEnabled {
-		return nil
-	}
-	if code == nil || strings.TrimSpace(*code) == "" {
-		return ErrMFACodeRequired
-	}
-	if err := s.mfaService.VerifyCurrentUserCode(user, strings.TrimSpace(*code)); err != nil {
-		if errors.Is(err, mfa_services.ErrTooManyAttempts) {
-			return err
-		}
-		return ErrMFACodeInvalid
-	}
-	return nil
 }
 
 // VerifyApiKeyValue checks token is the full value of an active key in projectID

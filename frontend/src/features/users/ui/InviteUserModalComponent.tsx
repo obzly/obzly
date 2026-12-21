@@ -5,7 +5,7 @@ import { App, Button, Input, Modal } from 'antd';
 import { useState } from 'react';
 
 import { userApi } from '../../../entity/users';
-import { copyToClipboard } from '../../../shared/lib';
+import { copyToClipboard, buildInviteLink as inviteLinkFor } from '../../../shared/lib';
 
 interface Props {
   onClose: () => void;
@@ -14,7 +14,7 @@ interface Props {
 }
 
 const buildInviteLink = (email: string, token: string): string =>
-  `${window.location.origin}/?invite=${encodeURIComponent(token)}&email=${encodeURIComponent(email)}`;
+  inviteLinkFor(window.location.origin, email, token);
 
 export function InviteUserModalComponent({ onClose, onInvited }: Props) {
   const { message } = App.useApp();

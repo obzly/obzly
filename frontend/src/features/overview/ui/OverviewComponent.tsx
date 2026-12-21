@@ -23,8 +23,8 @@ import { maintenanceApi, syntheticsApi } from '../../../entity/synthetics';
 import { traceApi } from '../../../entity/traces';
 import { useVisibleInterval } from '../../../shared/lib';
 import { useTheme } from '../../../shared/theme';
+import { lazyComponent } from '../../../shared/ui/lazyComponent';
 import { KpiTile, PageHeader } from '../../../shared/ui/v2';
-import { IngestionStatusComponent } from '../../projects';
 import {
   type GaugeModel,
   aiBudgetGauge,
@@ -46,12 +46,19 @@ import {
   sessionsPerBucket,
   summarizeIncidents,
 } from '../lib/overview';
-import { useLoad } from '../lib/useLoad';
+import { combineLoaded, useLoad } from '../lib/useLoad';
 import { CapacityPanels } from './CapacityPanels';
 import { IncidentsPanel } from './IncidentsPanel';
 import { InfrastructurePanel } from './InfrastructurePanel';
 import { SyntheticsPanel, SyntheticsUnavailable } from './SyntheticsPanel';
 import { RequestsPanel, ServiceErrorsPanel } from './TracePanels';
+
+// Its source catalog is large; let the rest of the Overview render first.
+const IngestionStatusComponent = lazyComponent(
+  () => import('../../projects/ui/dataSources/IngestionStatusComponent'),
+  'IngestionStatusComponent',
+  { fallback: null },
+);
 
 /** The pages the Overview links to. */
 export type OverviewTarget =
@@ -162,21 +169,28 @@ export const OverviewComponent = ({
     ]);
     return aiBudgetGauge(budgets, statuses);
   }, deps);
-  const logQuota = useLoad<GaugeModel>(async () => {
-    const [project, stats] = await Promise.all([
-      projectApi.getProject(projectId),
-      queryApi.getProjectStats(projectId),
-    ]);
-    return logQuotaGauge(project, stats);
-  }, deps);
-  const hotStorage = useLoad<GaugeModel>(async () => {
-    const [logStats, spanStats, disk] = await Promise.all([
-      queryApi.getProjectStats(projectId),
-      traceApi.getProjectStats(projectId).catch(() => undefined),
-      diskApi.getDiskUsage(),
-    ]);
-    return hotStorageGauge(logStats, spanStats, disk);
-  }, deps);
+  // Both storage gauges read the log stats: asked for once.
+  const project = useLoad(() => projectApi.getProject(projectId), deps);
+  const logStats = useLoad(() => queryApi.getProjectStats(projectId), deps);
+  const hotStorageInputs = useLoad(
+    () =>
+      Promise.all([
+        traceApi.getProjectStats(projectId).catch(() => undefined),
+        diskApi.getDiskUsage(),
+      ]),
+    deps,
+  );
+  const logQuota = useMemo(
+    () => combineLoaded([project, logStats], logQuotaGauge),
+    [project, logStats],
+  );
+  const hotStorage = useMemo(
+    () =>
+      combineLoaded([logStats, hotStorageInputs], (stats, [spanStats, disk]) =>
+        hotStorageGauge(stats, spanStats, disk),
+      ),
+    [logStats, hotStorageInputs],
+  );
   const alertNoise = useLoad<GaugeModel>(
     async () => alertNoiseGauge(await alertingApi.getRuleActivity(projectId)),
     deps,

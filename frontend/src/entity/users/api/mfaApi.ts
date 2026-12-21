@@ -73,8 +73,11 @@ export const mfaApi = {
       });
   },
 
-  async resetUserMFA(userId: string): Promise<{ message: string }> {
+  async resetUserMFA(userId: string, mfaCode?: string): Promise<{ message: string }> {
     const requestOptions: RequestOptions = new RequestOptions();
+    if (mfaCode) {
+      requestOptions.setBody(JSON.stringify({ mfaCode }));
+    }
     return apiHelper.fetchPostJson(
       `${getApplicationServer()}/api/v1/users/${userId}/reset-mfa`,
       requestOptions,

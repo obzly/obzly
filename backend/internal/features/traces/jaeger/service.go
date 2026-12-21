@@ -114,8 +114,8 @@ func (s *JaegerService) SearchTraces(
 	return traces, nil
 }
 
-func (s *JaegerService) GetTrace(projectID uuid.UUID, traceID string) (*Trace, error) {
-	full, err := spans_core.GetSpanCoreRepository().GetTrace(projectID, traceID, nil)
+func (s *JaegerService) GetTrace(ctx context.Context, projectID uuid.UUID, traceID string) (*Trace, error) {
+	full, err := spans_core.GetSpanCoreRepository().GetTrace(ctx, projectID, traceID, nil)
 	if err != nil {
 		return nil, err
 	}

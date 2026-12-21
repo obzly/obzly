@@ -12,6 +12,7 @@ import (
 	dashboards_dto "obzly/internal/features/dashboards/dto"
 	dashboards_models "obzly/internal/features/dashboards/models"
 	logs_core "obzly/internal/features/logs/core"
+	"obzly/internal/query/resultcache"
 	"obzly/internal/util/leaderlock"
 	"obzly/internal/util/logger"
 
@@ -29,6 +30,9 @@ const (
 	// series use the buckets it asks for.
 	seriesBuckets = 60
 	trendBuckets  = 30
+	// sharedWarmDelay: shared panels warm this long after a step boundary,
+	// once the browser's aligned window is the next one.
+	sharedWarmDelay = 2 * time.Second
 )
 
 // niceBucketsMs mirrors the browser's NICE_INTERVALS_MS (bucketInterval.ts).
@@ -56,6 +60,9 @@ type Warmer struct {
 	aggregate func(context.Context, uuid.UUID, *logs_core.AggregationRequestDTO) error
 	now       func() time.Time
 	log       *slog.Logger
+	// shared runs a SQL, span or metric panel through the shared result
+	// cache (DashboardService.sharedPanelQuery, no user slot).
+	shared func(context.Context, uuid.UUID, *dashboards_dto.PanelQueryRequestDTO) error
 }
 
 var warmer = &Warmer{
@@ -66,6 +73,10 @@ var warmer = &Warmer{
 	},
 	func() time.Time { return time.Now().UTC() },
 	logger.GetLogger(),
+	func(ctx context.Context, projectID uuid.UUID, request *dashboards_dto.PanelQueryRequestDTO) error {
+		_, err := dashboardService.sharedPanelQuery(ctx, projectID, request, nil)
+		return err
+	},
 }
 
 func GetWarmer() *Warmer {
@@ -75,8 +86,11 @@ func GetWarmer() *Warmer {
 // Start warms on one replica at a time. It runs where the query cache is
 // (replicas serving the API); with the cache off it does nothing.
 func (w *Warmer) Start(ctx context.Context) {
+	if config.GetEnv().QueryResultCache.On() {
+		go w.keepSharedWarm(ctx)
+	}
 	if config.GetEnv().QueryCacheTTL <= 0 {
-		w.log.Info("Keeping dashboards warm is off: QUERY_CACHE_TTL_HOURS is 0")
+		w.log.Info("Keeping dashboards' log panels warm is off: QUERY_CACHE_TTL_HOURS is 0")
 		return
 	}
 	go func() {
@@ -122,6 +136,77 @@ func (w *Warmer) WarmOnce(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// keepSharedWarm runs kept-warm dashboards' SQL, span and metric panels just
+// after each result-cache step boundary (on one replica), so their results
+// over the day the browser opens are kept for that whole step.
+func (w *Warmer) keepSharedWarm(ctx context.Context) {
+	for {
+		now := w.now()
+		next := now.Truncate(resultcache.MaxStep).Add(resultcache.MaxStep + sharedWarmDelay)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(next.Sub(now)):
+		}
+		_, err := leaderlock.RunAtMostEvery(ctx, cache.GetCache(), "dashboard-keep-warm-shared",
+			resultcache.MaxStep/2, resultcache.MaxStep, w.WarmSharedOnce)
+		if err != nil {
+			w.log.Warn("Keeping dashboards' SQL, span and metric panels warm failed", "error", err)
+		}
+	}
+}
+
+// WarmSharedOnce runs every kept-warm dashboard's SQL, span and metric panels
+// over the last day once, as the browser asks for them, one at a time. A
+// panel that fails is logged and skipped.
+func (w *Warmer) WarmSharedOnce(ctx context.Context) error {
+	dashboards, err := w.dashboards.ListKeptWarm()
+	if err != nil {
+		return err
+	}
+	to := w.now()
+	for _, dashboard := range dashboards {
+		for _, tab := range dashboard.Tabs {
+			for _, panel := range tab.Panels {
+				request := sharedWarmRequest(panel, to)
+				if request == nil {
+					continue
+				}
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if err := w.shared(ctx, dashboard.ProjectID, request); err != nil {
+					w.log.Debug("Warming a dashboard panel failed", "dashboard", dashboard.ID,
+						"panel", panel.ID, "error", err)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// sharedWarmRequest is the request the browser sends for a SQL, span or
+// metric panel over the last day ending at to (nil for any other panel, or
+// one whose saved query has variables).
+func sharedWarmRequest(panel dashboards_models.Panel, to time.Time) *dashboards_dto.PanelQueryRequestDTO {
+	if !sharedSources[panel.EffectiveSource()] || usesVariables(panel.Query) ||
+		strings.Contains(panel.SQL+panel.PromQuery, "${") {
+		return nil
+	}
+	from := to.Add(-warmWindow)
+	shaped := panel
+	if shaped.BucketMs <= 0 {
+		switch panel.Type {
+		case dashboards_models.PanelTypeLine, dashboards_models.PanelTypeBar, dashboards_models.PanelTypeStackedBar,
+			dashboards_models.PanelTypeStatusStrip:
+			shaped.BucketMs = autoBucketMs(warmWindow, seriesBuckets)
+		case dashboards_models.PanelTypeStatTrend:
+			shaped.BucketMs = autoBucketMs(warmWindow, trendBuckets)
+		}
+	}
+	return &dashboards_dto.PanelQueryRequestDTO{Panel: shaped, TimeRange: &logs_core.TimeRangeDTO{From: &from, To: &to}}
 }
 
 // warmRequests are the aggregations the browser runs for panel over the

@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -291,6 +292,42 @@ func Test_CollectCost_Azure_QueriesActualAndAmortizedCost(t *testing.T) {
 		[]spec.CostForecast{{Month: "2026-11", Currency: "EUR", RemainingMicros: 22_000_000}},
 		batch.Forecast,
 	)
+}
+
+// The storage account becomes the Blob host the storage token is sent to, so the probe
+// checks it again instead of trusting the control plane.
+func Test_CollectCost_Azure_WhenTheStorageAccountIsInvalid_SendsNoStorageTokenAnywhere(t *testing.T) {
+	var storageTokens, blobRequests atomic.Int32
+	imds := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Query().Get("resource"), "storage") {
+			storageTokens.Add(1)
+		}
+		_, _ = w.Write([]byte(`{"access_token":"token"}`))
+	}))
+	defer imds.Close()
+	blob := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		blobRequests.Add(1)
+	}))
+	defer blob.Close()
+	management := httptest.NewServer(http.NotFoundHandler())
+	defer management.Close()
+
+	for _, account := range []string{"evil.example.com/x", "UPPER", "ab", "contoso#", "a.b"} {
+		connection := spec.CloudConnection{
+			ID: "conn-az", Name: "Fabrikam", Provider: spec.ProviderAzure, Scope: "subscription",
+			ScopeID: "33333333-3333-3333-3333-333333333333", Access: spec.AccessProbe,
+			TenantID: "11111111-1111-1111-1111-111111111111", Uses: []string{spec.UseCost},
+			Cost: &spec.CostSettings{Source: spec.CostSourceExport, Scope: spec.CostScopeAccount,
+				Export: &spec.CostExport{StorageAccount: account, Container: "cost-exports"}},
+		}
+
+		result := CollectCost(context.Background(), connection, CostState{APIBackfilled: true},
+			Options{AzureIMDS: imds.URL, AzureManagement: management.URL, AzureBlob: blob.URL + "/{account}"}, costNow)
+
+		require.NotEqual(t, spec.UseOK, result.Scan.Uses[spec.UseCost].State, account)
+	}
+	require.Zero(t, storageTokens.Load(), "no storage token was requested")
+	require.Zero(t, blobRequests.Load(), "nothing reached a Blob host")
 }
 
 func Test_CollectCost_Via_ReadsNothing(t *testing.T) {

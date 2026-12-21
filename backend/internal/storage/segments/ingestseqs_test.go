@@ -26,7 +26,7 @@ func Test_IngestSeqs_CreateListAndClear_RoundTripThroughTheCatalog(t *testing.T)
 		ingestSeqsByID(t, repo, projectID, stream))
 
 	before := time.Now().UTC()
-	require.NoError(t, repo.ClearIngestSeqs([]uuid.UUID{record.ID}))
+	require.NoError(t, repo.ClearIngestSeqs([]*segments.SegmentRecord{record}))
 
 	require.Equal(t, map[uuid.UUID]segments.IngestSeqs{record.ID: nil, plain.ID: nil},
 		ingestSeqsByID(t, repo, projectID, stream))

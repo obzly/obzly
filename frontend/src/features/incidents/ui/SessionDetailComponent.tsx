@@ -10,6 +10,8 @@ import {
   type SignalDetail,
   correlationApi,
 } from '../../../entity/correlation';
+import { formatLogMessage } from '../../../shared/lib/formatLogMessage';
+import { LogMessageComponent } from '../../../shared/ui/LogMessageComponent';
 import { Card, RankedList } from '../../../shared/ui/v2';
 import { useServiceColor } from '../../traces/ui/traceColors';
 import { formatWindow, triggerTypeColor, triggerTypeLabel } from './sessionFormat';
@@ -82,6 +84,16 @@ const SignalContent = ({ signal }: { signal: SignalDetail }): React.JSX.Element 
   }
 
   if (signal.signalType === 'log') {
+    if (signal.log && formatLogMessage(signal.log.message).isJson) {
+      return (
+        <div className="flex min-w-0 items-start gap-2">
+          {renderLogLevelBadge(signal.log.level)}
+          <div className="min-w-0 flex-1">
+            <LogMessageComponent message={signal.log.message} />
+          </div>
+        </div>
+      );
+    }
     return (
       <div className="flex items-baseline gap-2">
         {signal.log && renderLogLevelBadge(signal.log.level)}

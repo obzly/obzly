@@ -57,6 +57,7 @@ func createConnectorWithMode(
 	request := connectorRequest(fake)
 	request.MFATrust = &mode
 	var connector sso_dto.ConnectorResponseDTO
+	request.MFACode = stepUp(admin.Token)
 	test_utils.MakePostRequestAndUnmarshal(
 		t, router, "/api/v1/sso/connectors", "Bearer "+admin.Token, request, http.StatusOK, &connector,
 	)
@@ -75,7 +76,10 @@ func Test_SSOCallback_MFATrustModes_SkipLocalMFAOnlyWhenTrustIsSatisfied(t *test
 		{sso_models.MFATrustOff, []string{"pwd", "mfa"}, false, false},
 		{sso_models.MFATrustOff, nil, false, true},
 		{sso_models.MFATrustAMR, []string{"pwd", "mfa"}, true, false},
-		{sso_models.MFATrustAMR, []string{"email_otp"}, true, false},
+		// One factor, however it's delivered, is not MFA; two classes are.
+		{sso_models.MFATrustAMR, []string{"email_otp"}, false, true},
+		{sso_models.MFATrustAMR, []string{"hwk"}, false, true},
+		{sso_models.MFATrustAMR, []string{"pwd", "email_otp"}, true, false},
 		{sso_models.MFATrustAMR, []string{"pwd"}, false, true},
 		{sso_models.MFATrustAMR, nil, false, true},
 		{sso_models.MFATrustAlways, []string{"fed"}, true, false},
@@ -189,6 +193,7 @@ func Test_Connector_LegacyTrustIdPMFA_MapsToMFATrust(t *testing.T) {
 		update := updateRequestFrom(connectorRequest(fake))
 		update.MFATrust = mfaTrust
 		update.TrustIdPMFA = trustIdPMFA
+		update.MFACode = stepUp(admin.Token)
 		var response sso_dto.ConnectorResponseDTO
 		test_utils.MakePutRequestAndUnmarshal(t, router, url, "Bearer "+admin.Token, update, http.StatusOK, &response)
 		return response
@@ -245,6 +250,7 @@ func Test_UpdateConnector_ChangingMFATrust_WritesAuditLog(t *testing.T) {
 	update := updateRequestFrom(connectorRequest(fake))
 	always := sso_models.MFATrustAlways
 	update.MFATrust = &always
+	update.MFACode = stepUp(admin.Token)
 	test_utils.MakePutRequest(t, router, "/api/v1/sso/connectors/"+connector.ID.String(), "Bearer "+admin.Token,
 		update, http.StatusOK)
 

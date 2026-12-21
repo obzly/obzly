@@ -215,6 +215,39 @@ and Settings.
 - **MCP**: `ai_usage_overview` takes `kind` `coding_agents`, `agents` and `evaluations`, and the
   new LLM groupings.
 
+## Hourly rollups (v1.3.5)
+
+The Claude Code usage overview and the LLM apps overview no longer read every raw row of a long
+range. A worker (leader-locked, every 5 minutes) builds each closed hour of a project whose AI pages
+were opened in the last 14 days into Postgres (`ai_usage_rollup_hours`, `ai_usage_rollup_parts`),
+newest first, its last 31 days first, a few minutes after the hour ends. It follows the Web analytics
+builder: closed hours from the rollup, the rest live.
+
+- **What an hour holds.** Claude Code: one cell per user, model and terminal (the overview's
+  filters) with request, prompt, error and tool counts, token and cost sums, distinct sessions,
+  the newest event, 5-minute chart slots, per-tool and per-error aggregates, and the TTFT and
+  tool duration values. LLM apps: the total, per model, per finish reason, 5-minute slots per
+  model, and per value of each breakdown (service, operation, provider, agent, user, customer,
+  feature, each stored apart so a view loads only its own), with duration and TTFT values.
+- **Answers.** A range with whole hours reads them from the rollup and only its partial first
+  hour, the open hour, hours not built yet and stale hours raw, then merges both. The answer is
+  the raw one: sums, counts and distinct counts exactly; percentiles exactly while a stored group
+  has at most 1024 values in its hour, beyond that from a log-bucketed sketch within 0.5%.
+  Ranges without a whole hour, charts whose buckets aren't whole 5-minute multiples, and the
+  agents view (runs are traces, which cross hours), sessions, events and slowest/failed calls
+  always read raw. The scan budget and the 30-second answer cache apply as before.
+- **Late data.** A built hour remembers the segments it was read from. Rows that arrive later
+  land in a new segment, and a compaction merge or retention changes the hour's segments too:
+  the hour is then read raw until the worker rebuilds it (next pass). Rows still in an ingest
+  buffer show once they are written to a segment.
+- **Limits and retention.** An hour with more than 500,000 groups is recorded as not rolled up
+  and read raw. Rollups are dropped with the project's logs retention (Claude Code) or traces
+  retention (LLM calls), at most 400 days, and 45 days after the pages were last opened.
+  Changing the customer or feature attribute makes LLM hours read raw until rebuilt.
+- **Metrics.** `obzly_ai_usage_rollup_hours_read_total` and `obzly_ai_usage_rollup_raw_ranges_total`
+  (by `kind`: `events`, `llm`).
+- **Off switch.** `AI_USAGE_ROLLUPS=false` reads every range raw and stops the builder.
+
 ## Private Sites: sending through the control plane
 
 Claude Code, LLM apps and an AI provider's own OTLP export (for example, Claude's) send from

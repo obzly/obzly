@@ -112,7 +112,7 @@ func ComputeSessionImpact(projectID, sessionID uuid.UUID) (*correlation_core.Ses
 	}
 
 	errorSpans, err := spans_core.GetSpanCoreRepository().ServiceErrorSpanCounts(
-		projectID, &spans_core.TimeRangeDTO{From: &from, To: &to}, sortedNames(services), spanIDs,
+		context.Background(), projectID, &spans_core.TimeRangeDTO{From: &from, To: &to}, sortedNames(services), spanIDs,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to count error spans: %w", err)

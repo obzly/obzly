@@ -38,7 +38,7 @@ func Test_NatsBus_TailOnOneReplica_ReceivesLogsPublishedOnAnother(t *testing.T) 
 
 	require.Eventually(t, func() bool { return ingestReplica.interest.has(projectID) },
 		2*time.Second, 10*time.Millisecond, "the announcement reaches the other replica")
-	require.NoError(t, ingestReplica.publish(ctx, projectID, []*logs_core.LogItem{{Message: "from replica b"}}))
+	require.NoError(t, ingestReplica.publish(ctx, projectID, []*logs_core.LogItem{{Message: "from replica b"}}, nil))
 
 	select {
 	case message := <-received:
@@ -57,7 +57,7 @@ func Test_NatsBus_WithoutAnOpenTail_PublishesNothing(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, watcher.Flush())
 
-	require.NoError(t, bus.publish(context.Background(), projectID, []*logs_core.LogItem{{Message: "nobody tails"}}))
+	require.NoError(t, bus.publish(context.Background(), projectID, []*logs_core.LogItem{{Message: "nobody tails"}}, nil))
 	require.NoError(t, bus.conn.Flush())
 
 	_, err = sub.NextMsg(300 * time.Millisecond)

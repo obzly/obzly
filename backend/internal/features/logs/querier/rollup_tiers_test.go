@@ -111,7 +111,7 @@ func Test_GroupWindows_ManyKeys_CountTheSameAsWithoutKeys(t *testing.T) {
 // raw files and logs_1m gone, the counts are unchanged.
 func Test_GroupWindows_WholeHoursByPattern_ReadOnlyTheHourlyCounts(t *testing.T) {
 	f := seedTieredFixture(t)
-	require.NoError(t, (&segments.SegmentRepository{}).DeleteByIDs([]uuid.UUID{f.segments[3].ID}))
+	require.NoError(t, (&segments.SegmentRepository{}).DeleteRecords([]*segments.SegmentRecord{f.segments[3]}))
 	request := func() *logs_core.GroupWindowsRequestDTO {
 		return &logs_core.GroupWindowsRequestDTO{
 			Query:      condition("level", logs_core.ConditionOperatorEquals, "error"),
@@ -138,7 +138,7 @@ func Test_GroupWindows_WholeHoursByPattern_ReadOnlyTheHourlyCounts(t *testing.T)
 // Minute-aligned histograms by pod come from logs_1m_pods alone.
 func Test_Histogram_ByPod_ReadsOnlyThePodCounts(t *testing.T) {
 	f := seedTieredFixture(t)
-	require.NoError(t, (&segments.SegmentRepository{}).DeleteByIDs([]uuid.UUID{f.segments[3].ID}))
+	require.NoError(t, (&segments.SegmentRepository{}).DeleteRecords([]*segments.SegmentRecord{f.segments[3]}))
 	from, to := f.base.Add(13*time.Minute), f.base.Add(158*time.Minute-time.Nanosecond)
 	want := f.histogram(t, condition("k8s_namespace_name", logs_core.ConditionOperatorEquals, "shop"),
 		"k8s_pod_name", 5*time.Minute, from, to)
@@ -280,7 +280,7 @@ func Test_RollupSegments_WhenSourceIsGone_DeletesTheDerivedTiers(t *testing.T) {
 	pods := singleRollup(t, f.projectID, f.source, logs_core.StreamLogsPodRollup)
 	hourly := singleRollup(t, f.projectID, f.source, logs_core.StreamLogsPatternRollup)
 
-	require.NoError(t, (&segments.SegmentRepository{}).DeleteByIDs([]uuid.UUID{f.source.ID}))
+	require.NoError(t, (&segments.SegmentRepository{}).DeleteRecords([]*segments.SegmentRecord{f.source}))
 	require.NoError(t, f.compactor.RollupSegments(f.projectID))
 
 	for _, stream := range logs_core.LogRollupStreams {
@@ -357,7 +357,7 @@ func seedTieredFixture(t *testing.T) tieredFixture {
 	require.NoError(t, err)
 	require.Len(t, records, 4)
 	sort.Slice(records, func(i, j int) bool { return records[i].Path < records[j].Path })
-	require.NoError(t, repo.SetLevel([]uuid.UUID{records[0].ID, records[1].ID, records[2].ID}, segments.LevelCompacted))
+	require.NoError(t, repo.SetLevel([]*segments.SegmentRecord{records[0], records[1], records[2]}, segments.LevelCompacted))
 
 	querier, err := logs_querier.NewLogQuerier()
 	require.NoError(t, err)
@@ -511,14 +511,14 @@ func (f tieredFixture) dropRollups(t *testing.T, stream string, sources ...*segm
 	for _, source := range sources {
 		wanted[source.ID.String()] = true
 	}
-	var ids []uuid.UUID
+	var doomed []*segments.SegmentRecord
 	for _, rollup := range f.rollups(t, stream) {
 		if len(sources) == 0 || wanted[rollup.Stats.Source] {
-			ids = append(ids, rollup.ID)
+			doomed = append(doomed, rollup)
 		}
 	}
-	require.NotEmpty(t, ids)
-	require.NoError(t, (&segments.SegmentRepository{}).DeleteByIDs(ids))
+	require.NotEmpty(t, doomed)
+	require.NoError(t, (&segments.SegmentRepository{}).DeleteRecords(doomed))
 }
 
 // removeFiles deletes the raw segments' files and stream's.

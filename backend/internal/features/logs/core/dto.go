@@ -250,6 +250,9 @@ type AggregationBucketDTO struct {
 
 type AggregationResponseDTO struct {
 	Buckets []AggregationBucketDTO `json:"buckets"`
+	// Approximate: a percentile too big for one query fragment, merged from
+	// per-fragment sketches (within about 1% of the exact value).
+	Approximate bool `json:"approximate,omitempty"`
 }
 
 // PatternsRequestDTO asks for the most frequent message patterns (see

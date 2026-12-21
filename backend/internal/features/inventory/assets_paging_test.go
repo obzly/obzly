@@ -255,8 +255,8 @@ func newPagingFixture(t *testing.T) *pagingFixture {
 		{ProjectID: project.ID, AssetKey: "pod:prd/shop/uid-gone", AssetName: "gone", Kind: KindPod,
 			Type: ChangeNew, At: testNow.Add(-2 * time.Hour)},
 	}
-	require.NoError(t, repo.save(context.Background(),
-		[]*Asset{cluster, namespace, workload, pod1, pod2, container, node, orphan, host}, nil, changes, nil))
+	all := []*Asset{cluster, namespace, workload, pod1, pod2, container, node, orphan, host}
+	require.NoError(t, repo.save(context.Background(), all, all, changes, nil))
 	return &pagingFixture{router, "Bearer " + owner.Token, project.ID, other.ID}
 }
 

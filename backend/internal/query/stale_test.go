@@ -21,7 +21,7 @@ import (
 // emptyCatalog lists no segment: everything was replaced since planning.
 type emptyCatalog struct{}
 
-func (emptyCatalog) Listed([]uuid.UUID) (map[uuid.UUID]bool, error) {
+func (emptyCatalog) Listed([]*segments.SegmentRecord) (map[uuid.UUID]bool, error) {
 	return map[uuid.UUID]bool{}, nil
 }
 

@@ -4,22 +4,36 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	logs_core "obzly/internal/features/logs/core"
 	"time"
 
+	"obzly/internal/config"
+	logs_core "obzly/internal/features/logs/core"
+	"obzly/internal/util/querylimit"
+
 	"github.com/google/uuid"
-	"github.com/valkey-io/valkey-go"
 )
 
+// ConcurrentQueryLimiter caps one user's (maxConcurrentQueries) and one
+// project's (QUERY_PROJECT_CONCURRENCY) running log queries over all replicas,
+// refusing past either. Slots are leased members of Valkey sorted sets
+// (querylimit.Slots), so a crashed replica's slots expire on their own.
 type ConcurrentQueryLimiter struct {
-	client valkey.Client
+	slots  *querylimit.Slots
 	logger *slog.Logger
+	// sql caps a project's SQL statements (QUERY_SQL_PROJECT_CONCURRENCY),
+	// shared with dashboards' SQL panels (same Valkey sets).
+	sql *querylimit.Limiter
 }
 
 const (
 	maxConcurrentQueries = 3
-	queryKeyPrefix       = "concurrent_queries:user:"
-	queryTimeout         = 30 * time.Minute // Auto-cleanup stale queries
+	// queryKind names the log query sets (querylimit.UserKey/ProjectKey).
+	queryKind = "logs"
+	// SQLKind names the per-project SQL sets; dashboards' SQL panels join them too.
+	SQLKind = "sql"
+	// sqlSlotWait: SQL mode waits this long for one of its project's SQL
+	// slots before answering 429.
+	sqlSlotWait = 15 * time.Second
 )
 
 // jobRunKey marks a query job's run (ForJob).
@@ -31,125 +45,68 @@ func ForJob(ctx context.Context) context.Context {
 	return context.WithValue(ctx, jobRunKey{}, true)
 }
 
-func (l *ConcurrentQueryLimiter) AcquireQuerySlot(userID uuid.UUID, queryID string) error {
+// NewConcurrentQueryLimiter keeps slots in slots.
+func NewConcurrentQueryLimiter(slots *querylimit.Slots, logger *slog.Logger) *ConcurrentQueryLimiter {
+	return &ConcurrentQueryLimiter{slots, logger, NewSQLProjectLimiter(slots, sqlSlotWait)}
+}
+
+// AcquireQuerySlot takes one of userID's and one of projectID's log query
+// slots; release frees them.
+func (l *ConcurrentQueryLimiter) AcquireQuerySlot(userID, projectID uuid.UUID) (func(), error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-
-	key := queryKeyPrefix + userID.String()
-
-	result := l.client.Do(ctx, l.client.B().Incr().Key(key).Build())
-	if result.Error() != nil {
-		return fmt.Errorf("failed to increment query counter: %w", result.Error())
-	}
-
-	currentCount, err := result.AsInt64()
+	slot, full, err := l.slots.TryAcquire(ctx, []querylimit.Bound{
+		{Key: querylimit.UserKey(queryKind, userID), Max: maxConcurrentQueries},
+		{Key: querylimit.ProjectKey(queryKind, projectID), Max: config.GetEnv().QueryProjectConcurrency},
+	})
 	if err != nil {
-		return fmt.Errorf("failed to get current count: %w", err)
+		return nil, err
 	}
-
-	if currentCount > int64(maxConcurrentQueries) {
-		l.client.Do(ctx, l.client.B().Decr().Key(key).Build())
-		return &ValidationError{
-			Code:    logs_core.ErrorTooManyConcurrentQueries,
-			Message: fmt.Sprintf("maximum concurrent queries exceeded (%d/%d)", currentCount-1, maxConcurrentQueries),
+	if slot == nil {
+		message := fmt.Sprintf("maximum concurrent queries exceeded (%d/%d)",
+			maxConcurrentQueries, maxConcurrentQueries)
+		if full == 1 {
+			message = fmt.Sprintf("this project is running its maximum of %d queries at once: try again shortly",
+				config.GetEnv().QueryProjectConcurrency)
 		}
+		return nil, &ValidationError{Code: logs_core.ErrorTooManyConcurrentQueries, Message: message}
 	}
-
-	// Set TTL for cleanup (only set if this is a new key or TTL expired)
-	l.client.Do(ctx, l.client.B().Expire().Key(key).Seconds(int64(queryTimeout.Seconds())).Build())
-
-	return nil
+	return slot.Release, nil
 }
 
-func (l *ConcurrentQueryLimiter) ReleaseQuerySlot(userID uuid.UUID, queryID string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	key := queryKeyPrefix + userID.String()
-
-	result := l.client.Do(ctx, l.client.B().Decr().Key(key).Build())
-	if result.Error() != nil {
-		l.logger.Error("Failed to release query slot",
-			slog.String("userId", userID.String()),
-			slog.String("queryId", queryID),
-			slog.String("error", result.Error().Error()))
-	}
+// AcquireSQLSlot waits up to sqlSlotWait for one of projectID's SQL slots.
+func (l *ConcurrentQueryLimiter) AcquireSQLSlot(ctx context.Context, userID, projectID uuid.UUID) (func(), error) {
+	return l.sql.AcquireFor(ctx, userID, projectID)
 }
 
+// GetActiveQueryCount is how many log queries userID is running.
 func (l *ConcurrentQueryLimiter) GetActiveQueryCount(userID uuid.UUID) (int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-
-	key := queryKeyPrefix + userID.String()
-	result := l.client.Do(ctx, l.client.B().Get().Key(key).Build())
-
-	if result.Error() != nil {
-		return 0, nil
-	}
-
-	count, err := result.AsInt64()
+	count, err := l.slots.Count(ctx, querylimit.UserKey(queryKind, userID))
 	if err != nil {
 		return 0, nil
 	}
-
-	return int(count), nil
+	return count, nil
 }
 
-// CleanupAllQuerySlots clears all query slots at startup, so slots left by a
-// previous run don't count against users.
-func (l *ConcurrentQueryLimiter) CleanupAllQuerySlots() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	pattern := queryKeyPrefix + "*"
-	keysResult := l.client.Do(ctx, l.client.B().Keys().Pattern(pattern).Build())
-
-	if keysResult.Error() != nil {
-		l.logger.Error("Failed to find query tracking keys",
-			slog.String("error", keysResult.Error().Error()))
-		return fmt.Errorf("failed to find query tracking keys: %w", keysResult.Error())
-	}
-
-	keys, err := keysResult.AsStrSlice()
-	if err != nil {
-		return fmt.Errorf("failed to parse keys result: %w", err)
-	}
-
-	if len(keys) == 0 {
-		return nil
-	}
-
-	delResult := l.client.Do(ctx, l.client.B().Del().Key(keys...).Build())
-	if delResult.Error() != nil {
-		l.logger.Error("Failed to delete stale query tracking keys",
-			slog.String("error", delResult.Error().Error()))
-		return fmt.Errorf("failed to delete stale keys: %w", delResult.Error())
-	}
-
-	deletedCount, _ := delResult.AsInt64()
-
-	if deletedCount > 0 {
-		l.logger.Info("Cleaned up stale query tracking keys",
-			slog.Int("count", int(deletedCount)))
-	}
-
-	return nil
-}
-
-// querySlot takes one of the user's query slots (release frees it), except
-// on a query job's run.
-func (s *LogQueryService) querySlot(ctx context.Context, userID uuid.UUID) (func(), error) {
+// querySlot takes one of the user's and project's query slots (release frees
+// them), except on a query job's run.
+func (s *LogQueryService) querySlot(ctx context.Context, userID, projectID uuid.UUID) (func(), error) {
 	if job, _ := ctx.Value(jobRunKey{}).(bool); job {
 		return func() {}, nil
 	}
-	queryID := uuid.New().String()
-	if err := s.concurrentQueryLimiter.AcquireQuerySlot(userID, queryID); err != nil {
-		return nil, err
-	}
-	return func() { s.concurrentQueryLimiter.ReleaseQuerySlot(userID, queryID) }, nil
+	return s.concurrentQueryLimiter.AcquireQuerySlot(userID, projectID)
 }
 
 // MaxConcurrentQueries is how many log queries one user may run at once.
 func MaxConcurrentQueries() int {
 	return maxConcurrentQueries
+}
+
+// NewSQLProjectLimiter caps each project at QUERY_SQL_PROJECT_CONCURRENCY SQL
+// statements at once, waiting up to wait for a slot. It has no per-user bound:
+// the caller's own query slot is that.
+func NewSQLProjectLimiter(slots *querylimit.Slots, wait time.Duration) *querylimit.Limiter {
+	return querylimit.NewWithSlots(slots, SQLKind, 0, wait).WithProjectLimit(config.GetEnv().QuerySQLProjectConcurrency)
 }

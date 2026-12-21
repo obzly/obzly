@@ -43,3 +43,23 @@ func Test_ApplyImport_MonitorChangedSinceThePlan_ConflictsAndAppliesNothing(t *t
 	require.NoError(t, db.Model(&Check{}).Order("name").Pluck("name", &names).Error)
 	require.Equal(t, []string{"Orders DB"}, names, "nothing from the import was applied")
 }
+
+// The shared-config marker changes with a monitor's destination (what a
+// Site's monitor alerts come from), so the control plane rebuilds the payload.
+func Test_SharedConfigMarker_WhenADestinationIsAdded_Changes(t *testing.T) {
+	repo := &repository{}
+	before, err := repo.sharedConfigMarker()
+	require.NoError(t, err)
+	now := time.Now().UTC()
+	destination := &Destination{
+		ID: uuid.New(), Name: "marker-" + uuid.NewString()[:8], OTLPURL: "https://site-b.example.com",
+		CreatedAt: now, UpdatedAt: now,
+	}
+	require.NoError(t, storage.GetDb().Create(destination).Error)
+	t.Cleanup(func() { storage.GetDb().Where("id = ?", destination.ID).Delete(&Destination{}) })
+
+	after, err := repo.sharedConfigMarker()
+
+	require.NoError(t, err)
+	require.NotEqual(t, before, after)
+}

@@ -5,7 +5,7 @@ import { useNavigate, useSearchParams } from 'react-router';
 
 import { getOAuthRedirectUri } from '../constants';
 import { ssoApi, userApi } from '../entity/users';
-import { consumeOAuthState } from '../features/users/lib/oauthState';
+import { consumeOAuthState, consumeSSOCodeVerifier } from '../features/users/lib/oauthState';
 import { MFALoginComponent } from '../features/users/ui/MFALoginComponent';
 import { consumeReturnTo } from '../shared/lib/returnTo';
 
@@ -55,6 +55,7 @@ export function OAuthCallbackPage() {
       // sessionStorage; cleared at once so it can't leak into a later callback.
       const provider = sessionStorage.getItem('oauth_provider');
       sessionStorage.removeItem('oauth_provider');
+      const codeVerifier = consumeSSOCodeVerifier();
 
       try {
         let response;
@@ -64,7 +65,7 @@ export function OAuthCallbackPage() {
           response = await userApi.handleGoogleOAuth({ code, redirectUri, state });
         } else {
           // Otherwise an SSO connector's sign-in.
-          response = await ssoApi.handleCallback({ state, code, redirectUri });
+          response = await ssoApi.handleCallback({ state, code, redirectUri, codeVerifier });
         }
 
         if (response.mfaToken) {

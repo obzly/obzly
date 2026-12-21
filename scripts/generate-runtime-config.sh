@@ -1,5 +1,5 @@
 #!/bin/bash
-# Generates /app/ui/build/runtime-config.js from the container's own
+# Generates /app/ui/build/runtime-config.js (or RUNTIME_CONFIG_FILE) from the container's own
 # environment at startup - the frontend bundle is built once (baked into
 # the image) but a handful of settings (OAuth client IDs, IS_CLOUD,
 # WEBSITE_URL) are only known at deploy time, so this file is regenerated
@@ -52,7 +52,12 @@ case "${SERVICE_MODE:-all}" in
     *)             UI_MODE="site" ;;
 esac
 
-cat > /app/ui/build/runtime-config.js << JSEOF
+# RUNTIME_CONFIG_FILE (served at /runtime-config.js) moves it off a read-only
+# root filesystem, e.g. to /tmp in the Kubernetes manifests.
+OUTPUT="${RUNTIME_CONFIG_FILE:-/app/ui/build/runtime-config.js}"
+mkdir -p "$(dirname "$OUTPUT")"
+
+cat > "$OUTPUT" << JSEOF
 // Runtime configuration injected at container startup
 // This file is generated dynamically and should not be edited manually
 window.__RUNTIME_CONFIG__ = {

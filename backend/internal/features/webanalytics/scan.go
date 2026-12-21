@@ -52,6 +52,13 @@ type scanRequest struct {
 	// querier's search caps).
 	memoryLimit int64
 	threads     int
+	// windows, when set, are the slices to read, newest first, instead of
+	// [from, to) cut at multiples of slice.
+	windows []timeWindow
+	// cache keeps each slice ending by closedBefore (its rows no longer
+	// change) for later reads (nil: none).
+	cache        *sliceCache
+	closedBefore time.Time
 }
 
 // minScanSlice: a slice that runs out of memory or spill (or, with
@@ -119,7 +126,10 @@ var keyStatements = []keyStatement{
 // back with a *scanError for the first failure.
 func runScan(repository logs_core.LogRepository, request scanRequest) (*rollup, error) {
 	merged := newRollup()
-	pending := sliceWindows(request.from, request.to, request.slice)
+	pending := request.windows
+	if pending == nil {
+		pending = sliceWindows(request.from, request.to, request.slice)
+	}
 	slices := 0
 	var firstErr error
 	fail := func(window timeWindow, err error) error {
@@ -135,6 +145,14 @@ func runScan(repository logs_core.LogRepository, request scanRequest) (*rollup, 
 		pending = pending[1:]
 		sliceRequest := request
 		sliceRequest.from, sliceRequest.to = window.from, window.to
+		closed := request.cache != nil && !window.to.After(request.closedBefore)
+		if closed {
+			if part := request.cache.get(request, window); part != nil {
+				merged.merge(part)
+				slices++
+				continue
+			}
+		}
 		if !request.deadline.IsZero() && !time.Now().Before(request.deadline) {
 			err := fail(window, errors.New("out of time before this slice started"))
 			if !request.partial {
@@ -162,6 +180,9 @@ func runScan(repository logs_core.LogRepository, request scanRequest) (*rollup, 
 			}
 			merged.partial = true
 			continue
+		}
+		if closed {
+			request.cache.put(request, window, part)
 		}
 		merged.merge(part)
 		slices++

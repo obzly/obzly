@@ -168,29 +168,42 @@ type occurrence struct {
 	scheduled time.Time
 }
 
-// ListMaintenance is every window, for anyone who can see monitors.
-func (s *Service) ListMaintenance() ([]MaintenanceView, error) {
+// ListMaintenance is every window for admins; everyone else sees the
+// windows covering a monitor they can see, with only those monitors.
+func (s *Service) ListMaintenance(user *users_models.User) ([]MaintenanceView, error) {
 	windows, err := s.repository.maintenanceWindows()
 	if err != nil {
 		return nil, err
 	}
-	checks, err := s.repository.checks()
+	checks, err := s.visibleChecks(user)
 	if err != nil {
 		return nil, err
 	}
 	views := make([]MaintenanceView, 0, len(windows))
 	for _, window := range windows {
-		views = append(views, s.maintenanceView(window, checks))
+		view := s.maintenanceView(window, checks)
+		if user.CanUpdateSettings() || len(view.MonitorIDs) > 0 {
+			views = append(views, scopedView(view, user, checks))
+		}
 	}
 	return views, nil
 }
 
-func (s *Service) GetMaintenance(id uuid.UUID) (*MaintenanceView, error) {
+func (s *Service) GetMaintenance(user *users_models.User, id uuid.UUID) (*MaintenanceView, error) {
 	window, err := s.findWindow(id)
 	if err != nil {
 		return nil, err
 	}
-	return s.windowView(window)
+	checks, err := s.visibleChecks(user)
+	if err != nil {
+		return nil, err
+	}
+	view := s.maintenanceView(window, checks)
+	if !user.CanUpdateSettings() && len(view.MonitorIDs) == 0 {
+		return nil, ErrNotFound
+	}
+	view = scopedView(view, user, checks)
+	return &view, nil
 }
 
 func (s *Service) CreateMaintenance(user *users_models.User, request MaintenanceRequest) (*MaintenanceView, error) {
@@ -313,7 +326,9 @@ func (s *Service) StartMaintenance(user *users_models.User, id uuid.UUID) (*Main
 
 // MaintenanceOccurrences are the occurrences of enabled windows in
 // [from, to), with the monitors each covers.
-func (s *Service) MaintenanceOccurrences(from, to time.Time) ([]MaintenanceOccurrence, error) {
+func (s *Service) MaintenanceOccurrences(
+	user *users_models.User, from, to time.Time,
+) ([]MaintenanceOccurrence, error) {
 	if !to.After(from) || to.Sub(from) > maxOccurrencesRange {
 		return nil, errors.New("from must be before to, at most 93 days apart")
 	}
@@ -321,7 +336,7 @@ func (s *Service) MaintenanceOccurrences(from, to time.Time) ([]MaintenanceOccur
 	if err != nil {
 		return nil, err
 	}
-	checks, err := s.repository.checks()
+	checks, err := s.visibleChecks(user)
 	if err != nil {
 		return nil, err
 	}
@@ -332,6 +347,9 @@ func (s *Service) MaintenanceOccurrences(from, to time.Time) ([]MaintenanceOccur
 			continue
 		}
 		covered := coveredIDs(window.Scope, checks)
+		if !user.CanUpdateSettings() && len(covered) == 0 {
+			continue
+		}
 		for _, item := range occurrences {
 			result = append(result, MaintenanceOccurrence{
 				WindowID: window.ID, Name: window.Name, Reason: window.Reason,
@@ -509,6 +527,40 @@ func (s *Service) maintenanceView(window *MaintenanceWindow, checks []*Check) Ma
 	default:
 		view.State = MaintenancePast
 	}
+	return view
+}
+
+// visibleChecks are the monitors user can see: all for admins, else those
+// whose results go to a project they can read.
+func (s *Service) visibleChecks(user *users_models.User) ([]*Check, error) {
+	checks, err := s.repository.checks()
+	if err != nil {
+		return nil, err
+	}
+	keep, err := s.readableChecks(user)
+	if err != nil || keep == nil {
+		return checks, err
+	}
+	return slices.DeleteFunc(checks, func(check *Check) bool { return !keep(check) }), nil
+}
+
+// scopedView leaves a non-admin's view of a window only the monitors and
+// folders of the checks they can see (other organizations' names stay out).
+func scopedView(view MaintenanceView, user *users_models.User, checks []*Check) MaintenanceView {
+	if user.CanUpdateSettings() {
+		return view
+	}
+	visible := make(map[uuid.UUID]bool, len(checks))
+	for _, check := range checks {
+		visible[check.ID] = true
+	}
+	view.Scope.MonitorIDs = slices.DeleteFunc(slices.Clone(view.Scope.MonitorIDs),
+		func(id uuid.UUID) bool { return !visible[id] })
+	view.Scope.Folders = slices.DeleteFunc(slices.Clone(view.Scope.Folders), func(folder string) bool {
+		return !slices.ContainsFunc(checks, func(check *Check) bool {
+			return check.Folder == folder || strings.HasPrefix(check.Folder, folder+"/")
+		})
+	})
 	return view
 }
 

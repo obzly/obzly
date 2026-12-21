@@ -20,6 +20,10 @@ spec:
       {{- include "obzly.podMetadata" (merge (dict "metrics" true) $ctx) | nindent 6 }}
     spec:
       {{- include "obzly.podSpec" (dict "root" . "tier" .Values.worker "component" "worker") | nindent 6 }}
+      # A stopping worker flushes its buffers, uploads them and releases its
+      # shards: up to about 90 s (a 15 s upload cap, then a minute per shard
+      # release, in parallel). Kubernetes' default 30 s cut that off.
+      terminationGracePeriodSeconds: 180
       containers:
         - name: obzly
           {{- include "obzly.containerBase" (dict "root" . "tier" "worker") | nindent 10 }}
@@ -28,6 +32,11 @@ spec:
               value: "worker"
             - name: INGEST_BUFFER
               value: "jetstream"
+            {{- with .Values.worker.compactionThreads }}
+            - name: COMPACTION_THREADS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with include "obzly.databaseEnv" (dict "root" . "tier" .Values.worker) }}{{ . | nindent 12 }}{{ end }}
             {{- with include "obzly.brokerClientTlsEnv" . }}{{ . | nindent 12 }}{{ end }}
           {{- if .Values.metrics.enabled }}
           ports:
@@ -36,6 +45,7 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /obzly-data
+            {{- include "obzly.scratchMounts" dict | nindent 12 }}
             {{- with include "obzly.brokerClientTlsMount" . }}{{ . | nindent 12 }}{{ end }}
           resources:
             {{- toYaml .Values.worker.resources | nindent 12 }}
@@ -43,5 +53,6 @@ spec:
         - name: data
           emptyDir:
             sizeLimit: {{ .Values.worker.dataSizeLimit }}
+        {{- include "obzly.scratchVolumes" dict | nindent 8 }}
         {{- with include "obzly.brokerClientTlsVolume" . }}{{ . | nindent 8 }}{{ end }}
 {{- end }}

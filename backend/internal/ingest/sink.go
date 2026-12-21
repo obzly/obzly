@@ -9,6 +9,7 @@ import (
 	"errors"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"obzly/internal/broker"
@@ -53,7 +54,7 @@ var ErrUndecodable = errors.New("undecodable ingest payload")
 type Writer interface {
 	Flush(projectID uuid.UUID, ingestSeqs segments.IngestSeqs) (*segments.SegmentRecord, error)
 	Upload(ctx context.Context, record *segments.SegmentRecord) error
-	Acked(ids []uuid.UUID) error
+	Acked(records []*segments.SegmentRecord) error
 }
 
 // AppendFunc decodes one message and appends its rows to the writers.
@@ -80,7 +81,37 @@ type Sink struct {
 	ackFailing bool
 
 	uploads chan struct{}
+
+	// budget caps the bytes this worker's sinks hold unflushed (nil: none).
+	budget *Budget
+	// flushAtPending: a shard holding this many unflushed batches has its
+	// largest project buffer flushed, so the consumer's MaxAckPending never
+	// stops deliveries while rows wait for size or age (0: never).
+	flushAtPending int
+	// shardHeld: unflushed batches per shard.
+	countMu   sync.Mutex
+	shardHeld map[int]int
 }
+
+// Budget caps the payload bytes several sinks (a worker's signals) hold
+// unflushed: past it the project buffer holding the most, of any signal, is
+// written first. Each sink capped a project at targetBytes but nothing
+// capped their sum, and a worker with many busy projects was OOM-killed.
+type Budget struct {
+	limit int64
+	used  atomic.Int64
+	// relief: one goroutine flushes at a time; the others wait for it, which
+	// holds their shard's fetch until memory is back under the limit.
+	relief  sync.Mutex
+	sinksMu sync.Mutex
+	sinks   []*Sink
+}
+
+// Reasons a buffer is flushed early (ingest_forced_flushes_total).
+const (
+	forcedByBudget  = "budget"
+	forcedByPending = "pending"
+)
 
 type unconfirmedAck struct {
 	ack   broker.Ack
@@ -123,6 +154,10 @@ type projectBuffer struct {
 	// gone: removed from the sink; a goroutine that finds it gone takes a
 	// new one.
 	gone bool
+	// size mirrors bytes for the budget, which reads it without mu.
+	size atomic.Int64
+	// shardHeld: unflushed batches per shard (lanes put several here).
+	shardHeld map[int]int
 }
 
 // flushedBatch: segments written but not all uploaded yet (records), and
@@ -152,14 +187,69 @@ func NewSink(
 		log:         log.With("signal", signal),
 		projects:    map[uuid.UUID]*projectBuffer{},
 		uploads:     make(chan struct{}, concurrentUploads),
+		shardHeld:   map[int]int{},
 	}
 }
 
-// Handle buffers one message. Its rows are appended under the project
-// buffer's lock: with lanes another shard's flush could otherwise write them
-// before their ack is added, and a failed flush would drop them while the
-// ack survives.
+// NewBudget caps the bytes the sinks given it hold unflushed; limit <= 0 is
+// no cap.
+func NewBudget(limit int64) *Budget {
+	return &Budget{limit: limit}
+}
+
+// DefaultBufferBudget is INGEST_BUFFER_MAX_BYTES's default: an eighth of the
+// container's memory limit, at least 128 MB, or 1 GB without a limit. Rows
+// take a few times their JSON in memory until written.
+func DefaultBufferBudget(containerBytes int64) int64 {
+	const floor, withoutLimit = 128 << 20, 1 << 30
+	if containerBytes <= 0 {
+		return withoutLimit
+	}
+	return max(containerBytes/8, floor)
+}
+
+// SetBudget makes s hold its unflushed bytes within budget, shared with the
+// other sinks given it. Call before the sink handles anything.
+func (s *Sink) SetBudget(budget *Budget) {
+	if budget == nil {
+		return
+	}
+	s.budget = budget
+	budget.sinksMu.Lock()
+	budget.sinks = append(budget.sinks, s)
+	budget.sinksMu.Unlock()
+}
+
+// SetMaxAckPending is the shard consumers' MaxAckPending (<= 0: none): s
+// flushes a shard's largest project buffer once half of it is held.
+func (s *Sink) SetMaxAckPending(maxAckPending int) {
+	s.flushAtPending = max(maxAckPending/2, 0)
+}
+
+// Used is the bytes the budget's sinks hold unflushed.
+func (b *Budget) Used() int64 {
+	return b.used.Load()
+}
+
+// Handle buffers one message, then, outside the project's lock, flushes
+// early what the shard's pending cap or the worker's budget needs.
 func (s *Sink) Handle(shard int, projectID uuid.UUID, data []byte, ack broker.Ack) error {
+	held, err := s.buffer(shard, projectID, data, ack)
+	if err != nil {
+		return err
+	}
+	if s.flushAtPending > 0 && held >= s.flushAtPending {
+		s.relieveShard(shard)
+	}
+	s.budget.relieve()
+	return nil
+}
+
+// buffer appends one message's rows and returns how many unflushed batches
+// shard holds. Its rows are appended under the project buffer's lock: with
+// lanes another shard's flush could otherwise write them before their ack
+// is added, and a failed flush would drop them while the ack survives.
+func (s *Sink) buffer(shard int, projectID uuid.UUID, data []byte, ack broker.Ack) (int, error) {
 	buf := s.lockedBuffer(shard, projectID)
 	defer buf.mu.Unlock()
 	started := time.Now()
@@ -168,9 +258,9 @@ func (s *Sink) Handle(shard int, projectID uuid.UUID, data []byte, ack broker.Ac
 	if err != nil {
 		if errors.Is(err, ErrUndecodable) {
 			s.log.Error("Dropping undecodable batch", "project", projectID, "error", err)
-			return ack.Term()
+			return 0, ack.Term()
 		}
-		return err
+		return 0, err
 	}
 
 	now := time.Now().UTC()
@@ -181,15 +271,25 @@ func (s *Sink) Handle(shard int, projectID uuid.UUID, data []byte, ack broker.Ac
 		}
 	}
 	buf.newest = now
-	buf.bytes += int64(len(data))
+	size := int64(len(data))
+	buf.bytes += size
+	buf.size.Store(buf.bytes)
+	s.budget.add(size)
+	s.bufferedBytes().Add(float64(size))
 	buf.acks = append(buf.acks, ack)
+	if buf.shardHeld == nil {
+		buf.shardHeld = map[int]int{}
+	}
+	buf.shardHeld[shard]++
+	held := s.countHeld(shard, 1)
 	s.held().Inc()
 
 	if buf.bytes >= s.targetBytes {
 		s.flush(projectID, buf)
 		s.awaitUploads(projectID, buf)
+		held = s.countHeld(shard, 0)
 	}
-	return nil
+	return held, nil
 }
 
 // Tick flushes shard's projects past maxAge (or left by their lane),
@@ -279,7 +379,14 @@ func (s *Sink) Release(_ context.Context, shard int) {
 // their upload; batches are acked once it is done.
 func (s *Sink) flush(projectID uuid.UUID, buf *projectBuffer) {
 	acks := buf.acks
+	s.budget.add(-buf.bytes)
+	s.bufferedBytes().Sub(float64(buf.bytes))
+	for shard, held := range buf.shardHeld {
+		s.countHeld(shard, -held)
+	}
+	clear(buf.shardHeld)
 	buf.acks, buf.bytes, buf.oldest = nil, 0, time.Time{}
+	buf.size.Store(0)
 	started := time.Now()
 	defer s.observe("flush", started)
 
@@ -493,23 +600,113 @@ func (s *Sink) confirm(pending []unconfirmedAck) {
 // settled clears the IngestSeqs of batches whose acks are all confirmed. A
 // clear that fails only delays their compaction (segments.IngestAckGrace).
 func (s *Sink) settled(batches []*ackedBatch) {
-	byStream := map[string][]uuid.UUID{}
+	byStream := map[string][]*segments.SegmentRecord{}
 	for _, batch := range batches {
 		for _, record := range batch.segments {
 			if len(record.IngestSeqs) > 0 {
-				byStream[record.Stream] = append(byStream[record.Stream], record.ID)
+				byStream[record.Stream] = append(byStream[record.Stream], record)
 			}
 		}
 	}
-	for stream, ids := range byStream {
+	for stream, records := range byStream {
 		writer := s.writers[stream]
 		if writer == nil {
 			continue
 		}
-		if err := writer.Acked(ids); err != nil {
-			s.log.Warn("Failed to record acked segments", "stream", stream, "segments", len(ids), "error", err)
+		if err := writer.Acked(records); err != nil {
+			s.log.Warn("Failed to record acked segments", "stream", stream, "segments", len(records), "error", err)
 		}
 	}
+}
+
+// relieve flushes the largest project buffers of its sinks until the budget
+// holds no more than its limit. Call with no buffer lock held.
+func (b *Budget) relieve() {
+	if b == nil || b.limit <= 0 || b.used.Load() <= b.limit {
+		return
+	}
+	b.relief.Lock()
+	defer b.relief.Unlock()
+	for b.used.Load() > b.limit {
+		sink, projectID, buf := b.largest()
+		if buf == nil || !sink.flushEarly(projectID, buf, forcedByBudget) {
+			return
+		}
+	}
+}
+
+func (b *Budget) add(bytes int64) {
+	if b != nil {
+		b.used.Add(bytes)
+	}
+}
+
+// largest is the project buffer holding the most bytes over every sink.
+func (b *Budget) largest() (*Sink, uuid.UUID, *projectBuffer) {
+	b.sinksMu.Lock()
+	sinks := b.sinks
+	b.sinksMu.Unlock()
+	var bestSink *Sink
+	var bestID uuid.UUID
+	var best *projectBuffer
+	var bestSize int64
+	for _, sink := range sinks {
+		for projectID, buf := range sink.buffers() {
+			if size := buf.size.Load(); size > bestSize {
+				bestSink, bestID, best, bestSize = sink, projectID, buf, size
+			}
+		}
+	}
+	return bestSink, bestID, best
+}
+
+// relieveShard flushes the project buffer holding the most of shard's
+// unflushed batches. Buffers another goroutine has locked are passed over.
+func (s *Sink) relieveShard(shard int) {
+	var bestID uuid.UUID
+	var best *projectBuffer
+	bestHeld := 0
+	for projectID, buf := range s.buffers() {
+		if !buf.mu.TryLock() {
+			continue
+		}
+		if held := buf.shardHeld[shard]; held > bestHeld && !buf.gone {
+			bestID, best, bestHeld = projectID, buf, held
+		}
+		buf.mu.Unlock()
+	}
+	if best != nil {
+		s.flushEarly(bestID, best, forcedByPending)
+	}
+}
+
+// flushEarly flushes buf if it still holds batches; false if it held none.
+func (s *Sink) flushEarly(projectID uuid.UUID, buf *projectBuffer, reason string) bool {
+	buf.mu.Lock()
+	defer buf.mu.Unlock()
+	if buf.gone || len(buf.acks) == 0 {
+		return false
+	}
+	telemetry.IngestForcedFlushes.WithLabelValues(s.signal, reason).Inc()
+	s.flush(projectID, buf)
+	return true
+}
+
+// countHeld adds delta to shard's unflushed batches and returns them.
+func (s *Sink) countHeld(shard, delta int) int {
+	s.countMu.Lock()
+	defer s.countMu.Unlock()
+	held := s.shardHeld[shard] + delta
+	if held <= 0 {
+		delete(s.shardHeld, shard)
+		return 0
+	}
+	s.shardHeld[shard] = held
+	return held
+}
+
+func (s *Sink) bufferedBytes() prometheus.Gauge {
+	return telemetry.IngestBufferedBytes.WithLabelValues(s.signal)
 }
 
 func (s *Sink) held() prometheus.Gauge {

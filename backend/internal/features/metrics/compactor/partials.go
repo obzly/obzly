@@ -34,10 +34,14 @@ const (
 // whenever its set of segments changes, or a tier it should have is
 // missing; past METRICS_PARTIALS_1M_DAYS it has only the 5-minute tier.
 func (c *MetricCompactor) BuildPartials(projectID uuid.UUID) error {
-	records, err := c.segmentRepo.ListByProject(projectID, "metrics")
+	records, err := c.segmentRepo.ListSlim(projectID, "metrics")
 	if err != nil {
 		return fmt.Errorf("failed to list segments: %w", err)
 	}
+	return c.buildPartials(projectID, records)
+}
+
+func (c *MetricCompactor) buildPartials(projectID uuid.UUID, records []*segments.SegmentRecord) error {
 	now := time.Now().UTC()
 	closedBefore := now.Add(-partialsCloseDelay).UnixMilli()
 	periods := periodSources(records, closedBefore)
@@ -48,7 +52,7 @@ func (c *MetricCompactor) BuildPartials(projectID uuid.UUID) error {
 	kept := map[int64][]*segments.SegmentRecord{}
 	var stale []*segments.SegmentRecord
 	for _, tier := range segments.MetricPartialTiers {
-		built, err := c.segmentRepo.ListByProject(projectID, tier.Stream)
+		built, err := c.segmentRepo.ListSlim(projectID, tier.Stream)
 		if err != nil {
 			return fmt.Errorf("failed to list metric partials: %w", err)
 		}

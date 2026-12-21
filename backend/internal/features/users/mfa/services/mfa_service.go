@@ -9,6 +9,7 @@ import (
 	mfa_dto "obzly/internal/features/users/mfa/dto"
 	users_models "obzly/internal/features/users/models"
 	users_repositories "obzly/internal/features/users/repositories"
+	"obzly/internal/util/logger"
 
 	"github.com/google/uuid"
 )
@@ -131,6 +132,8 @@ func (s *Service) AdminReset(targetUser *users_models.User, actingAdmin *users_m
 	if err := s.userRepository.ClearMFA(targetUser.ID); err != nil {
 		return fmt.Errorf("failed to reset MFA: %w", err)
 	}
+	// The new authenticator mustn't inherit a lockout from the lost one.
+	_ = resetAttempts(targetUser.ID)
 
 	if s.auditLogWriter != nil {
 		s.auditLogWriter.WriteAuditLog(
@@ -140,6 +143,20 @@ func (s *Service) AdminReset(targetUser *users_models.User, actingAdmin *users_m
 		)
 	}
 
+	return nil
+}
+
+// ClearLockout ends targetUser's MFA lockout and its escalation (an admin's
+// "clear sign-in lockouts"). Callers authorize actingAdmin.
+func (s *Service) ClearLockout(targetUser *users_models.User, actingAdmin *users_models.User) error {
+	if err := resetAttempts(targetUser.ID); err != nil {
+		return err
+	}
+	if s.auditLogWriter != nil {
+		s.auditLogWriter.WriteAuditLog(
+			fmt.Sprintf("Sign-in lockouts cleared for %s by admin", targetUser.Email), &actingAdmin.ID, nil,
+		)
+	}
 	return nil
 }
 
@@ -166,12 +183,8 @@ func (s *Service) verifyCode(user *users_models.User, code string) (int64, error
 
 	step, verifyErr := verifyAndFindStep(secret, code, user.MFALastUsedStep)
 	if verifyErr != nil {
-		if lockedOut, recErr := recordFailedAttempt(user.ID); recErr == nil && lockedOut {
-			if s.auditLogWriter != nil {
-				s.auditLogWriter.WriteAuditLog(
-					fmt.Sprintf("MFA locked for %s after too many failed codes", user.Email), &user.ID, nil,
-				)
-			}
+		if level, window, recErr := recordFailedAttempt(user.ID); recErr == nil && level > 0 {
+			s.auditLockout(user, level, window)
 			return 0, ErrTooManyAttempts
 		}
 		return 0, verifyErr
@@ -199,6 +212,23 @@ func (s *Service) VerifyCurrentUserCode(user *users_models.User, code string) er
 	}
 	_, err := s.verifyCode(user, code)
 	return err
+}
+
+// auditLockout: from the second lockout in a day someone is likely guessing,
+// so the entry says so and points admins at the fix.
+func (s *Service) auditLockout(user *users_models.User, level int64, window time.Duration) {
+	message := fmt.Sprintf("MFA locked for %s for %s after too many failed codes", user.Email, window)
+	if level > 1 {
+		message = fmt.Sprintf(
+			"MFA locked for %s for %s: lockout %d in 24 hours, someone may be guessing codes - "+
+				"an admin can clear it in Users once the owner confirms it was them",
+			user.Email, window, level,
+		)
+		logger.GetLogger().Warn("Repeated MFA lockouts", "user", user.ID, "level", level, "window", window)
+	}
+	if s.auditLogWriter != nil {
+		s.auditLogWriter.WriteAuditLog(message, &user.ID, nil)
+	}
 }
 
 // Login-time flow: the user has only the challenge token, not a session.

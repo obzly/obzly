@@ -2,13 +2,20 @@ import { RightOutlined } from '@ant-design/icons';
 import { useState } from 'react';
 
 import type { ProjectResponse } from '../../../../entity/projects';
+import { lazyComponent } from '../../../../shared/ui/lazyComponent';
 import { Card } from '../../../../shared/ui/v2';
 import { ProjectPageShell } from '../ProjectPageShell';
-import { DataSourceConfigModal } from './DataSourceConfigModal';
 import { DataSourceIcon } from './DataSourceIcon';
 import { IngestionStatusComponent } from './IngestionStatusComponent';
 import { dataSourceCatalog, dataSourceCategoryOrder, groupDataSourcesByCategory } from './catalog';
 import type { DataSourceDefinition } from './types';
+
+// Loads when a source is picked.
+const DataSourceConfigModal = lazyComponent(
+  () => import('./DataSourceConfigModal'),
+  'DataSourceConfigModal',
+  { fallback: null },
+);
 
 interface Props {
   contentHeight: number;

@@ -101,6 +101,15 @@ export function AuditLogTable({
   const { message } = App.useApp();
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [total, setTotal] = useState(0);
+  // The server stops counting at a cap: total is then "at least".
+  const [totalCapped, setTotalCapped] = useState(false);
+  const [hasNext, setHasNext] = useState(false);
+  // Cursor that reads page N, from page N-1's nextCursor: walking on page by
+  // page seeks instead of skipping offset rows. Kept per search and sort.
+  const cursors = useRef<{ key: string; byPage: Map<number, string> }>({
+    key: '',
+    byPage: new Map(),
+  });
   const [isLoading, setIsLoading] = useState(true);
   const [query, setQuery] = useState<Query>(initialQuery);
   const requestSeq = useRef(0);
@@ -110,10 +119,13 @@ export function AuditLogTable({
     setIsExporting(true);
     try {
       const rows: AuditLog[] = [];
+      let cursor: string | undefined;
       for (let offset = 0; offset < EXPORT_LIMIT; offset += EXPORT_PAGE) {
         const page = await load({
           limit: EXPORT_PAGE,
-          offset,
+          // By cursor where the server gives one (not when sorted by user).
+          offset: cursor ? undefined : offset,
+          cursor,
           user: query.user,
           action: query.action,
           sortBy: query.sortBy,
@@ -122,6 +134,7 @@ export function AuditLogTable({
         });
         rows.push(...page.auditLogs);
         if (page.auditLogs.length < EXPORT_PAGE) break;
+        cursor = page.nextCursor;
       }
       downloadText(
         `${exportName}-${dayjs().format('YYYY-MM-DD')}.csv`,
@@ -157,9 +170,15 @@ export function AuditLogTable({
     // Only the latest request's response is applied.
     const seq = ++requestSeq.current;
     setIsLoading(true);
+    const key = [scopeKey, query.pageSize, query.user, query.action, query.sortBy, query.sortOrder]
+      .concat(query.mcpOnly ? ['mcp'] : [])
+      .join('|');
+    if (cursors.current.key !== key) cursors.current = { key, byPage: new Map() };
+    const cursor = cursors.current.byPage.get(query.page);
     load({
       limit: query.pageSize,
-      offset: (query.page - 1) * query.pageSize,
+      offset: cursor ? undefined : (query.page - 1) * query.pageSize,
+      cursor,
       user: query.user,
       action: query.action,
       sortBy: query.sortBy,
@@ -170,6 +189,11 @@ export function AuditLogTable({
         if (seq !== requestSeq.current) return;
         setAuditLogs(response.auditLogs);
         setTotal(response.total);
+        setTotalCapped(!!response.totalCapped);
+        setHasNext(!!response.nextCursor);
+        if (response.nextCursor) {
+          cursors.current.byPage.set(query.page + 1, response.nextCursor);
+        }
       })
       .catch((error: unknown) => {
         if (seq !== requestSeq.current) return;
@@ -293,6 +317,7 @@ export function AuditLogTable({
     : allColumns.filter((column) => column.key !== 'projectName');
 
   const isFiltered = !!(query.user || query.action);
+  const totalLabel = totalCapped ? `${total.toLocaleString()}+` : total.toLocaleString();
 
   return (
     <div className="max-w-[1200px]">
@@ -310,7 +335,7 @@ export function AuditLogTable({
             </label>
           )}
           <span>
-            {total} {isFiltered ? 'matching' : 'total'} {total === 1 ? 'log' : 'logs'}
+            {totalLabel} {isFiltered ? 'matching' : 'total'} {total === 1 ? 'log' : 'logs'}
           </span>
           {isFiltered && (
             <Button
@@ -347,10 +372,12 @@ export function AuditLogTable({
         pagination={{
           current: query.page,
           pageSize: query.pageSize,
-          total,
+          // Past a capped count, one more page stays reachable while there is one.
+          total:
+            totalCapped && hasNext ? Math.max(total, (query.page + 1) * query.pageSize) : total,
           showSizeChanger: true,
           pageSizeOptions: PAGE_SIZE_OPTIONS,
-          showTotal: (count, [from, to]) => `${from}-${to} of ${count}`,
+          showTotal: (_, [from, to]) => `${from}-${to} of ${totalLabel}`,
         }}
       />
     </div>

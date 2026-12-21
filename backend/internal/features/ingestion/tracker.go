@@ -6,18 +6,27 @@ import (
 	"sync"
 	"time"
 
+	"obzly/internal/cache"
+	"obzly/internal/util/leaderlock"
+
 	"github.com/google/uuid"
 )
 
 const (
-	// flushInterval bounds how stale "last seen" is (plus the status cache).
-	flushInterval = 10 * time.Second
+	// flushInterval bounds how stale "last seen" is (plus lastSeenStep and the
+	// status cache). Every receiving replica writes each source it saw.
+	flushInterval = 30 * time.Second
 	flushTimeout  = 5 * time.Second
 	pruneInterval = 10 * time.Minute
+	pruneTimeout  = time.Minute
 	// maxTrackedEntries bounds one window's memory; a source first seen once
 	// it is full waits for the next window.
 	maxTrackedEntries = 50_000
 )
+
+// pruneTask names the prune's leader lock; a variable so a test can keep
+// its Valkey keys apart.
+var pruneTask = "ingestion-status-prune"
 
 // Tracker counts what each source sends at accept time, in memory, and
 // writes the counts every flushInterval. Each receiving replica has its
@@ -76,13 +85,21 @@ func (t *Tracker) Run(ctx context.Context) {
 		case <-flushTicker.C:
 			t.flushLogged()
 		case <-pruneTicker.C:
-			pruneCtx, cancel := context.WithTimeout(context.Background(), flushTimeout)
-			if err := t.repo.prune(pruneCtx, t.now()); err != nil {
+			pruneCtx, cancel := context.WithTimeout(context.Background(), pruneTimeout)
+			if _, err := t.pruneIfDue(pruneCtx); err != nil {
 				t.logger.Warn("Failed to prune ingestion status rows", "error", err)
 			}
 			cancel()
 		}
 	}
+}
+
+// pruneIfDue prunes unless another replica did within pruneInterval or is
+// pruning now: every ingest replica runs a tracker, and each used to run the
+// same deletes. ran says whether this replica pruned.
+func (t *Tracker) pruneIfDue(ctx context.Context) (bool, error) {
+	return leaderlock.RunAtMostEvery(ctx, cache.GetCache(), pruneTask, pruneInterval, pruneTimeout,
+		func(ctx context.Context) error { return t.repo.prune(ctx, t.now()) })
 }
 
 // Flush writes and forgets the counts collected since the last flush. A

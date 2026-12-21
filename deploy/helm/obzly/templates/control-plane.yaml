@@ -25,13 +25,21 @@ spec:
       containers:
         - name: obzly
           {{- include "obzly.containerBase" (dict "root" . "tier" "control-plane") | nindent 10 }}
+          {{- with include "obzly.databaseEnv" (dict "root" . "tier" .Values.controlPlane) }}
+          env:
+            {{- . | nindent 12 }}
+          {{- end }}
           ports:
             - name: http
               containerPort: 4005
             {{- include "obzly.metricsPort" . | nindent 12 }}
           {{- include "obzly.httpProbes" . | nindent 10 }}
+          volumeMounts:
+            {{- include "obzly.scratchMounts" (dict "dataDir" true) | nindent 12 }}
           resources:
             {{- toYaml .Values.controlPlane.resources | nindent 12 }}
+      volumes:
+        {{- include "obzly.scratchVolumes" (dict "dataDir" true) | nindent 8 }}
 {{- if .Values.controlPlane.pdb.enabled }}
 ---
 apiVersion: policy/v1

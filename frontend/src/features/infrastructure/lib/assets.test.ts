@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { SiteAsset } from '../../../entity/inventory';
-import { buildTree, iconFor, logsSearchFor, since } from './assets';
+import { assetTableScroll, buildTree, iconFor, logsSearchFor, since } from './assets';
 import { chartQueries } from './charts';
 
 const asset = (overrides: Partial<SiteAsset>): SiteAsset => ({
@@ -92,5 +92,17 @@ describe('since', () => {
     expect(since('2026-10-25T11:48:00Z', now)).toBe('12 min');
     expect(since('2026-10-25T09:00:00Z', now)).toBe('3 h');
     expect(since('2026-10-15T12:00:00Z', now)).toBe('10 d');
+  });
+});
+
+describe('assetTableScroll', () => {
+  it('draws only the visible rows of the tree, in a box that fits the window', () => {
+    expect(assetTableScroll('tree', 1000)).toEqual({ virtual: true, scroll: { x: 1640, y: 680 } });
+    // A short window still shows a useful number of rows.
+    expect(assetTableScroll('tree', 500).scroll.y).toBe(360);
+  });
+
+  it('leaves the paged flat layout as it was', () => {
+    expect(assetTableScroll('flat', 1000)).toEqual({ virtual: false, scroll: { x: 1640 } });
   });
 });

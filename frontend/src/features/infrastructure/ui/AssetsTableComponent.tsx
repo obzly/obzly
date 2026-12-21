@@ -18,6 +18,7 @@ import {
   HEALTH_LABEL,
   HEALTH_ORDER,
   KIND_FILTERS,
+  assetTableScroll,
   assetUid,
   buildTree,
   since,
@@ -674,7 +675,7 @@ export const AssetsTableComponent = ({
               }
             : false
         }
-        scroll={{ x: 1640 }}
+        {...assetTableScroll(layout, window.innerHeight)}
         showSorterTooltip={false}
         expandable={
           layout === 'tree'

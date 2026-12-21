@@ -422,4 +422,10 @@ export interface PromQLRequest {
   instant?: boolean;
   /** Series limit (older Sites ignore it and stop at 100). */
   maxSeries?: number;
+  /**
+   * Instant queries: the Site evaluates at the end rounded down to a multiple
+   * of this (10 to 300 s) and shares the result until the next one. Older
+   * Sites ignore it.
+   */
+  alignSeconds?: number;
 }

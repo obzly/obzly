@@ -17,6 +17,8 @@ type RegisteredClient struct {
 	CreatedAt    time.Time `gorm:"column:created_at"`
 	// UsedAt: first code exchange; clients never used are deleted after a day.
 	UsedAt *time.Time `gorm:"column:used_at"`
+	// RegisteredFrom: registrationSource of the caller, for the per-source cap.
+	RegisteredFrom *string `gorm:"column:registered_from"`
 }
 
 func (RegisteredClient) TableName() string {

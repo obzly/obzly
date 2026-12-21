@@ -295,6 +295,8 @@ export const ProbeWizard = ({ replaced, onChanged, onClose }: Props) => {
               {platform === 'helm'
                 ? 'Three replicas by default, spread over zones and nodes; change replicas for more or fewer.'
                 : 'Run the same command on more machines to add instances to the group; each names itself after its host.'}
+              {platform === 'linux' &&
+                ' The installer checks the release signature with cosign, so install cosign on the server first.'}
             </p>
             {platform === 'helm' && hasBrowser && (
               <details className="w-full rounded-xl border border-gray-200 px-3.5 py-2.5 dark:border-gray-700">

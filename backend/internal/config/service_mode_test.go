@@ -276,6 +276,20 @@ func Test_ValidateBrokerSettings(t *testing.T) {
 		{"L0 max-age at the floor", EnvVariables{
 			ServiceMode: ServiceModeAll, IngestBuffer: IngestBufferJetStream, IngestL0MaxAge: MinIngestL0MaxAge,
 		}, true},
+		{"max ack pending unlimited", EnvVariables{
+			ServiceMode: ServiceModeAll, IngestBuffer: IngestBufferJetStream, IngestMaxAckPending: -1,
+		}, true},
+		{"max ack pending below the floor", EnvVariables{
+			ServiceMode: ServiceModeAll, IngestBuffer: IngestBufferJetStream, IngestMaxAckPending: 100,
+		}, false},
+		{"consumer replicas over the stream's", EnvVariables{
+			ServiceMode: ServiceModeAll, IngestBuffer: IngestBufferJetStream, JetStreamReplicas: 1,
+			IngestConsumerReplicas: 3,
+		}, false},
+		{"consumer replicas R1 on an R3 stream", EnvVariables{
+			ServiceMode: ServiceModeAll, IngestBuffer: IngestBufferJetStream, JetStreamReplicas: 3,
+			IngestConsumerReplicas: 1,
+		}, true},
 		{"control plane ignores jetstream", EnvVariables{
 			ServiceMode: ServiceModeControlPlane, IngestBuffer: IngestBufferJetStream,
 		}, true},

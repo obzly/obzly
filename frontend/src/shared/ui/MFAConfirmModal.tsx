@@ -9,6 +9,8 @@ interface Props {
   onConfirm: (code: string) => Promise<void>;
   onCancel: () => void;
   confirmText?: string;
+  /** Red confirm button, for destructive actions. */
+  danger?: boolean;
 }
 
 /** Step-up MFA for a sensitive action; render only when the user has MFA enabled. */
@@ -19,6 +21,7 @@ export function MFAConfirmModal({
   onConfirm,
   onCancel,
   confirmText = 'Confirm',
+  danger = true,
 }: Props): JSX.Element {
   const [code, setCode] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -58,7 +61,7 @@ export function MFAConfirmModal({
       open={open}
       onCancel={handleCancel}
       okText={confirmText}
-      okButtonProps={{ danger: true, loading: isSubmitting }}
+      okButtonProps={{ danger, loading: isSubmitting }}
       onOk={handleConfirm}
       destroyOnClose
     >

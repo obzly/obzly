@@ -49,9 +49,11 @@ func (e *LocalExecutor) Execute(ctx context.Context, fragment Fragment, resultPa
 	started := time.Now()
 	files := append([]segments.ResolvedFile{}, fragment.LocalFiles...)
 	candidates := segments.SkipByTokens(ctx, e.store, e.cacheDir, fragment.Segments, fragment.Tokens)
-	tokensDone := time.Now()
 	telemetry.TokenFilterSkips.Add(float64(len(fragment.Segments) - len(candidates)))
-	fragment.Segments = candidates
+	traced := segments.SkipByTraceIDs(ctx, e.store, e.cacheDir, candidates, fragment.TraceIDs)
+	telemetry.TraceFilterSkips.WithLabelValues(fragment.Stream).Add(float64(len(candidates) - len(traced)))
+	tokensDone := time.Now()
+	fragment.Segments = traced
 	// A large cold segment is fetched only for the columns the SQL reads.
 	resolvedFiles, resolveErr := segments.ResolveFilesChecked(ctx, e.store, e.cacheDir, fragment.Segments,
 		segments.ReferencedColumns(fragment.Stream, fragment.SQL), e.catalog)

@@ -205,7 +205,8 @@ func (s *AIUsageService) GetLLMOverview(
 	if err != nil {
 		return nil, err
 	}
-	rows, err := queryLLM(ctx, projectID, request.From, request.To, s.scanBudget(),
+	s.rollups.noteRequested(projectID, rollupKindLLM)
+	rows, err := s.llmRows(ctx, projectID, request.From, request.To, groupColumn, request.BucketSeconds,
 		llmOverviewSQL(groupColumn), request.BucketSeconds)
 	if err != nil {
 		return nil, err
@@ -213,7 +214,7 @@ func (s *AIUsageService) GetLLMOverview(
 	response := buildLLMOverview(rows, prices, request)
 	if request.Compare == ComparePrevious {
 		previous := previousWindow(&UsageFilter{From: request.From, To: request.To})
-		rows, err := queryLLM(ctx, projectID, previous.From, previous.To, s.scanBudget(), llmSummarySQL())
+		rows, err := s.llmRows(ctx, projectID, previous.From, previous.To, "", 0, llmSummarySQL())
 		if err != nil {
 			return nil, err
 		}
@@ -238,7 +239,7 @@ func (s *AIUsageService) GetLLMCalls(
 	statement := `(SELECT 'slow', ` + columns + ` FROM llm ORDER BY duration_ms DESC LIMIT ?)
 UNION ALL
 (SELECT 'failed', ` + columns + ` FROM llm WHERE is_error ORDER BY ts DESC LIMIT ?)`
-	rows, err := queryLLM(ctx, projectID, filter.From, filter.To, s.scanBudget(),
+	rows, err := cachedQueryLLM(ctx, projectID, filter.From, filter.To, s.scanBudget(),
 		statement, limit, limit)
 	if err != nil {
 		return nil, err

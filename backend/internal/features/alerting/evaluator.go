@@ -92,41 +92,31 @@ func (e *Evaluator) loop(ctx context.Context, shard, shards int) {
 
 // runShard evaluates the shard's rules that are due, evalParallelism at
 // once. Each rule is claimed first, so a rule another runner already took
-// (an overlapping pass) isn't evaluated twice.
+// (an overlapping pass) isn't evaluated twice. Log count rules of a project
+// that share a short window are read in one scan (evalBatches).
 func (e *Evaluator) runShard(ctx context.Context, shard, shards int) error {
-	rules, err := e.repo.enabledRules()
+	rules, err := e.repo.dueRules(e.now())
 	if err != nil {
 		return err
 	}
-	now := e.now()
-	work := make(chan *AlertRule)
+	var mine []*AlertRule
+	for _, rule := range rules {
+		if shardOf(rule.ID, shards) == shard {
+			mine = append(mine, rule)
+		}
+	}
+	work := make(chan []*AlertRule)
 	var wg sync.WaitGroup
 	for range evalParallelism {
 		wg.Go(func() {
-			for rule := range work {
-				claimed, err := e.repo.claimRule(rule.ID, rule.LastEvalAt, e.now())
-				if err != nil {
-					e.log.Error("alert rule claim failed", "ruleId", rule.ID, "error", err)
-					continue
-				}
-				if !claimed {
-					continue
-				}
-				if err := e.Evaluate(ctx, rule); err != nil {
-					e.log.Error("alert rule evaluation failed", "ruleId", rule.ID, "error", err)
-				}
+			for batch := range work {
+				e.evaluateBatch(ctx, e.claim(batch))
 			}
 		})
 	}
-	for _, rule := range rules {
-		if shardOf(rule.ID, shards) != shard {
-			continue
-		}
-		if rule.LastEvalAt != nil && now.Before(rule.LastEvalAt.Add(time.Duration(rule.IntervalSeconds)*time.Second)) {
-			continue
-		}
+	for _, batch := range evalBatches(mine) {
 		select {
-		case work <- rule:
+		case work <- batch:
 		case <-ctx.Done():
 		}
 		if ctx.Err() != nil {
@@ -138,6 +128,22 @@ func (e *Evaluator) runShard(ctx context.Context, shard, shards int) error {
 	return ctx.Err()
 }
 
+// claim returns the rules of batch this runner got.
+func (e *Evaluator) claim(batch []*AlertRule) []*AlertRule {
+	var claimed []*AlertRule
+	for _, rule := range batch {
+		ok, err := e.repo.claimRule(rule.ID, rule.LastEvalAt, e.now())
+		if err != nil {
+			e.log.Error("alert rule claim failed", "ruleId", rule.ID, "error", err)
+			continue
+		}
+		if ok {
+			claimed = append(claimed, rule)
+		}
+	}
+	return claimed
+}
+
 // Evaluate runs one rule now: query, compare, advance each series' state,
 // and queue the notifications - states and outbox in one transaction.
 func (e *Evaluator) Evaluate(ctx context.Context, rule *AlertRule) error {
@@ -145,6 +151,12 @@ func (e *Evaluator) Evaluate(ctx context.Context, rule *AlertRule) error {
 	queryCtx, cancel := context.WithTimeout(ctx, evalTimeout)
 	samples, queryErr := e.query(queryCtx, rule, now)
 	cancel()
+	return e.record(rule, samples, queryErr, now)
+}
+
+// record advances rule's states from samples read at now, or records
+// queryErr.
+func (e *Evaluator) record(rule *AlertRule, samples []sample, queryErr error, now time.Time) error {
 	return storage.GetDb().Transaction(func(tx *gorm.DB) error {
 		lastError := ""
 		if queryErr != nil {
@@ -183,6 +195,8 @@ func (e *Evaluator) advance(tx *gorm.DB, rule *AlertRule, samples []sample, now 
 		}
 		return silenced(silences, labels), nil
 	}
+	writes := stateWrites{saved: map[string]*AlertState{}}
+	fired := 0
 	lastNotified, reminding := time.Time{}, false
 	var firing []*AlertState
 	active := map[string]bool{}
@@ -214,9 +228,7 @@ func (e *Evaluator) advance(tx *gorm.DB, rule *AlertRule, samples []sample, now 
 		state.Labels, state.Value, state.UpdatedAt = labels, s.value, now
 		if state.State == StatePending && !now.Before(state.ActiveAt.Add(time.Duration(rule.ForSeconds)*time.Second)) {
 			state.State, state.FiredAt = StateFiring, &now
-			if err := countActivity(tx, rule.ID, now, 1, 0); err != nil {
-				return err
-			}
+			fired++
 		}
 		if state.State == StateFiring {
 			muted, err := mutedNow(labels)
@@ -235,9 +247,7 @@ func (e *Evaluator) advance(tx *gorm.DB, rule *AlertRule, samples []sample, now 
 			}
 		}
 		if state.State != StateFiring {
-			if err := tx.Save(state).Error; err != nil {
-				return err
-			}
+			writes.save(state)
 		} else {
 			states[fp] = state
 		}
@@ -258,29 +268,29 @@ func (e *Evaluator) advance(tx *gorm.DB, rule *AlertRule, samples []sample, now 
 		if active[fp] {
 			if state.State == StateFiring {
 				stillFiring = true
-				if err := tx.Save(state).Error; err != nil {
-					return err
-				}
+				writes.save(state)
 			}
 			continue
 		}
 		switch state.State {
 		case StatePending:
-			if err := tx.Delete(state).Error; err != nil {
-				return err
-			}
+			writes.remove(state)
 		case StateFiring:
 			state.State, state.ResolvedAt, state.UpdatedAt = StateResolved, &now, now
 			resolved = append(resolved, state)
-			if err := tx.Save(state).Error; err != nil {
-				return err
-			}
+			writes.save(state)
 		case StateResolved:
 			if state.ResolvedAt != nil && now.Sub(*state.ResolvedAt) > resolvedKeep {
-				if err := tx.Delete(state).Error; err != nil {
-					return err
-				}
+				writes.remove(state)
 			}
+		}
+	}
+	if err := writes.flush(tx, rule.ID); err != nil {
+		return err
+	}
+	if fired > 0 {
+		if err := countActivity(tx, rule.ID, now, fired, 0); err != nil {
+			return err
 		}
 	}
 	sort.Slice(resolved, func(i, j int) bool { return resolved[i].ActiveAt.Before(resolved[j].ActiveAt) })
@@ -379,7 +389,7 @@ func (e *Evaluator) query(ctx context.Context, rule *AlertRule, now time.Time) (
 			metric = spans_core.AggregationMetricCount
 		}
 		response, err := spans_core.GetSpanCoreRepository().
-			ExecuteAggregation(rule.ProjectID, &spans_core.AggregationRequestDTO{
+			ExecuteAggregation(ctx, rule.ProjectID, &spans_core.AggregationRequestDTO{
 				TimeRange:   &spans_core.TimeRangeDTO{From: &from, To: &now},
 				ServiceName: rule.Query.ServiceName, OperationName: rule.Query.OperationName,
 				RootSpansOnly: rule.Query.RootSpansOnly, GroupField: spans_core.GroupField(rule.Query.GroupBy),

@@ -530,7 +530,7 @@ func markUploaded(t *testing.T, records []*segments.SegmentRecord) {
 	test_utils.AcquireExclusiveGlobalQueue(t, "metrics-uploaded-queue")
 	repo := &segments.SegmentRepository{}
 	for _, record := range records {
-		require.NoError(t, repo.MarkUploaded(record.ID, "metrics/"+record.ID.String()+".parquet"))
+		require.NoError(t, repo.MarkUploaded(record, "metrics/"+record.ID.String()+".parquet"))
 	}
 }
 
@@ -714,7 +714,7 @@ func weekSelect(end time.Time) *metrics_core.SelectSeriesRequestDTO {
 // week query of name at end.
 func (q *MetricQuerier) instantWeekSource(projectID uuid.UUID, name string, end time.Time) (sampleSource, error) {
 	from := end.Add(-week + time.Millisecond)
-	tail, records, err := q.inputs(projectID, from, end, name)
+	tail, records, err := q.inputs(context.Background(), projectID, from, end, name)
 	if err != nil {
 		return sampleSource{}, err
 	}

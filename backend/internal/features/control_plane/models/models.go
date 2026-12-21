@@ -44,6 +44,21 @@ func (Site) TableName() string {
 	return "sites"
 }
 
+// DeletedSite is the tombstone of a removed Site: re-registering its id is
+// root-only and pins SharedConfigKey again, so whatever answers at the new
+// address must hold that key or an admin accepts its own.
+type DeletedSite struct {
+	ID              string     `gorm:"column:id;primaryKey"`
+	ApiURL          string     `gorm:"column:api_url"`
+	SharedConfigKey string     `gorm:"column:shared_config_key"`
+	DeletedBy       *uuid.UUID `gorm:"column:deleted_by"`
+	DeletedAt       time.Time  `gorm:"column:deleted_at"`
+}
+
+func (DeletedSite) TableName() string {
+	return "deleted_sites"
+}
+
 // SiteGrant gives UserID access to SiteID: ProjectID nil means Site-wide ADMIN,
 // otherwise the given role on that project.
 type SiteGrant struct {

@@ -33,6 +33,17 @@ type resultStore struct {
 	// usage caches diskUsage for usageCacheFor.
 	usage   int64
 	usageAt time.Time
+	// hot holds just-finished jobs' first rows (hot.go).
+	hot map[string]*hotResult
+	// uploads tells when a result uploaded after its job finished is in
+	// object storage (Job.AsyncUpload).
+	uploads uploadStates
+}
+
+// uploadStates reads the state of a result's upload (uploadDone,
+// uploadFailed, "" while it runs).
+type uploadStates interface {
+	uploadState(ctx context.Context, id string) (string, error)
 }
 
 // resultWriter collects rows as newline-delimited JSON until finish turns
@@ -47,6 +58,11 @@ type resultWriter struct {
 	// bytes written so far; add refuses a row past maxBytes (0: no limit).
 	bytes    int64
 	maxBytes int64
+	// hotLines are the first rows' lines while they fit hotRows and
+	// hotBytes (keepHot); hotFull once a row didn't.
+	hotLines [][]byte
+	hotSize  int
+	hotFull  bool
 }
 
 const (
@@ -56,11 +72,22 @@ const (
 	resultThreads     = 2
 	// usageCacheFor: how long a measured disk usage stands for new starts.
 	usageCacheFor = 10 * time.Second
+	// uploadTimeout bounds one result's upload.
+	uploadTimeout = 2 * time.Minute
+	uploadDone    = "done"
+	uploadFailed  = "failed"
 )
 
 // errResultFull: a row would take the result past its byte budget; the job
 // keeps the rows before it.
 var errResultFull = errors.New("the result reached its size limit")
+
+// uploadWait is how long a read on another replica waits for a result
+// still being uploaded (a variable so tests can shorten it).
+var uploadWait = 30 * time.Second
+
+// errResultSaving: another replica is still uploading the result.
+var errResultSaving = errors.New("the query's result is still being saved; try again in a few seconds")
 
 // searchColumns are a search result's columns, named as in SQL mode's "logs" table.
 var (
@@ -124,6 +151,12 @@ func (w *resultWriter) add(values []any) error {
 		return fmt.Errorf("failed to write a result row: %w", err)
 	}
 	w.bytes += int64(len(encoded)) + 1
+	if !w.hotFull && len(w.hotLines) < hotRows && w.hotSize+len(encoded) <= hotBytes {
+		w.hotLines = append(w.hotLines, encoded[:len(encoded):len(encoded)])
+		w.hotSize += len(encoded)
+	} else {
+		w.hotFull = true
+	}
 	w.rows++
 	return nil
 }
@@ -133,8 +166,8 @@ func (w *resultWriter) discard() {
 	_ = os.Remove(w.path)
 }
 
-// finish writes the rows as Parquet next to the JSON (which it removes) and
-// uploads it when there is object storage.
+// finish writes the rows as Parquet next to the JSON (which it removes); the
+// caller uploads it (upload).
 func (r *resultStore) finish(ctx context.Context, w *resultWriter, projectID uuid.UUID, id string) error {
 	defer func() { _ = os.Remove(w.path) }()
 	if err := w.buffer.Flush(); err != nil {
@@ -145,11 +178,11 @@ func (r *resultStore) finish(ctx context.Context, w *resultWriter, projectID uui
 		return fmt.Errorf("failed to write the result: %w", err)
 	}
 
-	db, err := openResultDB(filepath.Join(r.dir, "spill"))
+	db, closeDB, err := openResultDB(filepath.Join(r.dir, "spill"))
 	if err != nil {
 		return err
 	}
-	defer func() { _ = db.Close() }()
+	defer closeDB()
 
 	target := r.localPath(projectID, id)
 	var statement string
@@ -166,16 +199,20 @@ func (r *resultStore) finish(ctx context.Context, w *resultWriter, projectID uui
 		_ = os.Remove(target)
 		return fmt.Errorf("failed to write the result as Parquet: %w", err)
 	}
-	if r.store != nil {
-		if err := r.store.Upload(ctx, objectKey(projectID, id), target); err != nil {
-			_ = os.Remove(target)
-			return fmt.Errorf("failed to store the result: %w", err)
-		}
+	return nil
+}
+
+// upload copies a result's local file to object storage, so every replica
+// can read it.
+func (r *resultStore) upload(ctx context.Context, path, key string) error {
+	if err := r.store.Upload(ctx, key, path); err != nil {
+		return fmt.Errorf("failed to store the result: %w", err)
 	}
 	return nil
 }
 
-// saveDocument keeps a document job's answer, like finish keeps rows.
+// saveDocument writes a document job's answer locally, like finish keeps
+// rows; the caller uploads it.
 func (r *resultStore) saveDocument(ctx context.Context, projectID uuid.UUID, id string, document []byte) error {
 	if err := os.MkdirAll(filepath.Join(r.dir, projectID.String()), 0o755); err != nil {
 		return fmt.Errorf("failed to create the result directory: %w", err)
@@ -184,12 +221,6 @@ func (r *resultStore) saveDocument(ctx context.Context, projectID uuid.UUID, id 
 	if err := os.WriteFile(path, document, 0o644); err != nil {
 		_ = os.Remove(path)
 		return fmt.Errorf("failed to write the result: %w", err)
-	}
-	if r.store != nil {
-		if err := r.store.Upload(ctx, documentKey(projectID, id), path); err != nil {
-			_ = os.Remove(path)
-			return fmt.Errorf("failed to store the result: %w", err)
-		}
 	}
 	return nil
 }
@@ -225,6 +256,9 @@ func (r *resultStore) ensureLocalAt(ctx context.Context, job *Job, path, key str
 	if _, err := os.Stat(path); err == nil {
 		return path, nil
 	}
+	if err := r.awaitUpload(ctx, job); err != nil {
+		return "", err
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return "", err
 	}
@@ -235,6 +269,36 @@ func (r *resultStore) ensureLocalAt(ctx context.Context, job *Job, path, key str
 }
 
 var errResultGone = errors.New("the query's result is no longer stored; run the query again")
+
+// awaitUpload waits (up to uploadWait) for the upload of a result that
+// another replica uploads after its job finished.
+func (r *resultStore) awaitUpload(ctx context.Context, job *Job) error {
+	if !job.AsyncUpload || r.uploads == nil {
+		return nil
+	}
+	deadline := time.Now().Add(uploadWait)
+	for {
+		state, err := r.uploads.uploadState(ctx, job.ID)
+		switch {
+		case err != nil:
+			return err
+		case state == uploadDone:
+			return nil
+		case state == uploadFailed:
+			return errResultGone
+		case job.FinishedAt != nil && time.Since(*job.FinishedAt) > uploadTimeout+time.Minute:
+			// Its replica stopped before the upload ended.
+			return errResultGone
+		case !time.Now().Before(deadline):
+			return errResultSaving
+		}
+		select {
+		case <-ctx.Done():
+			return errResultSaving
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
 
 func (r *resultStore) lockFor(id string) *sync.Mutex {
 	r.mu.Lock()
@@ -252,15 +316,18 @@ func (r *resultStore) lockFor(id string) *sync.Mutex {
 
 // page reads rows [offset, offset+limit) of a stored result.
 func (r *resultStore) page(ctx context.Context, job *Job, offset, limit int) (*PageDTO, error) {
+	if page, ok := r.hotPage(job, offset, limit); ok {
+		return page, nil
+	}
 	path, err := r.ensureLocal(ctx, job)
 	if err != nil {
 		return nil, err
 	}
-	db, err := openResultDB(filepath.Join(r.dir, "spill"))
+	db, closeDB, err := openResultDB(filepath.Join(r.dir, "spill"))
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = db.Close() }()
+	defer closeDB()
 
 	rows, err := db.QueryContext(ctx, fmt.Sprintf(
 		"SELECT * EXCLUDE (%s) FROM read_parquet(%s) WHERE %s >= ? ORDER BY %s LIMIT ?",
@@ -319,16 +386,13 @@ func (r *resultStore) query(ctx context.Context, job *Job, statement string) (*P
 	if err != nil {
 		return nil, false, err
 	}
-	setup := []string{
-		fmt.Sprintf("CREATE TEMP TABLE result AS SELECT * EXCLUDE (%s) FROM read_parquet(%s) ORDER BY %s",
-			rowColumn, quote(path), rowColumn),
-		"SET enable_external_access = false",
-		"SET lock_configuration = true",
+	load := fmt.Sprintf("CREATE TEMP TABLE result AS SELECT * EXCLUDE (%s) FROM read_parquet(%s) ORDER BY %s",
+		rowColumn, quote(path), rowColumn)
+	if _, err := db.ExecContext(ctx, load); err != nil {
+		return nil, false, fmt.Errorf("failed to load the result: %w", err)
 	}
-	for _, step := range setup {
-		if _, err := db.ExecContext(ctx, step); err != nil {
-			return nil, false, fmt.Errorf("failed to load the result: %w", err)
-		}
+	if err := segments.LockSandbox(ctx, db); err != nil {
+		return nil, false, err
 	}
 	if err := segments.ParsesAsSingleSelect(db, statement, "result"); err != nil {
 		return nil, false, fmt.Errorf("invalid query: %w", err)
@@ -386,6 +450,7 @@ func (r *resultStore) remove(ctx context.Context, projectID uuid.UUID, id string
 	if document {
 		path, key = r.documentPath(projectID, id), documentKey(projectID, id)
 	}
+	r.dropHot(id)
 	_ = os.Remove(path)
 	if r.store != nil {
 		_ = r.store.Delete(ctx, key)
@@ -424,21 +489,31 @@ func (r *resultStore) expire(ctx context.Context, shared bool) error {
 	return r.store.DeleteBatch(ctx, expired)
 }
 
-func openResultDB(spillRoot string) (*sql.DB, error) {
+// openResultDB opens a handle that writes or reads one result; the returned
+// func closes it and removes its spill directory (one was left behind per
+// call before).
+func openResultDB(spillRoot string) (*sql.DB, func(), error) {
 	db, err := sql.Open("duckdb", "")
 	if err != nil {
-		return nil, fmt.Errorf("failed to open duckdb: %w", err)
+		return nil, nil, fmt.Errorf("failed to open duckdb: %w", err)
 	}
 	db.SetMaxOpenConns(1)
-	if _, err := segments.ConfigureMemory(db, resultMemoryLimit, spillRoot); err != nil {
+	spillDir, err := segments.ConfigureMemory(db, resultMemoryLimit, spillRoot)
+	closeDB := func() {
 		_ = db.Close()
-		return nil, err
+		if spillDir != "" {
+			_ = os.RemoveAll(spillDir)
+		}
+	}
+	if err != nil {
+		closeDB()
+		return nil, nil, err
 	}
 	if err := segments.SetHandleLimits(db, "", resultThreads); err != nil {
-		_ = db.Close()
-		return nil, err
+		closeDB()
+		return nil, nil, err
 	}
-	return db, nil
+	return db, closeDB, nil
 }
 
 // uniqueNames renames repeated columns (two "count" columns become count and

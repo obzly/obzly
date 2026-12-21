@@ -69,18 +69,23 @@ const sqlTotalTimeout = 170 * time.Second
 // sqlQueryTimeout doesn't cover. Under the control plane's 180 s proxy timeout.
 const sqlPrepareTimeout = 120 * time.Second
 
-// ExecuteSQLQuery answers the logs page's SQL mode: it materializes the
-// project's segments for the time range into a TEMP "logs" table on a fresh,
-// single-use DuckDB handle (never q.db) and runs the user's SQL against it.
+// ExecuteSQLQuery answers the logs page's SQL mode: on a fresh, single-use
+// DuckDB handle (never q.db) "logs" is a view over the project's files for
+// the time range, holding only the rows of the project and window and the
+// columns the SQL names (a TEMP table copy with QUERY_SQL_STREAMING off, or
+// when the view can't be built), and the user's SQL runs against it.
 // Security layers:
 //  1. segments.ValidateSingleStatementSelect (single SELECT, keyword
-//     blocklist), confirmed by DuckDB's parser (segments.ParsesAsSingleSelect).
-//  2. The SQL sees only the TEMP table, never file paths.
+//     blocklist), confirmed by DuckDB's parser (segments.ParsesAsSingleSelect),
+//     and userSQLColumns' table-function allowlist.
+//  2. The SQL may name only "logs" (and its own CTEs), never a file path.
 //  3. Timeouts (sqlQueryTimeout or the request's StatementTimeout,
 //     sqlPrepareTimeout, sqlTotalTimeout), row cap, scan budget,
 //     memory limit and spill cap (segments.ConfigureMemory).
-//  4. SET enable_external_access=false (blocks read_parquet/read_csv, ATTACH,
-//     COPY TO), then lock_configuration=true so limits can't be changed.
+//  4. SET enable_external_access=false (blocks reading files, ATTACH,
+//     COPY TO) with allowed_paths holding only the view's own files (this
+//     project's segments for the window), then lock_configuration=true so
+//     neither they nor the limits can be changed.
 func (q *LogQuerier) ExecuteSQLQuery(
 	projectID uuid.UUID,
 	request *logs_core.ExecuteSQLQueryRequestDTO,
@@ -110,6 +115,10 @@ func (q *LogQuerier) ExecuteSQLQueryContext(
 	if err := segments.ParsesAsSingleSelect(q.db, statement, "logs"); err != nil {
 		return nil, fmt.Errorf("invalid query: %w", err)
 	}
+	columns, err := userSQLColumns(q.db, statement)
+	if err != nil {
+		return nil, fmt.Errorf("invalid query: %w", err)
+	}
 
 	from, to := resolveTimeRange(request.TimeRange)
 	// A query job's table may take all of its time.
@@ -119,45 +128,50 @@ func (q *LogQuerier) ExecuteSQLQueryContext(
 	}
 	prepareCtx, cancelPrepare := context.WithTimeout(parent, prepareTimeout)
 	defer cancelPrepare()
-	var shape tableShape
+	shape := tableShape{userColumns: columns, projected: columns != nil, streamed: sqlStreaming.Load()}
 	if request.Filter != nil {
 		filterSQL, filterArgs := newWhereBuilder(projectID).Build(request.Filter)
 		hints := hintsFor(request.Filter)
-		shape = tableShape{rawFilter: filterSQL, rawFilterArgs: filterArgs, hints: &hints}
+		shape.rawFilter, shape.rawFilterArgs, shape.hints = filterSQL, filterArgs, &hints
 	}
-	sandbox, err := q.openLogsSandbox(prepareCtx, projectID, from, to, shape, request.ScanBudget)
-	if err != nil {
-		return nil, outOfMemoryError(err)
-	}
-	defer sandbox.close()
-
 	statementTimeout := sqlQueryTimeout
 	if request.StatementTimeout > 0 {
 		statementTimeout = request.StatementTimeout
 	}
-	ctx, cancel := context.WithTimeout(parent, statementTimeout)
-	defer cancel()
-
-	rows, err := sandbox.db.QueryContext(ctx, statement)
-	if err != nil {
-		return nil, userSQLError(err)
-	}
-	defer func() { _ = rows.Close() }()
-
 	maxRows := maxSQLResultRows
 	if request.MaxRows > 0 {
 		maxRows = request.MaxRows
 	}
+	maxBytes := int64(MaxSQLResultBytes)
+	if request.MaxBytes > 0 {
+		maxBytes = request.MaxBytes
+	}
+	// A grouped count/sum/min/max/avg runs on the queriers, by fragment.
+	response, err := q.executeDecomposedSQL(prepareCtx, projectID, request, statement, columns, shape, from, to,
+		maxRows, maxBytes)
+	if err == nil {
+		response.ExecutedInMs = time.Since(startTime).String()
+		return response, nil
+	}
+	if !errors.Is(err, errNotDecomposable) {
+		return nil, outOfMemoryError(err)
+	}
+	run := userSQLRun{parent: parent, prepareCtx: prepareCtx, projectID: projectID, from: from, to: to,
+		scanBudget: request.ScanBudget, statement: statement, timeout: statementTimeout}
+	sandbox, rows, cancel, err := q.runUserSQL(run, shape)
+	if err != nil {
+		return nil, err
+	}
+	defer sandbox.close()
+	defer cancel()
+	defer func() { _ = rows.Close() }()
+
 	// Before reading the rows: the driver has no types once they are read.
 	var columnTypes []string
 	if types, err := rows.ColumnTypes(); err == nil {
 		for _, columnType := range types {
 			columnTypes = append(columnTypes, columnType.DatabaseTypeName())
 		}
-	}
-	maxBytes := int64(MaxSQLResultBytes)
-	if request.MaxBytes > 0 {
-		maxBytes = request.MaxBytes
 	}
 	columns, resultRows, truncated, err := scanSQLRows(rows, maxRows, maxBytes)
 	if err != nil {
@@ -172,6 +186,113 @@ func (q *LogQuerier) ExecuteSQLQueryContext(
 		Truncated:    truncated,
 		ExecutedInMs: time.Since(startTime).String(),
 	}, nil
+}
+
+// userSQLRun is one user statement and the window it reads.
+type userSQLRun struct {
+	parent, prepareCtx context.Context
+	projectID          uuid.UUID
+	from, to           time.Time
+	scanBudget         int64
+	statement          string
+	timeout            time.Duration
+}
+
+// runUserSQL opens the sandbox and starts the statement; the caller closes
+// the rows, cancels and closes the sandbox. A statement that doesn't bind to
+// the projected columns is bound against every column: an unknown column
+// then lists all of them as candidates, and one the projection missed (read
+// without being named) runs again with them all.
+func (q *LogQuerier) runUserSQL(run userSQLRun, shape tableShape) (*logsSandbox, *sql.Rows, context.CancelFunc, error) {
+	sandbox, err := q.openLogsSandbox(run.prepareCtx, run.projectID, run.from, run.to, shape, run.scanBudget)
+	if err != nil {
+		return nil, nil, nil, outOfMemoryError(err)
+	}
+	ctx, cancel := context.WithTimeout(run.parent, run.timeout+sandbox.scanAllowance(run.prepareCtx))
+	rows, err := sandbox.db.QueryContext(ctx, run.statement)
+	if err == nil {
+		return sandbox, rows, cancel, nil
+	}
+	cancel()
+	streamed := sandbox.streamed
+	sandbox.close()
+	var duckErr *duckdb.Error
+	if streamed && errors.As(err, &duckErr) && duckErr.Type == duckdb.ErrorTypeOutOfMemory {
+		// A view can't spill the scan's read buffers; a table can.
+		shape.streamed = false
+		return q.runUserSQL(run, shape)
+	}
+	if shape.projected && errors.As(err, &duckErr) && duckErr.Type == duckdb.ErrorTypeBinder {
+		if bindErr := bindsWithAllColumns(run.statement); bindErr != nil {
+			return nil, nil, nil, userSQLError(bindErr)
+		}
+		shape.projected = false
+		return q.runUserSQL(run, shape)
+	}
+	return nil, nil, nil, userSQLError(err)
+}
+
+// bindsWithAllColumns binds (never runs) statement against an empty "logs"
+// holding every column, on a locked handle of its own.
+func bindsWithAllColumns(statement string) error {
+	db, err := emptyLogsHandle()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = db.Close() }()
+	prepared, err := db.Prepare(statement)
+	if err != nil {
+		return err
+	}
+	return prepared.Close()
+}
+
+// resultColumnsWithAllColumns is the names of statement's columns, run over
+// an empty "logs" holding every column on a locked handle of its own.
+func resultColumnsWithAllColumns(statement string) ([]string, error) {
+	db, err := emptyLogsHandle()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = db.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	rows, err := db.QueryContext(ctx, statement)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	return rows.Columns()
+}
+
+// emptyLogsHandle is a locked DuckDB handle whose "logs" is empty and holds
+// every column.
+func emptyLogsHandle() (*sql.DB, error) {
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	if err := segments.RegisterNormalizationFunctions(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := segments.SetHandleLimits(db, "64MB", 1); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	var columns []string
+	for _, column := range rawColumnTypes {
+		columns = append(columns, column.name+" "+column.sqlType)
+	}
+	for _, setup := range append([]string{"CREATE TEMP TABLE logs (" + strings.Join(columns, ", ") + ")"},
+		segments.SandboxStatements...) {
+		if _, err := db.Exec(setup); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+	}
+	return db, nil
 }
 
 // ExecuteScopedSQL runs trusted, server-built statements (never user SQL)
@@ -255,7 +376,17 @@ type tableShape struct {
 	// memoryLimit (bytes) and threads replace the querier's caps when set.
 	memoryLimit int64
 	threads     int
+	// userColumns, when projected, are the only columns user SQL reads
+	// (userSQLColumns); none still loads timestamp, for count(*).
+	userColumns []string
+	projected   bool
+	// streamed makes "logs" a view over the files (sqlStreaming), when it
+	// is the raw scan itself and its arguments can be written as literals.
+	streamed bool
 }
+
+// scanSource stands for the scan's FROM expression until its files are known.
+const scanSource = "{{source}}"
 
 // rawColumn is a column of "raw" (the segment scan) and its type.
 type rawColumn struct{ name, sqlType string }
@@ -285,24 +416,48 @@ func (s tableShape) validate() error {
 
 // columns are the raw columns the scan reads, with their types.
 func (s tableShape) columns() []rawColumn {
-	if len(s.rawColumns) == 0 {
+	wanted := s.rawColumns
+	if s.projected {
+		wanted = s.userColumns
+		if len(wanted) == 0 {
+			wanted = []string{"timestamp"}
+		}
+	}
+	if len(wanted) == 0 {
 		return rawColumnTypes
 	}
 	var columns []rawColumn
 	for _, column := range rawColumnTypes {
-		if slices.Contains(s.rawColumns, column.name) {
+		if slices.Contains(wanted, column.name) {
 			columns = append(columns, column)
 		}
 	}
 	return columns
 }
 
-// logsSandbox is a single-use DuckDB handle holding the "logs" table.
+// logsSandbox is a single-use DuckDB handle holding the "logs" table or view.
 type logsSandbox struct {
 	db       *sql.DB
 	spillDir string
 	// release returns the sandbox's memory to the gate.
 	release func()
+	// streamed: "logs" is a view, so statements also scan planned bytes.
+	streamed bool
+	planned  int64
+}
+
+// scanAllowance is the time a streamed statement gets on top of its own
+// timeout for the scan a table build did before it: planned bytes at
+// streamedScanRate, at most what is left of prepareCtx.
+func (s *logsSandbox) scanAllowance(prepareCtx context.Context) time.Duration {
+	if !s.streamed {
+		return 0
+	}
+	allowance := time.Duration(float64(s.planned) / streamedScanRate * float64(time.Second))
+	if deadline, ok := prepareCtx.Deadline(); ok {
+		allowance = min(allowance, max(time.Until(deadline), 0))
+	}
+	return allowance
 }
 
 func (s *logsSandbox) close() {
@@ -312,10 +467,10 @@ func (s *logsSandbox) close() {
 	s.release()
 }
 
-// openLogsSandbox materializes the project's segments for [from, to] into a
-// TEMP "logs" table on a fresh DuckDB handle with external access disabled and
-// configuration locked. The table exists even when empty. scanBudget (0: none)
-// refuses a larger range.
+// openLogsSandbox makes the project's rows for [from, to] the "logs" table
+// (or, streamed, a view over their files) of a fresh DuckDB handle with
+// external access disabled and configuration locked. "logs" exists even when
+// empty. scanBudget (0: none) refuses a larger range.
 func (q *LogQuerier) openLogsSandbox(
 	ctx context.Context, projectID uuid.UUID, from, to time.Time, shape tableShape, scanBudget int64,
 ) (*logsSandbox, error) {
@@ -355,6 +510,10 @@ func (q *LogQuerier) openLogsSandbox(
 		limit = fmt.Sprintf("%dMB", admitted/1_000_000)
 	}
 
+	if shape.streamed && shape.table == "" {
+		threads = streamedThreads(segments.MemoryLimitBytes(limit), threads)
+	}
+
 	sandboxDB, err := sql.Open("duckdb", "")
 	if err != nil {
 		release()
@@ -377,8 +536,14 @@ func (q *LogQuerier) openLogsSandbox(
 		return nil, err
 	}
 	telemetry.RegisterDuckDB(segments.SandboxHandleKind, sandboxDB, segments.MemoryLimitBytes(limit))
-	sandbox := &logsSandbox{db: sandboxDB, spillDir: spillDir, release: release}
-	if err := q.prepareLogsTable(ctx, sandboxDB, records, projectID, from, to, shape); err != nil {
+	sandbox := &logsSandbox{db: sandboxDB, spillDir: spillDir, release: release, planned: planned}
+	// Room for a table: its memory and its spill grant (none without a limit).
+	var room int64
+	if spillDir != "" {
+		room = segments.MemoryLimitBytes(limit) + segments.SpillGrant(spillDir)
+	}
+	sandbox.streamed, err = q.prepareLogsTable(ctx, sandboxDB, records, projectID, from, to, shape, room)
+	if err != nil {
 		sandbox.close()
 		return nil, err
 	}
@@ -386,6 +551,10 @@ func (q *LogQuerier) openLogsSandbox(
 	return sandbox, nil
 }
 
+// prepareLogsTable creates "logs" on sandboxDB and locks the sandbox down;
+// streamed reports that it is a view. room (0: unknown) is what a table may
+// take, memory and spill together: a window that can't fit is refused before
+// anything is read.
 func (q *LogQuerier) prepareLogsTable(
 	ctx context.Context,
 	sandboxDB *sql.DB,
@@ -393,54 +562,121 @@ func (q *LogQuerier) prepareLogsTable(
 	projectID uuid.UUID,
 	from, to time.Time,
 	shape tableShape,
-) error {
+	room int64,
+) (streamed bool, err error) {
 	if err := segments.RegisterNormalizationFunctions(sandboxDB); err != nil {
-		return fmt.Errorf("failed to prepare sandboxed duckdb handle: %w", err)
+		return false, fmt.Errorf("failed to prepare sandboxed duckdb handle: %w", err)
+	}
+	columns := shape.columns()
+	var names []string
+	for _, column := range columns {
+		names = append(names, column.name)
+	}
+	filter := ""
+	if shape.messagePrefix != "" {
+		filter += " AND starts_with(message, ?)"
+	}
+	if shape.rawFilter != "" {
+		filter += " AND (" + shape.rawFilter + ")"
+	}
+	scan := "SELECT " + strings.Join(names, ", ") + " FROM " + scanSource +
+		" WHERE project_id = ? AND timestamp >= ? AND timestamp <= ?" + filter
+
+	view := shape.streamed && shape.table == ""
+	if !view && room > 0 && shape.table == "" && filter == "" {
+		if need := tableLowerBound(records, from, to, columns); need > room {
+			return false, fmt.Errorf("%w (the window holds at least %d MB in this query's columns, %d MB fit)",
+				logs_core.ErrSQLOutOfMemory, need/1_000_000, room/1_000_000)
+		}
 	}
 
-	paths := q.queryFiles(ctx, projectID, records, from, to)
+	// A large cold segment is fetched only for the columns the scan reads.
+	files := segments.ResolveFilesReading(ctx, q.objectStore, q.cacheDir, records,
+		segments.ReferencedColumns(q.stream, scan))
+	paths := segments.AppendTail(ctx, q.tail, projectID, q.stream, records, from, to, files)
 	// ResolveFiles skips a segment it couldn't fetch: past the deadline
 	// that would silently be most of the range.
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("failed to prepare logs table: %w", err)
+		return false, fmt.Errorf("failed to prepare logs table: %w", err)
 	}
-	var empty, names []string
-	for _, column := range shape.columns() {
+	var empty []string
+	for _, column := range columns {
 		empty = append(empty, "CAST(NULL AS "+column.sqlType+") AS "+column.name)
-		names = append(names, column.name)
 	}
 	rawSQL := "SELECT " + strings.Join(empty, ", ") + " WHERE false"
-	var rawArgs []any
+	var rawArgs, fileArgs []any
 	if len(paths) > 0 {
-		fromExpr, fileArgs := segments.SourceExpr(q.stream, paths)
-		rawSQL = "SELECT " + strings.Join(names, ", ") + " FROM " + fromExpr +
-			" WHERE project_id = ? AND timestamp >= ? AND timestamp <= ?"
+		var fromExpr string
+		fromExpr, fileArgs = segments.SourceExpr(q.stream, paths)
+		// Promoted-field tokens in the filter read their columns where these
+		// files hold them; tail files may not.
+		tailFiles := len(paths) - len(files)
+		rawSQL = segments.ResolvePromotedFields(strings.Replace(scan, scanSource, fromExpr, 1), records, tailFiles)
 		rawArgs = append(append([]any{}, fileArgs...), projectID.String(), from, to)
 		if shape.messagePrefix != "" {
-			rawSQL += " AND starts_with(message, ?)"
 			rawArgs = append(rawArgs, shape.messagePrefix)
 		}
-		if shape.rawFilter != "" {
-			rawSQL += " AND (" + shape.rawFilter + ")"
-			rawArgs = append(rawArgs, shape.rawFilterArgs...)
+		rawArgs = append(rawArgs, shape.rawFilterArgs...)
+	}
+
+	var viewSQL string
+	if view && len(paths) > 0 {
+		viewSQL, err = inlineArgs(rawSQL, rawArgs)
+		if err != nil && !errors.Is(err, errNotInlinable) {
+			return false, fmt.Errorf("failed to prepare logs view: %w", err)
 		}
 	}
-	if shape.table == "" {
+	switch {
+	case viewSQL != "":
+		if _, err := sandboxDB.ExecContext(ctx, "CREATE TEMP VIEW logs AS "+viewSQL); err != nil {
+			return false, fmt.Errorf("failed to prepare logs view: %w", err)
+		}
+		// The view's files, and only those, stay readable once external
+		// access is off.
+		allowed := make([]string, len(fileArgs))
+		for i, path := range fileArgs {
+			allowed[i], _ = path.(string)
+		}
+		if _, err := sandboxDB.ExecContext(ctx, "SET allowed_paths = "+sqlStringList(allowed)); err != nil {
+			return false, fmt.Errorf("failed to sandbox query connection: %w", err)
+		}
+		streamed = true
+	case shape.table == "":
 		if _, err := sandboxDB.ExecContext(ctx, "CREATE TEMP TABLE logs AS "+rawSQL, rawArgs...); err != nil {
-			return fmt.Errorf("failed to prepare logs table: %w", err)
+			return false, fmt.Errorf("failed to prepare logs table: %w", err)
 		}
-	} else if err := createShapedTable(ctx, sandboxDB, rawSQL, rawArgs, shape); err != nil {
-		return fmt.Errorf("failed to prepare logs table: %w", err)
-	}
-
-	// lock_configuration last: it also blocks enable_external_access.
-	for _, setting := range []string{"SET enable_external_access=false", "SET lock_configuration=true"} {
-		if _, err := sandboxDB.ExecContext(ctx, setting); err != nil {
-			return fmt.Errorf("failed to sandbox query connection: %w", err)
+	default:
+		if err := createShapedTable(ctx, sandboxDB, rawSQL, rawArgs, shape); err != nil {
+			return false, fmt.Errorf("failed to prepare logs table: %w", err)
 		}
 	}
 
-	return nil
+	if err := segments.LockSandbox(ctx, sandboxDB); err != nil {
+		return false, err
+	}
+
+	return streamed, nil
+}
+
+// tableLowerBound is the least a "logs" table of columns takes for the rows
+// of records wholly inside [from, to]: DuckDB stores at least an offset per
+// string and 8 bytes per timestamp, before any text.
+func tableLowerBound(records []*segments.SegmentRecord, from, to time.Time, columns []rawColumn) int64 {
+	perRow := int64(0)
+	for _, column := range columns {
+		if column.sqlType == "VARCHAR" {
+			perRow += 4
+		} else {
+			perRow += 8
+		}
+	}
+	var rows int64
+	for _, record := range records {
+		if !record.MinTime.Before(from) && !record.MaxTime.After(to) {
+			rows += record.RowCount
+		}
+	}
+	return rows * perRow
 }
 
 // createShapedTable materializes shape.table straight from the segment

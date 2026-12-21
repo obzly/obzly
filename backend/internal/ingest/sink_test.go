@@ -179,10 +179,12 @@ func (w *countingWriter) Upload(context.Context, *segments.SegmentRecord) error 
 	return nil
 }
 
-func (w *countingWriter) Acked(ids []uuid.UUID) error {
+func (w *countingWriter) Acked(records []*segments.SegmentRecord) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.acked = append(w.acked, ids...)
+	for _, record := range records {
+		w.acked = append(w.acked, record.ID)
+	}
 	return nil
 }
 

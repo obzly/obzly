@@ -152,12 +152,22 @@ func fetchAndApply(ctx context.Context, env config.EnvVariables, applied string)
 	if err := signRequest(ctx, env, request, applied); err != nil {
 		return "", err
 	}
+	if applied != "" {
+		// A control plane that knows it answers 304 instead of resending the
+		// same document; an older one ignores it.
+		request.Header.Set("If-None-Match", `"`+applied+`"`)
+	}
 	response, err := httpClient.Do(request)
 	if err != nil {
 		return "", err
 	}
 	defer func() { _ = response.Body.Close() }()
 	switch response.StatusCode {
+	case http.StatusNotModified:
+		if applied == "" {
+			return "", errors.New("control plane answered 304 to a Site with nothing applied")
+		}
+		return applied, storage.GetDb().Model(&State{}).Where("id").Update("fetched_at", time.Now().UTC()).Error
 	case http.StatusOK:
 	case http.StatusNotFound:
 		return "", ErrNotPublished

@@ -26,7 +26,8 @@ func Test_CreateApiKey_WhenUserIsProjectOwner_ApiKeyCreated(t *testing.T) {
 	project, _ := projects_testing.CreateTestProjectViaAPI("Test Project", owner, router)
 
 	request := CreateApiKeyRequestDTO{
-		Name: "Test API Key",
+		Name:    "Test API Key",
+		MFACode: users_testing.StepUpCodeForToken(owner.Token),
 	}
 
 	var response ApiKey
@@ -61,7 +62,8 @@ func Test_CreateApiKey_WhenUserIsProjectAdmin_ApiKeyCreated(t *testing.T) {
 	projects_testing.AddMemberToProject(project, admin, users_enums.ProjectRoleAdmin, owner.Token, router)
 
 	request := CreateApiKeyRequestDTO{
-		Name: "Admin API Key",
+		Name:    "Admin API Key",
+		MFACode: users_testing.StepUpCodeForToken(admin.Token),
 	}
 
 	var response ApiKey
@@ -90,7 +92,8 @@ func Test_CreateApiKey_WhenUserIsGlobalAdmin_ApiKeyCreated(t *testing.T) {
 	project, _ := projects_testing.CreateTestProjectViaAPI("Test Project", owner, router)
 
 	request := CreateApiKeyRequestDTO{
-		Name: "Global Admin API Key",
+		Name:    "Global Admin API Key",
+		MFACode: users_testing.StepUpCodeForToken(globalAdmin.Token),
 	}
 
 	var response ApiKey
@@ -187,7 +190,8 @@ func Test_CreateApiKey_WithInvalidProjectID_ReturnsBadRequest(t *testing.T) {
 	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
 
 	request := CreateApiKeyRequestDTO{
-		Name: "Test API Key",
+		Name:    "Test API Key",
+		MFACode: users_testing.StepUpCodeForToken(owner.Token),
 	}
 
 	resp := test_utils.MakePostRequest(
@@ -326,8 +330,9 @@ func Test_UpdateApiKey_WhenUserIsProjectOwner_ApiKeyUpdated(t *testing.T) {
 	newName := "Updated Key Name"
 	status := ApiKeyStatusDisabled
 	request := UpdateApiKeyRequestDTO{
-		Name:   &newName,
-		Status: &status,
+		Name:    &newName,
+		Status:  &status,
+		MFACode: users_testing.StepUpCodeForToken(owner.Token),
 	}
 
 	resp := test_utils.MakePutRequest(

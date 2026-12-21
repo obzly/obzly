@@ -111,6 +111,12 @@ func (s *OtlpTracesService) ExportForProject(
 		}
 	}
 
+	// A project already over its limit is refused before conversion.
+	if refused, retryAfter := otlp.RefusesSpans(projectID, spanCount); refused {
+		ingestion.GetTracker().Refused(projectID, ingestion.SignalTraces, ingestion.RateLimitReason, spanCount)
+		return 0, 0, spansRateLimited(retryAfter)
+	}
+
 	converted := ConvertResourceSpans(projectID, resourceSpans)
 	ids := otlp.RowIDs(projectID, &collectortracev1.ExportTraceServiceRequest{ResourceSpans: resourceSpans})
 	for _, span := range converted {
@@ -126,11 +132,7 @@ func (s *OtlpTracesService) ExportForProject(
 	}
 	if allowed, retryAfter := otlp.TakeSpans(projectID, len(converted)); !allowed {
 		ingestion.GetTracker().Refused(projectID, ingestion.SignalTraces, ingestion.RateLimitReason, len(converted))
-		return 0, 0, &ExportError{
-			Code:       ExportErrorResourceExhausted,
-			Message:    "project rate limit for spans exceeded, retry later",
-			RetryAfter: retryAfter,
-		}
+		return 0, 0, spansRateLimited(retryAfter)
 	}
 	// Prompts and responses never stay on spans; kept ones go to their own stream.
 	content := aicontent.ExtractFromSpans(projectID, converted)
@@ -152,6 +154,14 @@ func (s *OtlpTracesService) ExportForProject(
 	ingestion.GetTracker().ObserveResourceSpans(projectID, resourceSpans)
 	telemetry.IngestAcceptedRows.WithLabelValues(telemetry.SignalSpans).Add(float64(len(converted)))
 	return len(converted), rejected, nil
+}
+
+func spansRateLimited(retryAfter time.Duration) error {
+	return &ExportError{
+		Code:       ExportErrorResourceExhausted,
+		Message:    "project rate limit for spans exceeded, retry later",
+		RetryAfter: retryAfter,
+	}
 }
 
 // publishError maps a JetStream publish failure to a retryable ExportError.

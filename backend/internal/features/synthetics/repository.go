@@ -110,6 +110,21 @@ func (r *repository) configVersion() (string, error) {
 	return marker, err
 }
 
+// sharedConfigMarker changes whenever the monitor alerts or maintenance a
+// Site's shared config holds may have: monitors, destinations, maintenance
+// windows, or the number of probe locations (not probes' heartbeats).
+func (r *repository) sharedConfigMarker() (string, error) {
+	var marker string
+	err := storage.GetDb().Raw(`SELECT concat_ws('|',
+		(SELECT count(*) || ':' || coalesce(sum(version), 0) || ':' || coalesce(max(updated_at)::text, '')
+			FROM synthetic_checks),
+		(SELECT count(*) || ':' || coalesce(max(updated_at)::text, '') FROM synthetic_destinations),
+		(SELECT count(*) || ':' || coalesce(sum(version), 0) || ':' || coalesce(max(updated_at)::text, '')
+			FROM synthetic_maintenance_windows),
+		(SELECT count(DISTINCT location) FROM synthetic_probes))`).Scan(&marker).Error
+	return marker, err
+}
+
 // members is every group's instances heard from since, newest first.
 func (r *repository) members(since time.Time) ([]*ProbeMember, error) {
 	var members []*ProbeMember

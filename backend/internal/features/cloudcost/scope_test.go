@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"obzly/internal/features/api_keys"
+	users_testing "obzly/internal/features/users/testing"
 	"obzly/internal/synthetics/spec"
 	test_utils "obzly/internal/util/testing"
 )
@@ -45,7 +46,10 @@ func Test_CostReceiver_AfterTheCloudScopeIsEdited_FollowsTheKeysScopes(t *testin
 	setScopes := func(scopes []string) {
 		test_utils.MakeRequest(t, f.router, test_utils.RequestOptions{
 			Method: http.MethodPut, URL: "/api/v1/projects/api-keys/" + f.project.String() + "/" + key.ID.String(),
-			AuthToken: f.auth, Body: api_keys.UpdateApiKeyRequestDTO{Scopes: &scopes}, ExpectedStatus: http.StatusOK,
+			AuthToken: f.auth, ExpectedStatus: http.StatusOK,
+			Body: api_keys.UpdateApiKeyRequestDTO{
+				Scopes: &scopes, MFACode: users_testing.StepUpCodeForToken(f.user.Token),
+			},
 		})
 	}
 

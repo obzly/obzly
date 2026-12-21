@@ -30,6 +30,10 @@ var (
 	ErrLastOwner = errors.New("an organization keeps at least one owner")
 	// ErrPlanLimit: the organization's plan doesn't allow it.
 	ErrPlanLimit = errors.New("plan limit reached")
+	// ErrSiteAdminTeamRootOnly: members of a team with Site-wide ADMIN become
+	// Site admins, so only the root admin adds them (as only root grants it).
+	ErrSiteAdminTeamRootOnly = fmt.Errorf(
+		"%w: only the root admin can add members to a team with Site-wide Admin", ErrForbidden)
 
 	errNotOrgMember = errors.New("no member of this organization with that email; add them to the organization first")
 	// errNotOrgMemberToAdd: org owners and admins change existing members only.
@@ -411,8 +415,16 @@ func (s *Service) AddTeamMember(orgID, teamID uuid.UUID, request MemberRequest, 
 	if _, err := s.access(orgID, user, true); err != nil {
 		return err
 	}
-	if _, err := s.repo.team(orgID, teamID); err != nil {
+	team, err := s.repo.team(orgID, teamID)
+	if err != nil {
 		return notFound(err)
+	}
+	siteAdmin, err := teamHoldsSiteAdmin(teamID)
+	if err != nil {
+		return err
+	}
+	if siteAdmin && !user.IsRootAdmin {
+		return ErrSiteAdminTeamRootOnly
 	}
 	// Teams are picked from the organization's members: only the root
 	// admin pulls in other users of the instance (who then join as members).
@@ -435,7 +447,8 @@ func (s *Service) AddTeamMember(orgID, teamID uuid.UUID, request MemberRequest, 
 	if err := s.joinTeam(orgID, teamID, target.ID); err != nil {
 		return err
 	}
-	s.audit.WriteAuditLog("Team member added: "+target.Email+" to "+teamID.String(), &user.ID, nil)
+	s.audit.WriteAuditLog("Team member added: "+target.Email+" to "+teamID.String()+siteAdminNote(team, siteAdmin),
+		&user.ID, nil)
 	return nil
 }
 
@@ -443,15 +456,24 @@ func (s *Service) RemoveTeamMember(orgID, teamID, userID uuid.UUID, user *users_
 	if _, err := s.access(orgID, user, true); err != nil {
 		return err
 	}
-	if _, err := s.repo.team(orgID, teamID); err != nil {
+	team, err := s.repo.team(orgID, teamID)
+	if err != nil {
 		return notFound(err)
+	}
+	siteAdmin, err := teamHoldsSiteAdmin(teamID)
+	if err != nil {
+		return err
 	}
 	if removed, err := s.leaveTeam(teamID, userID); err != nil {
 		return err
 	} else if !removed {
 		return ErrNotFound
 	}
-	s.audit.WriteAuditLog("Team member removed: "+userID.String()+" from "+teamID.String(), &user.ID, nil)
+	s.audit.WriteAuditLog(
+		"Team member removed: "+userID.String()+" from "+teamID.String()+siteAdminNote(team, siteAdmin),
+		&user.ID,
+		nil,
+	)
 	return nil
 }
 
@@ -766,6 +788,23 @@ func invalidate(affected map[uuid.UUID][]string) {
 	for user, sites := range affected {
 		control_plane_services.GetSiteTokenService().InvalidateAllForUser(user, sites)
 	}
+}
+
+// teamHoldsSiteAdmin reports whether the team has a Site-wide ADMIN grant
+// (on any Site, or on a standalone install).
+func teamHoldsSiteAdmin(teamID uuid.UUID) (bool, error) {
+	var count int64
+	err := storage.GetDb().Model(&Grant{}).
+		Where("team_id = ? AND project_id IS NULL AND role = ?", teamID, "ADMIN").
+		Count(&count).Error
+	return count > 0, err
+}
+
+func siteAdminNote(team *Team, siteAdmin bool) string {
+	if !siteAdmin {
+		return ""
+	}
+	return fmt.Sprintf(" (team %s holds Site-wide Admin)", team.Name)
 }
 
 func isAdmin(user *users_models.User) bool {

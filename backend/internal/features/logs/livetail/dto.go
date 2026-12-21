@@ -9,8 +9,10 @@ type TailRequestDTO struct {
 }
 
 // tailFrame is one NDJSON line: "ready" (always first, used to detect proxy
-// buffering), "heartbeat" (keepalive) or "log" (one matched log).
+// buffering), "heartbeat" (keepalive), "log" (one matched log) or "end"
+// (last; Reason "max_age": reconnect now, "forbidden": access is gone).
 type tailFrame struct {
-	Type string                `json:"type"`
-	Log  *logs_core.LogItemDTO `json:"log,omitempty"`
+	Type   string                `json:"type"`
+	Log    *logs_core.LogItemDTO `json:"log,omitempty"`
+	Reason string                `json:"reason,omitempty"`
 }

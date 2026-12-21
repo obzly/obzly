@@ -132,7 +132,8 @@ func Test_DeleteSite_RemovesTeamGrants_SoReusedIdInheritsNone(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, before.IsAdmin())
 
-	require.NoError(t, GetSiteService().DeleteSite(adminActor(), site.ID))
+	require.NoError(t, GetSiteService().DeleteSite(rootActorRow(t), site.ID))
+	t.Cleanup(func() { deleteTombstone(site.ID) })
 	reused := createTestSiteRowWithID(t, site.ID, "https://reused.example.com")
 
 	after, err := grantService.ResolveEffectiveGrant(user.ID, reused.ID)

@@ -3,6 +3,7 @@ package discovery
 import (
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -25,9 +26,15 @@ const (
 		"(Storage Blob Data Reader on the export container)"
 )
 
-// azureExportRun finds a cost export file's billing period: exports write under a
-// YYYYMMDD-YYYYMMDD folder per period.
-var azureExportRun = regexp.MustCompile(`/(\d{4})(\d{2})\d{2}-\d{8}/`)
+var (
+	// azureExportRun finds a cost export file's billing period: exports write under a
+	// YYYYMMDD-YYYYMMDD folder per period.
+	azureExportRun = regexp.MustCompile(`/(\d{4})(\d{2})\d{2}-\d{8}/`)
+	// Azure's naming rules. The probe checks them again (the control plane does too):
+	// the account becomes the host its storage token is sent to.
+	azureStorageAccountPattern = regexp.MustCompile(`^[a-z0-9]{3,24}$`)
+	azureContainerPattern      = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{1,61}[a-z0-9])$`)
+)
 
 type azureCostReader struct {
 	connection spec.CloudConnection
@@ -227,6 +234,11 @@ type azureBlobList struct {
 }
 
 func (r *azureCostReader) exportFiles(ctx context.Context, export *spec.CostExport) ([]costFile, error) {
+	container, err := r.containerURL(export)
+	if err != nil {
+		r.t.fail(err)
+		return nil, err
+	}
 	if err := r.storageToken(ctx); err != nil {
 		return nil, err
 	}
@@ -242,7 +254,7 @@ func (r *azureCostReader) exportFiles(ctx context.Context, export *spec.CostExpo
 			query.Set("marker", marker)
 		}
 		var list azureBlobList
-		status, err := r.blobGet(ctx, r.containerURL(export)+"?"+query.Encode(), func(body io.Reader) error {
+		status, err := r.blobGet(ctx, container+"?"+query.Encode(), func(body io.Reader) error {
 			return xml.NewDecoder(body).Decode(&list)
 		})
 		if !r.t.call(azureBlobReadAction, err, status == http.StatusForbidden || status == http.StatusUnauthorized) {
@@ -268,11 +280,14 @@ func (r *azureCostReader) exportFiles(ctx context.Context, export *spec.CostExpo
 }
 
 func (r *azureCostReader) openFile(ctx context.Context, export *spec.CostExport, file costFile) (io.ReadCloser, error) {
+	container, err := r.containerURL(export)
+	if err != nil {
+		return nil, err
+	}
 	if err := r.storageToken(ctx); err != nil {
 		return nil, err
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		r.containerURL(export)+"/"+escapeBlobPath(file.Key), nil)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, container+"/"+escapeBlobPath(file.Key), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -304,12 +319,18 @@ func (r *azureCostReader) storageToken(ctx context.Context) error {
 	return nil
 }
 
-func (r *azureCostReader) containerURL(export *spec.CostExport) string {
+func (r *azureCostReader) containerURL(export *spec.CostExport) (string, error) {
+	if !azureStorageAccountPattern.MatchString(export.StorageAccount) {
+		return "", errors.New("the cost export's storage account name is invalid (3-24 lowercase letters and digits)")
+	}
+	if !azureContainerPattern.MatchString(export.Container) {
+		return "", errors.New("the cost export's container name is invalid")
+	}
 	host := fmt.Sprintf(azureBlobHost, export.StorageAccount)
 	if r.options.AzureBlob != "" {
 		host = strings.ReplaceAll(r.options.AzureBlob, "{account}", export.StorageAccount)
 	}
-	return host + "/" + url.PathEscape(export.Container)
+	return host + "/" + url.PathEscape(export.Container), nil
 }
 
 func (r *azureCostReader) blobHeaders(request *http.Request) {

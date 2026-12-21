@@ -53,15 +53,20 @@ func Test_SignIn_EmailCaseAndSpaceVariants_ShareOneLockout(t *testing.T) {
 	test_utils.MakePostRequest(t, router, "/api/v1/users/signup", "",
 		users_dto.SignUpRequestDTO{Email: email, Password: "testpassword123", Name: "Case"}, http.StatusOK)
 
+	// One client: wrong passwords lock the email only from where they came (S-2).
+	client := test_utils.RandomTestRemoteAddr()
+	signIn := func(email, password string, status int) {
+		test_utils.MakeRequest(t, router, test_utils.RequestOptions{
+			Method: "POST", URL: "/api/v1/users/signin", RemoteAddr: client,
+			Body: users_dto.SignInRequestDTO{Email: email, Password: password}, ExpectedStatus: status,
+		})
+	}
 	variants := []string{strings.ToUpper(email), " " + email, "Case-" + email[len("case-"):], email + " "}
 	for i := range 9 {
-		test_utils.MakePostRequest(t, router, "/api/v1/users/signin", "",
-			users_dto.SignInRequestDTO{Email: variants[i%len(variants)], Password: "wrong"}, http.StatusBadRequest)
+		signIn(variants[i%len(variants)], "wrong", http.StatusBadRequest)
 	}
-	test_utils.MakePostRequest(t, router, "/api/v1/users/signin", "",
-		users_dto.SignInRequestDTO{Email: strings.ToUpper(email), Password: "wrong"}, http.StatusTooManyRequests)
-	test_utils.MakePostRequest(t, router, "/api/v1/users/signin", "",
-		users_dto.SignInRequestDTO{Email: email, Password: "testpassword123"}, http.StatusTooManyRequests)
+	signIn(strings.ToUpper(email), "wrong", http.StatusTooManyRequests)
+	signIn(email, "testpassword123", http.StatusTooManyRequests)
 }
 
 func Test_SignIn_WhenAccountLocksOut_WritesAuditLog(t *testing.T) {
@@ -71,9 +76,10 @@ func Test_SignIn_WhenAccountLocksOut_WritesAuditLog(t *testing.T) {
 	defer users_services.GetUserService().SetAuditLogWriter(&AuditLogWriterStub{})
 
 	email := "audited-lockout-" + uuid.New().String() + "@example.com"
+	client := test_utils.RandomTestRemoteAddr()
 	for range 10 {
 		test_utils.MakeRequest(t, router, test_utils.RequestOptions{
-			Method: "POST", URL: "/api/v1/users/signin",
+			Method: "POST", URL: "/api/v1/users/signin", RemoteAddr: client,
 			Body: users_dto.SignInRequestDTO{Email: email, Password: "wrong"},
 		})
 	}
@@ -245,6 +251,7 @@ func createGenericConnector(t *testing.T, router *gin.Engine, fake *fakeOIDCServ
 		sso_dto.CreateConnectorRequestDTO{
 			Name: "Contoso", ProviderType: sso_models.ProviderTypeGenericOIDC, IssuerURL: fake.Server.URL,
 			ClientID: fake.ClientID, ClientSecret: "shh", ButtonLabel: "Continue with Contoso", Enabled: true,
+			MFACode: stepUp(admin.Token),
 		}, http.StatusOK, &connector)
 	return connector
 }

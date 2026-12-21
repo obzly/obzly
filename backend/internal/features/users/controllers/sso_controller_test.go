@@ -38,6 +38,7 @@ func Test_CreateConnector_WhenRootAdmin_ConnectorCreated(t *testing.T) {
 	}
 
 	var response sso_dto.ConnectorResponseDTO
+	request.MFACode = stepUp(admin.Token)
 	test_utils.MakePostRequestAndUnmarshal(
 		t, router, "/api/v1/sso/connectors", "Bearer "+admin.Token, request, http.StatusOK, &response,
 	)
@@ -120,6 +121,7 @@ func Test_ListUpdateDeleteConnector_FullLifecycle(t *testing.T) {
 		Enabled:      true,
 	}
 	var created sso_dto.ConnectorResponseDTO
+	createRequest.MFACode = stepUp(admin.Token)
 	test_utils.MakePostRequestAndUnmarshal(
 		t, router, "/api/v1/sso/connectors", "Bearer "+admin.Token, createRequest, http.StatusOK, &created,
 	)
@@ -145,6 +147,7 @@ func Test_ListUpdateDeleteConnector_FullLifecycle(t *testing.T) {
 		ButtonLabel:  "Continue with Entra",
 		Enabled:      false,
 	}
+	updateRequest.MFACode = stepUp(admin.Token)
 	var updated sso_dto.ConnectorResponseDTO
 	test_utils.MakePutRequestAndUnmarshal(
 		t, router, "/api/v1/sso/connectors/"+created.ID.String(), "Bearer "+admin.Token,
@@ -193,6 +196,7 @@ func Test_ListPublicConnectors_OnlyIncludesEnabledConnectors(t *testing.T) {
 		Enabled:      true,
 	}
 	var enabled sso_dto.ConnectorResponseDTO
+	enabledRequest.MFACode = stepUp(admin.Token)
 	test_utils.MakePostRequestAndUnmarshal(
 		t, router, "/api/v1/sso/connectors", "Bearer "+admin.Token, enabledRequest, http.StatusOK, &enabled,
 	)
@@ -201,6 +205,7 @@ func Test_ListPublicConnectors_OnlyIncludesEnabledConnectors(t *testing.T) {
 	disabledRequest.Name = "Disabled Connector"
 	disabledRequest.Enabled = false
 	var disabled sso_dto.ConnectorResponseDTO
+	disabledRequest.MFACode = stepUp(admin.Token)
 	test_utils.MakePostRequestAndUnmarshal(
 		t, router, "/api/v1/sso/connectors", "Bearer "+admin.Token, disabledRequest, http.StatusOK, &disabled,
 	)
@@ -240,6 +245,7 @@ func Test_SSOCallback_NewUser_CreatesAndSignsIn(t *testing.T) {
 		Enabled:      true,
 	}
 	var connector sso_dto.ConnectorResponseDTO
+	connectorRequest.MFACode = stepUp(admin.Token)
 	test_utils.MakePostRequestAndUnmarshal(
 		t, router, "/api/v1/sso/connectors", "Bearer "+admin.Token, connectorRequest, http.StatusOK, &connector,
 	)
@@ -297,6 +303,7 @@ func Test_SSOCallback_ExistingPasswordAccount_RefusesAutoLink(t *testing.T) {
 		Enabled:      true,
 	}
 	var connector sso_dto.ConnectorResponseDTO
+	connectorRequest.MFACode = stepUp(rootAdmin.Token)
 	test_utils.MakePostRequestAndUnmarshal(
 		t, router, "/api/v1/sso/connectors", "Bearer "+rootAdmin.Token, connectorRequest, http.StatusOK, &connector,
 	)
@@ -328,6 +335,7 @@ func Test_SSOCallback_AccountProvisionedByAnotherConnector_RefusesAutoLink(t *te
 			sso_dto.CreateConnectorRequestDTO{
 				Name: name, ProviderType: sso_models.ProviderTypeGenericOIDC, IssuerURL: fake.Server.URL,
 				ClientID: fake.ClientID, ClientSecret: "shh", ButtonLabel: name, Enabled: true,
+				MFACode: stepUp(rootAdmin.Token),
 			},
 			http.StatusOK, &connector,
 		)
@@ -400,6 +408,7 @@ func Test_SSOCallback_SameIdentityTwice_ReusesLinkedAccount(t *testing.T) {
 		Enabled:      true,
 	}
 	var connector sso_dto.ConnectorResponseDTO
+	connectorRequest.MFACode = stepUp(rootAdmin.Token)
 	test_utils.MakePostRequestAndUnmarshal(
 		t, router, "/api/v1/sso/connectors", "Bearer "+rootAdmin.Token, connectorRequest, http.StatusOK, &connector,
 	)
@@ -480,6 +489,7 @@ func Test_DeleteConnector_WhenNonRootAdmin_ReturnsForbidden(t *testing.T) {
 		t, router, "/api/v1/sso/connectors", "Bearer "+root.Token, sso_dto.CreateConnectorRequestDTO{
 			Name: "Delete guard", ProviderType: sso_models.ProviderTypeGenericOIDC, IssuerURL: fake.Server.URL,
 			ClientID: fake.ClientID, ClientSecret: "shh", ButtonLabel: "Continue", Enabled: true,
+			MFACode: stepUp(root.Token),
 		}, http.StatusOK, &created,
 	)
 

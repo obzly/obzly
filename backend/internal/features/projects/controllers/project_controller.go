@@ -433,6 +433,7 @@ func (c *ProjectController) DeleteProject(ctx *gin.Context) {
 // @Param id path string true "Project ID"
 // @Param limit query int false "Limit number of results" default(100)
 // @Param offset query int false "Offset for pagination" default(0)
+// @Param cursor query string false "The previous page's nextCursor (createdAt sort only); offset is then ignored"
 // @Param beforeDate query string false "Filter logs created before this date (RFC3339 format)" format(date-time)
 // @Param user query string false "Search user name or email (case-insensitive substring)"
 // @Param action query string false "Search the log message (case-insensitive substring)"

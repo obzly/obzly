@@ -12,12 +12,14 @@ import '@fontsource-variable/jost/wght-italic.css';
 
 import App from './App.tsx';
 import { migrateStoredQueryNames } from './features/query/lib/nameMigration';
+import { installChunkReloadHandler } from './shared/lib/lazyWithReload';
 
 dayjs.extend(utc);
 dayjs.extend(timezone);
 dayjs.extend(relativeTime);
 
 migrateStoredQueryNames();
+installChunkReloadHandler();
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

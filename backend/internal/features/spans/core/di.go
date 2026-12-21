@@ -55,7 +55,9 @@ func (unavailableRepository) GetTraces(
 	return nil, errRepositoryUnavailable
 }
 
-func (unavailableRepository) GetTrace(uuid.UUID, string, *TimeRangeDTO) (*GetTraceResponseDTO, error) {
+func (unavailableRepository) GetTrace(
+	context.Context, uuid.UUID, string, *TimeRangeDTO,
+) (*GetTraceResponseDTO, error) {
 	return nil, errRepositoryUnavailable
 }
 
@@ -76,6 +78,7 @@ func (unavailableRepository) ListOperations(
 }
 
 func (unavailableRepository) ExecuteAggregation(
+	context.Context,
 	uuid.UUID,
 	*AggregationRequestDTO,
 ) (*AggregationResponseDTO, error) {
@@ -119,7 +122,12 @@ func (unavailableRepository) ServiceErrorRates(
 	return nil, errRepositoryUnavailable
 }
 
+func (unavailableRepository) ErrorSpans(context.Context, uuid.UUID, *TimeRangeDTO, int) ([]SpanDTO, error) {
+	return nil, errRepositoryUnavailable
+}
+
 func (unavailableRepository) ServiceErrorSpanCounts(
+	context.Context,
 	uuid.UUID,
 	*TimeRangeDTO,
 	[]string,

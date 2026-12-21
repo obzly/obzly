@@ -85,6 +85,15 @@ kubectl apply -f secret.yaml
   `secret.yaml` (required since v0.57.0; read from a config file, not the command line, and the
   pod runs as non-root with a read-only root filesystem), and `common/networkpolicy-valkey.yaml`
   admits only Obzly's pods (enforced only by a CNI with NetworkPolicy support).
+  It keeps no snapshots and evicts above 384mb (512Mi limit) only keys with a
+  TTL, least recently used first (`volatile-lru`), instead of being OOM-killed.
+- **Non-root, read-only containers** (from v1.3.5): Obzly pods run as uid/gid
+  1000 from the start with every capability dropped and a read-only root
+  filesystem; `/tmp` (and `/obzly-data` where no volume is mounted) are
+  emptyDirs and `RUNTIME_CONFIG_FILE` puts the UI's `runtime-config.js` in
+  `/tmp`. `fsGroup: 1000` (`OnRootMismatch`) makes the PVCs writable. Earlier
+  releases started as root and chowned the data to 1000, so existing data needs
+  nothing; apply these manifests with a v1.3.5 or later image.
 - **`nodeSelector: kubernetes.io/arch: arm64`** on both Deployments: pins
   scheduling to the Graviton nodepool these manifests target. Releases from
   v0.47.0 are published for `linux/amd64` too, so on amd64 nodes remove it -

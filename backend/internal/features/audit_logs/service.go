@@ -1,9 +1,11 @@
 package audit_logs
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"strings"
 	"time"
 
 	user_enums "obzly/internal/features/users/enums"
@@ -14,6 +16,13 @@ import (
 
 // ErrInvalidTokenFilter: the tokenId filter is not a token id.
 var ErrInvalidTokenFilter = errors.New("tokenId must be an access token or connected app id")
+
+// ErrInvalidCursor: the cursor isn't one a page returned, or the sort is by user.
+var ErrInvalidCursor = errors.New("cursor must be a nextCursor from the previous page, sorted by createdAt")
+
+// maxCount caps a page's total: counting every matching entry read the whole
+// table on each page.
+const maxCount = 10000
 
 type AuditLogService struct {
 	auditLogRepository *AuditLogRepository
@@ -115,13 +124,6 @@ func (s *AuditLogService) GetGlobalAuditLogs(
 		return nil, errors.New("only administrators can view global audit logs")
 	}
 
-	limit := request.Limit
-	if limit <= 0 || limit > 1000 {
-		limit = 100
-	}
-
-	offset := max(request.Offset, 0)
-
 	filter := AuditLogFilter{
 		BeforeDate: request.BeforeDate,
 		User:       request.User,
@@ -137,22 +139,7 @@ func (s *AuditLogService) GetGlobalAuditLogs(
 		}
 		filter.TokenID = &tokenID
 	}
-	auditLogs, err := s.auditLogRepository.List(limit, offset, filter)
-	if err != nil {
-		return nil, err
-	}
-
-	total, err := s.auditLogRepository.Count(filter)
-	if err != nil {
-		return nil, err
-	}
-
-	return &GetAuditLogsResponse{
-		AuditLogs: auditLogs,
-		Total:     total,
-		Limit:     limit,
-		Offset:    offset,
-	}, nil
+	return s.page(request, filter)
 }
 
 func (s *AuditLogService) GetUserAuditLogs(
@@ -165,66 +152,90 @@ func (s *AuditLogService) GetUserAuditLogs(
 		return nil, errors.New("insufficient permissions to view user audit logs")
 	}
 
-	limit := request.Limit
-	if limit <= 0 || limit > 1000 {
-		limit = 100
-	}
-
-	offset := max(request.Offset, 0)
-
-	auditLogs, err := s.auditLogRepository.GetByUser(targetUserID, limit, offset, request.BeforeDate)
-	if err != nil {
-		return nil, err
-	}
-
-	// The full count, not the page length, or a full page looks like the last one.
-	total, err := s.auditLogRepository.CountByUser(targetUserID, request.BeforeDate)
-	if err != nil {
-		return nil, err
-	}
-
-	return &GetAuditLogsResponse{
-		AuditLogs: auditLogs,
-		Total:     total,
-		Limit:     limit,
-		Offset:    offset,
-	}, nil
+	return s.page(request, AuditLogFilter{UserID: &targetUserID, BeforeDate: request.BeforeDate})
 }
 
 func (s *AuditLogService) GetProjectAuditLogs(
 	projectID uuid.UUID,
 	request *GetAuditLogsRequest,
 ) (*GetAuditLogsResponse, error) {
-	limit := request.Limit
-	if limit <= 0 || limit > 1000 {
-		limit = 100
-	}
-
-	offset := max(request.Offset, 0)
-
-	filter := AuditLogFilter{
+	return s.page(request, AuditLogFilter{
 		ProjectID:  &projectID,
 		BeforeDate: request.BeforeDate,
 		User:       request.User,
 		Action:     request.Action,
 		SortBy:     request.SortBy,
 		SortOrder:  request.SortOrder,
+	})
+}
+
+// page reads one page of filter's entries: after request.Cursor (keyset)
+// when given, else at request.Offset, with a count capped at maxCount.
+func (s *AuditLogService) page(request *GetAuditLogsRequest, filter AuditLogFilter) (*GetAuditLogsResponse, error) {
+	limit := request.Limit
+	if limit <= 0 || limit > 1000 {
+		limit = 100
 	}
-	auditLogs, err := s.auditLogRepository.List(limit, offset, filter)
+	offset := max(request.Offset, 0)
+	if request.Cursor != "" {
+		if filter.SortBy == "user" {
+			return nil, ErrInvalidCursor
+		}
+		cursor, err := decodeCursor(request.Cursor)
+		if err != nil {
+			return nil, err
+		}
+		filter.After, offset = cursor, 0
+	}
+
+	// One entry more than the page says whether there is a next one.
+	auditLogs, err := s.auditLogRepository.List(limit+1, offset, filter)
+	if err != nil {
+		return nil, err
+	}
+	more := len(auditLogs) > limit
+	auditLogs = auditLogs[:min(len(auditLogs), limit)]
+	// The full count, not the page length, or a full page looks like the last one.
+	total, capped, err := s.auditLogRepository.CountUpTo(filter, maxCount)
 	if err != nil {
 		return nil, err
 	}
 
-	// Full count, as in GetUserAuditLogs.
-	total, err := s.auditLogRepository.Count(filter)
-	if err != nil {
-		return nil, err
+	response := &GetAuditLogsResponse{
+		AuditLogs:   auditLogs,
+		Total:       total,
+		TotalCapped: capped,
+		Limit:       limit,
+		Offset:      offset,
 	}
+	if more && filter.SortBy != "user" {
+		last := auditLogs[len(auditLogs)-1]
+		response.NextCursor = encodeCursor(AuditLogCursor{CreatedAt: last.CreatedAt, ID: last.ID})
+	}
+	return response, nil
+}
 
-	return &GetAuditLogsResponse{
-		AuditLogs: auditLogs,
-		Total:     total,
-		Limit:     limit,
-		Offset:    offset,
-	}, nil
+func encodeCursor(cursor AuditLogCursor) string {
+	return base64.RawURLEncoding.EncodeToString(
+		[]byte(cursor.CreatedAt.UTC().Format(time.RFC3339Nano) + "|" + cursor.ID.String()))
+}
+
+func decodeCursor(text string) (*AuditLogCursor, error) {
+	raw, err := base64.RawURLEncoding.DecodeString(text)
+	if err != nil {
+		return nil, ErrInvalidCursor
+	}
+	at, id, ok := strings.Cut(string(raw), "|")
+	if !ok {
+		return nil, ErrInvalidCursor
+	}
+	createdAt, err := time.Parse(time.RFC3339Nano, at)
+	if err != nil {
+		return nil, ErrInvalidCursor
+	}
+	entryID, err := uuid.Parse(id)
+	if err != nil {
+		return nil, ErrInvalidCursor
+	}
+	return &AuditLogCursor{CreatedAt: createdAt, ID: entryID}, nil
 }

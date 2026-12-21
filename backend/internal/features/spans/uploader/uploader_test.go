@@ -29,11 +29,7 @@ func resetUploadedSpansSegments(t *testing.T) {
 		return
 	}
 
-	ids := make([]uuid.UUID, len(uploaded))
-	for i, record := range uploaded {
-		ids[i] = record.ID
-	}
-	require.NoError(t, repo.DeleteByIDs(ids))
+	require.NoError(t, repo.DeleteRecords(uploaded))
 }
 
 // seedOneSegment ingests one span that flushes to its own segment (maxRows=1) and returns the

@@ -48,11 +48,7 @@ func CommitMerge(
 		}
 	}
 
-	ids := make([]uuid.UUID, len(sources))
-	for i, source := range sources {
-		ids[i] = source.ID
-	}
-	if err := repo.ReplaceSegments(ids, merged); err != nil {
+	if err := repo.ReplaceSegments(sources, merged); err != nil {
 		// Discard the merge; its rows are either still in the sources or were
 		// deliberately deleted.
 		if cleanupErr := discard([]*SegmentRecord{merged}); cleanupErr != nil {

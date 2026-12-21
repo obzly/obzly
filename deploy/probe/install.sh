@@ -9,9 +9,10 @@
 # the service's environment file. OBZLY_PROBE_CHROMIUM_PATH names a Chromium,
 # Chrome or Edge installed here, for browser monitors.
 #
-# When cosign is installed, checksums.txt must be signed by obzly/obzly's
-# release workflow (releases from v1.2.5); OBZLY_PROBE_SKIP_SIGNATURE=1 skips
-# that, e.g. for an older release.
+# checksums.txt must be signed by obzly/obzly's release workflow (releases
+# from v1.2.5), checked with cosign: without cosign on the PATH nothing is
+# installed. OBZLY_PROBE_SKIP_SIGNATURE=1 skips the signature (only the
+# checksums are checked), e.g. for an older release or a host without cosign.
 set -eu
 
 : "${OBZLY_CONTROL_PLANE_URL:?set OBZLY_CONTROL_PLANE_URL to the control plane address}"
@@ -47,7 +48,8 @@ curl -fsSL -o "$workdir/obzly-probe" "$base/obzly-probe_linux_$arch"
 curl -fsSL -o "$workdir/obzly-probe.service" "$base/obzly-probe.service"
 
 # The signature ties checksums.txt, and so everything below, to the release
-# workflow rather than to whoever serves the download. cosign is optional.
+# workflow rather than to whoever serves the download: a changed download
+# can come with a matching checksums.txt.
 issuer=https://token.actions.githubusercontent.com
 workflow=https://github.com/obzly/obzly/.github/workflows/release.yml
 if [ "${OBZLY_PROBE_SKIP_SIGNATURE:-}" = 1 ]; then
@@ -66,7 +68,10 @@ elif command -v cosign >/dev/null; then
     --certificate-oidc-issuer "$issuer" "$workdir/checksums.txt" ||
     { echo "checksums.txt isn't signed by the obzly/obzly release workflow, not installing" >&2; exit 1; }
 else
-  echo "cosign not found: checking the files against checksums.txt, but not its signature"
+  echo "cosign not found, so the release signature can't be checked: install cosign" \
+    "(https://docs.sigstore.dev/cosign/system_config/installation/), or set" \
+    "OBZLY_PROBE_SKIP_SIGNATURE=1 to install checking only checksums.txt" >&2
+  exit 1
 fi
 
 # Both run as root-installed code, so neither is installed unless it matches

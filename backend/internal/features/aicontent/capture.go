@@ -54,6 +54,10 @@ var contentAttributes = map[string]string{
 	"output_value":               FieldOutput,
 }
 
+// ambiguousContentAttributes are content only on GenAI spans and events;
+// other instrumentation uses the same names for its own values.
+var ambiguousContentAttributes = map[string]bool{"input_value": true, "output_value": true}
+
 // contentAttributePatterns: indexed message attributes (gen_ai.prompt.0.content).
 var contentAttributePatterns = []struct {
 	pattern *regexp.Regexp
@@ -100,19 +104,17 @@ func ExtractFromSpans(projectID uuid.UUID, spans []*spans_core.Span) []*logs_cor
 	var settings *Settings
 	var items []*logs_core.LogItem
 	for _, span := range spans {
-		if !isGenAISpan(span.Attributes) {
-			continue
-		}
-		taken := takeContent(span.Attributes)
+		// Spans without GenAI markers still lose the unambiguous content
+		// keys; "input.value" and friends are only content on a GenAI span.
+		genAI := isGenAISpan(span.Attributes)
+		taken := takeContent(span.Attributes, genAI)
 		kept := span.Events[:0]
 		for _, event := range span.Events {
 			if field, ok := messageEvents[event.Name]; ok {
 				taken.addAll(field, event.Attributes)
 				continue
 			}
-			if strings.HasPrefix(event.Name, "gen_ai.") {
-				taken.merge(takeContent(event.Attributes))
-			}
+			taken.merge(takeContent(event.Attributes, genAI && strings.HasPrefix(event.Name, "gen_ai.")))
 			kept = append(kept, event)
 		}
 		span.Events = kept
@@ -166,12 +168,15 @@ func PrepareLogs(projectID uuid.UUID, items []*logs_core.LogItem) []*logs_core.L
 		case messageEvents[event] != "":
 			taken = &takenContent{}
 			taken.add(messageEvents[event], "", item.Message)
-			taken.merge(takeContent(item.Fields))
+			taken.merge(takeContent(item.Fields, true))
 			dropEvent = true
 		case strings.HasPrefix(event, "gen_ai."):
-			taken = takeContent(item.Fields)
+			taken = takeContent(item.Fields, true)
 		case agentEventContent[event] != nil:
 			taken = takeAgentContent(event, item.Fields)
+			taken.merge(takeContent(item.Fields, false))
+		default:
+			taken = takeContent(item.Fields, false)
 		}
 		if logs_core.IsAIEventName(event) && item.Message != event {
 			if body := strings.TrimSpace(item.Message); body != "" && item.Fields != nil {
@@ -247,13 +252,18 @@ func (t *takenContent) empty() bool {
 }
 
 // takeContent removes content attributes from attributes and returns them.
-func takeContent(attributes map[string]any) *takenContent {
+// Without genAI only the unambiguous ones go (not "input.value").
+func takeContent(attributes map[string]any, genAI bool) *takenContent {
 	taken := &takenContent{}
+	// Runs on every span and log at ingest: skip the sort when nothing matches.
+	if !hasContentKey(attributes, genAI) {
+		return taken
+	}
 	for _, key := range sortedKeys(attributes) {
-		field, indexed := contentField(key)
-		if field == "" {
+		if !isContentKey(key, genAI) {
 			continue
 		}
+		field, indexed := contentField(key)
 		label := ""
 		if indexed {
 			label = key
@@ -280,9 +290,29 @@ func takeAgentContent(event string, fields map[string]any) *takenContent {
 	return taken
 }
 
+func hasContentKey(attributes map[string]any, genAI bool) bool {
+	for key := range attributes {
+		if isContentKey(key, genAI) {
+			return true
+		}
+	}
+	return false
+}
+
+func isContentKey(key string, genAI bool) bool {
+	if !genAI && ambiguousContentAttributes[key] {
+		return false
+	}
+	field, _ := contentField(key)
+	return field != ""
+}
+
 func contentField(key string) (string, bool) {
 	if field, ok := contentAttributes[key]; ok {
 		return field, false
+	}
+	if !strings.HasPrefix(key, "gen_ai_") && !strings.HasPrefix(key, "llm_") {
+		return "", false
 	}
 	for _, p := range contentAttributePatterns {
 		if p.pattern.MatchString(key) {

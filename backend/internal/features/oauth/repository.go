@@ -35,6 +35,14 @@ func (r *OAuthRepository) CountUnusedClientsSince(since time.Time) (int64, error
 	return count, err
 }
 
+// CountUnusedClientsFromSince is CountUnusedClientsSince for one registration source.
+func (r *OAuthRepository) CountUnusedClientsFromSince(source string, since time.Time) (int64, error) {
+	var count int64
+	err := storage.GetDb().Model(&RegisteredClient{}).
+		Where("used_at IS NULL AND registered_from = ? AND created_at > ?", source, since).Count(&count).Error
+	return count, err
+}
+
 func (r *OAuthRepository) MarkClientUsed(clientID string, now time.Time) error {
 	return storage.GetDb().Model(&RegisteredClient{}).
 		Where("client_id = ? AND used_at IS NULL", clientID).Update("used_at", now).Error

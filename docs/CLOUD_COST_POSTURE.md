@@ -63,7 +63,7 @@ Obzly stays read-only: it never changes a resource and never buys a commitment.
 | Collection | `obzly-probe` (the connection's probe group) | Reads exports and APIs with the connection's identity, runs baseline checks, sends results |
 | Storage, lifecycle, recommendations | The Site that owns the connection's destination project | Builds tables from the probe's batches, runs anomalies and recommendations, evaluates budgets |
 | Cost and Posture tabs | Control plane | Fan out to Sites through the proxy, like Infrastructure; merge per currency |
-| Saved views | Control plane | Per user, optionally shared with everyone |
+| Saved views | Control plane | Per user, optionally shared with one of the owner's organizations |
 
 - **Delivery:** the probe posts each batch to the destination Site's `POST /v1/cloud/cost`
   (gzip JSON), authenticated with the destination project's API key like its other ingest. The
@@ -186,7 +186,8 @@ The source can be changed later without losing history.
   - **Drill-down:** click a row to filter to it and go one level deeper; resource rows open the
     asset. Copy as CSV.
 - **Saved views** (Explorer and Posture Trends):
-  - named, private or shared with everyone, read-only to others, who can save a copy;
+  - named, private or shared with one of the owner's organizations (a user in none counts as the
+    Default organization's), read-only to its other members, who can save a copy;
   - preset ranges stay relative; custom ranges keep their dates;
   - "Edited" shows with Update and Revert; one view per tab can be the user's default.
 
@@ -289,6 +290,10 @@ The source can be changed later without losing history.
   by resource and control, keeping their history.
 - **Scores:** per standard, passed ÷ evaluated controls, like the native consoles. Suppressed
   findings are left out; unknown is never counted as a pass.
+- **Retention:** findings resolved over `POSTURE_RESOLVED_RETENTION_DAYS` (90) ago are deleted
+  with their events, daily scores after `POSTURE_SCORE_RETENTION_DAYS` (1900); cost daily rows after
+  `CLOUD_COST_RETENTION_DAYS` (1900) and anomalies after `COST_ANOMALY_RETENTION_DAYS` (90). Trends
+  periods older than the resolved-findings retention count fewer opened and resolved findings.
 
 ### Views
 
@@ -466,8 +471,9 @@ finding, recommendation or budget needs a project member.
   - `/api/v1/posture/standards`, `/findings`, `PATCH /findings/{id}` (suppress or unsuppress);
   - `/trends`, `/coverage`;
   - `/actions` (and `PATCH` for plan or dismiss).
-- **Control plane:** `/api/v1/saved-views` (CRUD; a shared view is read-only to everyone but its
-  owner), plus each user's default view per tab.
+- **Control plane:** `/api/v1/saved-views` (CRUD; a shared view is seen by its organization's
+  members and is read-only to all but its owner), plus each user's default view per tab. MCP tokens
+  limited to some sites or projects can't read saved views, which span all of them.
 - **MCP:** read-only tools `cost_summary`, `cost_explore`, `cost_anomalies`, `cost_budgets`,
   `cost_recommendations` (with flagged commitments), `posture_scores`, `posture_findings` and
   `posture_coverage`. Each is scoped to the caller's projects, and resource names and tags

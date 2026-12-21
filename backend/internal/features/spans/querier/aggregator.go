@@ -41,6 +41,7 @@ type rowScanner interface {
 // optional (time series, stacked time series or top-N); Metric picks what
 // is measured per group. Percentiles come from the duration histogram.
 func (q *SpanQuerier) ExecuteAggregation(
+	ctx context.Context,
 	projectID uuid.UUID,
 	request *spans_core.AggregationRequestDTO,
 ) (*spans_core.AggregationResponseDTO, error) {
@@ -80,7 +81,7 @@ func (q *SpanQuerier) ExecuteAggregation(
 
 	plan := buildSpanAggregationPlan(request)
 	buckets := make([]spans_core.AggregationBucketDTO, 0, defaultAggregationLimit)
-	_, err := q.runStats(context.Background(), projectID, statsQuery{
+	_, err := q.runStats(ctx, projectID, statsQuery{
 		schema:     spanStats,
 		ranges:     []interval{{start: from, end: to, includeEnd: true}},
 		hints:      hints,

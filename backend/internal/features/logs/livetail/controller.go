@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,10 +17,24 @@ import (
 	"github.com/google/uuid"
 )
 
+// heartbeatInterval keeps the connection alive (and resets proxy idle
+// timeouts) between sparse matches; it is also the tail slot's refresh
+// cadence and how often the viewer's access is checked again. maxTailAge
+// ends a tail with an "end" frame (reason maxAgeEndReason); the client
+// opens a new one, which signs in and checks access afresh.
+const defaultHeartbeatInterval = 15 * time.Second
+
+var (
+	heartbeatInterval = defaultHeartbeatInterval
+	maxTailAge        = 4 * time.Hour
+)
+
 const (
-	// heartbeatInterval keeps the connection alive (and resets proxy idle
-	// timeouts) between sparse matches; it is also the tail slot's refresh cadence.
-	heartbeatInterval = 15 * time.Second
+	maxAgeEndReason    = "max_age"
+	forbiddenEndReason = "forbidden"
+)
+
+const (
 	// logFlushInterval coalesces bursts of matching logs into fewer Write+Flush
 	// calls, short enough that viewers don't notice the delay.
 	logFlushInterval = 150 * time.Millisecond
@@ -40,7 +55,8 @@ func (c *Controller) RegisterRoutes(router *gin.RouterGroup) {
 	router.POST("/logs/tail/:projectId", c.TailLogs)
 }
 
-// TailLogs streams NDJSON tailFrames until the client disconnects. POST
+// TailLogs streams NDJSON tailFrames until the client disconnects, the
+// viewer loses access, or maxTailAge passes ("end" frame). POST
 // rather than EventSource GET so the filter is a JSON body and the normal
 // Authorization header works.
 //
@@ -75,6 +91,8 @@ func (c *Controller) TailLogs(ctx *gin.Context) {
 		return
 	}
 
+	token := strings.TrimPrefix(ctx.GetHeader("Authorization"), "Bearer ")
+
 	var request TailRequestDTO
 	if err := ctx.ShouldBindJSON(&request); err != nil {
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request format"})
@@ -92,7 +110,8 @@ func (c *Controller) TailLogs(ctx *gin.Context) {
 
 	// Acquired after the access check but before any header is written, so a
 	// rejection is a normal 429 JSON body, not a stream that goes silent.
-	if err := c.concurrentTailLimiter.AcquireTailSlot(user.ID); err != nil {
+	releaseSlot, err := c.concurrentTailLimiter.AcquireTailSlot(user.ID)
+	if err != nil {
 		if errors.Is(err, ErrTooManyConcurrentTails) {
 			ctx.JSON(http.StatusTooManyRequests, gin.H{"error": err.Error()})
 		} else {
@@ -100,7 +119,7 @@ func (c *Controller) TailLogs(ctx *gin.Context) {
 		}
 		return
 	}
-	defer c.concurrentTailLimiter.ReleaseTailSlot(user.ID)
+	defer releaseSlot()
 
 	flusher, canFlush := ctx.Writer.(http.Flusher)
 	if !canFlush {
@@ -187,14 +206,29 @@ func (c *Controller) TailLogs(ctx *gin.Context) {
 
 		ticker := time.NewTicker(heartbeatInterval)
 		defer ticker.Stop()
+		maxAge := time.NewTimer(maxTailAge)
+		defer maxAge.Stop()
+		end := func(reason string) {
+			_ = flushLogBuffer()
+			_ = writeFrame(tailFrame{Type: "end", Reason: reason})
+			endTail()
+		}
 		for {
 			select {
 			case <-requestCtx.Done():
 				return
 			case <-stopHeartbeat:
 				return
+			case <-maxAge.C:
+				end(maxAgeEndReason)
+				return
 			case <-ticker.C:
-				c.concurrentTailLimiter.RefreshTailSlot(user.ID)
+				// A sign-out, a deactivated account or a removed membership
+				// ends the tail; a check that can't run now doesn't.
+				if err := c.service.Recheck(projectID, token); err != nil && !errors.Is(err, ErrAccessUnknown) {
+					end(forbiddenEndReason)
+					return
+				}
 				if writeFrame(tailFrame{Type: "heartbeat"}) != nil {
 					return
 				}

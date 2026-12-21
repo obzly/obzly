@@ -36,6 +36,7 @@ func createConnectorWithEmailPolicy(
 			RequireVerifiedEmail: requireVerified,
 			ButtonLabel:          "Continue",
 			Enabled:              true,
+			MFACode:              stepUp(admin.Token),
 		},
 		http.StatusOK, &connector,
 	)

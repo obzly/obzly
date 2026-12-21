@@ -86,7 +86,7 @@ func (c *SpanCompactor) CompactSmallSegments(
 	projectID uuid.UUID, sampling spans_core.SpanSampling,
 ) (*CompactionResult, error) {
 	segments.SweepDue(c.objectStore, []string{streamSpans})
-	records, err := c.segmentRepo.ListByProject(projectID, streamSpans)
+	records, err := c.segmentRepo.ListCompactable(projectID, streamSpans)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list segments: %w", err)
 	}
@@ -94,7 +94,7 @@ func (c *SpanCompactor) CompactSmallSegments(
 	result := &CompactionResult{}
 
 	plan := segments.PlanCompaction(segments.Compactable(records), time.Now().UTC())
-	if err := c.segmentRepo.SetLevel(idsOf(plan.Promote), segments.LevelCompacted); err != nil {
+	if err := c.segmentRepo.SetLevel(plan.Promote, segments.LevelCompacted); err != nil {
 		return result, fmt.Errorf("failed to promote segments: %w", err)
 	}
 
@@ -114,8 +114,14 @@ func (c *SpanCompactor) CompactSmallSegments(
 		var whereArgs []any
 		if planned.Level == segments.LevelCold && sampling.Active() {
 			day := dayOf(group[0])
+			// Every level's files of the day, cold ones included, which the
+			// compaction listing leaves out.
+			dayRecords, err := c.segmentRepo.ListSlimBetween(projectID, streamSpans, day, day.Add(24*time.Hour))
+			if err != nil {
+				return result, fmt.Errorf("failed to list the day's segments: %w", err)
+			}
 			var siblings []*segments.SegmentRecord
-			for _, record := range records {
+			for _, record := range dayRecords {
 				if dayOf(record).Equal(day) {
 					siblings = append(siblings, record)
 				}
@@ -130,7 +136,10 @@ func (c *SpanCompactor) CompactSmallSegments(
 			where, whereArgs = samplingFilter(siblings, sampling)
 		}
 
-		if err := c.segmentRepo.RecordCompactionAttempt(idsOf(group)); err != nil {
+		if err := c.segmentRepo.LoadStats(group); err != nil {
+			return result, err
+		}
+		if err := c.segmentRepo.RecordCompactionAttempt(group); err != nil {
 			return result, fmt.Errorf("failed to record compaction attempt: %w", err)
 		}
 		merged, err := c.compactor.MergeSegmentsWhere(group, c.dataDir, planned.Level, where, whereArgs)
@@ -181,16 +190,9 @@ func (c *SpanCompactor) EnforceRetention(projectID uuid.UUID, maxLifeDays int) (
 }
 
 func (c *SpanCompactor) DeleteSegmentsOlderThan(projectID uuid.UUID, cutoff time.Time) (int, error) {
-	records, err := c.segmentRepo.ListByProject(projectID, streamSpans)
+	expired, err := c.segmentRepo.ListExpired(projectID, streamSpans, cutoff)
 	if err != nil {
 		return 0, fmt.Errorf("failed to list segments: %w", err)
-	}
-
-	var expired []*segments.SegmentRecord
-	for _, record := range records {
-		if record.MaxTime.Before(cutoff) {
-			expired = append(expired, record)
-		}
 	}
 	if len(expired) == 0 {
 		return 0, nil
@@ -221,7 +223,7 @@ func (c *SpanCompactor) DeleteAllForProject(projectID uuid.UUID) (int, error) {
 // deleteSegments removes catalog rows before files: a stale catalog row
 // fails every query, a stale file only leaks disk.
 func (c *SpanCompactor) deleteSegments(records []*segments.SegmentRecord) error {
-	if err := c.segmentRepo.DeleteByIDs(idsOf(records)); err != nil {
+	if err := c.segmentRepo.DeleteRecords(records); err != nil {
 		return err
 	}
 
@@ -239,14 +241,6 @@ func (c *SpanCompactor) deleteSegmentData(records []*segments.SegmentRecord) err
 // dropped before it replaced its sources) at once.
 func (c *SpanCompactor) discardSegmentData(records []*segments.SegmentRecord) error {
 	return segments.DeleteNow(context.Background(), c.compactor, c.objectStore, records, nil)
-}
-
-func idsOf(records []*segments.SegmentRecord) []uuid.UUID {
-	ids := make([]uuid.UUID, len(records))
-	for i, record := range records {
-		ids[i] = record.ID
-	}
-	return ids
 }
 
 // MigrateLegacySegment rewrites one version 1 segment with normalized names

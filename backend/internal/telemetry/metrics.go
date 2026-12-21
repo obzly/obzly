@@ -117,6 +117,18 @@ var (
 		Help:      "Rate-limit decisions made by a replica's own bucket because Valkey was unreachable.",
 	})
 
+	LiveTailDroppedBatches = factory.NewCounter(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "live_tail_dropped_batches_total",
+		Help:      "Ingested batches not shown on Live Tail because this replica already had as many tail publishes in flight as it allows.",
+	})
+
+	UntrustedForwardedFor = factory.NewCounter(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "untrusted_forwarded_for_total",
+		Help:      "Requests carrying X-Forwarded-For from a peer not in TRUSTED_PROXIES; their client IP is the peer's.",
+	})
+
 	ValkeyUnreachable = factory.NewCounter(prometheus.CounterOpts{
 		Namespace: namespace,
 		Name:      "valkey_unreachable_total",
@@ -421,6 +433,12 @@ var (
 		Help:      "Segments an ID search skipped because their token filter lacks the ID (never downloaded or scanned).",
 	})
 
+	TraceFilterSkips = factory.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "trace_filter_skipped_segments_total",
+		Help:      "Segments a lookup by trace id skipped because their trace filter lacks the trace, by stream.",
+	}, []string{"stream"})
+
 	QueryPartitionCache = factory.NewCounterVec(prometheus.CounterOpts{
 		Namespace: namespace,
 		Name:      "query_partition_cache_total",
@@ -505,6 +523,19 @@ var (
 		Name:      "ingest_held_messages",
 		Help:      "JetStream batches this worker holds unacked until their rows are in an uploaded segment.",
 	}, []string{"signal"})
+
+	IngestBufferedBytes = factory.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: namespace,
+		Name:      "ingest_buffered_bytes",
+		Help:      "Bytes of JetStream batches this worker holds not yet written to a segment (INGEST_BUFFER_MAX_BYTES caps all signals together).",
+	}, []string{"signal"})
+
+	IngestForcedFlushes = factory.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "ingest_forced_flushes_total",
+		Help: "Project buffers written before their target size or max age: budget (the worker's " +
+			"INGEST_BUFFER_MAX_BYTES was reached) or pending (a shard held half of INGEST_MAX_ACK_PENDING).",
+	}, []string{"signal", "reason"})
 
 	IngestOwnedShards = factory.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: namespace,
@@ -615,6 +646,19 @@ var (
 		Name:      "catalog_oldest_pending_upload_age_seconds",
 		Help:      "Age of the oldest segment awaiting upload (upload lag, cluster-wide).",
 	}, []string{"stream"})
+
+	// AI usage rollups. kind: events (Claude Code overview) or llm (LLM overview).
+	AIUsageRollupHoursRead = factory.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "ai_usage_rollup_hours_read_total",
+		Help:      "Closed hours AI usage overviews read from their hourly rollup instead of raw rows.",
+	}, []string{"kind"})
+
+	AIUsageRollupRawRanges = factory.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "ai_usage_rollup_raw_ranges_total",
+		Help:      "Parts of AI usage overview ranges read raw beside rollups (edges, the open hour, stale hours).",
+	}, []string{"kind"})
 )
 
 var latencyBuckets = []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60}

@@ -35,13 +35,18 @@ type QueryJobService struct {
 	queryService *logs_querying.LogQueryService
 	logger       *slog.Logger
 
-	mu       sync.Mutex
-	slots    chan struct{}
-	running  map[string]context.CancelFunc
-	wg       sync.WaitGroup
-	stopping bool
-	replica  string
-	limits   jobLimits
+	mu      sync.Mutex
+	slots   chan struct{}
+	running map[string]context.CancelFunc
+	// finished signals the end of each job running here, so a wait for it
+	// returns at once instead of at its next poll of Valkey.
+	finished map[string]chan struct{}
+	// uploading holds the results this replica is uploading (uploadLater).
+	uploading map[string]chan struct{}
+	wg        sync.WaitGroup
+	stopping  bool
+	replica   string
+	limits    jobLimits
 	// kinds are the document kinds (kinds.go).
 	kinds map[string]documentKind
 }
@@ -149,6 +154,10 @@ func (s *QueryJobService) Start(
 	runCtx, cancel := context.WithTimeout(context.Background(), s.jobTimeout()+queueWait)
 	s.mu.Lock()
 	s.running[id] = cancel
+	if s.finished == nil {
+		s.finished = map[string]chan struct{}{}
+	}
+	s.finished[id] = make(chan struct{})
 	s.wg.Add(1)
 	s.mu.Unlock()
 	go s.run(runCtx, cancel, job, request, user)
@@ -234,6 +243,16 @@ func (s *QueryJobService) Cancel(ctx context.Context, projectID uuid.UUID, id st
 		return nil
 	}
 	if job.Status == StatusDone {
+		// An upload still running here would put the object back.
+		s.mu.Lock()
+		uploading := s.uploading[id]
+		s.mu.Unlock()
+		if uploading != nil {
+			select {
+			case <-uploading:
+			case <-ctx.Done():
+			}
+		}
 		s.results.remove(ctx, job.ProjectID, job.ID, s.isDocument(job.Kind))
 		s.store.removeResult(ctx, job.UserID, job.ID, job.ResultBytes)
 	}
@@ -291,6 +310,9 @@ func (s *QueryJobService) answer(
 		wait = MaxWait
 	}
 	deadline := time.Now().Add(wait)
+	s.mu.Lock()
+	finished := s.finished[id]
+	s.mu.Unlock()
 	for {
 		job, err := s.store.load(ctx, id)
 		if errors.Is(err, errJobNotFound) {
@@ -306,10 +328,17 @@ func (s *QueryJobService) answer(
 		if job.Terminal() || !time.Now().Before(deadline) {
 			return s.toAnswer(ctx, job, offset, limit)
 		}
+		// A job running here signals its end; another replica's is polled.
+		pause := time.Until(deadline)
+		if finished == nil {
+			pause = min(pause, 500*time.Millisecond)
+		}
 		select {
 		case <-ctx.Done():
 			return s.toAnswer(ctx, job, offset, limit)
-		case <-time.After(500 * time.Millisecond):
+		case <-finished:
+			finished = nil
+		case <-time.After(pause):
 		}
 	}
 }
@@ -535,6 +564,10 @@ func (s *QueryJobService) run(
 	defer func() {
 		s.mu.Lock()
 		delete(s.running, job.ID)
+		if finished, ok := s.finished[job.ID]; ok {
+			close(finished)
+			delete(s.finished, job.ID)
+		}
 		s.mu.Unlock()
 		cancel()
 		s.store.markStopped(context.Background(), job.UserID, job.ID)
@@ -840,7 +873,11 @@ func (s *QueryJobService) runDocument(
 	if err := s.store.addResult(saveCtx, job.UserID, job.ID, size, time.Now().UTC().Add(s.results.ttl)); err != nil {
 		s.logger.Warn("Failed to count a query result against its user's quota", "job", job.ID, "error", err)
 	}
-	s.progress(job, func(j *Job) { j.ResultKey, j.ResultBytes = documentKey(j.ProjectID, j.ID), size })
+	async := s.results.store != nil
+	s.progress(job, func(j *Job) {
+		j.ResultKey, j.ResultBytes, j.AsyncUpload = documentKey(j.ProjectID, j.ID), size, async
+	})
+	s.uploadLater(job, s.results.documentPath(job.ProjectID, job.ID), documentKey(job.ProjectID, job.ID))
 	return nil
 }
 
@@ -857,8 +894,56 @@ func (s *QueryJobService) save(ctx context.Context, job *Job, writer *resultWrit
 	if err := s.store.addResult(saveCtx, job.UserID, job.ID, size, time.Now().UTC().Add(s.results.ttl)); err != nil {
 		s.logger.Warn("Failed to count a query result against its user's quota", "job", job.ID, "error", err)
 	}
-	s.progress(job, func(j *Job) { j.ResultKey, j.ResultBytes = objectKey(j.ProjectID, j.ID), size })
+	s.results.keepHot(job.ID, writer)
+	async := s.results.store != nil
+	s.progress(job, func(j *Job) {
+		j.ResultKey, j.ResultBytes, j.AsyncUpload = objectKey(j.ProjectID, j.ID), size, async
+	})
+	s.uploadLater(job, s.results.localPath(job.ProjectID, job.ID), objectKey(job.ProjectID, job.ID))
 	return nil
+}
+
+// uploadLater copies a kept result to object storage in the background: the
+// job is answered from this replica's copy meanwhile, and other replicas
+// wait for the upload's state (resultStore.awaitUpload).
+func (s *QueryJobService) uploadLater(job *Job, path, key string) {
+	if s.results.store == nil {
+		return
+	}
+	id, ttl := job.ID, time.Until(job.ExpiresAt)
+	done := make(chan struct{})
+	s.mu.Lock()
+	if s.uploading == nil {
+		s.uploading = map[string]chan struct{}{}
+	}
+	s.uploading[id] = done
+	s.wg.Add(1)
+	s.mu.Unlock()
+	go func() {
+		defer s.wg.Done()
+		defer func() {
+			s.mu.Lock()
+			delete(s.uploading, id)
+			s.mu.Unlock()
+			close(done)
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), uploadTimeout)
+		defer cancel()
+		state := uploadDone
+		if err := s.results.upload(ctx, path, key); err != nil {
+			state = uploadFailed
+			s.logger.Warn("Failed to upload a query result; only the replica that ran it can serve it",
+				"job", id, "error", err)
+		}
+		if err := s.store.setUploadState(ctx, id, state, ttl); err != nil {
+			s.logger.Warn("Failed to record a query result's upload", "job", id, "error", err)
+		}
+		// A cancel on another replica during the upload had no object to delete yet.
+		if current, err := s.store.load(ctx, id); state == uploadDone && err == nil &&
+			current.Status == StatusCancelled {
+			_ = s.results.store.Delete(ctx, key)
+		}
+	}()
 }
 
 // finish records how the job ended; expired: the job's own time ran out.

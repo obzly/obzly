@@ -47,6 +47,10 @@ type SegmentRecord struct {
 	// acks are confirmed (see IngestSeqs); AckedAt: when they were.
 	IngestSeqs IngestSeqs `json:"ingestSeqs,omitempty" gorm:"column:ingest_seqs"`
 	AckedAt    *time.Time `json:"ackedAt,omitempty"    gorm:"column:acked_at"`
+
+	// slimStats: listed for planning (planningColumns), so Stats holds only
+	// its small keys and must not become a merge's stats (LoadStats).
+	slimStats bool
 }
 
 // IsLegacy reports whether the file predates normalized names.

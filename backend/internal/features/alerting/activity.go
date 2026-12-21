@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"obzly/internal/storage"
+	"obzly/internal/util/retention"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -168,6 +169,7 @@ func (r *repository) countDelivered(ruleID uuid.UUID, at time.Time) error {
 }
 
 func (r *repository) pruneActivity(ctx context.Context, before time.Time) error {
-	return storage.GetDb().WithContext(ctx).
-		Exec("DELETE FROM alert_rule_activity WHERE day < ?::date", before.UTC().Format(dayLayout)).Error
+	_, err := retention.DeleteBatched(ctx, "alert_rule_activity", "day < ?::date",
+		before.UTC().Format(dayLayout))
+	return err
 }

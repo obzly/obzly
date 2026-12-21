@@ -1,6 +1,6 @@
 import { DeleteOutlined, EditOutlined, HolderOutlined } from '@ant-design/icons';
 import { Button, Popconfirm } from 'antd';
-import React, { useMemo } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 // The /legacy entry keeps react-grid-layout v1's runtime API; only the types
 // changed (`Layout` is now the array, `LayoutItem` one item).
 import RGL, { type Layout, WidthProvider } from 'react-grid-layout/legacy';
@@ -13,6 +13,7 @@ import type { TimeRange } from '../../query';
 import { type DashboardFilters, applyFiltersToPanel } from '../lib/dashboardFilters';
 import { applyVariablesToPanel } from '../lib/dashboardVariables';
 import { describePanel } from '../lib/panelDescription';
+import { type PanelQueue, createPanelQueue } from '../lib/panelQueue';
 import { PanelChartComponent } from './PanelChartComponent';
 
 const GridLayout = WidthProvider(RGL);
@@ -20,6 +21,35 @@ const GridLayout = WidthProvider(RGL);
 const GRID_COLUMNS = 12;
 const ROW_HEIGHT_PX = 28;
 const GRID_GAP_PX = 16;
+
+// Panels this close below the fold count as on screen, so they're ready when scrolled to.
+const VISIBLE_MARGIN_PX = 200;
+
+/** Whether the element is on screen, read when asked (the panel queue asks as slots free up). */
+const useIsVisible = (ref: React.RefObject<HTMLElement | null>): (() => boolean) => {
+  const visible = useRef<boolean | undefined>(undefined);
+
+  useEffect(() => {
+    const element = ref.current;
+    if (!element || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) visible.current = entry.isIntersecting;
+      },
+      { rootMargin: `${VISIBLE_MARGIN_PX}px 0px` },
+    );
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [ref]);
+
+  // Before the observer's first report (panels query as they mount), measure.
+  return useCallback(() => {
+    if (visible.current !== undefined) return visible.current;
+    const rect = ref.current?.getBoundingClientRect();
+    if (!rect) return false;
+    return rect.bottom > -VISIBLE_MARGIN_PX && rect.top < window.innerHeight + VISIBLE_MARGIN_PX;
+  }, [ref]);
+};
 
 // Memoized so the filtered panel keeps its identity across grid re-renders;
 // otherwise every drag or state change refetched every panel.
@@ -30,6 +60,7 @@ const DashboardPanelChart = ({
   variableValues,
   timeRange,
   refreshToken,
+  queue,
 }: {
   projectId: string;
   panel: Panel;
@@ -37,7 +68,10 @@ const DashboardPanelChart = ({
   variableValues?: Record<string, string>;
   timeRange: TimeRange;
   refreshToken?: number;
+  queue: PanelQueue;
 }): React.JSX.Element => {
+  const ref = useRef<HTMLDivElement>(null);
+  const isVisible = useIsVisible(ref);
   const derivedPanel = useMemo(
     () =>
       applyFiltersToPanel(
@@ -48,12 +82,16 @@ const DashboardPanelChart = ({
   );
 
   return (
-    <PanelChartComponent
-      projectId={projectId}
-      panel={derivedPanel}
-      timeRange={timeRange}
-      refreshToken={refreshToken}
-    />
+    <div ref={ref} className="min-h-0 flex-1 px-3 pb-3">
+      <PanelChartComponent
+        projectId={projectId}
+        panel={derivedPanel}
+        timeRange={timeRange}
+        refreshToken={refreshToken}
+        queue={queue}
+        isVisible={isVisible}
+      />
+    </div>
   );
 };
 
@@ -82,6 +120,8 @@ export const DashboardGridComponent = ({
   onEditPanel,
   onDeletePanel,
 }: Props): React.JSX.Element => {
+  // One per dashboard view: its panels take turns querying the Site.
+  const [queue] = useState(createPanelQueue);
   const layout: Layout = panels.map((panel) => ({
     i: panel.id,
     x: panel.gridPos.x,
@@ -176,16 +216,15 @@ export const DashboardGridComponent = ({
             )}
           </div>
 
-          <div className="min-h-0 flex-1 px-3 pb-3">
-            <DashboardPanelChart
-              projectId={projectId}
-              panel={panel}
-              filters={filters}
-              variableValues={variableValues}
-              timeRange={timeRange}
-              refreshToken={refreshToken}
-            />
-          </div>
+          <DashboardPanelChart
+            projectId={projectId}
+            panel={panel}
+            filters={filters}
+            variableValues={variableValues}
+            timeRange={timeRange}
+            refreshToken={refreshToken}
+            queue={queue}
+          />
         </section>
       ))}
     </GridLayout>

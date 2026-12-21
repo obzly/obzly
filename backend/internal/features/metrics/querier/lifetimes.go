@@ -80,7 +80,7 @@ func (q *MetricQuerier) ListSeriesLifetimes(
 			return nil, fmt.Errorf("failed to list series lifetimes: %w", err)
 		}
 		// The query-time tail's samples have no series rows yet.
-		tail := segments.AppendTail(context.Background(), q.tail, projectID, "metrics", nil,
+		tail := segments.AppendTail(ctx, q.tail, projectID, "metrics", nil,
 			request.ActiveSince, now, nil)
 		if len(tail) > 0 {
 			tailRequest := query.Request{LocalFiles: tail}
@@ -96,7 +96,7 @@ func (q *MetricQuerier) ListSeriesLifetimes(
 		if err != nil {
 			return nil, fmt.Errorf("failed to list segments for project: %w", err)
 		}
-		tail := segments.AppendTail(context.Background(), q.tail, projectID, "metrics", records,
+		tail := segments.AppendTail(ctx, q.tail, projectID, "metrics", records,
 			request.ActiveSince, now, nil)
 		samples := query.Request{Segments: records, LocalFiles: tail}
 		if err := q.lifetimesInto(ctx, byID, lifetimeSource{

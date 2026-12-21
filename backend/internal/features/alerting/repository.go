@@ -57,9 +57,12 @@ func (r *repository) rules(projectID uuid.UUID) ([]*AlertRule, error) {
 	return rules, r.attachChannels(rules)
 }
 
-func (r *repository) enabledRules() ([]*AlertRule, error) {
+// dueRules are the enabled rules whose interval has passed at now.
+func (r *repository) dueRules(now time.Time) ([]*AlertRule, error) {
 	var rules []*AlertRule
-	if err := storage.GetDb().Where("enabled").Find(&rules).Error; err != nil {
+	if err := storage.GetDb().
+		Where("enabled AND (last_eval_at IS NULL OR last_eval_at + interval_seconds * interval '1 second' <= ?)", now).
+		Find(&rules).Error; err != nil {
 		return nil, err
 	}
 	return rules, r.attachChannels(rules)

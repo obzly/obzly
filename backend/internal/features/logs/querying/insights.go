@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"obzly/internal/authz"
@@ -22,6 +24,8 @@ import (
 	users_models "obzly/internal/features/users/models"
 
 	"github.com/google/uuid"
+	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/singleflight"
 )
 
 // The Logs page's Patterns, Volume & noise and Health map tabs and its
@@ -93,15 +97,20 @@ var (
 )
 
 // counter runs an insight's aggregations, remembering whether any reached
-// the row cap.
+// the row cap. Its aggregations may run concurrently.
 type counter struct {
 	ctx       context.Context
 	projectID uuid.UUID
 	budget    int64
-	partial   bool
+	partial   atomic.Bool
 	started   time.Time
+	mu        sync.Mutex
 	steps     []string
 }
+
+// insightFlights: one computation per cache key at a time; the Logs page's
+// tabs and several users opening the same view no longer each read it.
+var insightFlights singleflight.Group
 
 // ExecutePatternTrends is the Patterns tab: pattern counts per bucket, with
 // each pattern's level, services, sample and change against earlier windows.
@@ -171,7 +180,8 @@ func (s *LogQueryService) ExecuteExplain(
 	curTotal, baseTotal := counted.Totals[0], counted.Totals[1]
 
 	response := &logs_core.ExplainResponseDTO{
-		CurrentTotal: curTotal, BaselineTotal: baseTotal, Fields: []logs_core.ExplainFieldDTO{}, Partial: c.partial,
+		CurrentTotal: curTotal, BaselineTotal: baseTotal, Fields: []logs_core.ExplainFieldDTO{},
+		Partial: c.partial.Load(),
 	}
 	type scored struct {
 		field logs_core.ExplainFieldDTO
@@ -308,6 +318,15 @@ func (s *LogQueryService) patternTrends(
 	defer s.logSlowInsight("patterns", c)
 	hashField := logs_core.PatternHashField
 
+	// Every line's series doesn't depend on the patterns: read alongside.
+	var totals map[string]map[int64]int64
+	totalsRead, _ := errgroup.WithContext(ctx)
+	totalsRead.Go(func() (err error) {
+		totals, err = c.series(request.Query, "", from, end, bucket)
+		return err
+	})
+	defer func() { _ = totalsRead.Wait() }()
+
 	// Each pattern's lines now (w0) and 24 h earlier (w1), compared in the
 	// merge: the biggest, the new candidates, the spiking and the dropping
 	// patterns come back, and how many of each.
@@ -370,7 +389,7 @@ func (s *LogQueryService) patternTrends(
 		}
 	}
 	if counted.Selections[1].Truncated() {
-		c.partial = true
+		c.partial.Store(true)
 	}
 	dropCount := int(counted.Selections[3].Matched)
 	// Regrouped by the current pattern version: neither new nor dropping.
@@ -418,27 +437,8 @@ func (s *LogQueryService) patternTrends(
 	}
 	if len(listed) == 0 {
 		response.Other = make([]int64, len(response.Buckets))
-		response.Partial = c.partial
+		response.Partial = c.partial.Load()
 		return response, nil
-	}
-
-	series, err := c.series(andQuery(request.Query, inCondition(hashField, listed)), hashField, from, end, bucket)
-	if err != nil {
-		return nil, err
-	}
-	totals, err := c.series(request.Query, "", from, end, bucket)
-	if err != nil {
-		return nil, err
-	}
-	bucketIndex := map[int64]int{}
-	for i, start := range response.Buckets {
-		bucketIndex[start.UnixMilli()] = i
-	}
-	response.Other = make([]int64, len(response.Buckets))
-	for at, count := range totals[""] {
-		if i, ok := bucketIndex[at]; ok {
-			response.Other[i] += count
-		}
 	}
 
 	var present, absent []string
@@ -449,6 +449,7 @@ func (s *LogQueryService) patternTrends(
 			absent = append(absent, hash)
 		}
 	}
+	var mu sync.Mutex
 	meta := map[string]*patternMeta{}
 	samples := map[string]logs_core.PatternSampleDTO{}
 	describe := func(hashes []string, from, to time.Time) error {
@@ -460,6 +461,14 @@ func (s *LogQueryService) patternTrends(
 		if err != nil {
 			return err
 		}
+		found, err := c.samples(&logs_core.PatternSamplesRequestDTO{
+			Query: request.Query, TimeRange: &logs_core.TimeRangeDTO{From: &from, To: &to}, Hashes: hashes,
+		})
+		if err != nil {
+			return err
+		}
+		mu.Lock()
+		defer mu.Unlock()
 		for _, row := range rows {
 			parts, count := logs_core.SplitGroupKey(row.Key, 3), row.Counts[0]
 			entry := meta[parts[0]]
@@ -472,22 +481,35 @@ func (s *LogQueryService) patternTrends(
 				entry.services[parts[2]] += count
 			}
 		}
-		found, err := c.samples(&logs_core.PatternSamplesRequestDTO{
-			Query: request.Query, TimeRange: &logs_core.TimeRangeDTO{From: &from, To: &to}, Hashes: hashes,
-		})
-		if err != nil {
-			return err
-		}
 		for hash, sample := range found {
 			samples[hash] = sample
 		}
 		return nil
 	}
-	if err := describe(present, from, end); err != nil {
+	// The listed patterns' series and descriptions are independent reads.
+	var series map[string]map[int64]int64
+	reads, _ := errgroup.WithContext(ctx)
+	reads.Go(func() (err error) {
+		series, err = c.series(andQuery(request.Query, inCondition(hashField, listed)), hashField, from, end, bucket)
+		return err
+	})
+	reads.Go(func() error { return describe(present, from, end) })
+	reads.Go(func() error { return describe(absent, from.Add(-day), end.Add(-day)) })
+	if err := reads.Wait(); err != nil {
 		return nil, err
 	}
-	if err := describe(absent, from.Add(-day), end.Add(-day)); err != nil {
+	if err := totalsRead.Wait(); err != nil {
 		return nil, err
+	}
+	bucketIndex := map[int64]int{}
+	for i, start := range response.Buckets {
+		bucketIndex[start.UnixMilli()] = i
+	}
+	response.Other = make([]int64, len(response.Buckets))
+	for at, count := range totals[""] {
+		if i, ok := bucketIndex[at]; ok {
+			response.Other[i] += count
+		}
 	}
 
 	for _, hash := range listed {
@@ -515,7 +537,7 @@ func (s *LogQueryService) patternTrends(
 	for i := range response.Other {
 		response.Other[i] = max(response.Other[i], 0)
 	}
-	response.Partial = c.partial
+	response.Partial = c.partial.Load()
 	return response, nil
 }
 
@@ -584,13 +606,50 @@ func (s *LogQueryService) volume(
 		windows = append(windows, logs_core.CountWindowDTO{From: at, To: minTime(at.Add(day-time.Nanosecond), now)})
 		sums = append(sums, "w"+strconv.Itoa(i))
 	}
-	perService, err := c.count(&logs_core.GroupWindowsRequestDTO{
-		GroupField: "service_name", Windows: windows,
-		Selections: []logs_core.GroupSelectionDTO{
-			{OrderBy: strings.Join(sums, " + ") + " DESC", Limit: volumeTopServices},
-		},
+	// The five reads are independent: run together, the tab waits for the
+	// slowest, not their sum.
+	var perService, soFar, noisy *logs_core.GroupWindowsResponseDTO
+	var levels []logs_core.GroupCountsDTO
+	var stats *logs_core.LogsStatsDTO
+	reads, _ := errgroup.WithContext(ctx)
+	reads.Go(func() (err error) {
+		perService, err = c.count(&logs_core.GroupWindowsRequestDTO{
+			GroupField: "service_name", Windows: windows,
+			Selections: []logs_core.GroupSelectionDTO{
+				{OrderBy: strings.Join(sums, " + ") + " DESC", Limit: volumeTopServices},
+			},
+		})
+		return err
 	})
-	if err != nil {
+	reads.Go(func() (err error) {
+		levels, err = c.top(nil, "level", weekAgo, now, insightGroupLimit)
+		return err
+	})
+	reads.Go(func() (err error) {
+		soFar, err = c.count(&logs_core.GroupWindowsRequestDTO{Windows: []logs_core.CountWindowDTO{
+			{From: today, To: now.Add(-time.Nanosecond)},
+			{From: today.Add(-day), To: now.Add(-day - time.Nanosecond)},
+		}})
+		return err
+	})
+	reads.Go(func() (err error) {
+		stats, err = logs_core.GetLogCoreRepository().GetProjectLogStats(projectID)
+		if err != nil {
+			return fmt.Errorf("failed to read log stats: %w", err)
+		}
+		return nil
+	})
+	reads.Go(func() (err error) {
+		noisy, err = c.count(&logs_core.GroupWindowsRequestDTO{
+			GroupField: logs_core.JoinGroupFields(logs_core.PatternHashField, "service_name", "level"),
+			Windows:    []logs_core.CountWindowDTO{{From: weekAgo, To: now}},
+			Selections: []logs_core.GroupSelectionDTO{
+				{Where: "length(split_part(key, chr(31), 1)) > 0", Limit: volumeNoisyPatterns},
+			},
+		})
+		return err
+	})
+	if err := reads.Wait(); err != nil {
 		return nil, err
 	}
 	perDay := newDayCounts(days)
@@ -617,42 +676,17 @@ func (s *LogQueryService) volume(
 		response.Services = append(response.Services, other)
 	}
 
-	levels, err := c.top(nil, "level", weekAgo, now, insightGroupLimit)
-	if err != nil {
-		return nil, err
-	}
 	for _, level := range levels {
 		response.Levels = append(response.Levels, logs_core.VolumeCountDTO{Name: level.Key, Count: level.Counts[0]})
 	}
-	soFar, err := c.count(&logs_core.GroupWindowsRequestDTO{Windows: []logs_core.CountWindowDTO{
-		{From: today, To: now.Add(-time.Nanosecond)},
-		{From: today.Add(-day), To: now.Add(-day - time.Nanosecond)},
-	}})
-	if err != nil {
-		return nil, err
-	}
 	response.Today, response.YesterdaySoFar = soFar.Totals[0], soFar.Totals[1]
 
-	stats, err := logs_core.GetLogCoreRepository().GetProjectLogStats(projectID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read log stats: %w", err)
-	}
 	if stats != nil && stats.TotalLogs > 0 {
 		response.StoredBytes = int64(stats.TotalSizeMB * 1024 * 1024)
 		response.BytesPerLine = stats.TotalSizeMB * 1024 * 1024 / float64(stats.TotalLogs)
 		response.RawBytesPerLine = stats.RawSizeMB * 1024 * 1024 / float64(stats.TotalLogs)
 	}
 
-	noisy, err := c.count(&logs_core.GroupWindowsRequestDTO{
-		GroupField: logs_core.JoinGroupFields(logs_core.PatternHashField, "service_name", "level"),
-		Windows:    []logs_core.CountWindowDTO{{From: weekAgo, To: now}},
-		Selections: []logs_core.GroupSelectionDTO{
-			{Where: "length(split_part(key, chr(31), 1)) > 0", Limit: volumeNoisyPatterns},
-		},
-	})
-	if err != nil {
-		return nil, err
-	}
 	activeDays := 0
 	for i := max(days-volumeNoisyDays, 0); i < days; i++ {
 		if perDay[i] > 0 {
@@ -686,7 +720,7 @@ func (s *LogQueryService) volume(
 			}
 		}
 	}
-	response.Partial = c.partial
+	response.Partial = c.partial.Load()
 	return response, nil
 }
 
@@ -781,7 +815,7 @@ func (s *LogQueryService) healthMap(
 	if grouped.Truncated() {
 		// Each key left out is about one tile (a workload's services split it).
 		response.HiddenTiles += int(grouped.Matched) - len(grouped.Rows)
-		c.partial = true
+		c.partial.Store(true)
 	}
 	groupIndex := map[string]int{}
 	for _, key := range keys {
@@ -799,7 +833,7 @@ func (s *LogQueryService) healthMap(
 	sort.SliceStable(response.Groups, func(i, j int) bool {
 		return response.Groups[i].Total > response.Groups[j].Total
 	})
-	response.Partial = c.partial
+	response.Partial = c.partial.Load()
 	return response, nil
 }
 
@@ -827,7 +861,7 @@ func (s *LogQueryService) beginInsight(
 			return nil, invalid("the time range can be at most 31 days")
 		}
 	}
-	release, err := s.querySlot(ctx, user.ID)
+	release, err := s.querySlot(ctx, user.ID, projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -883,7 +917,7 @@ func (c *counter) top(
 		return nil, err
 	}
 	if counted.Selections[0].Truncated() {
-		c.partial = true
+		c.partial.Store(true)
 	}
 	return counted.Selections[0].Rows, nil
 }
@@ -904,7 +938,7 @@ func (c *counter) series(
 		return nil, err
 	}
 	if len(response.Buckets) >= insightGroupLimit {
-		c.partial = true
+		c.partial.Store(true)
 	}
 	series := map[string]map[int64]int64{}
 	for _, bucket := range response.Buckets {
@@ -932,17 +966,35 @@ func cachedInsight[T any](
 			}
 		}
 	}
-	response, err := compute()
-	if err != nil || s.cache == nil {
-		return response, err
-	}
-	if encoded, err := json.Marshal(response); err == nil {
-		if err := s.cache.Do(ctx, s.cache.B().Set().Key(key).Value(string(encoded)).
-			Ex(insightCacheTTL).Build()).Error(); err != nil {
-			s.logger.Warn("failed to cache log insight", slog.String("error", err.Error()))
+	flight := insightFlights.DoChan(key, func() (any, error) {
+		response, err := compute()
+		if err != nil || s.cache == nil {
+			return response, err
 		}
+		if encoded, err := json.Marshal(response); err == nil {
+			if err := s.cache.Do(ctx, s.cache.B().Set().Key(key).Value(string(encoded)).
+				Ex(insightCacheTTL).Build()).Error(); err != nil {
+				s.logger.Warn("failed to cache log insight", slog.String("error", err.Error()))
+			}
+		}
+		return response, nil
+	})
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case result := <-flight:
+		// The computing caller left (its context ended): this one, still
+		// here, computes on its own.
+		if result.Err != nil && ctx.Err() == nil &&
+			(errors.Is(result.Err, context.Canceled) || errors.Is(result.Err, context.DeadlineExceeded)) {
+			return compute()
+		}
+		if result.Err != nil {
+			return nil, result.Err
+		}
+		response, _ := result.Val.(*T)
+		return response, nil
 	}
-	return response, nil
 }
 
 func insightKey(kind string, projectID uuid.UUID, request any) string {
@@ -1085,6 +1137,8 @@ func newDayCounts(days int) []int64 {
 }
 
 func (c *counter) timed(name string, span time.Duration, started time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.steps = append(c.steps, fmt.Sprintf("%s over %s: %s",
 		name, span.Round(time.Minute), time.Since(started).Round(10*time.Millisecond)))
 }

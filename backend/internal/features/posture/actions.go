@@ -219,7 +219,8 @@ func (actionState) TableName() string { return "posture_action_states" }
 func (s *Service) Actions(ctx context.Context, projects []uuid.UUID) (*ActionsDTO, error) {
 	db := storage.GetDb().WithContext(ctx)
 	var open []Finding
-	if err := db.Where("project_id IN ? AND status = ?", projects, StatusOpen).Find(&open).Error; err != nil {
+	if err := db.Omit(listOmits...).Where("project_id IN ? AND status = ?", projects, StatusOpen).
+		Find(&open).Error; err != nil {
 		return nil, err
 	}
 	var runs []scopeRun
@@ -605,7 +606,7 @@ func plannedOutcomes(db *gorm.DB, planned []actionState) ([]Action, error) {
 		ids = append(ids, state.FindingIDs...)
 	}
 	var findings []Finding
-	if err := db.Where("id IN ?", ids).Find(&findings).Error; err != nil {
+	if err := db.Omit(listOmits...).Where("id IN ?", ids).Find(&findings).Error; err != nil {
 		return nil, err
 	}
 	byID := map[uuid.UUID]Finding{}

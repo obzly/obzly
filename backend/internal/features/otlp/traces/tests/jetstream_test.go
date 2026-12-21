@@ -1,6 +1,7 @@
 package otlp_traces_tests
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 	"testing"
@@ -58,7 +59,7 @@ func storedSpans(t *testing.T, projectID uuid.UUID) int {
 	t.Helper()
 	from, to := time.Now().UTC().Add(-time.Hour), time.Now().UTC().Add(time.Hour)
 	trace, err := spans_core.GetSpanCoreRepository().GetTrace(
-		projectID, "0102030405060708090a0b0c0d0e0f10", &spans_core.TimeRangeDTO{From: &from, To: &to},
+		context.Background(), projectID, "0102030405060708090a0b0c0d0e0f10", &spans_core.TimeRangeDTO{From: &from, To: &to},
 	)
 	if err != nil || trace == nil {
 		return 0

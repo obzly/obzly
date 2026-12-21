@@ -14,9 +14,12 @@ import (
 	users_dto "obzly/internal/features/users/dto"
 	users_enums "obzly/internal/features/users/enums"
 	users_testing "obzly/internal/features/users/testing"
+	"obzly/internal/storage"
+	"obzly/internal/util/rate_limit"
 	test_utils "obzly/internal/util/testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -156,6 +159,31 @@ func Test_OAuth_ConnectedApp_RevokeStopsItsTokens(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, postMCP(t, server.URL, tokens["access_token"].(string)))
 }
 
+// Approving an app is like creating a personal token: a stolen session alone
+// can't do it, the user's current code is needed. Denying needs none.
+func Test_OAuth_Approve_NeedsTheUsersMFACode(t *testing.T) {
+	router := createRouter()
+	server := httptest.NewServer(router)
+	defer server.Close()
+	user := users_testing.CreateTestUser(users_enums.UserRoleMember)
+	users_testing.EnableRealMFAForTestUser(user.UserID, user.Email)
+	clientID := registerClient(t, server.URL)
+	params := authorizeParams(clientID, redirectURI, strings.Repeat("v", 50))
+	params["resource"] = server.URL + "/mcp"
+	decision := server.URL + "/api/v1/oauth/authorize/decision"
+
+	params["approve"] = true
+	var body map[string]any
+	postJSON(t, decision, user.Token, params, http.StatusUnprocessableEntity, &body)
+	assert.Equal(t, true, body["mfaRequired"])
+	params["mfaCode"] = "000000"
+	postJSON(t, decision, user.Token, params, http.StatusUnprocessableEntity, nil)
+
+	params["approve"] = false
+	delete(params, "mfaCode")
+	postJSON(t, decision, user.Token, params, http.StatusOK, nil)
+}
+
 func Test_OAuth_UnregisteredRedirect_IsFatalAndNeverRedirects(t *testing.T) {
 	router := createRouter()
 	server := httptest.NewServer(router)
@@ -172,6 +200,9 @@ func Test_OAuth_UnregisteredRedirect_IsFatalAndNeverRedirects(t *testing.T) {
 
 func registerClient(t *testing.T, baseURL string) string {
 	t.Helper()
+	// The package registers more clients than the per-address limit admits
+	// in a few seconds, all from 127.0.0.1; each test starts with a full bucket.
+	resetRegisterLimit(t)
 	body := `{"client_name":"Test Assistant","redirect_uris":["` + redirectURI + `"],"token_endpoint_auth_method":"none"}`
 	resp, err := http.Post(baseURL+"/oauth/register", "application/json", strings.NewReader(body))
 	require.NoError(t, err)
@@ -179,7 +210,10 @@ func registerClient(t *testing.T, baseURL string) string {
 	require.Equal(t, http.StatusCreated, resp.StatusCode)
 	var registered map[string]any
 	require.NoError(t, json.NewDecoder(resp.Body).Decode(&registered))
-	return registered["client_id"].(string)
+	clientID := registered["client_id"].(string)
+	// Unused clients count against the per-address registration cap.
+	t.Cleanup(func() { storage.GetDb().Exec("DELETE FROM oauth_clients WHERE client_id = ?", clientID) })
+	return clientID
 }
 
 func authorizeParams(clientID, redirect, verifier string) map[string]any {
@@ -204,6 +238,7 @@ func authorize(
 	assert.Equal(t, "Test Assistant", info.ClientName)
 
 	params["approve"] = true
+	params["mfaCode"] = users_testing.StepUpCodeForToken(user.Token)
 	var decision struct {
 		RedirectTo string `json:"redirectTo"`
 	}
@@ -253,4 +288,10 @@ func getJSON(t *testing.T, target string) map[string]any {
 	var body map[string]any
 	require.NoError(t, json.NewDecoder(resp.Body).Decode(&body))
 	return body
+}
+
+func resetRegisterLimit(t *testing.T) {
+	t.Helper()
+	key := uuid.NewSHA1(uuid.NameSpaceURL, []byte("oauth:/oauth/register:127.0.0.1"))
+	require.NoError(t, rate_limit.NewRateLimiter().ResetRateLimit(key))
 }

@@ -28,6 +28,25 @@ const ContentSecurityPolicy = "default-src 'self'; " +
 	"form-action 'self'; " +
 	"frame-ancestors 'none'"
 
+// PermissionsPolicy turns off browser features the app never uses, for it and
+// anything injected into it; fullscreen (dashboards) and clipboard writes
+// keep their same-origin default.
+const PermissionsPolicy = "accelerometer=(), browsing-topics=(), camera=(), display-capture=(), " +
+	"geolocation=(), gyroscope=(), hid=(), magnetometer=(), microphone=(), midi=(), payment=(), " +
+	"serial=(), usb=()"
+
+// crossOriginPrefixes are fetched by other sites (browser OTLP exporters,
+// browser-based OAuth and MCP clients): every other response is same-origin
+// only.
+var crossOriginPrefixes = []string{"/v1/", "/ingest/", "/.well-known/", "/oauth/token", "/oauth/register", "/mcp"}
+
+// openerPrefixes get no Cross-Origin-Opener-Policy: the consent page a
+// browser-based OAuth client (an MCP client) may open in a popup, the SSO
+// callback page and the API redirects of a sign-in on the way. Any of them
+// with COOP would cut the popup off from its opener (window.opener null,
+// popup.closed true), which such clients wait on.
+var openerPrefixes = []string{"/oauth/", "/auth/", "/api/", "/sites/"}
+
 // noStorePrefixes are the API paths: user data that must not land in a browser or
 // shared cache. Static assets keep their own caching.
 var noStorePrefixes = []string{"/api/", "/sites/", "/mcp"}
@@ -40,6 +59,11 @@ var noStorePrefixes = []string{"/api/", "/sites/", "/mcp"}
 //   - Referrer-Policy: strict-origin-when-cross-origin - cross-origin
 //     requests never see paths or query strings (project IDs, searches).
 //   - Cache-Control: no-store on API responses; a handler that sets its own wins.
+//   - Permissions-Policy (above).
+//   - Cross-Origin-Opener-Policy: same-origin - a page that opened the app,
+//     or one it opened, keeps no handle on its window (except openerPrefixes).
+//   - Cross-Origin-Resource-Policy: same-origin, cross-origin on
+//     crossOriginPrefixes - other sites can't embed its responses.
 //   - Strict-Transport-Security - only when the request arrived over HTTPS
 //     (directly or per X-Forwarded-Proto). Sending it on a plain-HTTP
 //     install would make the app unreachable until TLS is set up.
@@ -49,11 +73,18 @@ func Middleware() gin.HandlerFunc {
 		ctx.Header("X-Frame-Options", "DENY")
 		ctx.Header("Content-Security-Policy", ContentSecurityPolicy)
 		ctx.Header("Referrer-Policy", "strict-origin-when-cross-origin")
-		for _, prefix := range noStorePrefixes {
-			if strings.HasPrefix(ctx.Request.URL.Path, prefix) {
-				ctx.Header("Cache-Control", "no-store")
-				break
-			}
+		ctx.Header("Permissions-Policy", PermissionsPolicy)
+		path := ctx.Request.URL.Path
+		if !hasAnyPrefix(path, openerPrefixes) {
+			ctx.Header("Cross-Origin-Opener-Policy", "same-origin")
+		}
+		if hasAnyPrefix(path, crossOriginPrefixes) {
+			ctx.Header("Cross-Origin-Resource-Policy", "cross-origin")
+		} else {
+			ctx.Header("Cross-Origin-Resource-Policy", "same-origin")
+		}
+		if hasAnyPrefix(path, noStorePrefixes) {
+			ctx.Header("Cache-Control", "no-store")
 		}
 
 		// Trusting a client-supplied X-Forwarded-Proto here is safe: it
@@ -65,4 +96,13 @@ func Middleware() gin.HandlerFunc {
 
 		ctx.Next()
 	}
+}
+
+func hasAnyPrefix(path string, prefixes []string) bool {
+	for _, prefix := range prefixes {
+		if strings.HasPrefix(path, prefix) {
+			return true
+		}
+	}
+	return false
 }

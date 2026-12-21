@@ -27,7 +27,7 @@ import { type MonitorDataResult, STRIP_SLOTS } from '../lib/useMonitorData';
 import { type ChartColors, EChart } from './EChart';
 import { Honeycomb, type HoneycombGroup, type HoneycombItem } from './Honeycomb';
 import { MaintenanceMarker } from './MaintenanceMarker';
-import { Panel, StatusBadge, StatusDot, Strip } from './parts';
+import { LateValue, Panel, StatusBadge, StatusDot, Strip } from './parts';
 
 interface Props {
   checks: CheckView[];
@@ -64,6 +64,12 @@ const LATENCY_COLOR = [
   STATUS_COLOR.down,
 ];
 const NO_TIMINGS = 'var(--v2-border)';
+
+const p95Label = (state: 'loading' | 'failed' | undefined, p95?: number) => {
+  if (state === 'loading') return 'loading';
+  if (state === 'failed') return "couldn't be loaded";
+  return p95 === undefined ? 'no timings' : formatMs(Math.round(p95));
+};
 
 const savedView = (): AvailabilityView | null => {
   try {
@@ -116,7 +122,7 @@ const agoLabel = (seconds: number) =>
   seconds >= 2 * 86400 ? `${Math.round(seconds / 86400)} d` : `${Math.round(seconds / 3600)} h`;
 
 const Overview = ({ checks, result, locations, onOpen }: Props) => {
-  const { data, from, stepSeconds, previous } = result;
+  const { data, from, stepSeconds, previous, p95Loading } = result;
   const statusOf = useCallback(
     (check: CheckView): MonitorStatus => data.get(check.id)?.state.status ?? 'none',
     [data],
@@ -211,11 +217,12 @@ const Overview = ({ checks, result, locations, onOpen }: Props) => {
   const availabilityGroups = useMemo((): HoneycombGroup[] => {
     const cell = (check: CheckView): HoneycombItem => {
       if (colourBy === 'p95') {
-        const p95 = data.get(check.id)?.p95Ms;
+        const monitor = data.get(check.id);
+        const p95 = monitor?.p95Ms;
         const band = latencyBand(p95);
         return {
           id: check.id,
-          label: `${check.name}: p95 ${p95 === undefined ? 'no timings' : formatMs(Math.round(p95))}`,
+          label: `${check.name}: p95 ${p95Label(monitor?.p95State, p95)}`,
           fill: band < 0 ? NO_TIMINGS : LATENCY_COLOR[band],
         };
       }
@@ -254,7 +261,10 @@ const Overview = ({ checks, result, locations, onOpen }: Props) => {
     const bands = LATENCY_BANDS.map(() => 0);
     let none = 0;
     for (const check of checks) {
-      const band = latencyBand(data.get(check.id)?.p95Ms);
+      const monitor = data.get(check.id);
+      // Not counted as "no timings" before its p95 has arrived.
+      if (monitor?.p95State === 'loading') continue;
+      const band = latencyBand(monitor?.p95Ms);
       if (band < 0) none++;
       else bands[band]++;
     }
@@ -303,7 +313,9 @@ const Overview = ({ checks, result, locations, onOpen }: Props) => {
             <span>{STATUS_LABEL[status]}</span>
             <span className="tabular-nums">
               {formatPercent(monitor?.uptime)} up · p95{' '}
-              {monitor?.p95Ms === undefined ? '–' : formatMs(Math.round(monitor.p95Ms))}
+              <LateValue state={monitor?.p95State}>
+                {monitor?.p95Ms === undefined ? '–' : formatMs(Math.round(monitor.p95Ms))}
+              </LateValue>
             </span>
           </div>
           {failing.length > 0 && <div className="break-words">Failing: {failing.join(', ')}</div>}
@@ -776,7 +788,7 @@ const Overview = ({ checks, result, locations, onOpen }: Props) => {
         </Panel>
         <Panel title="Slowest monitors" subtitle="p95 response time over the range">
           <RankedList
-            empty="No timings yet."
+            empty={p95Loading ? 'Loading timings…' : 'No timings yet.'}
             rows={slowest.map((check) => {
               const value = Math.round(data.get(check.id)?.p95Ms ?? 0);
               return {

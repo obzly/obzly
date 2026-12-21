@@ -190,6 +190,42 @@ func Test_SiteCall_OnAControlPlane_OutsideTheTokensSites_IsRefused(t *testing.T)
 	assert.Equal(t, "eu-1", sites[0]["id"])
 }
 
+// Saved views span every site and project, so a limited token can't read
+// them; central endpoints are closed to limited tokens unless narrowed.
+func Test_CentralCall_ForALimitedToken_IsRefusedUnlessNarrowedOrSiteFree(t *testing.T) {
+	var paths []string
+	engine := jsonEngine(t, func(r *http.Request) any {
+		paths = append(paths, r.URL.Path)
+		if r.URL.Path == "/api/v1/saved-views" {
+			return map[string]any{"views": []map[string]any{{"name": "Azure spend"}}}
+		}
+		return []map[string]any{{"id": "eu-1"}}
+	})
+	tools := &toolSet{exec: &apiExecutor{engine: engine, controlPlane: true}}
+	user := &users_models.User{ID: uuid.New()}
+
+	for _, scope := range []access_tokens.TokenScope{
+		{Projects: []string{uuid.NewString()}, Toolsets: []string{"all"}},
+		{Sites: []string{"eu-1"}, Toolsets: []string{"all"}},
+	} {
+		ctx := withGrant(scope)
+		_, err := tools.readSavedViews("cost")(ctx, user, "", []string{"saved-views", "cost"})
+		assert.True(t, isScopeError(err), err)
+		assert.ErrorContains(t, err, "limited to some sites or projects")
+
+		var sites []map[string]any
+		require.NoError(t, tools.exec.centralCall(ctx, user, http.MethodGet, "/control-plane/sites", nil, &sites))
+		require.NoError(t, tools.exec.centralCall(ctx, user, http.MethodGet, "/site/info", nil, &sites))
+	}
+	assert.NotContains(t, paths, "/api/v1/saved-views")
+
+	views, err := tools.readSavedViews("cost")(withGrant(access_tokens.TokenScope{Toolsets: []string{"all"}}),
+		user, "", []string{"saved-views", "cost"})
+	require.NoError(t, err)
+	encoded, _ := json.Marshal(views)
+	assert.Contains(t, string(encoded), "Azure spend", "a token without limits still reads them")
+}
+
 func Test_Lists_ForAProjectLimitedToken_OnlyShowItsProjects(t *testing.T) {
 	useLimiter(t, &allowAllLimiter{})
 	allowed, other := uuid.NewString(), uuid.NewString()

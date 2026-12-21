@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 )
 
 // coldCacheLowWaterMarkRatio: eviction frees down to this fraction of
@@ -36,21 +37,23 @@ func EvictColdCache(cacheDir string, maxBytes int64) error {
 	if maxBytes <= 0 {
 		return fmt.Errorf("maxBytes must be positive, got %d", maxBytes)
 	}
-	files, totalSize, err := listColdCache(cacheDir)
-	if err != nil || totalSize <= maxBytes {
-		return err
-	}
-	return evictOldest(files, totalSize, int64(float64(maxBytes)*coldCacheLowWaterMarkRatio))
-}
-
-// freeColdCache evicts the least recently used files until bytes are freed
-// (or only held files are left).
-func freeColdCache(cacheDir string, bytes int64) error {
+	walkStarted := time.Now()
 	files, totalSize, err := listColdCache(cacheDir)
 	if err != nil {
 		return err
 	}
-	return evictOldest(files, totalSize, totalSize-bytes)
+	index := cacheIndexFor(cacheDir)
+	index.resync(files, walkStarted)
+	if totalSize <= maxBytes {
+		return nil
+	}
+	return evictOldest(files, totalSize, int64(float64(maxBytes)*coldCacheLowWaterMarkRatio), index.forget)
+}
+
+// freeColdCache evicts the least recently used files until bytes are freed
+// (or only held files are left), from the cache's index (coldCacheIndex).
+func freeColdCache(cacheDir string, bytes int64) error {
+	return evictIndexed(cacheDir, bytes)
 }
 
 // listColdCache is every file in cacheDir with the disk it takes.
@@ -97,8 +100,9 @@ func listColdCache(cacheDir string) ([]cachedSegmentFile, int64, error) {
 }
 
 // evictOldest removes files, least recently used first, until totalSize is
-// at most targetSize. Files a running query holds stay.
-func evictOldest(files []cachedSegmentFile, totalSize, targetSize int64) error {
+// at most targetSize, calling removed for each. Files a running query holds
+// stay.
+func evictOldest(files []cachedSegmentFile, totalSize, targetSize int64, removed func(string)) error {
 	sort.Slice(files, func(i, j int) bool { return files[i].modTime < files[j].modTime })
 
 	var lastErr error
@@ -114,12 +118,14 @@ func evictOldest(files []cachedSegmentFile, totalSize, targetSize int64) error {
 		}
 		if err := os.Remove(f.path); err != nil {
 			if os.IsNotExist(err) {
+				removed(f.path)
 				totalSize -= f.size // already gone (a concurrent evictor, or a fresh redownload's Rename raced this one) - still counts as freed
 				continue
 			}
 			lastErr = fmt.Errorf("failed to remove cached segment %q: %w", f.path, err)
 			continue
 		}
+		removed(f.path)
 		totalSize -= f.size
 	}
 

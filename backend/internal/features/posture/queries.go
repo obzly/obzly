@@ -233,8 +233,9 @@ func (s *Service) Findings(
 	if err := db.Model(&Finding{}).Where(where, args...).Count(&response.Total).Error; err != nil {
 		return nil, err
 	}
-	err := db.Where(where, args...).Order(order + direction + ", last_seen DESC, id").
+	err := db.Omit(listOmits...).Where(where, args...).Order(order + direction + ", last_seen DESC, id").
 		Offset(max(request.Offset, 0)).Limit(limit).Find(&response.Findings).Error
+	clearEvidence(response.Findings)
 	return response, err
 }
 
@@ -310,8 +311,10 @@ func (s *Service) Resource(ctx context.Context, projects []uuid.UUID, key string
 		keys = append(keys, strings.ToLower(key))
 	}
 	findings := []Finding{}
-	err := storage.GetDb().WithContext(ctx).Where("project_id IN ? AND resource_key IN ? AND status = 'open'",
-		projects, keys).Order(severityOrder + ", title").Limit(100).Find(&findings).Error
+	err := storage.GetDb().WithContext(ctx).Omit(listOmits...).
+		Where("project_id IN ? AND resource_key IN ? AND status = 'open'", projects, keys).
+		Order(severityOrder + ", title").Limit(100).Find(&findings).Error
+	clearEvidence(findings)
 	return findings, err
 }
 
@@ -762,4 +765,15 @@ func orDefault(value, fallback string) string {
 		return fallback
 	}
 	return value
+}
+
+// listOmits: a list shows no finding's evidence (up to 20 values each); the
+// finding's own page reads it.
+var listOmits = []string{"evidence"}
+
+// clearEvidence gives listed findings an empty evidence map, not null.
+func clearEvidence(findings []Finding) {
+	for i := range findings {
+		findings[i].Evidence = stringMap{}
+	}
 }

@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"obzly/internal/storage/segments"
@@ -74,7 +75,46 @@ const (
 	// uploaded yet, normally minutes of data); past either it runs here.
 	maxShippedBytes = 64 << 20
 	maxShippedFiles = 64
+	// DefaultFragmentMaxBytes: see SetFragmentMaxBytes.
+	DefaultFragmentMaxBytes = 512 << 20
+	// maxFragmentSpan cuts a run of segments covering more time than this
+	// (once it holds a minFragmentBytesForSpan share of the byte bound): a
+	// time-bucketed fragment then returns fewer buckets to merge.
+	maxFragmentSpan         = 6 * time.Hour
+	minFragmentBytesForSpan = 8
 )
+
+// fragmentMaxBytes: see SetFragmentMaxBytes.
+var fragmentMaxBytes atomic.Int64
+
+func init() {
+	fragmentMaxBytes.Store(DefaultFragmentMaxBytes)
+}
+
+// SetFragmentMaxBytes bounds the planned (compressed) segment bytes of one
+// remote fragment (QUERY_FRAGMENT_MAX_MB): an executor's share past it runs as
+// several fragments, cut in time order. 0 or less: no bound. Call at startup.
+func SetFragmentMaxBytes(n int64) {
+	fragmentMaxBytes.Store(n)
+}
+
+// FragmentMaxBytes is the bound SetFragmentMaxBytes set (0 or less: none).
+func FragmentMaxBytes() int64 {
+	if n := fragmentMaxBytes.Load(); n > 0 {
+		return n
+	}
+	return 1<<63 - 1
+}
+
+// IsOutOfMemory: err is DuckDB running out of its memory limit or spill cap,
+// here or on an executor (whose errors come back as text).
+func IsOutOfMemory(err error) bool {
+	if err == nil {
+		return false
+	}
+	text := err.Error()
+	return strings.Contains(text, "Out of Memory") || strings.Contains(text, "max_temp_directory_size")
+}
 
 // Fragment is one executor's share of a query. Args hold only plain values
 // (strings, numbers, bools, times) so a fragment can travel to a remote
@@ -88,6 +128,8 @@ type Fragment struct {
 	Args       []any
 	// Tokens: see Request.Tokens.
 	Tokens []string
+	// TraceIDs: see Request.TraceIDs.
+	TraceIDs []string
 	// Timeout replaces fragmentTimeout when set (WithFragmentsUntilDeadline).
 	Timeout time.Duration
 }
@@ -153,6 +195,14 @@ type Request struct {
 	// Tokens every matching row holds (ID-like search terms): executors
 	// skip segments whose token filter lacks one (segments.SkipByTokens).
 	Tokens []string
+	// TraceIDs: every matching row's trace id is one of these (a trace
+	// lookup, trace_id = / IN): executors skip segments whose trace filter
+	// holds none of them (segments.SkipByTraceIDs).
+	TraceIDs []string
+	// Merge, if set, replaces FinalSQL: it gets every fragment's result file
+	// (removed once it returns) and merges them itself, e.g. in a sandbox.
+	// Fragments are then never folded into one running the final SQL.
+	Merge func(ctx context.Context, results []string) error
 	// Sources are more inputs with their own stream, files and fragment SQL
 	// (same result columns); FinalSQL merges their results with the main
 	// ones. Per-minute counts and raw rows add up in one merge this way, so
@@ -168,6 +218,7 @@ type Source struct {
 	FragmentSQL  string
 	FragmentArgs []any
 	Tokens       []string
+	TraceIDs     []string
 	// SingleFragment: see Request.SingleFragment.
 	SingleFragment bool
 }
@@ -260,8 +311,9 @@ func (c *Coordinator) Query(ctx context.Context, request Request, scan func(*sql
 	// it, so that holds only in-process.
 	fragmentSQL, fragmentArgs := request.FragmentSQL, request.FragmentArgs
 	finalSQL, finalArgs := request.FinalSQL, request.FinalArgs
-	if len(parts) == 1 && (parts[0].executor == nil || parts[0].fallback != nil) && len(request.Slices) == 0 &&
-		parts[0].source == nil {
+	folded := len(parts) == 1 && (parts[0].executor == nil || parts[0].fallback != nil) && len(request.Slices) == 0 &&
+		parts[0].source == nil && request.Merge == nil
+	if folded {
 		if request.SingleSQL != "" {
 			fragmentSQL, fragmentArgs = request.SingleSQL, request.SingleArgs
 		} else {
@@ -273,30 +325,27 @@ func (c *Coordinator) Query(ctx context.Context, request Request, scan func(*sql
 
 	run := &fragmentRun{
 		coordinator: c, dir: queryDir, stream: request.Stream, sql: fragmentSQL, args: fragmentArgs,
-		tokens: request.Tokens, timeout: fragmentTimeoutFor(ctx),
+		tokens: request.Tokens, traceIDs: request.TraceIDs, timeout: fragmentTimeoutFor(ctx), folded: folded,
 	}
 	fragmentCtx, cancel := context.WithTimeout(ctx, run.timeout)
 	defer cancel()
 	fragmentsStarted := time.Now()
-	var wg sync.WaitGroup
-	var slowestMu sync.Mutex
-	var slowest time.Duration
-	var slowestPart part
-	for _, p := range parts {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			partStarted := time.Now()
-			run.execute(fragmentCtx, p, nil)
-			took := time.Since(partStarted)
-			slowestMu.Lock()
-			defer slowestMu.Unlock()
-			if took > slowest {
-				slowest, slowestPart = took, p
-			}
-		}()
+	slowest, slowestPart := run.executeAll(fragmentCtx, parts)
+	// A folded fragment that ran out of memory can't be bisected (its result
+	// is the answer): run its halves unfolded, merged by the final SQL.
+	if folded && IsOutOfMemory(errors.Join(run.errs...)) && splittable(parts[0]) && len(parts[0].segments) > 1 {
+		telemetry.QueryFragmentRetries.Inc()
+		c.log.Warn("query ran out of memory in one fragment, splitting it", "stream", request.Stream,
+			"segments", len(parts[0].segments))
+		finalSQL, finalArgs = request.FinalSQL, request.FinalArgs
+		run = &fragmentRun{
+			coordinator: c, dir: queryDir, stream: request.Stream, sql: request.FragmentSQL,
+			args: request.FragmentArgs, tokens: request.Tokens, traceIDs: request.TraceIDs, timeout: run.timeout,
+		}
+		halves := bisect(parts[0])
+		parts = halves
+		run.executeSequentially(fragmentCtx, halves, nil)
 	}
-	wg.Wait()
 	fragmentsDone := time.Now()
 	defer func() {
 		if took := time.Since(started); took >= slowQueryLog {
@@ -320,6 +369,9 @@ func (c *Coordinator) Query(ctx context.Context, request Request, scan func(*sql
 	}
 	if len(run.results) == 0 {
 		return ErrNoData
+	}
+	if request.Merge != nil {
+		return request.Merge(ctx, slices.Clone(run.results))
 	}
 
 	quoted := make([]string, len(run.results))
@@ -392,6 +444,8 @@ type part struct {
 	slice      *Slice
 	fallback   *part
 	source     *Source
+	// whole: the part must run as one fragment (a single-fragment request).
+	whole bool
 }
 
 // fragmentRun collects one query's fragment results.
@@ -402,7 +456,10 @@ type fragmentRun struct {
 	sql         string
 	args        []any
 	tokens      []string
+	traceIDs    []string
 	timeout     time.Duration
+	// folded: the one fragment runs the final SQL too (never split).
+	folded bool
 
 	mu      sync.Mutex
 	results []string
@@ -440,7 +497,9 @@ func (c *Coordinator) plan(request Request) []part {
 		parts = append(parts, local)
 	}
 	for _, assigned := range Assign(dispatchable, remote) {
-		parts = append(parts, part{executor: assigned.Executor, segments: assigned.Segments})
+		for _, run := range splitRuns(assigned.Segments, fragmentMaxBytes.Load()) {
+			parts = append(parts, part{executor: assigned.Executor, segments: run})
+		}
 	}
 	return parts
 }
@@ -454,7 +513,7 @@ func (c *Coordinator) plan(request Request) []part {
 // Segments not uploaded and not on this disk are left out, as the local
 // executor skips them (their rows come from the tail).
 func (c *Coordinator) planSingle(request Request, remote []Executor) []part {
-	whole := part{segments: request.Segments, localFiles: request.LocalFiles}
+	whole := part{segments: request.Segments, localFiles: request.LocalFiles, whole: true}
 	inProcess := func(placement string) []part {
 		telemetry.QuerySingleFragments.WithLabelValues(placement).Inc()
 		return []part{whole}
@@ -500,7 +559,7 @@ func (c *Coordinator) planSingle(request Request, remote []Executor) []part {
 	}
 	telemetry.QuerySingleFragments.WithLabelValues("remote").Inc()
 	return []part{{
-		executor: mostOwned(uploaded, candidates), segments: uploaded, localFiles: ship, fallback: &whole,
+		executor: mostOwned(uploaded, candidates), segments: uploaded, localFiles: ship, fallback: &whole, whole: true,
 	}}
 }
 
@@ -545,7 +604,7 @@ func (r *fragmentRun) execute(ctx context.Context, p part, failed map[string]boo
 	resultPath := filepath.Join(r.dir, uuid.NewString()+".parquet")
 	fragment := Fragment{
 		ID: uuid.NewString(), Stream: r.stream, Segments: p.segments, LocalFiles: p.localFiles,
-		SQL: r.sql, Args: r.args, Tokens: r.tokens,
+		SQL: r.sql, Args: r.args, Tokens: r.tokens, TraceIDs: r.traceIDs,
 	}
 	if r.timeout != fragmentTimeout {
 		fragment.Timeout = r.timeout
@@ -554,8 +613,8 @@ func (r *fragmentRun) execute(ctx context.Context, p part, failed map[string]boo
 		fragment.SQL, fragment.Args = p.slice.SQL, p.slice.Args
 	}
 	if p.source != nil {
-		fragment.Stream, fragment.SQL, fragment.Args, fragment.Tokens =
-			p.source.Stream, p.source.FragmentSQL, p.source.FragmentArgs, p.source.Tokens
+		fragment.Stream, fragment.SQL, fragment.Args, fragment.Tokens, fragment.TraceIDs =
+			p.source.Stream, p.source.FragmentSQL, p.source.FragmentArgs, p.source.Tokens, p.source.TraceIDs
 	}
 	executor, where := p.executor, telemetry.QueryWhereRemote
 	if executor == nil {
@@ -577,6 +636,18 @@ func (r *fragmentRun) execute(ctx context.Context, p part, failed map[string]boo
 		r.mu.Lock()
 		r.results = append(r.results, resultPath)
 		r.mu.Unlock()
+		return
+	}
+	// Retried unchanged it would run out again: its halves each need less.
+	if IsOutOfMemory(err) && ctx.Err() == nil && !r.folded && splittable(p) && len(p.segments) > 1 {
+		telemetry.QueryFragmentRetries.Inc()
+		executorID := "in-process"
+		if p.executor != nil {
+			executorID = p.executor.ID()
+		}
+		r.coordinator.log.Warn("query fragment ran out of memory, splitting it", "executor", executorID,
+			"segments", len(p.segments))
+		r.executeSequentially(ctx, bisect(p), failed)
 		return
 	}
 	stale := errors.Is(err, segments.ErrStaleSegments)
@@ -629,6 +700,108 @@ func (r *fragmentRun) execute(ctx context.Context, p part, failed map[string]boo
 		}()
 	}
 	wg.Wait()
+}
+
+// executeAll runs parts at once and reports the slowest.
+func (r *fragmentRun) executeAll(ctx context.Context, parts []part) (time.Duration, part) {
+	var wg sync.WaitGroup
+	var slowestMu sync.Mutex
+	var slowest time.Duration
+	var slowestPart part
+	for _, p := range parts {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			partStarted := time.Now()
+			r.execute(ctx, p, nil)
+			took := time.Since(partStarted)
+			slowestMu.Lock()
+			defer slowestMu.Unlock()
+			if took > slowest {
+				slowest, slowestPart = took, p
+			}
+		}()
+	}
+	wg.Wait()
+	return slowest, slowestPart
+}
+
+// executeSequentially runs parts one after another: halves of a fragment
+// that ran out of memory, so they don't need its memory again at once.
+func (r *fragmentRun) executeSequentially(ctx context.Context, parts []part, failed map[string]bool) {
+	for _, p := range parts {
+		if ctx.Err() != nil {
+			r.mu.Lock()
+			r.errs = append(r.errs, ctx.Err())
+			r.mu.Unlock()
+			return
+		}
+		r.execute(ctx, p, failed)
+	}
+}
+
+// splittable: p's segments may run as several fragments (not a slice, nor a
+// single-fragment request or source).
+func splittable(p part) bool {
+	return p.slice == nil && p.fallback == nil && !p.whole && (p.source == nil || !p.source.SingleFragment)
+}
+
+// bisect is p as two parts on its executor, each with half its segments
+// (the first keeps its local files), in their order.
+func bisect(p part) []part {
+	middle := len(p.segments) / 2
+	first, second := p, p
+	first.segments = p.segments[:middle:middle]
+	second.segments, second.localFiles = p.segments[middle:], nil
+	return []part{first, second}
+}
+
+// splitRuns cuts records, in their order (by time, as planned), into runs of
+// at most maxBytes planned bytes, also cut where a run past an eighth of
+// that would span more than maxFragmentSpan: one executor's share then runs
+// as several fragments, each needing less memory, and a retry repeats less.
+// A segment over the bound is a run of its own; maxBytes <= 0 is no bound.
+func splitRuns(records []*segments.SegmentRecord, maxBytes int64) [][]*segments.SegmentRecord {
+	if maxBytes <= 0 || len(records) <= 1 {
+		return [][]*segments.SegmentRecord{records}
+	}
+	var runs [][]*segments.SegmentRecord
+	var run []*segments.SegmentRecord
+	var runBytes int64
+	var start, end time.Time
+	for _, record := range records {
+		if len(run) > 0 {
+			spanStart, spanEnd := minTime(start, record.MinTime), maxTime(end, record.MaxTime)
+			tooBig := runBytes+record.SizeBytes > maxBytes
+			tooLong := runBytes >= maxBytes/minFragmentBytesForSpan && spanEnd.Sub(spanStart) > maxFragmentSpan
+			if tooBig || tooLong {
+				runs = append(runs, run)
+				run, runBytes = nil, 0
+			}
+		}
+		if len(run) == 0 {
+			start, end = record.MinTime, record.MaxTime
+		} else {
+			start, end = minTime(start, record.MinTime), maxTime(end, record.MaxTime)
+		}
+		run = append(run, record)
+		runBytes += record.SizeBytes
+	}
+	return append(runs, run)
+}
+
+func minTime(a, b time.Time) time.Time {
+	if b.Before(a) {
+		return b
+	}
+	return a
+}
+
+func maxTime(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
 }
 
 // removeStaleQueryDirs removes the results of queries a killed process

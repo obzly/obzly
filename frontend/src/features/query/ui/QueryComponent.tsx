@@ -27,6 +27,7 @@ import {
 } from '../../../entity/query';
 import type { UserProfile } from '../../../entity/users/model/UserProfile';
 import type { SqlChartKind } from '../../../shared/lib/sqlResultShape';
+import { visibleInterval } from '../../../shared/lib/useVisibleInterval';
 import { Card, PageHeader } from '../../../shared/ui/v2';
 import { withHiddenLevels } from '../lib/logLevels';
 import { useLogsViewSettings } from '../lib/logsViewSettings';
@@ -241,7 +242,8 @@ export const QueryComponentComponent = ({
   // Newest log timestamp seen by either path; the next poll and the
   // reconnect backfill start from it.
   const liveTailSinceRef = useRef<string | null>(null);
-  const liveTailIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  // Stops the poll timer (see startPolling).
+  const liveTailIntervalRef = useRef<(() => void) | null>(null);
   const liveTailErrorCountRef = useRef(0);
   const pushLiveTailRef = useRef<PushLiveTailHandle | null>(null);
   // On push failure we poll, but keep retrying push with backoff.
@@ -757,12 +759,13 @@ export const QueryComponentComponent = ({
   const startPolling = () => {
     if (liveTailIntervalRef.current) return;
     setLiveTailMode('poll');
-    liveTailIntervalRef.current = setInterval(pollLiveTail, 2000);
+    // Paused in a hidden browser tab; catches up from the cursor when shown.
+    liveTailIntervalRef.current = visibleInterval(pollLiveTail, 2000);
   };
 
   const stopPolling = () => {
     if (liveTailIntervalRef.current) {
-      clearInterval(liveTailIntervalRef.current);
+      liveTailIntervalRef.current();
       liveTailIntervalRef.current = null;
     }
   };
@@ -841,6 +844,8 @@ export const QueryComponentComponent = ({
         startPolling();
         schedulePushRetry();
       },
+      // A tail's maximum life: reconnect at once; onReady backfills the gap.
+      onExpired: connectPush,
     });
   };
 

@@ -61,6 +61,29 @@ func holdUntilDone(ctx context.Context) func(path string) {
 	}
 }
 
+// holdWhile keeps paths out of eviction until the returned release is
+// called: a file being downloaded or extended, which another download's
+// makeRoom would otherwise delete under it when the disk is short of room.
+func holdWhile(paths ...string) func() {
+	heldFiles.Lock()
+	for _, path := range paths {
+		heldFiles.counts[path]++
+	}
+	heldFiles.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			heldFiles.Lock()
+			defer heldFiles.Unlock()
+			for _, path := range paths {
+				if heldFiles.counts[path]--; heldFiles.counts[path] <= 0 {
+					delete(heldFiles.counts, path)
+				}
+			}
+		})
+	}
+}
+
 // isHeld: a running query reads path (a partial file's column list goes with it).
 func isHeld(path string) bool {
 	heldFiles.Lock()

@@ -18,10 +18,10 @@ import (
 // fakeCatalog lists the ids it holds.
 type fakeCatalog map[uuid.UUID]bool
 
-func (c fakeCatalog) Listed(ids []uuid.UUID) (map[uuid.UUID]bool, error) {
+func (c fakeCatalog) Listed(records []*segments.SegmentRecord) (map[uuid.UUID]bool, error) {
 	listed := map[uuid.UUID]bool{}
-	for _, id := range ids {
-		listed[id] = c[id]
+	for _, record := range records {
+		listed[record.ID] = c[record.ID]
 	}
 	return listed, nil
 }

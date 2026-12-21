@@ -53,6 +53,8 @@ type User struct {
 
 	// BootstrapTokenHash gates the root admin's one-time set-password call; cleared once used.
 	BootstrapTokenHash *string `json:"-" gorm:"column:bootstrap_token_hash"`
+	// BootstrapTokenExpiresAt: nil on an install set up before tokens expired.
+	BootstrapTokenExpiresAt *time.Time `json:"-" gorm:"column:bootstrap_token_expires_at"`
 
 	// SCIMOrgID is the organization whose SCIM created the account - the
 	// only one that may deactivate it.
@@ -69,6 +71,10 @@ type User struct {
 
 	// UIPreferences is NULL until the user first saves a preference.
 	UIPreferences *UIPreferences `json:"-" gorm:"column:ui_preferences;type:jsonb"`
+
+	// SessionsValidAfter: sessions signed in before it are refused ("sign out
+	// everywhere", an email change).
+	SessionsValidAfter *time.Time `json:"-" gorm:"column:sessions_valid_after"`
 }
 
 const (
@@ -109,6 +115,15 @@ func (u *User) IsActiveUser() bool {
 
 func (u *User) HasPassword() bool {
 	return u.HashedPassword != nil && *u.HashedPassword != ""
+}
+
+// SessionSignedOut reports whether a session that signed in at signedInAt
+// (whole seconds, as in a token) was ended by SessionsValidAfter.
+func (u *User) SessionSignedOut(signedInAt time.Time) bool {
+	if u.SessionsValidAfter == nil {
+		return false
+	}
+	return signedInAt.Before(u.SessionsValidAfter.Truncate(time.Second))
 }
 
 func (u *User) HasMFASecret() bool {

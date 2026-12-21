@@ -214,7 +214,9 @@ func (s *Service) scimUpdateUser(token *SCIMToken, userID uuid.UUID, change scim
 			}
 		}
 		if name != nil || email != nil {
-			if err := s.users.UpdateUserInfo(userID, name, email, true); err != nil {
+			// Not verified: the IdP vouches for its own users, but a changed address
+			// could be anyone's, and a verified email links accounts on Sites.
+			if err := s.users.UpdateUserInfo(userID, name, email, false); err != nil {
 				if isUniqueViolation(err) {
 					return nil, &scimError{409, "uniqueness", "Another account has that email"}
 				}
@@ -378,6 +380,23 @@ func (s *Service) scimUpdateGroup(token *SCIMToken, teamID uuid.UUID, change sci
 	if err := s.scimCheckMembers(token.OrgID, add); err != nil {
 		return nil, err
 	}
+	siteAdmin, err := teamHoldsSiteAdmin(teamID)
+	if err != nil {
+		return nil, err
+	}
+	// Joining makes a Site admin, which only the root admin grants; leaving is
+	// always allowed, so the IdP can still take access away.
+	if siteAdmin && len(add) > 0 {
+		for _, member := range remove {
+			if _, err := s.leaveTeam(teamID, member); err != nil {
+				return nil, err
+			}
+		}
+		s.audit.WriteOrgAuditLog(fmt.Sprintf(
+			"SCIM (%s): refused adding %d member(s) to team %s, which holds Site-wide Admin (removed %d)",
+			token.Name, len(add), team.Name, len(remove)), token.OrgID)
+		return nil, &scimError{403, "", ErrSiteAdminTeamRootOnly.Error()}
+	}
 	for _, member := range add {
 		if err := s.joinTeam(token.OrgID, teamID, member); err != nil {
 			return nil, err
@@ -389,8 +408,8 @@ func (s *Service) scimUpdateGroup(token *SCIMToken, teamID uuid.UUID, change sci
 		}
 	}
 	if len(add)+len(remove) > 0 {
-		s.audit.WriteOrgAuditLog(fmt.Sprintf("SCIM (%s): team %s members +%d -%d", token.Name, team.Name,
-			len(add), len(remove)), token.OrgID)
+		s.audit.WriteOrgAuditLog(fmt.Sprintf("SCIM (%s): team %s members +%d -%d%s", token.Name, team.Name,
+			len(add), len(remove), siteAdminNote(team, siteAdmin)), token.OrgID)
 	}
 	return s.scimGetGroup(token.OrgID, teamID)
 }

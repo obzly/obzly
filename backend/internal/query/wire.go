@@ -10,7 +10,8 @@ import (
 )
 
 // wireFragment is a Fragment on NATS. Segment stats stay behind but for
-// whether a token filter exists: the executor only reads the files.
+// which filters exist: the executor only reads the files. An older executor
+// ignores TraceIDs and reads every segment.
 type wireFragment struct {
 	ID       string                    `json:"id"`
 	Stream   string                    `json:"stream"`
@@ -18,6 +19,7 @@ type wireFragment struct {
 	SQL      string                    `json:"sql"`
 	Args     []wireArg                 `json:"args"`
 	Tokens   []string                  `json:"tokens,omitempty"`
+	TraceIDs []string                  `json:"traceIds,omitempty"`
 	// Shipped are the coordinator's local files, uploaded to the executor
 	// (Results/Ship) before the fragment: read first, as LocalFiles are.
 	// Only executors advertising shipCapability are sent any - an older one
@@ -54,14 +56,17 @@ func encodeFragment(fragment Fragment, shipped []wireShipped) ([]byte, error) {
 		return nil, fmt.Errorf("fragment %s has local files and cannot run remotely", fragment.ID)
 	}
 	wire := wireFragment{
-		ID: fragment.ID, Stream: fragment.Stream, SQL: fragment.SQL, Tokens: fragment.Tokens, Shipped: shipped,
-		TimeoutMs: fragment.Timeout.Milliseconds(),
+		ID: fragment.ID, Stream: fragment.Stream, SQL: fragment.SQL, Tokens: fragment.Tokens,
+		TraceIDs: fragment.TraceIDs, Shipped: shipped, TimeoutMs: fragment.Timeout.Milliseconds(),
 	}
 	for _, record := range fragment.Segments {
 		stripped := *record
 		stripped.Stats = nil
-		if record.Stats != nil && record.Stats.TokenBloom {
-			stripped.Stats = &segments.SegmentStats{TokenBloom: true}
+		if record.Stats.HasTokenBloom() || record.Stats.HasTraceBloom() {
+			stripped.Stats = &segments.SegmentStats{TokenBloom: record.Stats.TokenBloom}
+			if record.Stats.HasTraceBloom() {
+				stripped.Stats.TraceBloom = record.Stats.TraceBloom
+			}
 		}
 		wire.Segments = append(wire.Segments, &stripped)
 	}
@@ -83,7 +88,7 @@ func decodeFragment(data []byte) (Fragment, []wireShipped, error) {
 		return Fragment{}, nil, fmt.Errorf("invalid fragment: %w", err)
 	}
 	fragment := Fragment{ID: wire.ID, Stream: wire.Stream, Segments: wire.Segments, SQL: wire.SQL, Tokens: wire.Tokens,
-		Timeout: time.Duration(wire.TimeoutMs) * time.Millisecond}
+		TraceIDs: wire.TraceIDs, Timeout: time.Duration(wire.TimeoutMs) * time.Millisecond}
 	for _, arg := range wire.Args {
 		decoded, err := decodeArg(arg)
 		if err != nil {

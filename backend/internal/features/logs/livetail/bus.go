@@ -29,7 +29,11 @@ const (
 // bus carries ingested logs to open tails: core NATS when the broker is in
 // use, Valkey Pub/Sub otherwise.
 type bus interface {
-	publish(ctx context.Context, projectID uuid.UUID, items []*logs_core.LogItem) error
+	// wanted: a publish for the project may reach a tail (false only when
+	// the transport knows none is open).
+	wanted(projectID uuid.UUID) bool
+	// publish sends items; encoded is each one's JSON, or nil to encode here.
+	publish(ctx context.Context, projectID uuid.UUID, items []*logs_core.LogItem, encoded [][]byte) error
 	// subscribe calls onItems for every published batch until ctx ends;
 	// onReady fires once nothing published from then on can be missed.
 	subscribe(ctx context.Context, projectID uuid.UUID, onReady func(), onItems func([]*logs_core.LogItem)) error
@@ -71,15 +75,19 @@ func channelForProject(projectID uuid.UUID) string {
 	return "obzly:logs:live:" + projectID.String()
 }
 
-func (b *valkeyBus) publish(ctx context.Context, projectID uuid.UUID, items []*logs_core.LogItem) error {
+func (b *valkeyBus) wanted(uuid.UUID) bool { return true }
+
+func (b *valkeyBus) publish(
+	ctx context.Context, projectID uuid.UUID, items []*logs_core.LogItem, encoded [][]byte,
+) error {
 	channel := channelForProject(projectID)
-	for _, item := range items {
-		encoded, err := json.Marshal(item)
+	for i, item := range items {
+		data, err := itemJSON(item, encoded, i)
 		if err != nil {
 			b.logger.Warn("live tail: failed to marshal log for publish", slog.String("error", err.Error()))
 			continue
 		}
-		cmd := b.client.B().Publish().Channel(channel).Message(string(encoded)).Build()
+		cmd := b.client.B().Publish().Channel(channel).Message(string(data)).Build()
 		if err := b.client.Do(ctx, cmd).Error(); err != nil {
 			// A connection-level error fails every later publish too.
 			return err
@@ -111,23 +119,31 @@ func (b *valkeyBus) subscribe(
 	})
 }
 
+// wanted is false once this replica follows announcements and has none for
+// the project, so no goroutine starts for a batch nobody tails.
+func (b *natsBus) wanted(projectID uuid.UUID) bool {
+	return !b.interest.started(b.conn) || b.interest.has(projectID)
+}
+
 // publish sends one message per batch, and nothing when no tail is open.
-func (b *natsBus) publish(_ context.Context, projectID uuid.UUID, items []*logs_core.LogItem) error {
+func (b *natsBus) publish(
+	_ context.Context, projectID uuid.UUID, items []*logs_core.LogItem, encoded [][]byte,
+) error {
 	if err := b.interest.ensureStarted(b.conn); err != nil {
 		return err
 	}
 	if !b.interest.has(projectID) {
 		return nil
 	}
-	encoded := make([][]byte, 0, len(items))
-	for _, item := range items {
-		data, err := json.Marshal(item)
+	all := make([][]byte, 0, len(items))
+	for i, item := range items {
+		data, err := itemJSON(item, encoded, i)
 		if err != nil {
 			return fmt.Errorf("failed to encode log for live tail: %w", err)
 		}
-		encoded = append(encoded, data)
+		all = append(all, data)
 	}
-	for _, payload := range broker.SplitPayloads(encoded) {
+	for _, payload := range broker.SplitPayloads(all) {
 		if err := b.conn.Publish(logsSubject+projectID.String(), payload); err != nil {
 			return err
 		}
@@ -208,6 +224,13 @@ func (t *interestTracker) ensureStarted(conn *nats.Conn) error {
 	return nil
 }
 
+// started: announcements on conn are followed (ensureStarted ran for it).
+func (t *interestTracker) started(conn *nats.Conn) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.conn == conn
+}
+
 func (t *interestTracker) mark(projectID uuid.UUID) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -223,4 +246,12 @@ func (t *interestTracker) has(projectID uuid.UUID) bool {
 		return false
 	}
 	return ok
+}
+
+// itemJSON is items' i-th JSON: encoded[i] when the caller has it.
+func itemJSON(item *logs_core.LogItem, encoded [][]byte, i int) ([]byte, error) {
+	if i < len(encoded) && encoded[i] != nil {
+		return encoded[i], nil
+	}
+	return json.Marshal(item)
 }

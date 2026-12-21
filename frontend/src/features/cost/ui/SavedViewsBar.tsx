@@ -2,7 +2,12 @@ import { DeleteOutlined, SaveOutlined, StarFilled, StarOutlined } from '@ant-des
 import { App, Button, Checkbox, Input, Modal, Popconfirm, Select, Tooltip } from 'antd';
 import { useEffect, useState } from 'react';
 
-import { type SavedView, type SavedViewKind, savedViewsApi } from '../../../entity/savedViews';
+import {
+  type SavedView,
+  type SavedViewKind,
+  type SavedViewList,
+  savedViewsApi,
+} from '../../../entity/savedViews';
 
 interface Props<State> {
   kind: SavedViewKind;
@@ -22,8 +27,9 @@ export const SavedViewsBar = <State extends object>({
   const { message } = App.useApp();
   const [views, setViews] = useState<SavedView<State>[]>([]);
   const [defaultId, setDefaultId] = useState<string | null>(null);
+  const [shareOrgs, setShareOrgs] = useState<SavedViewList<State>['shareOrgs']>([]);
   const [openId, setOpenId] = useState<string>();
-  const [saving, setSaving] = useState<{ name: string; shared: boolean }>();
+  const [saving, setSaving] = useState<{ name: string; shared: boolean; orgId?: string }>();
 
   useEffect(() => {
     savedViewsApi
@@ -31,6 +37,7 @@ export const SavedViewsBar = <State extends object>({
       .then((list) => {
         setViews(list.views);
         setDefaultId(list.defaultId);
+        setShareOrgs(list.shareOrgs ?? []);
         const initial = list.views.find((view) => view.id === list.defaultId);
         if (initial && applyDefault) {
           setOpenId(initial.id);
@@ -68,6 +75,7 @@ export const SavedViewsBar = <State extends object>({
         kind,
         name: open.name,
         shared: open.shared,
+        orgId: open.orgId,
         state,
       });
       setViews((current) => current.map((item) => (item.id === view.id ? view : item)));
@@ -115,7 +123,7 @@ export const SavedViewsBar = <State extends object>({
               .filter((view) => view.mine)
               .map((view) => ({
                 value: view.id,
-                label: `${view.name}${view.shared ? ' (shared)' : ''}`,
+                label: `${view.name}${view.shared ? ` (shared with ${view.orgName || 'your organization'})` : ''}`,
               })),
           },
           {
@@ -146,7 +154,10 @@ export const SavedViewsBar = <State extends object>({
           Save
         </Button>
       )}
-      <Button size="small" onClick={() => setSaving({ name: '', shared: false })}>
+      <Button
+        size="small"
+        onClick={() => setSaving({ name: '', shared: false, orgId: shareOrgs[0]?.id })}
+      >
         {open ? 'Save as…' : 'Save view…'}
       </Button>
       {open?.mine && (
@@ -169,7 +180,9 @@ export const SavedViewsBar = <State extends object>({
         open={!!saving}
         title="Save view"
         okText="Save"
-        okButtonProps={{ disabled: !saving?.name.trim() }}
+        okButtonProps={{
+          disabled: !saving?.name.trim() || (saving.shared && shareOrgs.length === 0),
+        }}
         onOk={saveAs}
         onCancel={() => setSaving(undefined)}
       >
@@ -190,8 +203,23 @@ export const SavedViewsBar = <State extends object>({
               setSaving((current) => current && { ...current, shared: event.target.checked })
             }
           >
-            Share with everyone (read-only for them)
+            {shareOrgs.length === 1
+              ? `Share with ${shareOrgs[0].name} (read-only for its members)`
+              : 'Share with an organization (read-only for its members)'}
           </Checkbox>
+          {saving?.shared && shareOrgs.length > 1 && (
+            <Select
+              aria-label="Organization"
+              value={saving.orgId}
+              onChange={(orgId: string) => setSaving((current) => current && { ...current, orgId })}
+              options={shareOrgs.map((org) => ({ value: org.id, label: org.name }))}
+            />
+          )}
+          {saving?.shared && shareOrgs.length === 0 && (
+            <span className="text-xs text-gray-500 dark:text-gray-400">
+              You belong to no organization to share with.
+            </span>
+          )}
         </div>
       </Modal>
     </div>

@@ -81,7 +81,7 @@ func Test_Evaluate_OnAControlPlane_ChecksOnlyItsOwnProcesses(t *testing.T) {
 		Instance: "cp-0", ServiceMode: "control-plane", ReportedAt: testNow,
 	}}}
 	checks := evaluate(f)
-	assert.Len(t, checks, 3)
+	assert.Len(t, checks, 4)
 	assert.Equal(t, StatusOK, worst(checks))
 }
 
@@ -118,6 +118,9 @@ func Test_Evaluate_EachProblem_IsReportedByItsCheck(t *testing.T) {
 		}},
 		{"Valkey away", "valkey", StatusWarning, "2 times", func(f *facts) {
 			f.replicas[0].Stats.Recent.ValkeyUnreachable = 2
+		}},
+		{"X-Forwarded-For from an untrusted proxy", "proxies", StatusWarning, "7 requests", func(f *facts) {
+			f.replicas[0].Stats.Recent.UntrustedForwarded = 7
 		}},
 		{"rows lost", "ingest", StatusCritical, "12 rows lost", func(f *facts) {
 			f.replicas[1].Stats.Recent.RowsLost = 12

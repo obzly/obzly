@@ -242,7 +242,7 @@ func (w *fakeWriter) Upload(_ context.Context, _ *segments.SegmentRecord) error 
 	return nil
 }
 
-func (w *fakeWriter) Acked([]uuid.UUID) error { return nil }
+func (w *fakeWriter) Acked([]*segments.SegmentRecord) error { return nil }
 
 func (w *fakeWriter) setFailUploads(fail bool) {
 	w.mu.Lock()

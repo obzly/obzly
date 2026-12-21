@@ -1,4 +1,5 @@
-export { CostComponent } from './ui/CostComponent';
+// Tab pages are not exported here: they load on demand (widgets/main/ui/tabPages.ts),
+// and re-exporting one would pull it into every chunk that imports this file.
 export { ResourceCostPanel } from './ui/ResourceCostPanel';
 // Shared with Posture: the Site fan-out, ranges and saved views work the same there.
 export { SavedViewsBar } from './ui/SavedViewsBar';

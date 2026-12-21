@@ -34,6 +34,21 @@ export default class RequestOptions {
     return this.body;
   }
 
+  getMethod(): string {
+    return this.method ?? 'GET';
+  }
+
+  getSignal(): AbortSignal | undefined {
+    return this.signal;
+  }
+
+  /** What makes two GETs the same request: the headers other than the token. */
+  getHeadersKey(): string {
+    return JSON.stringify(
+      this.headers.filter(([name]) => name.toLowerCase() !== 'authorization').sort(),
+    );
+  }
+
   addHeader(headerName: string, headerValue?: string): RequestOptions {
     this.headers.push([headerName, headerValue || '']);
     return this;

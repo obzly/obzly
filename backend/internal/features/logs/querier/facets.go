@@ -42,7 +42,7 @@ type facetQuery struct {
 	limit      int
 	sampleRows int64
 	scanBudget int64
-	tokens     []string
+	skips      segmentSkips
 }
 
 type facetResult struct {
@@ -160,7 +160,8 @@ func (q *LogQuerier) windowGroups(
 		SingleSQL:  "SELECT *, (sum(cnt) OVER ())::BIGINT AS total FROM (" + grouped + ")" + order,
 		SingleArgs: append(groupedArgs, keep),
 		ScanBudget: fq.scanBudget,
-		Tokens:     fq.tokens,
+		Tokens:     fq.skips.tokens,
+		TraceIDs:   fq.skips.traceIDs,
 	}, func(rows *sql.Rows) error {
 		for rows.Next() {
 			var group facetGroup
@@ -230,7 +231,7 @@ func (q *LogQuerier) executeFieldValues(
 		limit:      limit + 1,
 		sampleRows: request.SampleRows,
 		scanBudget: request.ScanBudget,
-		tokens:     requiredTokens(request.Query),
+		skips:      requiredSkips(request.Query),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute field values query: %w", err)

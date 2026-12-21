@@ -1,6 +1,7 @@
 package control_plane_services
 
 import (
+	"encoding/json"
 	"net/http"
 	"regexp"
 	"strings"
@@ -73,4 +74,46 @@ func IsProxyPathAllowed(method, cleanedPath string) bool {
 		}
 	}
 	return false
+}
+
+// apiKeyWritePath is a project's API keys (create, bulk-delete, verify) or one key.
+var apiKeyWritePath = regexp.MustCompile(`^/api/v1/projects/api-keys/[^/]+(/[^/]+)?$`)
+
+// ProxyStepUpRequired reports whether a proxied Site request is a sensitive
+// action the control plane must confirm with the user's step-up first: an API
+// key created, deleted, re-enabled, disabled or given other scopes (the same
+// actions the Site's api_keys service asks a local session to confirm).
+func ProxyStepUpRequired(method, cleanedPath string, body []byte) bool {
+	if !apiKeyWritePath.MatchString(cleanedPath) || strings.HasSuffix(cleanedPath, "/verify") {
+		return false
+	}
+	switch method {
+	case http.MethodPost, http.MethodDelete:
+		return true
+	case http.MethodPut:
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(body, &fields); err != nil {
+			return true
+		}
+		// The Site decodes keys case-insensitively, so "STATUS" counts too.
+		for key := range fields {
+			if strings.EqualFold(key, "status") || strings.EqualFold(key, "scopes") {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+// ProxyStepUpCode is the mfaCode of a proxied JSON body, if any.
+func ProxyStepUpCode(body []byte) *string {
+	var request struct {
+		MFACode *string `json:"mfaCode"`
+	}
+	if err := json.Unmarshal(body, &request); err != nil {
+		return nil
+	}
+	return request.MFACode
 }

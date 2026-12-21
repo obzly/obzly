@@ -80,6 +80,72 @@ func Test_Build_SteadyInventory_OnlyMovesLastSeen(t *testing.T) {
 	assert.True(t, pod.LastSeen.Equal(testNow), "but its last_seen moves")
 }
 
+// Every asset is seen again with new metrics on each build; only the narrow
+// inventory_asset_metrics rows are written then, never the wide asset rows,
+// and reads return the new values.
+func Test_Build_OnlyMetricsAndLastSeenMove_LeavesTheAssetRowsUnwritten(t *testing.T) {
+	projectID := uuid.New()
+	require.NoError(t, storage.GetDb().Exec("INSERT INTO projects (id, name) VALUES (?, ?)",
+		projectID, "inventory metrics "+projectID.String()[:8]).Error)
+	t.Cleanup(func() { storage.GetDb().Exec("DELETE FROM projects WHERE id = ?", projectID) })
+	now := testNow
+	fake := &fakeCollector{snapshots: map[uuid.UUID]*snapshot{projectID: clusterSnapshot()}}
+	testBuilder := &Builder{repo, fake, slog.Default(), func() time.Time { return now }}
+	require.NoError(t, testBuilder.Build(context.Background(), projectID))
+	versions := func() map[string]string {
+		var rows []struct{ Key, Version string }
+		require.NoError(t, storage.GetDb().Raw(`SELECT key, xmin::text AS version FROM inventory_assets
+			WHERE project_id = ?`, projectID).Scan(&rows).Error)
+		out := map[string]string{}
+		for _, row := range rows {
+			out[row.Key] = row.Version
+		}
+		return out
+	}
+	before := versions()
+	require.NotEmpty(t, before)
+	first, err := repo.assets(context.Background(), projectID)
+	require.NoError(t, err)
+
+	now = testNow.Add(time.Minute)
+	later := clusterSnapshot()
+	for i := range later.series {
+		later.series[i].LastSeen = later.series[i].LastSeen.Add(time.Minute)
+	}
+	later.values["pod_cpu"][0].value = 0.75
+	fake.snapshots[projectID] = later
+	require.NoError(t, testBuilder.Build(context.Background(), projectID))
+
+	after := versions()
+	// Its reason says for how long it has been pending, so its row does change.
+	delete(before, "pod:prd/shop/uid-pending")
+	delete(after, "pod:prd/shop/uid-pending")
+	assert.Equal(t, before, after, "no other asset row rewritten")
+	second, err := repo.assets(context.Background(), projectID)
+	require.NoError(t, err)
+	byKey := func(assets []Asset) map[string]Asset {
+		out := map[string]Asset{}
+		for _, a := range assets {
+			out[a.Key] = a
+		}
+		return out
+	}
+	was, is := byKey(first), byKey(second)
+	pod := "pod:prd/shop/uid-checkout-1"
+	require.NotNil(t, is[pod].Metrics.CPUPercent)
+	assert.Greater(t, *is[pod].Metrics.CPUPercent, *was[pod].Metrics.CPUPercent, "the new metrics are read back")
+	moved := 0
+	for key, a := range is {
+		if a.LastSeen.After(was[key].LastSeen) {
+			moved++
+		}
+	}
+	assert.Positive(t, moved, "and the new last sightings")
+	read, err := repo.assetByKey(projectID, pod)
+	require.NoError(t, err)
+	assert.Equal(t, is[pod].Metrics, read.Metrics)
+}
+
 func Test_CapAssets_OverTheLimit_KeepsTheMostRecentlySeen(t *testing.T) {
 	var assets []*Asset
 	var changes []Change
@@ -136,6 +202,40 @@ func Test_ValueCache_ServesAnHourThenExpires(t *testing.T) {
 	assert.False(t, ok)
 	_, ok = cache.get(uuid.New(), "container_restarts_24h", testNow)
 	assert.False(t, ok, "per project")
+}
+
+// A build ran its value queries one by one; they now run a few at a time,
+// every result kept and the hourly ones served from the cache.
+func Test_Values_RunAFewAtATime_AndKeepEveryResult(t *testing.T) {
+	collector := &storageCollector{log: slog.Default(), hourly: &valueCache{}}
+	projectID := uuid.New()
+	cached := []sample{{map[string]string{"k8s_pod_name": "web-1"}, 7}}
+	collector.hourly.put(projectID, "container_restarts_24h", testNow, cached)
+	var running, most atomic.Int64
+	var ran atomic.Int64
+
+	values := collector.values(projectID, testNow, func(expression string) ([]sample, error) {
+		ran.Add(1)
+		now := running.Add(1)
+		defer running.Add(-1)
+		for {
+			seen := most.Load()
+			if now <= seen || most.CompareAndSwap(seen, now) {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+		if expression == valueQueries["node_ready"] {
+			return nil, errors.New("query failed")
+		}
+		return []sample{{map[string]string{"query": expression}, 1}}, nil
+	})
+
+	assert.EqualValues(t, valueQueryConcurrency, most.Load(), "a few at a time, never more")
+	assert.EqualValues(t, len(valueQueries)-1, ran.Load(), "the cached hourly query isn't run")
+	assert.Len(t, values, len(valueQueries)-1, "a failed query is left out")
+	assert.Equal(t, cached, values["container_restarts_24h"])
+	assert.Equal(t, valueQueries["pod_cpu"], values["pod_cpu"][0].labels["query"])
 }
 
 func (c *countingCollector) collect(context.Context, uuid.UUID, time.Time) (*snapshot, error) {

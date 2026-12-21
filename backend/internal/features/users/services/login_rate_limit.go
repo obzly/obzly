@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"obzly/internal/cache"
@@ -16,13 +17,59 @@ import (
 var ErrLoginRateLimited = errors.New("too many failed sign-in attempts - please wait a while and try again")
 
 const (
-	// maxFailedLoginAttempts is per key (one email, one IP): loose for typos, tight
-	// for credential stuffing.
+	// maxFailedLoginAttempts is per key (one email from one IP, a session's
+	// password checks, a control-plane subject): loose for typos, tight for guessing.
 	maxFailedLoginAttempts = 10
-	loginLockoutWindow     = 15 * time.Minute
+	// maxFailedLoginsPerIP stops one source spraying many accounts, with room for
+	// an office behind one NAT.
+	maxFailedLoginsPerIP = 50
+	// emailSlowdownAfter failures for one email from anywhere delay its sign-ins
+	// by emailSlowdownDelay instead of locking them: a lock there would let
+	// anyone lock the owner out.
+	emailSlowdownAfter = 50
+	emailSlowdownDelay = 2 * time.Second
+	loginLockoutWindow = 15 * time.Minute
 
 	loginAttemptKeyPrefix = "login_attempts:"
 )
+
+type failureKey struct {
+	name  string
+	limit int
+}
+
+// signInKeys are the counters one password sign-in touches.
+type signInKeys struct {
+	pair  string
+	ip    string
+	email string
+}
+
+func signInFailureKeys(normalizedEmail, clientIP string) signInKeys {
+	keys := signInKeys{email: "email:" + normalizedEmail}
+	if clientIP != "" {
+		keys.pair = "email-ip:" + normalizedEmail + "|" + clientIP
+		keys.ip = "ip:" + clientIP
+	} else {
+		keys.pair = "email-ip:" + normalizedEmail + "|"
+	}
+	return keys
+}
+
+// locking are the counters that refuse a sign-in once over their limit.
+func (k signInKeys) locking() []failureKey {
+	keys := []failureKey{{name: k.pair, limit: maxFailedLoginAttempts}}
+	if k.ip != "" {
+		keys = append(keys, failureKey{name: k.ip, limit: maxFailedLoginsPerIP})
+	}
+	return keys
+}
+
+// ClearSignInLockouts clears the email-wide sign-in counter (an admin's
+// "clear sign-in lockouts").
+func ClearSignInLockouts(email string) error {
+	return resetLoginFailures("email:" + strings.ToLower(strings.TrimSpace(email)))
+}
 
 // Atomic INCR plus conditional EXPIRE: separate calls could race into never setting a TTL.
 const recordLoginFailureScript = `
@@ -41,10 +88,19 @@ end
 return 0
 `
 
-// loginRateLimited reports whether key (an email or an IP) has already hit
-// the failure threshold in the current window, without itself counting as
-// an attempt.
+// loginRateLimited is loginRateLimitedAt with maxFailedLoginAttempts.
 func loginRateLimited(key string) (bool, error) {
+	return loginRateLimitedAt(key, maxFailedLoginAttempts)
+}
+
+// recordLoginFailure is recordLoginFailureAt with maxFailedLoginAttempts.
+func recordLoginFailure(key string) (lockedOut bool, err error) {
+	return recordLoginFailureAt(key, maxFailedLoginAttempts)
+}
+
+// loginRateLimitedAt reports whether key has already hit limit failures in the
+// current window, without itself counting as an attempt.
+func loginRateLimitedAt(key string, limit int) (bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -61,12 +117,12 @@ func loginRateLimited(key string) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("failed to parse login attempt count: %w", err)
 	}
-	return count >= maxFailedLoginAttempts, nil
+	return count >= int64(limit), nil
 }
 
-// recordLoginFailure increments key's failure counter and reports whether
-// that increment just crossed into lockout.
-func recordLoginFailure(key string) (lockedOut bool, err error) {
+// recordLoginFailureAt increments key's failure counter and reports whether
+// that increment just crossed limit.
+func recordLoginFailureAt(key string, limit int) (lockedOut bool, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -75,7 +131,7 @@ func recordLoginFailure(key string) (lockedOut bool, err error) {
 		Script(recordLoginFailureScript).
 		Numkeys(1).
 		Key(loginAttemptKeyPrefix+key).
-		Arg(fmt.Sprintf("%d", maxFailedLoginAttempts)).
+		Arg(fmt.Sprintf("%d", limit)).
 		Arg(fmt.Sprintf("%d", int64(loginLockoutWindow.Seconds()))).
 		Build())
 	if result.Error() != nil {

@@ -1,11 +1,19 @@
 import React from 'react';
 
 import type { QueryNode } from '../../../entity/query';
-import { WebAnalyticsComponent } from '../../webAnalytics';
+import { PageSpinner } from '../../../shared/ui/LazyBoundary';
+import { lazyComponent } from '../../../shared/ui/lazyComponent';
 import { LogHealthMapTabComponent } from './LogHealthMapTabComponent';
 import { LogPatternsTabComponent } from './LogPatternsTabComponent';
 import { LogVolumeTabComponent } from './LogVolumeTabComponent';
 import type { TimeRange } from './TimeRangePickerComponent';
+
+// Only the Web analytics view uses it; keep it off the Logs page load.
+const WebAnalyticsComponent = lazyComponent(
+  () => import('../../webAnalytics/ui/WebAnalyticsComponent'),
+  'WebAnalyticsComponent',
+  { fallback: <PageSpinner height={320} /> },
+);
 
 interface Props {
   /** A LOGS_VIEWS key other than Search. */

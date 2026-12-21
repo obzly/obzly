@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	users_testing "obzly/internal/features/users/testing"
+
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/stretchr/testify/require"
@@ -151,4 +153,9 @@ func (f *fakeOIDCServer) IssueCode(subject, email, name string) string {
 		"name":           name,
 	}
 	return code
+}
+
+// stepUp is a fresh step-up code for the token's user (nil without MFA).
+func stepUp(token string) *string {
+	return users_testing.StepUpCodeForToken(token)
 }

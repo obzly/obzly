@@ -424,6 +424,7 @@ func Test_ExpireResults_DeletesOldObjectsAndLocalCopies(t *testing.T) {
 		Kind: KindSearch, WaitSeconds: 20, Search: &logs_core.LogQueryRequestDTO{TimeRange: lastHour()},
 	})
 	require.Equal(t, StatusDone, job.Status, job.Error)
+	site.awaitUpload(t, job.ID)
 	service := site.replicas[0].service
 	service.results.ttl = -time.Minute
 
@@ -467,12 +468,14 @@ func newSite(t *testing.T) *site {
 	t.Cleanup(func() { _ = store.Close() })
 	s := &site{store: store}
 	for range 2 {
+		jobs := &jobStore{cache.GetCache()}
 		service := &QueryJobService{
-			store:        &jobStore{cache.GetCache()},
-			results:      &resultStore{dir: t.TempDir(), store: store, ttl: 30 * time.Minute},
+			store:        jobs,
+			results:      &resultStore{dir: t.TempDir(), store: store, ttl: 30 * time.Minute, uploads: jobs},
 			queryService: logs_querying.GetLogQueryService(),
 			logger:       logger.GetLogger(),
 			running:      map[string]context.CancelFunc{},
+			finished:     map[string]chan struct{}{},
 			slots:        make(chan struct{}, 4),
 			replica:      "test-" + uuid.NewString()[:6],
 			limits:       defaultLimits(),

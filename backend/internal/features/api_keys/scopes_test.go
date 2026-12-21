@@ -142,7 +142,7 @@ func updateScopes(t *testing.T, router *gin.Engine, ownerToken string, key *ApiK
 		Method:         http.MethodPut,
 		URL:            "/api/v1/projects/api-keys/" + key.ProjectID.String() + "/" + key.ID.String(),
 		AuthToken:      "Bearer " + ownerToken,
-		Body:           UpdateApiKeyRequestDTO{Scopes: &scopes},
+		Body:           UpdateApiKeyRequestDTO{Scopes: &scopes, MFACode: users_testing.StepUpCodeForToken(ownerToken)},
 		ExpectedStatus: http.StatusOK,
 	})
 }

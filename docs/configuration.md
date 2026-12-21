@@ -10,6 +10,9 @@ Kubernetes in the ConfigMap and Secret (`deploy/kubernetes/eks/common/`) or the 
 | Variable | Default | |
 | --- | --- | --- |
 | `DATABASE_DSN` | **required** (not on `broker`) | Postgres, `host=... user=... password=... dbname=... port=5432 sslmode=require`. A `broker` never opens the database and needs none |
+| `DATABASE_MAX_OPEN_CONNS`, `DATABASE_MAX_IDLE_CONNS` | `20`, same as open | This process's Postgres pool; set per tier. Postgres needs `max_connections` above the open connections summed over every replica |
+| `DATABASE_CONN_MAX_LIFETIME_SECONDS`, `DATABASE_CONN_MAX_IDLE_SECONDS` | `1800`, `300` | A pooled connection is replaced after this long, and closed after being idle this long |
+| `DATABASE_STATEMENT_TIMEOUT_SECONDS` | `300` | A statement running longer is cancelled (`SET statement_timeout` on each new connection); `0` leaves the server's setting. A `statement_timeout` in `DATABASE_DSN` wins. Migrations connect without it |
 | `ENV_MODE` | **required** | `production` or `development` (development serves Swagger, allows CORS and binds to 127.0.0.1) |
 | `SERVICE_MODE` | `all` | `all`, `api`, `worker`, `broker`, `querier` or `control-plane` - see [Roles](#roles) |
 | `HTTP_PORT` | `4005` | UI, REST API and OTLP/HTTP (`/v1/logs`, `/v1/traces`, `/v1/metrics`) |
@@ -17,9 +20,10 @@ Kubernetes in the ConfigMap and Secret (`deploy/kubernetes/eks/common/`) or the 
 | `OTLP_GRPC_TLS_CERT_FILE`, `OTLP_GRPC_TLS_KEY_FILE` | empty (plaintext) | PEM certificate and key the OTLP/gRPC receiver serves TLS 1.2+ with; set both or neither. Re-read when the files change (cert-manager rotation needs no restart). Unset, the receiver is plaintext and logs a warning at startup - set them whenever port 4317 is reachable without a TLS-terminating proxy, since API keys travel in its metadata |
 | `METRICS_ADDR` | `:9464` | Prometheus `/metrics` listener (`off` disables it); keep it internal |
 | `LOGS_DATA_DIR` | `/obzly-data/segments` | Local segments, caches and (in `all` mode) the embedded broker's store |
-| `ADMIN_EMAIL` | `admin` (`superadmin` on a control plane) | The bootstrap super-admin's login; changing it renames the account |
+| `RUNTIME_CONFIG_FILE` | `/app/ui/build/runtime-config.js` | Where the image's start script writes the UI's runtime settings, served at `/runtime-config.js`. The Kubernetes manifests point it at `/tmp/obzly/runtime-config.js`, as their root filesystem is read-only |
+| `ADMIN_EMAIL` | `admin` (`superadmin` on a control plane) | The bootstrap super-admin's login; changing it renames the account. Its password is set with the bootstrap token logged at first start, valid for 24 hours; a restart after that (or `./main --reset-bootstrap-token`) logs a new one |
 | `PUBLIC_URL` | from the request | The browser-facing origin (`https://obzly.example.com`): OAuth metadata and tokens for MCP clients, and the link in invite emails (without it no invite email is sent; the inviter shares the link). **Required on a control plane**, where it is also the `iss` of every assertion it signs |
-| `TRUSTED_PROXIES` | none | CIDRs of load balancers whose `X-Forwarded-For` (and, without `PUBLIC_URL`, `X-Forwarded-Host`/`-Proto`) is trusted; set it behind any proxy |
+| `TRUSTED_PROXIES` | none | CIDRs of load balancers whose `X-Forwarded-For` (and, without `PUBLIC_URL`, `X-Forwarded-Host`/`-Proto`) is trusted; set it behind any proxy. Without it every client shares the proxy's IP for sign-in limits and IP allow-lists: the api warns at start on Kubernetes, logs once an hour, and Site health shows a "Client IPs" warning while requests come with `X-Forwarded-For` from a peer not listed |
 | `SHUTDOWN_DRAIN_SECONDS` | `0` | Seconds an HTTP replica keeps serving after SIGTERM with readiness failing; 15 behind a load balancer |
 | `API_MAX_BODY_MB` | `5` | Largest request body on `/api/v1` routes; log receiving, OTLP and remote write keep their own limits |
 | `SELF_TRACING_SAMPLE_RATE` | `0.01` | Fraction of the replica's own requests and background passes traced into the system project; `0` off |
@@ -80,7 +84,11 @@ its memory, the rate limit from its own bucket, and shard workers keep the shard
 | `JETSTREAM_REPLICAS` | `3` with routes, else `1` | Ingest stream replicas |
 | `INGEST_STREAM_MAX_BYTES` | 10 GiB | Each signal's buffer; when full, ingest answers `429` / `RESOURCE_EXHAUSTED`. The three must fit the broker volume |
 | `INGEST_L0_TARGET_BYTES` | 64 MiB | A worker writes a project's first-level segment once this much is buffered... |
-| `INGEST_L0_MAX_AGE` | `1h` (at least `5m`) | ...or once the oldest batch is this old. Buffered rows are searchable meanwhile |
+| `INGEST_L0_MAX_AGE` | `10m` (at least `5m`; `1h` before 1.3.5) | ...or once the oldest batch is this old. Buffered rows are searchable meanwhile. Longer means fewer, larger first-level files for quiet projects, but rows held longer in worker memory and as unacked batches on the brokers |
+| `INGEST_BUFFER_MAX_BYTES` | an eighth of the worker's memory limit (at least 128 MB; 1 GB without a limit) | All batches one worker holds unwritten, over every project and signal; past it the project holding the most is written first. Negative: no cap |
+| `INGEST_MAX_ACK_PENDING` | `50000` (at least `1000`) | Unacked batches per shard consumer; a worker writes a shard's largest project buffer once half of them are held, so the cap never stalls a shard. `-1`: no cap (before 1.3.5) |
+| `INGEST_CONSUMER_REPLICAS` | `0` (follow `JETSTREAM_REPLICAS`) | Replicas of each shard consumer's state. `1` on a three-broker cluster puts each of the 192 consumers' Raft groups on one broker (less broker memory and disk traffic), but a shard pauses while its broker restarts. Changing it updates the consumers in place |
+| `INGEST_COMPACT_JSON_MESSAGES` | `true` (`false` before 1.3.5) | Stores a JSON message (object or array) as sent instead of re-indented with sorted keys: about a quarter fewer message bytes in storage and on the brokers, and less CPU on the api replicas (workers re-indent it to take its pattern). The log detail view and log context show it indented, and its pattern hash is the indented form's, so patterns, pattern sampling rules and pattern alerts are unchanged. Stored text follows the sender's spacing and key order, so a `message contains` filter that copied the indented form (`"status": 500`) may no longer match new logs from a sender that writes `"status":500`. `false`: re-indent as before |
 | `INGEST_LANES` | `auto` | `auto`: a project busier than half a worker gets more lanes (its batches spread over up to `INGEST_MAX_LANES` shards, so several workers write it) and fewer once it quietens ([design](INGEST_LANES.md)); needs `INGEST_SHARD_BALANCE=load`. `off`: every project on one shard |
 | `INGEST_MAX_LANES` | `8` | Most lanes one project gets per signal (1 to 64) |
 | `INGEST_METRIC_SAMPLES_PER_SECOND` | `200000` | Per-project rate limit on metric samples (OTLP and remote write), bursts of 5x; over it OTLP answers `429` / `RESOURCE_EXHAUSTED` and remote write `503`, with `Retry-After`. Negative turns it off. Logs use each project's own logs-per-second limit |
@@ -93,6 +101,9 @@ its memory, the rate limit from its own bucket, and shard workers keep the shard
 | --- | --- | --- |
 | `QUERY_MAX_SCAN_GB` | `100` | Most stored data one user query may read (GiB); over it the query is refused before reading. `0` off |
 | `SEARCH_COUNT_TIMEOUT_SECONDS` | `30` | How long a log search may spend counting all its matches. Past it the page is returned without a total (Logs shows "not counted"), instead of the whole search timing out |
+| `PROMETHEUS_API_TIMEOUT_SECONDS` | `30` | How long one call to the Prometheus-compatible read API (`/api/v1/metrics/<project>/api/v1/...`, e.g. a Grafana data source) may run; past it the call answers `503` with `errorType: timeout`. A call whose client disconnects stops at once (1 to 300) |
+| `PROMETHEUS_API_CONCURRENCY` | `6` | Prometheus API calls one reader (a user, or a read-scoped API key) runs at once over all api replicas; more wait up to 15 s for a slot, then answer `429` |
+| `PROMETHEUS_API_REPLICA_CONCURRENCY` | `16` | Prometheus API calls one api replica runs at once for all readers together; more wait up to 15 s, then answer `429` |
 | `QUERY_JOB_TIMEOUT_SECONDS` | `600` | How long a long-running query (MCP `search_logs`, `query_logs_sql` and the slow insight tools, see [MCP_ASYNC_QUERIES.md](MCP_ASYNC_QUERIES.md)) may run |
 | `QUERY_JOBS_PER_USER` | `5` | Long-running queries one user may have queued or running at once, over all api replicas; another start is refused (`429`) |
 | `QUERY_JOB_CONCURRENCY` | `4` | Long-running queries one api replica runs at once; more wait as queued for up to 2 minutes |
@@ -101,7 +112,8 @@ its memory, the rate limit from its own bucket, and shard workers keep the shard
 | `QUERY_JOB_RESULTS_PER_USER_MB` | `512` | Most kept results one user may have (MiB, over all api replicas, until they expire or are cancelled); at it new long-running queries are refused (`429`) |
 | `QUERY_JOB_RESULTS_TOTAL_MB` | `4096` | Most kept results on one api replica's data volume (MiB, local copies included); at it new long-running queries on that replica are refused (`503`) |
 | `QUERY_JOB_ORPHAN_SECONDS` | `120` | A long-running query nobody has read since its start (the MCP client gave up during its first 20 s wait, so it never got the queryId) is stopped this long after its start (at least 30 s) |
-| `MCP_ACTIVITY_RETENTION_DAYS` | `90` | MCP activity entries in the audit log (one per tool call, resource read or write) older than this are deleted once a day; other audit entries are kept (1 to 3650) |
+| `MCP_ACTIVITY_RETENTION_DAYS` | `90` | MCP activity entries in the audit log (one per tool call, resource read or write) older than this are deleted once a day (1 to 3650) |
+| `AUDIT_LOG_RETENTION_DAYS` | `365` | Every other audit log entry older than this is deleted once a day, 5000 rows per statement. `0` keeps them forever: set it (or a longer period) before upgrading to 1.3.5 if a compliance rule needs older entries, since the first run deletes everything past a year (0 to 36500) |
 | `QUERY_MEMORY_FRACTION` | `0.6` | Share of the container's memory limit that SQL-mode queries (and the AI usage pages and web analytics, which use the same sandbox) may use at once, beside what the long-lived handles use. A query gets what is free up to its cap and spills past it; with under 256 MB free it waits up to 10 s, then answers `429`. `0` off. See [MEMORY_AND_SIZING.md](MEMORY_AND_SIZING.md) |
 | `GOMEMLIMIT` | managed | Go's soft memory limit. Unset, Obzly keeps it at 90% of the container minus what DuckDB holds (at least a quarter of the container); setting it turns that off |
 | `QUERIER_TOKEN` | empty | Shared by `api` and `querier` replicas: signs query fragments (executors refuse unsigned ones), authenticates the executors' result listener, and executors prove with it that they hold it (api replicas use no executor that doesn't, and run its share in-process; querier replicas from before v1.2.5 are not used until upgraded) |
@@ -110,14 +122,22 @@ its memory, the rate limit from its own bucket, and shard workers keep the shard
 | `QUERY_RESULTS_TLS_CERT_FILE`, `QUERY_RESULTS_TLS_KEY_FILE` | empty (plaintext) | On `querier` replicas: PEM certificate and key the result listener serves TLS 1.2+ with; set both or neither. Re-read when the files change |
 | `QUERY_RESULTS_TLS_CA_FILE` | empty (system roots) | On `api` replicas: the CA that signed the executors' certificate. Setting it, `QUERY_RESULTS_TLS_SERVER_NAME` or the cert/key turns TLS on for fetching results; an `api` replica with TLS on can't fetch from a plaintext executor (it then runs the query itself), so switch both tiers together. Read at startup |
 | `QUERY_RESULTS_TLS_SERVER_NAME` | the dialled host | On `api` replicas: the name the executors' certificate is verified against. Executors advertise `QUERIER_ADVERTISE_ADDR`, the pod IP on Kubernetes, so without this the certificate needs that IP as a SAN; set it to a DNS name the certificate covers (e.g. `obzly-querier.<namespace>.svc`) |
-| `QUERIER_CONCURRENCY` | CPU count | Fragments an executor runs at once |
+| `QUERIER_CONCURRENCY` | the container's CPU limit | Fragments an executor runs at once. The default is Go's `GOMAXPROCS`: the CPU limit rounded up (at least 2), or the node's cores without a limit (up to v1.3.4 it was always the node's cores) |
+| `QUERIER_THREADS` | the container's CPU limit | The executor DuckDB's threads, shared by the fragments it runs (up to v1.3.4 DuckDB's own default, the node's cores) |
 | `QUERIER_SPILL_MAX_SIZE` | `8GB` | Most disk one DuckDB query handle's spill files may use: the executor's, and on `api`/`worker` replicas each stream's querier and each SQL-mode query (they share the data volume with segments and JetStream); a query that needs more fails instead of filling the disk. Leftover spill files are removed at start |
-| `SPILL_DISK_BUDGET` | `12GB` | Most disk the short-lived DuckDB handles of one replica (SQL-mode queries, SQL panels, MCP query results) spill together; each still stops at `QUERIER_SPILL_MAX_SIZE`, and one opened with the budget used up gets 256 MB. Keep the `api` scratch volume above this plus `COLD_CACHE_MAX_SIZE_MB` |
+| `COMPACTION_THREADS` | the container's CPU limit, at most 4 | DuckDB threads of a sorting compaction merge (L0 to L1) on `worker`/`all` replicas; cold merges and other compaction statements keep one thread each, as they run several at once (up to v1.3.4 every merge ran on one thread) |
+| `SPILL_DISK_BUDGET` | `12GB` | Most disk the short-lived DuckDB handles of one replica (SQL-mode queries, SQL panels, MCP query results) spill together; each gets at most half of what is left (so the next one still finds room) and stops at `QUERIER_SPILL_MAX_SIZE`, and one opened with the budget used up gets 256 MB. Keep the `api` scratch volume above this plus `COLD_CACHE_MAX_SIZE_MB` |
 | `QUERIER_WARM_HOURS` | `24` | On start, an executor downloads its share of this many hours of segments into its cache (up to half of `COLD_CACHE_MAX_SIZE_MB`), and from then on each segment it owns as it is uploaded; `0` turns both off |
 | `QUERIER_WARM_WAIT_SECONDS` | `300` | An executor that starts while others are running (a rolling update) warms its share before it takes fragments or opens its results port, for at most this long, so the rollout waits for it while the others serve; `0` joins at once |
-| `QUERY_CACHE_TTL_HOURS` | `24` | Histograms and dashboard logs panels (series, stats and top N; counts, sums, minimums, maximums and averages) keep each finished hour in Valkey this long, so asking again only scans what changed. Dashboards marked *Keep fast* have their finished hours computed every 10 minutes. `0` turns both off |
+| `QUERY_CACHE_TTL_HOURS` | `24` | Histograms, dashboard logs panels (series, stats and top N; counts, sums, minimums, maximums and averages) and log alert rules with windows over an hour keep each finished hour in Valkey this long, so asking again only scans what changed. Dashboards marked *Keep fast* have their finished hours computed every 10 minutes. `0` turns both off |
 | `LOG_CONTEXT_DEFAULT_FIELDS` | | Comma-separated fields added to "Show logs around"'s default scope (the log's cluster, namespace, deployment/statefulset/daemonset/job, container and service), e.g. `team` |
 | `QUERY_PARTIAL_DOWNLOADS` | `true` | Read only the columns a query needs from a large cold segment (ranged reads into a sparse cache file) instead of downloading it whole |
+| `QUERY_SQL_STREAMING` | `true` | SQL mode, SQL panels and SQL alert rules read the window's files through a view, so aggregates stream instead of the window being copied into memory first, and only the columns the SQL names are loaded. `false` copies the window into a table first, as before 1.3.5 |
+| `QUERY_SQL_DISTRIBUTED` | `true` | With `querier` replicas, a SQL-mode query that only counts, sums, takes minimums, maximums or averages (grouped by columns, with `WHERE`, `HAVING`, `ORDER BY` and `LIMIT`) runs as fragments on the queriers, and the api replica merges their partial results instead of reading the window itself. Anything else (joins, subqueries, `DISTINCT`, window functions, percentiles) runs in the sandbox as before. `false` always uses the sandbox |
+| `QUERY_FRAGMENT_MAX_MB` | `512` | Most stored data (MiB) one query fragment reads: a querier's share of a larger window is cut into fragments of about this size (and at most 6 hours each), and a fragment that runs out of memory is retried as two halves. Dashboard percentiles over windows larger than this are merged from sketches (within 1%) and marked approximate |
+| `QUERY_RESULT_CACHE` | `true` | SQL, span and metric dashboard panels and Prometheus API range queries, and Synthetics' uptime and p95 over the range, keep their result in Valkey for one step of their window (10 s to 5 min, a day's window 5 min), shared by every api replica: the same panel asked again within the step (another viewer, a refresh) is answered without running, and replicas asking at once run it once. Panels' windows are widened to that step. Dashboards marked *Keep fast* have these panels computed after every 5-minute step. `false` runs every request |
+| `QUERY_PROJECT_CONCURRENCY` | `24` | Log searches, histograms and insights one project runs at once over all api replicas (beside 3 per user); more answer `429` (1 to 1000) |
+| `QUERY_SQL_PROJECT_CONCURRENCY` | `8` | SQL-mode queries and SQL panels one project runs at once over all api replicas; more wait up to 15 s (panels 30 s), then answer `429` (1 to 1000) |
 | `QUERY_CACHE_DELAY_SECONDS` | `300` | Partitions ending within this many seconds of now are never cached - rows still arrive for them |
 | `METRICS_PARTIALS_1M_DAYS` | `7` | Days of 1-minute metric partials the workers build and keep, which answer PromQL at a 1 m step (Grafana's usual step over a day) without reading samples; they hold about half the samples' rows. Older hours keep the 5-minute partials (any step that is a multiple of 5 m) and are read from samples at a 1 m step. `0` builds none and drops existing ones. Set it on `worker` and `api` replicas alike |
 
@@ -128,10 +148,25 @@ its memory, the rate limit from its own bucket, and shard workers keep the shard
 | `ALERT_EVAL_SHARDS` | `1` | Rule evaluation split this many ways, each under its own leader lock |
 | `INVENTORY_RETENTION_DAYS` | `30` | Infrastructure inventory: an asset not seen for this many days is dropped (terminated pods and containers after 24 hours, deleted workloads after 7 days; a Job or CronJob run's pod once it succeeds, or a day after it failed) |
 | `SYNTHETICS_SCREENSHOT_RETENTION_DAYS` | `14` | Browser monitors' failure screenshots older than this are deleted, hourly; a project also keeps at most its newest 2000 (1 to 365) |
+| `INCIDENT_SESSION_RETENTION_DAYS` | `90` | Correlated sessions (incidents) whose window started longer ago than this are deleted once a day with their signals; the logs and spans they point at follow their own retention. `0` keeps them (0 to 36500) |
+| `CLOUD_COST_RETENTION_DAYS` | `1900` | Cloud cost daily rows older than this are deleted once a day; the default covers the longest range Cost Explorer offers. `0` keeps them (0 to 36500) |
+| `COST_ANOMALY_RETENTION_DAYS` | `90` | Cost anomalies older than this are deleted once a day; the Anomalies page shows the last 90 days. `0` keeps them (0 to 36500) |
+| `POSTURE_RESOLVED_RETENTION_DAYS` | `90` | Posture findings resolved longer ago than this are deleted once a day with their history; open and suppressed findings stay. Posture Trends counts opened and resolved findings from them, so periods older than this undercount; raise it (or `0`, keep) to keep long trends exact (0 to 36500) |
+| `POSTURE_SCORE_RETENTION_DAYS` | `1900` | Daily posture scores older than this are deleted once a day; the default covers the longest Trends range. `0` keeps them (0 to 36500) |
 | `INVENTORY_MAX_ASSETS_PER_PROJECT` | `50000` | Infrastructure inventory: past this many assets in a project the least recently seen are dropped, with a warning in the worker log |
 | `WEB_ANALYTICS_GEOIP_DB` | `/app/geoip/dbip-country-lite.mmdb` | Web analytics: the country database visitor IPs are looked up in. The image bundles DB-IP Lite (CC BY 4.0; the report shows "IP geolocation by DB-IP"); any GeoIP2-Country compatible `.mmdb` (e.g. your own MaxMind GeoLite2-Country) works. A missing or unreadable file only leaves the Countries panel empty |
-| `ALERT_EGRESS_ALLOWLIST` | empty | CIDRs webhooks, and Synthetics Tests run from the control plane, may reach although not public (in-network receivers) |
+| `AI_USAGE_ROLLUPS` | `true` | AI Observability: the Claude Code usage overview and the LLM overview read each closed hour of their range from an hourly rollup a worker builds (for projects whose AI pages were opened in the last 14 days; their last 31 days first, kept for the project's logs retention for Claude Code and traces retention for LLM calls), and only the rest of the range raw: the partial first hour, the open hour and hours not built yet. An hour whose data changed since it was built (late rows, a compaction merge) is read raw until it is rebuilt. Totals, tokens, cost, counts and distinct sessions, users and services are the same as raw; percentiles are exact while a stored hour has up to 1024 values per group and within 0.5% beyond. Ranges without a whole hour or with chart buckets that are not whole 5-minute multiples, and the agents view, sessions, events and slowest/failed calls lists, always read raw. `false` reads every range raw and stops the builder |
+| `ALERT_EGRESS_ALLOWLIST` | empty | CIDRs webhooks, and Synthetics Tests run from the control plane, may reach although not public (in-network receivers). Cloud metadata and credential endpoints (`169.254.169.254`, `169.254.170.2`, `169.254.170.23`, `fd00:ec2::254`, `fd20:ce::254`, `168.63.129.16`, `100.100.100.200` and others, and names such as `metadata.google.internal`) stay refused even when the list covers them |
 | `ALERT_EGRESS_DENYLIST` | empty | CIDRs webhooks and control-plane Synthetics Tests may never reach (e.g. the cluster's service range) |
+
+Retention jobs run on one replica at a time (a Valkey lock) and delete in batches of 5000 rows, so a first run after an upgrade with a large backlog doesn't hold long locks.
+
+The audit log's Action search uses a trigram index (`pg_trgm`). The 1.3.5 migration creates it when the extension is available and `audit_logs` holds under 2 million rows; on a bigger table, or where the migration's role can't create the extension, create it by hand outside a transaction (per million rows it takes about 5 s to build and 50 MB):
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_audit_logs_message_trgm ON audit_logs USING gin (message gin_trgm_ops);
+```
 
 ### Email and notification channels
 
@@ -139,7 +174,9 @@ Both are set up in **Obzly settings**, not the environment:
 
 - **Email (SMTP):** host, port, STARTTLS or implicit TLS (never plaintext), username, password
   (stored encrypted, never shown again) and From address. Used by email channels and to send
-  invites. **Send test email** checks it.
+  invites. **Send test email** checks it. Saving with the password left empty keeps the stored one
+  only while host, port, TLS mode and username stay the same: a new server needs the password
+  typed again.
 - **Notification channels** (Slack, webhook, PagerDuty, email) are defined once and made available
   to every project or chosen ones; alert rules pick from them.
 - **Multi-site:** on a control plane both are central. Each Site fetches them every 5 minutes as a
@@ -150,7 +187,9 @@ Both are set up in **Obzly settings**, not the environment:
   document, and reports the version it applied, which drives the sync status. If a Site later
   serves a different key (restored, rebuilt, or something else answering at its address), nothing
   is sealed to it until an admin compares the fingerprint (shown on the Site's own Notification
-  channels page) and clicks **Key changed - accept?**. **Move Site's own here** (Settings → Sites)
+  channels page) and clicks **Key changed - accept?**. Removing a Site and registering its ID
+  again is root admin only and keeps the removed Site's key pinned, so the same check applies to
+  whatever answers at the new address. **Move Site's own here** (Settings → Sites)
   takes over a Site's existing channels under the same ids, so its rules keep working, plus its
   relay if the control plane has none; an id that belongs to a central channel reaching other
   Sites is refused.
@@ -214,6 +253,22 @@ not here.
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | empty | Google sign-in |
 | `SSO_TOKEN_SIGN_IN_MAX_AGE_DAYS` | `30` | Personal access tokens and MCP app connections of an account that can sign in only through SSO (no password, no GitHub/Google) stop working when its last SSO sign-in is older than this, so someone removed at the identity provider loses them as soon as their sessions. Signing in through SSO again brings personal tokens back; apps connect again. `0` turns it off. Other accounts are not affected |
 
+Browser sessions: the web UI keeps a 15-minute access token in memory only and renews it with a
+refresh token in an HttpOnly, `SameSite=Strict` cookie (`obzly_session`, path
+`/api/v1/users/session`, `Secure` over HTTPS). A session lasts 30 days from sign-in; each renewal
+replaces the cookie, and a replaced one presented again ends the whole session. Signing out,
+**Sign out everywhere** (Profile), a password change and an email change end sessions on every
+replica (the account cache holds them at most 5 seconds on other replicas). API clients that sign
+in without the UI's `X-Obzly-Session: cookie` header still get a 30-day bearer token. A browser
+signed in before this kept its token in localStorage; its first page load exchanges it once for a
+cookie session.
+
+Lockouts: 10 wrong passwords for an email from one IP, or 50 from one IP, lock sign-in for 15
+minutes; wrong passwords for an email from many IPs only slow its sign-ins down, so a stranger
+can't lock the owner out. 5 wrong MFA codes lock MFA for 10 minutes, then 30 minutes, 2 hours and
+24 hours on repeats within a day (each in the audit log). Admins end both with **Clear lockouts**
+in Users.
+
 ## Multi-site
 
 Control plane side:
@@ -264,7 +319,7 @@ The probe is a separate binary and image ([SYNTHETICS.md](SYNTHETICS.md)); it re
 | `OBZLY_PROBE_DATA_DIR` | `/var/lib/obzly-probe` | Where the last config is cached (secrets included, mode 0600) so checks keep running while the control plane is unreachable, and each cloud connection's latest inventory (`cloud/<id>.json`) so a restart doesn't rediscover early |
 | `OBZLY_PROBE_MAX_CONCURRENCY` | `256` | Checks run at once (each waits on the network, so a mass outage of slow timeouts still fits) |
 | `OBZLY_PROBE_TASK_WAIT` | `25s` | Long-poll for editor Test runs (1 to 55 s); keep it under the read timeout of any proxy in front of the control plane (CloudFront's default is 30 s) |
-| `OBZLY_PROBE_DENY_CIDRS` | empty | CIDRs checks may never reach; loopback, link-local and the cloud metadata addresses (`169.254.169.254`, `fd00:ec2::254`, `168.63.129.16`, `100.100.100.200`, `192.0.0.192`) are always refused, also inside NAT64, 6to4 or IPv4-compatible IPv6. Cloud connection scans don't go through this policy: they call the AWS and Azure APIs, and Azure's instance metadata for a managed identity |
+| `OBZLY_PROBE_DENY_CIDRS` | empty | CIDRs checks may never reach; loopback, link-local and the cloud metadata and credential addresses (`169.254.169.254`, `169.254.170.2`, `169.254.170.23`, `fd00:ec2::254`, `fd20:ce::254`, `168.63.129.16`, `100.100.100.200`, `192.0.0.192` and others) are always refused, also inside NAT64, 6to4 or IPv4-compatible IPv6. Cloud connection scans don't go through this policy: they call the AWS and Azure APIs, and Azure's instance metadata for a managed identity |
 | `OBZLY_PROBE_ENV_ALLOW` | empty | Comma-separated environment variable names (a trailing `*` is a prefix, e.g. `TEAM_A_*`) that monitors' `${env:NAME}` placeholders may read, besides names starting with `OBZLY_SECRET_`. `OBZLY_PROBE_*`, `AWS_*`, `AZURE_*` and `GOOGLE_*` are never read, even when listed; a placeholder naming anything else fails the run |
 | `OBZLY_PROBE_HEALTH_ADDR` | off | e.g. `:8080` serves `/healthz`: 200 once the probe has a config and the control plane answered recently |
 | `OBZLY_PROBE_CHROMIUM_URL` | unset | The DevTools address of a browser beside the probe, for [browser monitors](SYNTHETICS.md#browser-checks-v131), e.g. `http://127.0.0.1:9223`. Loopback only; the Helm chart and Compose file set it |

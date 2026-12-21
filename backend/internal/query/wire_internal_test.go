@@ -32,6 +32,29 @@ func Test_Fragment_RoundTripsThroughTheWire(t *testing.T) {
 	require.Nil(t, decoded.Segments[0].Stats, "stats stay behind")
 }
 
+// Trace ids and which filters a segment has reach the executor, which
+// skips segments by them; the value lists stay behind.
+func Test_Fragment_TraceIDsAndFilterFlags_RoundTripThroughTheWire(t *testing.T) {
+	fragment := Fragment{
+		ID: "f1", Stream: "spans", SQL: "SELECT 1", TraceIDs: []string{"4bf92f3577b34da6a3ce929d0e0e4736"},
+		Segments: []*segments.SegmentRecord{
+			{ID: uuid.New(), Stats: &segments.SegmentStats{Services: []string{"gateway"}, TraceBloom: new(true)}},
+			{ID: uuid.New(), Stats: &segments.SegmentStats{TokenBloom: true, TraceBloom: new(false)}},
+			{ID: uuid.New(), Stats: &segments.SegmentStats{Services: []string{"gateway"}}},
+		},
+	}
+
+	data, err := encodeFragment(fragment, nil)
+	require.NoError(t, err)
+	decoded, _, err := decodeFragment(data)
+	require.NoError(t, err)
+
+	require.Equal(t, fragment.TraceIDs, decoded.TraceIDs)
+	require.Equal(t, &segments.SegmentStats{TraceBloom: new(true)}, decoded.Segments[0].Stats)
+	require.Equal(t, &segments.SegmentStats{TokenBloom: true}, decoded.Segments[1].Stats)
+	require.Nil(t, decoded.Segments[2].Stats)
+}
+
 func Test_EncodeFragment_WithLocalFiles_IsRejected(t *testing.T) {
 	_, err := encodeFragment(Fragment{ID: "f1", LocalFiles: []segments.ResolvedFile{{Path: "/tail"}}}, nil)
 

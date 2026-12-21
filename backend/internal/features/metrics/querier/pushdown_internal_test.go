@@ -168,7 +168,7 @@ func seedPushdownCounters(t *testing.T, start, end time.Time, interleaved bool) 
 	require.NoError(t, err)
 	require.Len(t, records, 4)
 	for _, record := range records {
-		require.NoError(t, repo.MarkUploaded(record.ID, "metrics/"+record.ID.String()+".parquet"))
+		require.NoError(t, repo.MarkUploaded(record, "metrics/"+record.ID.String()+".parquet"))
 	}
 	return projectID
 }

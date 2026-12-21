@@ -116,7 +116,7 @@ func Test_Tail_SegmentReadableBeforeItsAcks_SpansCountedOnce(t *testing.T) {
 func traceSpans(t *testing.T, store *spans_parquetstore.SpanParquetStore, projectID uuid.UUID) int {
 	t.Helper()
 	from, to := time.Now().UTC().Add(-time.Hour), time.Now().UTC().Add(time.Hour)
-	trace, err := store.GetTrace(projectID, tailTestTraceID, &spans_core.TimeRangeDTO{From: &from, To: &to})
+	trace, err := store.GetTrace(context.Background(), projectID, tailTestTraceID, &spans_core.TimeRangeDTO{From: &from, To: &to})
 	if err != nil || trace == nil {
 		return 0
 	}

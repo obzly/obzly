@@ -67,6 +67,34 @@ export const StatusBadge = ({ status, suffix }: { status: MonitorStatus; suffix?
   </span>
 );
 
+/**
+ * A value that loads after the rest of its view (a p95 over the range): "…"
+ * while it does, a dash saying it couldn't be read when its query failed.
+ */
+export const LateValue = ({
+  state,
+  children,
+}: {
+  state?: 'loading' | 'failed';
+  children: ReactNode;
+}) => {
+  if (state === 'loading') {
+    return (
+      <span aria-busy="true" title="Loading" className="text-gray-400 dark:text-gray-500">
+        …
+      </span>
+    );
+  }
+  if (state === 'failed') {
+    return (
+      <Tooltip title="Couldn't be loaded; it's tried again on the next refresh">
+        <span className="text-gray-400 dark:text-gray-500">—</span>
+      </Tooltip>
+    );
+  }
+  return <>{children}</>;
+};
+
 export const TypeTag = ({ type }: { type: CheckType }) => (
   <span className="rounded-full bg-gray-100 px-2 py-0.5 font-mono text-[11px] tracking-wide text-gray-600 uppercase dark:bg-gray-700 dark:text-gray-300">
     {type}

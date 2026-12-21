@@ -97,6 +97,9 @@ type UserProfileResponseDTO struct {
 	LastActiveAt *time.Time `json:"lastActiveAt"`
 	// MFAEnabled: an authenticator is set up (Settings → Identity & access).
 	MFAEnabled bool `json:"mfaEnabled"`
+	// EmailVerified is set in the admin list only: false when nobody vouched for
+	// the email, which can block the real owner's first SSO sign-in.
+	EmailVerified *bool `json:"emailVerified,omitempty"`
 	// IsRootAdmin marks the bootstrap root admin, whose email can only change via ADMIN_EMAIL.
 	IsRootAdmin bool `json:"isRootAdmin,omitempty"`
 	// UIPreferences is omitted until the user saves one (the theme menu does).
@@ -128,10 +131,18 @@ type ListUsersResponseDTO struct {
 
 type ChangeUserRoleRequestDTO struct {
 	Role users_enums.UserRole `json:"role" binding:"required"`
+	// MFACode is the step-up code, required when the caller has MFA enabled.
+	MFACode *string `json:"mfaCode,omitempty"`
 }
 
 type SetUserPasswordRequestDTO struct {
-	Password string `json:"password" binding:"required,min=8"`
+	Password string  `json:"password"          binding:"required,min=8"`
+	MFACode  *string `json:"mfaCode,omitempty"`
+}
+
+// ResetUserMFARequestDTO is the optional reset-mfa body.
+type ResetUserMFARequestDTO struct {
+	MFACode *string `json:"mfaCode,omitempty"`
 }
 
 type ListUsersRequestDTO struct {

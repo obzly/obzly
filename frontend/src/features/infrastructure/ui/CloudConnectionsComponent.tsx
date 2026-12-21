@@ -12,11 +12,14 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { type CloudConnection, cloudConnectionsApi } from '../../../entity/cloud';
 import { type Destination, type Probe, syntheticsApi } from '../../../entity/synthetics';
+import { lazyComponent } from '../../../shared/ui/lazyComponent';
 import { Card } from '../../../shared/ui/v2';
 import { IconAction } from '../../synthetics';
 import { HEALTH_COLOR } from '../lib/assets';
-import { CloudWizard } from './CloudWizard';
 import { ProviderLogo } from './ProviderLogo';
+
+// Loads when opened.
+const CloudWizard = lazyComponent(() => import('./CloudWizard'), 'CloudWizard', { fallback: null });
 
 interface Props {
   canManage: boolean;

@@ -14,6 +14,7 @@ import (
 	metrics_core "obzly/internal/features/metrics/core"
 	projects_services "obzly/internal/features/projects/services"
 	users_models "obzly/internal/features/users/models"
+	"obzly/internal/query/resultcache"
 	"obzly/internal/util/attrnames"
 	"obzly/internal/util/querylimit"
 
@@ -31,6 +32,8 @@ const metadataQueryTimeout = 30 * time.Second
 type MetricQueryService struct {
 	projectService *projects_services.ProjectService
 	promQLLimiter  *querylimit.Limiter
+	// results shares instant queries that ask for an aligned end.
+	results *resultcache.Cache
 }
 
 func (s *MetricQueryService) ListMetricNames(

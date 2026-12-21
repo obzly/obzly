@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 
-import { consumeOAuthState, isSafeAuthorizeUrl, rememberOAuthState } from './oauthState';
+import {
+  consumeOAuthState,
+  consumeSSOCodeVerifier,
+  isSafeAuthorizeUrl,
+  rememberOAuthState,
+  rememberSSOCodeVerifier,
+} from './oauthState';
 
 const memoryStorage = () => {
   const values = new Map<string, string>();
@@ -39,5 +45,18 @@ describe('isSafeAuthorizeUrl', () => {
     expect(isSafeAuthorizeUrl('data:text/html,hi')).toBe(false);
     expect(isSafeAuthorizeUrl('http://idp.example.com/authorize')).toBe(false);
     expect(isSafeAuthorizeUrl('not a url')).toBe(false);
+  });
+});
+
+describe('SSO code verifier', () => {
+  it('is read once, and a sign-in without one clears an old one', () => {
+    const storage = memoryStorage();
+    rememberSSOCodeVerifier('verifier-1', storage);
+    expect(consumeSSOCodeVerifier(storage)).toBe('verifier-1');
+    expect(consumeSSOCodeVerifier(storage)).toBeUndefined();
+
+    rememberSSOCodeVerifier('verifier-2', storage);
+    rememberSSOCodeVerifier(undefined, storage);
+    expect(consumeSSOCodeVerifier(storage)).toBeUndefined();
   });
 });

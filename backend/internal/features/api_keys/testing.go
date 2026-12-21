@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	projects_testing "obzly/internal/features/projects/testing"
+	users_testing "obzly/internal/features/users/testing"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -26,8 +27,9 @@ func CreateTestApiKeyWithScopes(
 	name string, projectID uuid.UUID, ownerToken string, router *gin.Engine, scopes ...string,
 ) *ApiKey {
 	request := CreateApiKeyRequestDTO{
-		Name:   name,
-		Scopes: scopes,
+		Name:    name,
+		Scopes:  scopes,
+		MFACode: users_testing.StepUpCodeForToken(ownerToken),
 	}
 
 	w := projects_testing.MakeAPIRequest(

@@ -24,6 +24,16 @@ type SpanUploader struct {
 	// DeleteLocalAfterUpload reclaims local disk once a segment is durably
 	// uploaded; off by default.
 	DeleteLocalAfterUpload bool
+
+	// blooms builds each segment's trace filter before its upload (nil:
+	// none - tests, the rollup streams).
+	blooms *segments.TokenBlooms
+}
+
+// SetTokenBlooms uploads a trace filter with every segment above the first
+// level.
+func (u *SpanUploader) SetTokenBlooms(blooms *segments.TokenBlooms) {
+	u.blooms = blooms
 }
 
 func NewSpanUploader(store *segments.ObjectStore) *SpanUploader {
@@ -68,14 +78,21 @@ func (u *SpanUploader) Upload(ctx context.Context, record *segments.SegmentRecor
 
 func (u *SpanUploader) uploadOne(ctx context.Context, record *segments.SegmentRecord) error {
 	key := segments.ObjectKeyFor(record)
+	// A first-level flush gets no trace filter (as logs get no token filter):
+	// it is merged soon, and there are only a few small ones to read.
+	var traces *bool
+	if segments.EffectiveLevel(record) != segments.LevelFlush {
+		traces = segments.UploadTraceBloom(ctx, u.blooms, u.store, record, record.Path, key, perSegmentTimeout)
+	}
 	if err := segments.UploadVerified(ctx, u.store, key, record, perSegmentTimeout); err != nil {
 		return err
 	}
-	if err := u.segmentRepo.MarkUploaded(record.ID, key); err != nil {
+	if err := u.segmentRepo.MarkUploaded(record, key); err != nil {
 		return fmt.Errorf("uploaded but failed to record it (will re-upload next pass): %w", err)
 	}
 	uploaded := *record
 	uploaded.ObjectKey = key
+	u.segmentRepo.SaveTraceBloom(&uploaded, traces)
 	return u.Published(&uploaded)
 }
 
@@ -83,6 +100,9 @@ func (u *SpanUploader) uploadOne(ctx context.Context, record *segments.SegmentRe
 // it replaces its sources).
 func (u *SpanUploader) Publish(ctx context.Context, record *segments.SegmentRecord) error {
 	record.ObjectKey = segments.ObjectKeyFor(record)
+	// Set before the upload, so discarding a failed one deletes the filter too.
+	segments.SetTraceBloom(record,
+		segments.UploadTraceBloom(ctx, u.blooms, u.store, record, record.Path, record.ObjectKey, perSegmentTimeout))
 	if err := segments.UploadVerified(ctx, u.store, record.ObjectKey, record, perSegmentTimeout); err != nil {
 		return err
 	}
@@ -102,6 +122,12 @@ func (u *SpanUploader) Published(record *segments.SegmentRecord) error {
 		return fmt.Errorf("uploaded and recorded, but failed to reclaim local disk space: %w", err)
 	}
 	return nil
+}
+
+// BackfillTraceBlooms gives up to limit uploaded segments without a trace
+// filter one (segments.BackfillTraceBlooms); returns the count.
+func (u *SpanUploader) BackfillTraceBlooms(ctx context.Context, limit int, workDir string) (int, error) {
+	return segments.BackfillTraceBlooms(ctx, u.blooms, u.store, u.stream, limit, workDir, perSegmentTimeout)
 }
 
 // PendingCount is how many segments (up to limit) await upload.

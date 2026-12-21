@@ -15,7 +15,7 @@ import (
 )
 
 func Test_MultiStepMonitor_CreateUpdate_StoresSecrets_AndProbesGetTheSteps(t *testing.T) {
-	router, admin, member := setup(t)
+	router, admin, _ := setup(t)
 	destination := createDestination(t, router, admin, "results")
 	request := multiCheckRequest("Checkout API flow", destination.ID)
 	request.Secrets = map[string]string{"CHECKOUT_PASSWORD": "hunter2-stored"}
@@ -45,7 +45,7 @@ func Test_MultiStepMonitor_CreateUpdate_StoresSecrets_AndProbesGetTheSteps(t *te
 
 	// Members see the steps' names and URLs, not variables, headers or bodies.
 	response := test_utils.MakeGetRequest(t, router, "/api/v1/synthetics/checks/"+created.ID.String(),
-		bearer(member), http.StatusOK)
+		bearer(readerFor(t, destination)), http.StatusOK)
 	require.Contains(t, string(response.Body), "Create order")
 	require.NotContains(t, string(response.Body), "CHECKOUT_PASSWORD")
 	require.NotContains(t, string(response.Body), "synthetic@example.com")

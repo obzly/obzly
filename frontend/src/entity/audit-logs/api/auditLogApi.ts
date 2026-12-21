@@ -23,6 +23,9 @@ export const auditLogApi = {
     if (request?.beforeDate) {
       params.append('beforeDate', request.beforeDate);
     }
+    if (request?.cursor) {
+      params.append('cursor', request.cursor);
+    }
     for (const key of ['user', 'action', 'sortBy', 'sortOrder', 'category', 'tokenId'] as const) {
       const value = request?.[key]?.trim();
       if (value) params.append(key, value);
@@ -52,6 +55,9 @@ export const auditLogApi = {
     }
     if (request?.beforeDate) {
       params.append('beforeDate', request.beforeDate);
+    }
+    if (request?.cursor) {
+      params.append('cursor', request.cursor);
     }
 
     if (params.toString()) {

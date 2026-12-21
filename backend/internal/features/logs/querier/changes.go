@@ -206,7 +206,7 @@ func (q *LogQuerier) patternSamples(
 		return samples, nil
 	}
 	querySQL, queryArgs := newWhereBuilder(projectID).Build(filter)
-	tokens := requiredTokens(filter)
+	skips := requiredSkips(filter)
 
 	remaining := map[string]bool{}
 	for _, hash := range wanted {
@@ -248,7 +248,7 @@ func (q *LogQuerier) patternSamples(
 			FragmentSQL: grouped, FragmentArgs: args,
 			FinalSQL: "SELECT hash, arg_max(message, newest), arg_max(level, newest), max(newest) FROM " +
 				query.ResultsPlaceholder + " GROUP BY 1",
-			SingleSQL: grouped, SingleArgs: args, Tokens: tokens,
+			SingleSQL: grouped, SingleArgs: args, Tokens: skips.tokens, TraceIDs: skips.traceIDs,
 		}, func(rows *sql.Rows) error {
 			for rows.Next() {
 				var hash string

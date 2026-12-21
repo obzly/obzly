@@ -7,7 +7,6 @@ import (
 	"net/http"
 
 	users_enums "obzly/internal/features/users/enums"
-	mfa_services "obzly/internal/features/users/mfa/services"
 	user_middleware "obzly/internal/features/users/middleware"
 	sso_dto "obzly/internal/features/users/sso/dto"
 	sso_services "obzly/internal/features/users/sso/services"
@@ -60,7 +59,7 @@ func (c *ConnectorController) ListConnectors(ctx *gin.Context) {
 
 // CreateConnector
 // @Summary Create an SSO connector
-// @Description Configure a new OIDC SSO connector (admin only) - validates the issuer via live OIDC discovery
+// @Description Configure a new OIDC SSO connector (root admin only) - validates the issuer via live OIDC discovery; mfaCode is required when the caller has MFA enabled
 // @Tags sso
 // @Accept json
 // @Produce json
@@ -70,6 +69,7 @@ func (c *ConnectorController) ListConnectors(ctx *gin.Context) {
 // @Failure 400 {object} map[string]string
 // @Failure 401 {object} map[string]string
 // @Failure 403 {object} map[string]string
+// @Failure 422 {object} map[string]string "MFA code required or invalid"
 // @Router /sso/connectors [post]
 func (c *ConnectorController) CreateConnector(ctx *gin.Context) {
 	user, ok := user_middleware.GetUserFromContext(ctx)
@@ -84,7 +84,8 @@ func (c *ConnectorController) CreateConnector(ctx *gin.Context) {
 		return
 	}
 
-	response, err := c.connectorService.CreateConnector(&request, user)
+	response, err := c.connectorService.CreateConnector(&request, user,
+		user_middleware.StepUpFrom(ctx, request.MFACode))
 	if err != nil {
 		c.handleError(ctx, err)
 		return
@@ -95,7 +96,7 @@ func (c *ConnectorController) CreateConnector(ctx *gin.Context) {
 
 // UpdateConnector
 // @Summary Update an SSO connector
-// @Description Update an existing OIDC SSO connector (admin only) - leave clientSecret empty to keep the existing one
+// @Description Update an existing OIDC SSO connector (root admin only) - leave clientSecret empty to keep the existing one; mfaCode is required when the caller has MFA enabled
 // @Tags sso
 // @Accept json
 // @Produce json
@@ -107,6 +108,7 @@ func (c *ConnectorController) CreateConnector(ctx *gin.Context) {
 // @Failure 401 {object} map[string]string
 // @Failure 403 {object} map[string]string
 // @Failure 404 {object} map[string]string
+// @Failure 422 {object} map[string]string "MFA code required or invalid"
 // @Router /sso/connectors/{id} [put]
 func (c *ConnectorController) UpdateConnector(ctx *gin.Context) {
 	user, ok := user_middleware.GetUserFromContext(ctx)
@@ -127,7 +129,8 @@ func (c *ConnectorController) UpdateConnector(ctx *gin.Context) {
 		return
 	}
 
-	response, err := c.connectorService.UpdateConnector(id, &request, user)
+	response, err := c.connectorService.UpdateConnector(id, &request, user,
+		user_middleware.StepUpFrom(ctx, request.MFACode))
 	if err != nil {
 		c.handleError(ctx, err)
 		return
@@ -169,7 +172,8 @@ func (c *ConnectorController) DeleteConnector(ctx *gin.Context) {
 	}
 	_ = ctx.ShouldBindJSON(&request)
 
-	if err := c.connectorService.DeleteConnector(id, user, request.MFACode); err != nil {
+	if err := c.connectorService.DeleteConnector(id, user,
+		user_middleware.StepUpFrom(ctx, request.MFACode)); err != nil {
 		c.handleError(ctx, err)
 		return
 	}
@@ -178,15 +182,14 @@ func (c *ConnectorController) DeleteConnector(ctx *gin.Context) {
 }
 
 func (c *ConnectorController) handleError(ctx *gin.Context, err error) {
+	if user_middleware.WriteStepUpError(ctx, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, sso_services.ErrInsufficientPermissions),
 		errors.Is(err, sso_services.ErrGlobalAdminRootOnly),
 		errors.Is(err, sso_services.ErrConnectorRootOnly):
 		ctx.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
-	case errors.Is(err, sso_services.ErrMFACodeRequired), errors.Is(err, sso_services.ErrMFACodeInvalid):
-		ctx.JSON(http.StatusUnprocessableEntity, gin.H{"error": err.Error()})
-	case errors.Is(err, mfa_services.ErrTooManyAttempts):
-		ctx.JSON(http.StatusTooManyRequests, gin.H{"error": err.Error()})
 	case errors.Is(err, sso_services.ErrConnectorNotFound), errors.Is(err, sso_services.ErrGroupMappingNotFound):
 		ctx.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
 	default:

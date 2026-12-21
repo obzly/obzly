@@ -1,9 +1,11 @@
 package logs_querying_tests
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"sort"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -73,4 +75,38 @@ func Test_GetQueryableFields_ReturnsPredefinedFirstThenCustomAlphabetically(t *t
 		custom = append(custom, field.Name)
 	}
 	assert.True(t, sort.StringsAreSorted(custom), "custom fields should be A-Z: %v", custom)
+}
+
+// The field picker asks on every keystroke and each ask read the project's
+// newest segments; names discovered seconds ago are served again.
+func Test_GetQueryableFields_TypedOneKeyAtATime_DiscoversOnce(t *testing.T) {
+	router := CreateLogQueryTestRouter()
+	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
+	uniqueID := uuid.New().String()
+	project, _ := projects_testing.CreateTestProjectWithToken(
+		fmt.Sprintf("Field Keystrokes %s", uniqueID[:8]), owner.Token, router,
+	)
+	logItems := createLogsWithCustomFields(uniqueID, map[string]any{"payment_provider": "stripe"})
+	SubmitLogsAndProcess(t, router, project.ID, logItems)
+	WaitForLogsToBeIndexed(t, router, project.ID, len(logItems), uniqueID, "Bearer "+owner.Token)
+	counting := &discoveryCounter{LogRepository: logs_core.GetLogCoreRepository()}
+	logs_core.SetRepository(counting)
+	t.Cleanup(func() { logs_core.SetRepository(counting.LogRepository) })
+
+	for _, typed := range []string{"p", "pa", "pay", "paym"} {
+		response := makeGetQueryableFieldsRequest(t, router, project.ID, typed, owner.Token, http.StatusOK)
+		assert.Contains(t, getFieldNames(response.Fields), "payment_provider", typed)
+	}
+
+	assert.EqualValues(t, 1, counting.calls.Load())
+}
+
+type discoveryCounter struct {
+	logs_core.LogRepository
+	calls atomic.Int64
+}
+
+func (c *discoveryCounter) DiscoverFields(ctx context.Context, projectID uuid.UUID) ([]string, error) {
+	c.calls.Add(1)
+	return c.LogRepository.DiscoverFields(ctx, projectID)
 }

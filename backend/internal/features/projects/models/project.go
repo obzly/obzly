@@ -104,7 +104,8 @@ func (p *Project) UpdateFromDTO(updateDTO *Project) {
 	p.IsFilterByIP = updateDTO.IsFilterByIP
 	p.AllowedDomains = updateDTO.AllowedDomains
 	p.AllowedIPs = updateDTO.AllowedIPs
-	// Not plan-gated: plans set limit values, never whether enforcement is on.
+	// ProjectService.UpdateProject keeps it on under a plan that sets limits
+	// (PlanLocksRateLimits) unless a global admin switches it off.
 	p.IsRateLimitingEnabled = updateDTO.IsRateLimitingEnabled
 	p.ParseJSONMessages = updateDTO.ParseJSONMessages
 	p.ParseKVMessages = updateDTO.ParseKVMessages
@@ -128,6 +129,13 @@ func (p *Project) UpdateFromDTO(updateDTO *Project) {
 	if p.Plan == nil || p.Plan.MaxLogSizeKB == 0 {
 		p.MaxLogSizeKB = updateDTO.MaxLogSizeKB
 	}
+}
+
+// PlanLocksRateLimits: the project's plan sets a limit that only applies
+// with rate limiting on, so its owners can't switch that off.
+func (p *Project) PlanLocksRateLimits() bool {
+	return p.Plan != nil && (p.Plan.LogsPerSecondLimit > 0 || p.Plan.MaxLogsAmount > 0 ||
+		p.Plan.MaxLogsSizeMB > 0 || p.Plan.MaxLogSizeKB > 0)
 }
 
 // EffectiveLogsPerSecondLimit is the project's rate limit when it has rate

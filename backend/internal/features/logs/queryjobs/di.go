@@ -19,6 +19,7 @@ var queryJobService = &QueryJobService{
 	queryService: logs_querying.GetLogQueryService(),
 	logger:       logger.GetLogger(),
 	running:      map[string]context.CancelFunc{},
+	finished:     map[string]chan struct{}{},
 	replica:      hostname(),
 	limits:       defaultLimits(),
 	kinds:        defaultKinds(),
@@ -43,9 +44,10 @@ func GetQueryJobController() *QueryJobController {
 func SetUp(dataDir string, store *segments.ObjectStore) {
 	env := config.GetEnv()
 	queryJobService.results = &resultStore{
-		dir:   filepath.Join(dataDir, "query-jobs"),
-		store: store,
-		ttl:   time.Duration(env.QueryJobResultTTLMinutes) * time.Minute,
+		dir:     filepath.Join(dataDir, "query-jobs"),
+		store:   store,
+		ttl:     time.Duration(env.QueryJobResultTTLMinutes) * time.Minute,
+		uploads: queryJobService.store,
 	}
 	queryJobService.slots = make(chan struct{}, env.QueryJobConcurrency)
 	queryJobService.limits = jobLimits{

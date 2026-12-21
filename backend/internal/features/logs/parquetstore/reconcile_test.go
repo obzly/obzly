@@ -42,11 +42,11 @@ func Test_ReconcileSegments_ReconcileFails_StillBackfillsTokenFilters(t *testing
 	require.Len(t, records, 1)
 	// As if uploaded before filters existed.
 	require.NoError(t, storage.GetDb().Exec(
-		"UPDATE stream_segments SET stats = stats - 'token_bloom' WHERE id = ?", records[0].ID).Error)
+		"UPDATE stream_segments SET stats = stats - 'token_bloom', level = 1 WHERE id = ?", records[0].ID).Error)
 	now := time.Now().UTC()
 	broken := &segments.SegmentRecord{ID: uuid.New(), ProjectID: projectID, Stream: "logs",
 		Path: dataDir + "/gone.parquet", ObjectKey: "logs/gone.parquet", UploadedAt: &now,
-		MinTime: now, MaxTime: now, SchemaVersion: segments.CurrentSchemaVersion}
+		MinTime: now, MaxTime: now, SchemaVersion: segments.CurrentSchemaVersion, Level: segments.LevelCompacted}
 	require.NoError(t, storage.GetDb().Create(broken).Error)
 
 	err = store.ReconcileSegments()

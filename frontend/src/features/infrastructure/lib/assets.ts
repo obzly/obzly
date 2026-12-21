@@ -214,3 +214,22 @@ export const logsSearchFor = (asset: SiteAsset): string | undefined => {
   }
   return parts.length > 0 ? parts.join(' AND ') : undefined;
 };
+
+// Room the page keeps above and below the asset table (header, tabs, filters).
+const TREE_CHROME_PX = 320;
+const MIN_TREE_HEIGHT_PX = 360;
+
+/**
+ * The asset table's scrolling. The tree isn't paged (up to 1,000 rows per Site and level,
+ * more as branches open), so it draws only the rows in view; the flat layout pages instead.
+ */
+export const assetTableScroll = (
+  layout: 'flat' | 'tree',
+  viewportHeight: number,
+): { virtual: boolean; scroll: { x: number; y?: number } } =>
+  layout === 'tree'
+    ? {
+        virtual: true,
+        scroll: { x: 1640, y: Math.max(MIN_TREE_HEIGHT_PX, viewportHeight - TREE_CHROME_PX) },
+      }
+    : { virtual: false, scroll: { x: 1640 } };

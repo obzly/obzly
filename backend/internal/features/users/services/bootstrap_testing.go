@@ -1,5 +1,7 @@
 package users_services
 
+import "time"
+
 // CreateInitialAdminForTest is CreateInitialAdmin that also returns the raw
 // bootstrap token, for tests of SetRootAdminPassword.
 func (s *UserService) CreateInitialAdminForTest() (rawBootstrapToken string, err error) {
@@ -10,7 +12,7 @@ func (s *UserService) CreateInitialAdminForTest() (rawBootstrapToken string, err
 		return "", err
 	}
 
-	created, err := s.userRepository.CreateInitialAdmin(email, tokenHash)
+	created, err := s.userRepository.CreateInitialAdmin(email, tokenHash, time.Now().UTC().Add(bootstrapTokenTTL))
 	if err != nil {
 		return "", err
 	}

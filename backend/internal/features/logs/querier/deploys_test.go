@@ -9,7 +9,6 @@ import (
 	logs_core "obzly/internal/features/logs/core"
 	"obzly/internal/storage/segments"
 
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -59,7 +58,7 @@ func Test_ExecuteDeploys_NewReplicaSetInTheRange_IsARollout(t *testing.T) {
 	repo := &segments.SegmentRepository{}
 	records, err := repo.ListByProject(projectID, logs_core.StreamLogs)
 	require.NoError(t, err)
-	require.NoError(t, repo.SetLevel([]uuid.UUID{records[0].ID}, segments.LevelCompacted))
+	require.NoError(t, repo.SetLevel([]*segments.SegmentRecord{records[0]}, segments.LevelCompacted))
 	compactor, err := logs_compactor.NewLogCompactor(t.TempDir())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = compactor.Close() })

@@ -1240,6 +1240,12 @@ const docTemplate = `{
                     },
                     {
                         "type": "string",
+                        "description": "The previous page's nextCursor (createdAt sort only); offset is then ignored",
+                        "name": "cursor",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
                         "format": "date-time",
                         "description": "Filter logs created before this date (RFC3339 format)",
                         "name": "beforeDate",
@@ -1443,6 +1449,12 @@ const docTemplate = `{
                     },
                     {
                         "type": "string",
+                        "description": "The previous page's nextCursor; offset is then ignored",
+                        "name": "cursor",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
                         "format": "date-time",
                         "description": "Filter logs created before this date (RFC3339 format)",
                         "name": "beforeDate",
@@ -1526,6 +1538,15 @@ const docTemplate = `{
                             }
                         }
                     },
+                    "429": {
+                        "description": "Rate limit exceeded",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
                     "501": {
                         "description": "Not Implemented",
                         "schema": {
@@ -1571,6 +1592,15 @@ const docTemplate = `{
                     },
                     "400": {
                         "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "429": {
+                        "description": "Rate limit exceeded",
                         "schema": {
                             "type": "object",
                             "additionalProperties": {
@@ -1774,7 +1804,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Read-only access to AWS accounts and Azure subscriptions, scanned by probe groups. Identifiers only, never keys; the role or client ID, external ID and tenant ID for admins only",
+                "description": "Read-only access to AWS accounts and Azure subscriptions, scanned by probe groups. Identifiers only, never keys; the role or client ID, external ID and tenant ID for admins only. Non-admins see only connections whose project they can read",
                 "produces": [
                     "application/json"
                 ],
@@ -4737,6 +4767,15 @@ const docTemplate = `{
                                 "type": "string"
                             }
                         }
+                    },
+                    "503": {
+                        "description": "The result is still being saved: retry in a few seconds",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
                     }
                 }
             },
@@ -4861,6 +4900,24 @@ const docTemplate = `{
                     },
                     "409": {
                         "description": "Conflict",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "410": {
+                        "description": "Gone",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "503": {
+                        "description": "The result is still being saved: retry in a few seconds",
                         "schema": {
                             "type": "object",
                             "additionalProperties": {
@@ -5916,7 +5973,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "allowWrite grants mcp:write only when the client requested it and the session passed MFA; otherwise the grant is read-only.",
+                "description": "allowWrite grants mcp:write only when the client requested it and the session passed MFA; otherwise the grant is read-only.\nAn approval needs mfaCode when the user has MFA enabled (422 with mfaRequired otherwise), or a recent sign-in for an identity-provider MFA session (403 with reauthRequired).",
                 "consumes": [
                     "application/json"
                 ],
@@ -8802,7 +8859,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Create a new API key for the project",
+                "description": "Create a new API key for the project. mfaCode is required when the caller has MFA enabled.",
                 "consumes": [
                     "application/json"
                 ],
@@ -8858,6 +8915,15 @@ const docTemplate = `{
                     },
                     "403": {
                         "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "422": {
+                        "description": "MFA code required or invalid",
                         "schema": {
                             "type": "object",
                             "additionalProperties": {
@@ -9021,7 +9087,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Update API key name, status or scopes (scope changes are audited)",
+                "description": "Update API key name, status (ACTIVE or DISABLED) or scopes (scope changes are audited).\nA status or scope change needs mfaCode when the caller has MFA enabled.",
                 "consumes": [
                     "application/json"
                 ],
@@ -9087,6 +9153,15 @@ const docTemplate = `{
                     },
                     "403": {
                         "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "422": {
+                        "description": "MFA code required or invalid",
                         "schema": {
                             "type": "object",
                             "additionalProperties": {
@@ -9170,6 +9245,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
+                "description": "With view=summary each dashboard comes without its tabs and variables (GET the dashboard for them); without it, whole dashboards as before.",
                 "produces": [
                     "application/json"
                 ],
@@ -9184,11 +9260,20 @@ const docTemplate = `{
                         "name": "projectId",
                         "in": "path",
                         "required": true
+                    },
+                    {
+                        "enum": [
+                            "summary"
+                        ],
+                        "type": "string",
+                        "description": "summary: leave out tabs and variables",
+                        "name": "view",
+                        "in": "query"
                     }
                 ],
                 "responses": {
                     "200": {
-                        "description": "OK",
+                        "description": "Whole dashboards, or dashboards_dto.ListDashboardSummariesResponseDTO with view=summary",
                         "schema": {
                             "$ref": "#/definitions/dashboards_dto.ListDashboardsResponseDTO"
                         }
@@ -12638,6 +12723,12 @@ const docTemplate = `{
                     },
                     {
                         "type": "string",
+                        "description": "The previous page's nextCursor (createdAt sort only); offset is then ignored",
+                        "name": "cursor",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
                         "format": "date-time",
                         "description": "Filter logs created before this date (RFC3339 format)",
                         "name": "beforeDate",
@@ -14579,7 +14670,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Private, or shared read-only with everyone",
+                "description": "Private, or shared read-only with one organization of the owner (orgId; needed only for a member of several)",
                 "consumes": [
                     "application/json"
                 ],
@@ -16326,7 +16417,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Admins. An empty password keeps the stored one. A control plane's relay is sent to its Sites",
+                "description": "Admins. An empty password keeps the stored one while host, port, TLS mode and username stay the same (400 otherwise). A control plane's relay is sent to its Sites",
                 "consumes": [
                     "application/json"
                 ],
@@ -16669,6 +16760,12 @@ const docTemplate = `{
                         "name": "X-Obzly-Site-Auth",
                         "in": "header",
                         "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "The applied version again: 304 when it is still current",
+                        "name": "If-None-Match",
+                        "in": "header"
                     }
                 ],
                 "responses": {
@@ -16677,6 +16774,9 @@ const docTemplate = `{
                         "schema": {
                             "type": "string"
                         }
+                    },
+                    "304": {
+                        "description": "Not modified"
                     },
                     "401": {
                         "description": "Unauthorized",
@@ -16823,7 +16923,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Configure a new OIDC SSO connector (admin only) - validates the issuer via live OIDC discovery",
+                "description": "Configure a new OIDC SSO connector (root admin only) - validates the issuer via live OIDC discovery; mfaCode is required when the caller has MFA enabled",
                 "consumes": [
                     "application/json"
                 ],
@@ -16878,6 +16978,15 @@ const docTemplate = `{
                                 "type": "string"
                             }
                         }
+                    },
+                    "422": {
+                        "description": "MFA code required or invalid",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
                     }
                 }
             }
@@ -16889,7 +16998,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Update an existing OIDC SSO connector (admin only) - leave clientSecret empty to keep the existing one",
+                "description": "Update an existing OIDC SSO connector (root admin only) - leave clientSecret empty to keep the existing one; mfaCode is required when the caller has MFA enabled",
                 "consumes": [
                     "application/json"
                 ],
@@ -16954,6 +17063,15 @@ const docTemplate = `{
                     },
                     "404": {
                         "description": "Not Found",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "422": {
+                        "description": "MFA code required or invalid",
                         "schema": {
                             "type": "object",
                             "additionalProperties": {
@@ -17172,7 +17290,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Admins get whole definitions; other users a summary (no request headers, body, assertions or secret names)",
+                "description": "Admins get whole definitions; other users a summary (no request headers, body, assertions or secret names) of the monitors whose project they can read",
                 "produces": [
                     "application/json"
                 ],
@@ -17402,7 +17520,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Admins get the whole definition; other users a summary",
+                "description": "Admins get the whole definition; other users a summary, 404 unless they can read its project",
                 "produces": [
                     "application/json"
                 ],
@@ -17908,7 +18026,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Every window with its state (active, upcoming, past, paused), current or next occurrence and the monitors it covers",
+                "description": "Every window with its state (active, upcoming, past, paused), current or next occurrence and the monitors it covers. Non-admins see only windows covering monitors whose project they can read",
                 "produces": [
                     "application/json"
                 ],
@@ -20313,6 +20431,52 @@ const docTemplate = `{
                 }
             }
         },
+        "/users/logout-all": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Ends every session of the caller, this one included: other browsers and devices are signed out within seconds. Personal access tokens and OAuth apps are not sessions and keep working; revoke them on their own pages.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "users"
+                ],
+                "summary": "Sign out of every session",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
         "/users/me": {
             "get": {
                 "security": [
@@ -20725,6 +20889,85 @@ const docTemplate = `{
                         "description": "OK",
                         "schema": {
                             "$ref": "#/definitions/mfa_dto.StatusResponseDTO"
+                        }
+                    }
+                }
+            }
+        },
+        "/users/session/end": {
+            "post": {
+                "description": "For the web UI's sign-out: revokes the refresh cookie's session and the presented access token, and clears the cookie.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "users"
+                ],
+                "summary": "End a browser session",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/users/session/refresh": {
+            "post": {
+                "description": "For the web UI: rotates the refresh cookie and returns a new short-lived access token. Requires the X-Obzly-Session: cookie header. Without a cookie, a bearer token from before browser sessions is exchanged once for one (and stops working).",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "users"
+                ],
+                "summary": "Renew a browser session",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "cookie",
+                        "name": "X-Obzly-Session",
+                        "in": "header",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/users_dto.SignInResponseDTO"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
                         }
                     }
                 }
@@ -21180,6 +21423,70 @@ const docTemplate = `{
                 }
             }
         },
+        "/users/{id}/clear-lockouts": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Ends the user's MFA code lockout (and its escalation) and the email-wide slowdown of password sign-ins, for an owner who was locked out by someone else's guesses",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "user-management"
+                ],
+                "summary": "Clear a user's sign-in lockouts (admin only)",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "User ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
         "/users/{id}/deactivate": {
             "post": {
                 "security": [
@@ -21328,6 +21635,9 @@ const docTemplate = `{
                     }
                 ],
                 "description": "Clears a user's MFA so they can sign in and set it up again - the safety valve for a lost authenticator device",
+                "consumes": [
+                    "application/json"
+                ],
                 "produces": [
                     "application/json"
                 ],
@@ -21342,6 +21652,14 @@ const docTemplate = `{
                         "name": "id",
                         "in": "path",
                         "required": true
+                    },
+                    {
+                        "description": "mfaCode - required when the caller has MFA enabled",
+                        "name": "request",
+                        "in": "body",
+                        "schema": {
+                            "$ref": "#/definitions/users_dto.ResetUserMFARequestDTO"
+                        }
                     }
                 ],
                 "responses": {
@@ -21374,6 +21692,15 @@ const docTemplate = `{
                     },
                     "403": {
                         "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "422": {
+                        "description": "MFA code required or invalid",
                         "schema": {
                             "type": "object",
                             "additionalProperties": {
@@ -21456,6 +21783,15 @@ const docTemplate = `{
                                 "type": "string"
                             }
                         }
+                    },
+                    "422": {
+                        "description": "MFA code required or invalid",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
                     }
                 }
             }
@@ -21526,6 +21862,15 @@ const docTemplate = `{
                     },
                     "403": {
                         "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "422": {
+                        "description": "MFA code required or invalid",
                         "schema": {
                             "type": "object",
                             "additionalProperties": {
@@ -24349,6 +24694,10 @@ const docTemplate = `{
                 "name"
             ],
             "properties": {
+                "mfaCode": {
+                    "description": "MFACode is the step-up code, required when the caller has MFA enabled.",
+                    "type": "string"
+                },
                 "name": {
                     "type": "string",
                     "maxLength": 100,
@@ -24377,6 +24726,10 @@ const docTemplate = `{
         "api_keys.UpdateApiKeyRequestDTO": {
             "type": "object",
             "properties": {
+                "mfaCode": {
+                    "description": "MFACode is the step-up code for a status or scope change, required when\nthe caller has MFA enabled.",
+                    "type": "string"
+                },
                 "name": {
                     "type": "string",
                     "maxLength": 100,
@@ -24469,11 +24822,19 @@ const docTemplate = `{
                 "limit": {
                     "type": "integer"
                 },
+                "nextCursor": {
+                    "description": "NextCursor fetches the next page (sorted by createdAt); empty on the last.",
+                    "type": "string"
+                },
                 "offset": {
                     "type": "integer"
                 },
                 "total": {
+                    "description": "Total counts the matching entries up to 10,000; TotalCapped: there are more.",
                     "type": "integer"
+                },
+                "totalCapped": {
+                    "type": "boolean"
                 }
             }
         },
@@ -28885,6 +29246,10 @@ const docTemplate = `{
                 "query"
             ],
             "properties": {
+                "alignSeconds": {
+                    "description": "AlignSeconds, for instant queries: evaluate at End rounded down to a\nmultiple of it (10 to 300) and share the result across requests and\nreplicas until the next multiple (QUERY_RESULT_CACHE). For values over\na day or a week, such as a monitor's p95, where minutes don't matter.",
+                    "type": "integer"
+                },
                 "end": {
                     "type": "string"
                 },
@@ -29121,6 +29486,10 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "code_challenge_method": {
+                    "type": "string"
+                },
+                "mfaCode": {
+                    "description": "MFACode is the step-up code for an approval, required when the user has MFA enabled.",
                     "type": "string"
                 },
                 "projects": {
@@ -30876,6 +31245,17 @@ const docTemplate = `{
                 }
             }
         },
+        "savedviews.OrgOption": {
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "string"
+                },
+                "name": {
+                    "type": "string"
+                }
+            }
+        },
         "savedviews.ViewDTO": {
             "type": "object",
             "properties": {
@@ -30889,6 +31269,13 @@ const docTemplate = `{
                     "type": "boolean"
                 },
                 "name": {
+                    "type": "string"
+                },
+                "orgId": {
+                    "description": "OrgID and OrgName: the organization a shared view is shared with.",
+                    "type": "string"
+                },
+                "orgName": {
                     "type": "string"
                 },
                 "owner": {
@@ -30911,6 +31298,12 @@ const docTemplate = `{
                 "defaultId": {
                     "type": "string"
                 },
+                "shareOrgs": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/savedviews.OrgOption"
+                    }
+                },
                 "views": {
                     "type": "array",
                     "items": {
@@ -30926,6 +31319,10 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "name": {
+                    "type": "string"
+                },
+                "orgId": {
+                    "description": "OrgID: the organization to share with; needed only for a user in several.",
                     "type": "string"
                 },
                 "shared": {
@@ -32740,6 +33137,10 @@ const docTemplate = `{
                 "issuerUrl": {
                     "type": "string"
                 },
+                "mfaCode": {
+                    "description": "MFACode is the step-up code, required when the caller has MFA enabled.",
+                    "type": "string"
+                },
                 "mfaTrust": {
                     "description": "MFATrust defaults to \"off\" when omitted (and trustIdpMfa is omitted too).",
                     "enum": [
@@ -32861,6 +33262,10 @@ const docTemplate = `{
                 "buttonLabel": {
                     "type": "string"
                 },
+                "codeVerifier": {
+                    "description": "CodeVerifier is the PKCE verifier for AuthorizeURL's code_challenge: the\nbrowser keeps it and sends it back with the callback, so a code caught\non its way back can't be redeemed elsewhere.",
+                    "type": "string"
+                },
                 "id": {
                     "type": "string"
                 },
@@ -32881,6 +33286,10 @@ const docTemplate = `{
             ],
             "properties": {
                 "code": {
+                    "type": "string"
+                },
+                "codeVerifier": {
+                    "description": "CodeVerifier is PublicConnectorDTO.CodeVerifier. Optional for a sign-in\nstarted before PKCE; the provider refuses a code issued with a challenge\nbut redeemed without it.",
                     "type": "string"
                 },
                 "redirectUri": {
@@ -32920,6 +33329,10 @@ const docTemplate = `{
                     "maxLength": 100
                 },
                 "issuerUrl": {
+                    "type": "string"
+                },
+                "mfaCode": {
+                    "description": "MFACode is the step-up code, required when the caller has MFA enabled.",
                     "type": "string"
                 },
                 "mfaTrust": {
@@ -34036,6 +34449,10 @@ const docTemplate = `{
                 "rowsLost": {
                     "type": "number"
                 },
+                "untrustedForwarded": {
+                    "description": "UntrustedForwarded: requests with X-Forwarded-For from a peer not in TRUSTED_PROXIES.",
+                    "type": "number"
+                },
                 "valkeyUnreachable": {
                     "type": "number"
                 }
@@ -34852,6 +35269,10 @@ const docTemplate = `{
                 "role"
             ],
             "properties": {
+                "mfaCode": {
+                    "description": "MFACode is the step-up code, required when the caller has MFA enabled.",
+                    "type": "string"
+                },
                 "role": {
                     "$ref": "#/definitions/users_enums.UserRole"
                 }
@@ -35029,12 +35450,23 @@ const docTemplate = `{
                 }
             }
         },
+        "users_dto.ResetUserMFARequestDTO": {
+            "type": "object",
+            "properties": {
+                "mfaCode": {
+                    "type": "string"
+                }
+            }
+        },
         "users_dto.SetUserPasswordRequestDTO": {
             "type": "object",
             "required": [
                 "password"
             ],
             "properties": {
+                "mfaCode": {
+                    "type": "string"
+                },
                 "password": {
                     "type": "string",
                     "minLength": 8
@@ -35216,6 +35648,10 @@ const docTemplate = `{
                 },
                 "email": {
                     "type": "string"
+                },
+                "emailVerified": {
+                    "description": "EmailVerified is set in the admin list only: false when nobody vouched for\nthe email, which can block the real owner's first SSO sign-in.",
+                    "type": "boolean"
                 },
                 "id": {
                     "type": "string"

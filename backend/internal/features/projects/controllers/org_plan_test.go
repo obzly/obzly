@@ -12,6 +12,7 @@ import (
 	users_enums "obzly/internal/features/users/enums"
 	users_models "obzly/internal/features/users/models"
 	users_testing "obzly/internal/features/users/testing"
+	"obzly/internal/storage"
 	test_utils "obzly/internal/util/testing"
 
 	"github.com/google/uuid"
@@ -73,4 +74,44 @@ func Test_CreateProject_AtOrgPlanProjectLimit_ReturnsForbidden(t *testing.T) {
 
 	orgplan.Set(orgplan.Limits{})
 	projects_testing.CreateTestProjectWithToken("Org plan lifted "+uuid.NewString()[:6], owner.Token, router)
+}
+
+// A plan's limits only apply with rate limiting on, so the project's owner
+// can't switch it off (the flag is ignored); a global admin still can.
+func Test_UpdateProject_WhenThePlanSetsLimits_OwnerCannotSwitchRateLimitingOff(t *testing.T) {
+	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
+	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
+	admin := users_testing.CreateTestUser(users_enums.UserRoleAdmin)
+	project, _ := projects_testing.CreateTestProjectWithToken("Plan lock "+uuid.NewString()[:6], owner.Token, router)
+	plan := &users_models.UserPlan{
+		ID: uuid.New(), Name: "Plan lock " + uuid.NewString()[:6], Type: users_enums.UserPlanTypePro,
+		LogsPerSecondLimit: 100, MaxLogsAmount: 1000, MaxLogsSizeMB: 100, MaxLogsLifeDays: 30, MaxLogSizeKB: 64,
+		AllowedProjectsCount: 5,
+	}
+	require.NoError(t, storage.GetDb().Create(plan).Error)
+	require.NoError(t, storage.GetDb().Exec("UPDATE projects SET plan_id = ? WHERE id = ?", plan.ID, project.ID).Error)
+	t.Cleanup(func() {
+		_ = storage.GetDb().Exec("UPDATE projects SET plan_id = NULL WHERE id = ?", project.ID).Error
+		_ = storage.GetDb().Exec("DELETE FROM user_plans WHERE id = ?", plan.ID).Error
+	})
+	var current projects_models.Project
+	test_utils.MakeGetRequestAndUnmarshal(t, router, "/api/v1/projects/"+project.ID.String(),
+		"Bearer "+owner.Token, http.StatusOK, &current)
+	require.True(t, current.IsRateLimitingEnabled)
+	current.IsRateLimitingEnabled = false
+
+	var updated projects_models.Project
+	test_utils.MakePutRequestAndUnmarshal(t, router, "/api/v1/projects/"+project.ID.String(),
+		"Bearer "+owner.Token, current, http.StatusOK, &updated)
+	assert.True(t, updated.IsRateLimitingEnabled, "the owner's switch-off is ignored")
+	stored, err := (&projects_repositories.ProjectRepository{}).GetProjectByID(project.ID)
+	require.NoError(t, err)
+	assert.True(t, stored.IsRateLimitingEnabled)
+
+	current.IsRateLimitingEnabled = false
+	test_utils.MakePutRequest(t, router, "/api/v1/projects/"+project.ID.String(), "Bearer "+admin.Token,
+		current, http.StatusOK)
+	stored, err = (&projects_repositories.ProjectRepository{}).GetProjectByID(project.ID)
+	require.NoError(t, err)
+	assert.False(t, stored.IsRateLimitingEnabled, "a global admin may")
 }

@@ -1,7 +1,9 @@
 package oauth
 
 import (
+	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"strings"
 	"testing"
@@ -62,6 +64,42 @@ func Test_Register_WhenTooManyClientsWait_ReturnsServiceUnavailable(t *testing.T
 	test_utils.MakePostRequestAndUnmarshal(t, router, "/oauth/register", "", request, http.StatusCreated, &registered)
 	t.Cleanup(func() { storage.GetDb().Exec("DELETE FROM oauth_clients WHERE client_id = ?", registered.ClientID) })
 	test_utils.MakePostRequest(t, router, "/oauth/register", "", request, http.StatusServiceUnavailable)
+}
+
+// One address can't fill the shared cap: past its own limit it is refused
+// while another address still registers.
+func Test_Register_WhenOneAddressHasTooManyUnusedClients_RefusesOnlyThatAddress(t *testing.T) {
+	router := createOAuthTestRouter(stubLimiter{})
+	address := test_utils.RandomTestRemoteAddr()
+	host, _, err := net.SplitHostPort(address)
+	require.NoError(t, err)
+	since := time.Now().UTC().Add(-unusedClientLifetime)
+	fromAddress, err := oauthService.repository.CountUnusedClientsFromSince(registrationSource(host), since)
+	require.NoError(t, err)
+	original := maxUnusedClientsPerSource
+	maxUnusedClientsPerSource = fromAddress + 1
+	t.Cleanup(func() { maxUnusedClientsPerSource = original })
+	register := func(remoteAddr string, status int) *test_utils.TestResponse {
+		resp := test_utils.MakeRequest(t, router, test_utils.RequestOptions{
+			Method: http.MethodPost, URL: "/oauth/register", RemoteAddr: remoteAddr, ExpectedStatus: status,
+			Body: RegisterRequest{RedirectURIs: []string{"https://app.example.com/cb"}, ClientName: "Contoso Agent"},
+		})
+		var registered RegisterResponse
+		if json.Unmarshal(resp.Body, &registered) == nil && registered.ClientID != "" {
+			t.Cleanup(func() { storage.GetDb().Exec("DELETE FROM oauth_clients WHERE client_id = ?", registered.ClientID) })
+		}
+		return resp
+	}
+
+	register(address, http.StatusCreated)
+	assert.Contains(t, string(register(address, http.StatusServiceUnavailable).Body), "this address")
+	register(test_utils.RandomTestRemoteAddr(), http.StatusCreated)
+}
+
+func Test_RegistrationSource_GroupsIPv6By64(t *testing.T) {
+	assert.Equal(t, registrationSource("2001:db8:1:2::1"), registrationSource("2001:db8:1:2:ffff::9"))
+	assert.NotEqual(t, registrationSource("2001:db8:1:2::1"), registrationSource("2001:db8:1:3::1"))
+	assert.NotEqual(t, registrationSource("192.0.2.1"), registrationSource("192.0.2.2"))
 }
 
 // A client nobody ever got a token for is deleted after a day; used and

@@ -15,6 +15,7 @@ var correlationBackgroundService = &CorrelationBackgroundService{
 	nil,
 	sync.WaitGroup{},
 	cache.GetCache(),
+	sync.Map{},
 }
 
 func GetCorrelationBackgroundService() *CorrelationBackgroundService {

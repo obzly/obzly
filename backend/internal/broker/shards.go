@@ -85,6 +85,10 @@ type ShardRunner struct {
 	memberID string
 	scope    string
 	tick     time.Duration
+	// maxAckPending (-1: none) and replicas (0: the stream's) of the
+	// shard consumers.
+	maxAckPending int
+	replicas      int
 
 	mu    sync.Mutex
 	owned map[int]*ownedShard
@@ -140,6 +144,13 @@ func WithLeaseScope(scope string) ShardRunnerOption {
 // WithTick sets how often shards are rebalanced and handlers ticked.
 func WithTick(tick time.Duration) ShardRunnerOption {
 	return func(r *ShardRunner) { r.tick = tick }
+}
+
+// WithConsumerLimits sets the shard consumers' MaxAckPending (-1: none) and
+// replica count (0: the stream's). Both apply to existing consumers on the
+// next start.
+func WithConsumerLimits(maxAckPending, replicas int) ShardRunnerOption {
+	return func(r *ShardRunner) { r.maxAckPending, r.replicas = maxAckPending, replicas }
 }
 
 // NewAck builds an Ack for a message's reply subject and stream sequence
@@ -261,6 +272,8 @@ func NewShardRunner(
 		scope:    signal,
 		tick:     defaultShardTick,
 		owned:    map[int]*ownedShard{},
+		// Messages stay unacked until their L0 file is uploaded.
+		maxAckPending: -1,
 	}
 	for _, opt := range opts {
 		opt(runner)
@@ -682,16 +695,22 @@ func poisoned(deliveries uint64, published, now time.Time) bool {
 }
 
 func (r *ShardRunner) ensureConsumer(ctx context.Context, shard int) (jetstream.Consumer, error) {
-	return r.client.JetStream.CreateOrUpdateConsumer(ctx, r.stream, jetstream.ConsumerConfig{
+	return r.client.JetStream.CreateOrUpdateConsumer(ctx, r.stream, r.consumerConfig(shard))
+}
+
+// consumerConfig: messages stay unacked until their L0 file is uploaded,
+// up to the max-age, so far more than the default 1000 are outstanding; the
+// sink flushes early at half of maxAckPending (ingest.Sink.SetMaxAckPending).
+func (r *ShardRunner) consumerConfig(shard int) jetstream.ConsumerConfig {
+	return jetstream.ConsumerConfig{
 		Durable:       ConsumerName(r.signal, shard),
 		FilterSubject: fmt.Sprintf("ingest.%s.%d.>", r.signal, shard),
 		AckPolicy:     jetstream.AckExplicitPolicy,
 		AckWait:       r.ackWait,
-		// Messages stay unacked until their L0 file is uploaded, up to the
-		// max-age: far more than the default 1000 can be outstanding.
-		MaxAckPending: -1,
+		MaxAckPending: r.maxAckPending,
 		MaxDeliver:    -1,
-	})
+		Replicas:      r.replicas,
+	}
 }
 
 func (r *ShardRunner) leaseTTL() time.Duration {

@@ -548,7 +548,7 @@ func Test_DiscoverFields_ReturnsCustomFieldNamesSortedAndDeduplicated(t *testing
 		{Timestamp: now, Level: logs_core.LogLevelInfo, Message: "b", Fields: map[string]any{"env": "staging"}},
 	})
 
-	fields, err := querier.DiscoverFields(projectID)
+	fields, err := querier.DiscoverFields(context.Background(), projectID)
 
 	require.NoError(t, err)
 	require.Equal(t, []string{"env", "user_id"}, fields)
@@ -559,7 +559,7 @@ func Test_DiscoverFields_NoSegments_ReturnsEmptySlice(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = querier.Close() })
 
-	fields, err := querier.DiscoverFields(uuid.New())
+	fields, err := querier.DiscoverFields(context.Background(), uuid.New())
 
 	require.NoError(t, err)
 	require.Empty(t, fields)

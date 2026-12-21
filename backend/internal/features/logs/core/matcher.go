@@ -139,7 +139,7 @@ func systemFieldValue(fieldName string, log *LogItem) (string, bool) {
 	case "span_id":
 		return log.SpanID, true
 	case PatternHashField:
-		return PatternHash(log.Message), true
+		return log.PatternHash(), true
 	default:
 		return "", false
 	}

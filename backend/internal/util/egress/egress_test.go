@@ -111,3 +111,42 @@ func Test_NewClient_RefusesPrivateTargets_Redirects_AndRebinding(t *testing.T) {
 	require.ErrorContains(t, err, "refusing to dial localhost")
 	require.Positive(t, calls)
 }
+
+// An allow-list covering link-local (or the whole IPv6 ULA range) still never
+// reaches a cloud metadata or credential endpoint.
+func Test_PublicOnly_WhenAllowListCoversLinkLocal_StillRefusesMetadataEndpoints(t *testing.T) {
+	allow, err := ParseCIDRs("169.254.0.0/16,fd00::/8,192.0.0.0/24")
+	require.NoError(t, err)
+	policy := PublicOnly(allow, nil)
+	for _, address := range []string{
+		"169.254.169.254", "169.254.170.2", "169.254.170.23", "169.254.0.23", "fd00:ec2::254",
+		"fd00:ec2::23", "fd20:ce::254", "192.0.0.192", "::ffff:169.254.169.254", "64:ff9b::a9fe:a9fe",
+	} {
+		require.ErrorContains(t, policy(net.ParseIP(address)), "metadata", address)
+		require.True(t, IsMetadata(net.ParseIP(address)), address)
+	}
+	require.NoError(t, policy(net.ParseIP("169.254.10.10")), "the rest of link-local stays allow-listable")
+	require.False(t, IsMetadata(net.ParseIP("169.254.10.10")))
+}
+
+func Test_DialContext_MetadataHostName_RefusedBeforeResolving(t *testing.T) {
+	dial := DialContext(func(net.IP) error { return nil }, &net.Dialer{Timeout: time.Second})
+	for _, host := range []string{"metadata.google.internal", "METADATA.google.internal.", "metadata.goog"} {
+		_, err := dial(context.Background(), "tcp", net.JoinHostPort(host, "80"))
+		require.ErrorIs(t, err, ErrRefused, host)
+	}
+}
+
+// Callers show fixed text for these, so they must be told apart from other errors.
+func Test_DialContext_Failures_CarryTheirKind(t *testing.T) {
+	refused := errors.New("forbidden")
+	dial := DialContext(func(net.IP) error { return refused }, &net.Dialer{Timeout: time.Second})
+	_, err := dial(context.Background(), "tcp", "192.0.2.10:80")
+	require.ErrorIs(t, err, ErrRefused)
+	require.ErrorIs(t, err, refused, "the policy's own error stays reachable")
+	require.ErrorContains(t, err, "refusing to dial 192.0.2.10")
+
+	_, err = DialContext(PublicOnly(nil, nil), &net.Dialer{Timeout: time.Second})(
+		context.Background(), "tcp", "no-such-host.invalid:80")
+	require.ErrorIs(t, err, ErrResolve)
+}

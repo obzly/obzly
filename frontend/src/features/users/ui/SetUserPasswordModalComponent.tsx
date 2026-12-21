@@ -5,6 +5,7 @@ import { useState } from 'react';
 import { userManagementApi } from '../../../entity/users/api/userManagementApi';
 import type { UserProfile } from '../../../entity/users/model/UserProfile';
 import { copyToClipboard } from '../../../shared/lib';
+import { isStepUpCancelled, useStepUp } from '../../../shared/ui/useStepUp';
 
 interface Props {
   user: UserProfile;
@@ -25,6 +26,7 @@ const generatePassword = (): string => {
  */
 export const SetUserPasswordModalComponent = ({ user, onClose, onPasswordSet }: Props) => {
   const { message } = App.useApp();
+  const { withStepUp, stepUpModal } = useStepUp();
   const [password, setPassword] = useState(generatePassword());
   const [isSubmitting, setIsSubmitting] = useState(false);
 
@@ -44,11 +46,19 @@ export const SetUserPasswordModalComponent = ({ user, onClose, onPasswordSet }: 
 
     setIsSubmitting(true);
     try {
-      await userManagementApi.setUserPassword(user.id, password);
+      await withStepUp(
+        {
+          title: 'Confirm new password',
+          action: `setting the password for ${user.email}`,
+          confirmText: 'Set password',
+        },
+        (mfaCode) => userManagementApi.setUserPassword(user.id, password, mfaCode),
+      );
       message.success(`Password set for ${user.email}`);
       onPasswordSet();
       onClose();
     } catch (error) {
+      if (isStepUpCancelled(error)) return;
       message.error((error as Error).message || 'Failed to set password');
     } finally {
       setIsSubmitting(false);
@@ -103,6 +113,7 @@ export const SetUserPasswordModalComponent = ({ user, onClose, onPasswordSet }: 
       {password.length > 0 && password.length < 8 && (
         <p className="text-xs text-[var(--v2-red)]">Password must be at least 8 characters.</p>
       )}
+      {stepUpModal}
     </Modal>
   );
 };

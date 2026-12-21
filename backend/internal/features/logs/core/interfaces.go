@@ -32,6 +32,9 @@ type LogRepository interface {
 	) (*PatternsResponseDTO, error)
 	ExecuteScopedSQL(projectID uuid.UUID, request *ScopedSQLRequestDTO) ([]*SQLQueryResponseDTO, error)
 	// ExecuteAggregation stops when ctx ends (the client left), freeing executors.
+	// ExecuteCounts counts the logs matching each of request.Queries in one
+	// scan, in their order.
+	ExecuteCounts(ctx context.Context, projectID uuid.UUID, request *CountsRequestDTO) ([]int64, error)
 	ExecuteAggregation(
 		ctx context.Context, projectID uuid.UUID, request *AggregationRequestDTO,
 	) (*AggregationResponseDTO, error)
@@ -62,11 +65,14 @@ type LogRepository interface {
 	ExecuteContext(
 		ctx context.Context, projectID uuid.UUID, request *LogContextRequestDTO,
 	) (*LogContextResponseDTO, error)
-	DiscoverFields(projectID uuid.UUID) ([]string, error)
+	DiscoverFields(ctx context.Context, projectID uuid.UUID) ([]string, error)
 	GetProjectLogStats(projectID uuid.UUID) (*LogsStatsDTO, error)
 	GetSystemLogStats() (*LogsStatsDTO, error)
 	DeleteLogsByProject(projectID uuid.UUID) error
 	DeleteOldLogs(projectID uuid.UUID, olderThan time.Time) error
+	// EnforceQuotas deletes a project's oldest segments over maxLogs rows and
+	// maxSizeMB (0 is unlimited) and returns how many it deleted.
+	EnforceQuotas(projectID uuid.UUID, maxLogs int64, maxSizeMB int) (int, error)
 	// CompactSmallSegments merges a project's small segments into larger ones.
 	// It runs before upload, so object storage only sees full-sized segments.
 	CompactSmallSegments(projectID uuid.UUID) error

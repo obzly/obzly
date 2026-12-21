@@ -58,14 +58,40 @@ func DecodePayload[T any](data []byte) ([]T, error) {
 // from the request (RowIDs), so a resent batch is dropped by the stream
 // even when a field such as the client IP differs.
 func Publish[T any](client *broker.Client, signal string, projectID uuid.UUID, items []T) error {
-	payloads, msgIDs, err := encodeForPublish(items)
+	encoded, err := EncodeItems(items)
 	if err != nil {
 		return err
 	}
+	return PublishEncoded(client, signal, projectID, items, encoded)
+}
+
+// EncodeItems JSON-encodes each item, for PublishEncoded and anything else
+// that sends the same items on (Live Tail).
+func EncodeItems[T any](items []T) ([][]byte, error) {
+	encoded := make([][]byte, 0, len(items))
+	for _, item := range items {
+		data, err := json.Marshal(item)
+		if err != nil {
+			return nil, fmt.Errorf("failed to encode ingest item: %w", err)
+		}
+		encoded = append(encoded, data)
+	}
+	return encoded, nil
+}
+
+// PublishEncoded is Publish with each item's JSON already encoded
+// (EncodeItems; encoded[i] is items[i]'s).
+func PublishEncoded[T any](
+	client *broker.Client, signal string, projectID uuid.UUID, items []T, encoded [][]byte,
+) error {
+	if len(encoded) != len(items) {
+		return fmt.Errorf("%d items with %d encodings", len(items), len(encoded))
+	}
+	payloads, msgIDs := payloadsWithIDs(items, encoded)
 
 	ctx, cancel := context.WithTimeout(context.Background(), publishTimeout)
 	defer cancel()
-	err = client.PublishIngestWithIDs(ctx, signal, projectID, payloads, msgIDs)
+	err := client.PublishIngestWithIDs(ctx, signal, projectID, payloads, msgIDs)
 	switch {
 	case err == nil:
 		telemetry.IngestPublishes.WithLabelValues(signal, telemetry.ResultOK).Inc()
@@ -77,15 +103,7 @@ func Publish[T any](client *broker.Client, signal string, projectID uuid.UUID, i
 	return err
 }
 
-func encodeForPublish[T any](items []T) (payloads [][]byte, msgIDs []string, err error) {
-	encoded := make([][]byte, 0, len(items))
-	for _, item := range items {
-		data, err := json.Marshal(item)
-		if err != nil {
-			return nil, nil, fmt.Errorf("failed to encode ingest item: %w", err)
-		}
-		encoded = append(encoded, data)
-	}
+func payloadsWithIDs[T any](items []T, encoded [][]byte) (payloads [][]byte, msgIDs []string) {
 	payloads, starts := broker.SplitPayloadRanges(encoded)
 	msgIDs = make([]string, len(payloads))
 	for p, start := range starts {
@@ -104,5 +122,5 @@ func encodeForPublish[T any](items []T) (payloads [][]byte, msgIDs []string, err
 		}
 		msgIDs[p] = hex.EncodeToString(h.Sum(nil))
 	}
-	return payloads, msgIDs, nil
+	return payloads, msgIDs
 }

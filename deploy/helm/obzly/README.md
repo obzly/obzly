@@ -87,14 +87,34 @@ The chart creates no Secret (only the bundled Valkey's) once any of these is set
 The bundled Valkey requires a password (`valkey.auth.enabled`), generated the same way into
 `<release>-valkey` and passed to every Obzly pod, also with `existingSecret`. Valkey reads it from a
 config file written at start (never its command line) and runs as its image's non-root user with a
-read-only root filesystem (`valkey.podSecurityContext`, `valkey.securityContext`). NetworkPolicies let
-only this release's pods reach Valkey (`valkey.networkPolicy`) and the brokers' client and cluster
-ports (`broker.networkPolicy`); they need a CNI that enforces NetworkPolicy.
+read-only root filesystem (`valkey.podSecurityContext`, `valkey.securityContext`). It keeps no
+snapshots and evicts above `valkey.maxmemory` (about 75% of its 512Mi limit; change both together)
+instead of being OOM-killed: only keys with a TTL, least recently used first
+(`valkey.maxmemoryPolicy: volatile-lru`), so cold query caches go before the leases, rate-limit
+counters and delta-metric totals that are refreshed all the time.
 
-Obzly containers get `securityContext` defaults: no privilege escalation, seccomp `RuntimeDefault`,
-and every capability dropped except the four the entrypoint needs (`CHOWN`, `DAC_OVERRIDE`,
-`SETUID`, `SETGID`) to fix the data volume's ownership before it drops to uid 1000. The app itself
-runs with none.
+NetworkPolicies let only this release's pods reach Valkey (`valkey.networkPolicy`) and the brokers'
+client and cluster ports (`broker.networkPolicy`), only api pods the querier result port
+(`querier.networkPolicy`), and only `metrics.scrapers` (default: any pod in the cluster) the
+metrics ports and the brokers' NATS monitoring port 8222. Set `metrics.scrapers` to your Prometheus
+(a `namespaceSelector` and `podSelector`), or an `ipBlock` for a scraper outside the cluster;
+kubelet probes are never blocked. They need a CNI that enforces NetworkPolicy.
+
+Obzly containers run as the image's `obzly` user (uid/gid 1000) from the start, with no
+privilege escalation, seccomp `RuntimeDefault`, every capability dropped and a read-only root
+filesystem (`podSecurityContext`, `securityContext`). `/tmp`, and `/obzly-data` on pods without a
+data volume, are emptyDirs, and the UI's `runtime-config.js` is written to `/tmp`
+(`RUNTIME_CONFIG_FILE`). `fsGroup: 1000` with `fsGroupChangePolicy: OnRootMismatch` makes volumes
+writable by the app; a volume is re-owned once, only when its top directory isn't group 1000 yet.
+
+Upgrading from v1.3.4 or earlier: those containers started as root, chowned `LOGS_DATA_DIR` to
+uid 1000 and then dropped to it, so the data on broker, querier and single-mode volumes is already
+owned by 1000 and nothing is migrated. A file written into a volume as root by hand (`kubectl cp`,
+a debug shell) stays unwritable for the app; chown it to 1000. Values overriding
+`podSecurityContext` or `securityContext` replace these defaults as before; the previous behaviour
+is `runAsNonRoot`, `runAsUser` and `runAsGroup` null, `readOnlyRootFilesystem: false` and
+`capabilities.add: [CHOWN, DAC_OVERRIDE, SETUID, SETGID]`. The image and chart move together: an
+older image on this chart can't write `runtime-config.js` to its read-only root filesystem.
 
 ## Things to set for production
 
@@ -133,6 +153,12 @@ runs with none.
 - `api.autoscaling` and `querier.autoscaling` (HPA on CPU), `querier.networkPolicy` (needs a CNI
   that enforces NetworkPolicy), `metrics.serviceMonitor` (a Prometheus Operator PodMonitor for
   every tier).
+- Queriers run as many fragments at once, and give their DuckDB as many threads, as their CPU
+  limit (`querier.resources`, rounded up, at least 2); `querier.concurrency` and `querier.threads`
+  set them.
+- Postgres connections: each pod keeps up to 20 (`database.maxOpenConns`, per tier with
+  `api.database`, `worker.database`, ...), so `max_connections` must exceed 20 times the replicas
+  of every tier. Statements are cancelled after 5 minutes (`database.statementTimeoutSeconds`).
 - Pod memory: the defaults suit a small Site. Size `api` up (4-8 GiB, requests equal to limits)
   when users run SQL mode over long windows; each `api` replica runs the SQL queries it receives.
   See [`docs/MEMORY_AND_SIZING.md`](../../../docs/MEMORY_AND_SIZING.md) for sizes per tier, the

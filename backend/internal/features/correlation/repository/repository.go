@@ -1,13 +1,12 @@
 package correlation_repository
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
 
 	correlation_core "obzly/internal/features/correlation/core"
-	logs_core "obzly/internal/features/logs/core"
-	spans_core "obzly/internal/features/spans/core"
 	"obzly/internal/storage"
 
 	"github.com/google/uuid"
@@ -124,14 +123,9 @@ func (r *IncidentSessionRepository) GetSessionDetail(
 		return nil, fmt.Errorf("failed to load incident session signals: %w", err)
 	}
 
-	signals := make([]correlation_core.SignalDetailDTO, 0, len(signalRows))
-	for _, row := range signalRows {
-		signals = append(signals, rehydrateSignal(projectID, row))
-	}
-
 	return &correlation_core.SessionDetailDTO{
 		Session: sessionRow_.toModel().ToSummaryDTO(),
-		Signals: signals,
+		Signals: rehydrateSignals(context.Background(), projectID, signalRows),
 	}, nil
 }
 
@@ -167,93 +161,6 @@ func (r *IncidentSessionRepository) GetSessionSignals(
 	return session.toModel(), signals, nil
 }
 
-// rehydrateSignal is best-effort: a row that is gone (e.g. retention) comes
-// back with Available: false rather than failing the response.
-func rehydrateSignal(projectID uuid.UUID, row signalRow) correlation_core.SignalDetailDTO {
-	detail := correlation_core.SignalDetailDTO{
-		SignalType: correlation_core.SignalType(row.SignalType),
-		OccurredAt: row.OccurredAt,
-	}
-
-	switch correlation_core.SignalType(row.SignalType) {
-	case correlation_core.SignalTypeLog:
-		if content := rehydrateLog(projectID, row.SignalRef); content != nil {
-			detail.Available = true
-			detail.Log = content
-		}
-	case correlation_core.SignalTypeSpan:
-		if content := rehydrateSpan(projectID, row.SignalRef); content != nil {
-			detail.Available = true
-			detail.Span = content
-		}
-	}
-
-	return detail
-}
-
-func rehydrateLog(
-	projectID uuid.UUID,
-	ref correlation_core.JSONMap,
-) *correlation_core.LogSignalContentDTO {
-	logID, _ := ref["logId"].(string)
-	if logID == "" {
-		return nil
-	}
-
-	response, err := logs_core.GetLogCoreRepository().
-		ExecuteQueryForProject(projectID, &logs_core.LogQueryRequestDTO{
-			Query: &logs_core.QueryNode{
-				Type: logs_core.QueryNodeTypeCondition,
-				Condition: &logs_core.ConditionNode{
-					Field:    "id",
-					Operator: logs_core.ConditionOperatorEquals,
-					Value:    logID,
-				},
-			},
-			Limit: 1,
-		})
-	if err != nil || len(response.Logs) == 0 {
-		return nil
-	}
-
-	log := response.Logs[0]
-	return &correlation_core.LogSignalContentDTO{
-		Level:     log.Level,
-		Message:   log.Message,
-		Timestamp: log.Timestamp,
-	}
-}
-
-func rehydrateSpan(
-	projectID uuid.UUID,
-	ref correlation_core.JSONMap,
-) *correlation_core.SpanSignalContentDTO {
-	traceID, _ := ref["traceId"].(string)
-	spanID, _ := ref["spanId"].(string)
-	if traceID == "" || spanID == "" {
-		return nil
-	}
-
-	response, err := spans_core.GetSpanCoreRepository().GetTrace(projectID, traceID, nil)
-	if err != nil || response == nil {
-		return nil
-	}
-
-	for _, span := range response.Spans {
-		if span.SpanID == spanID {
-			return &correlation_core.SpanSignalContentDTO{
-				Name:        span.Name,
-				ServiceName: span.ServiceName,
-				StatusCode:  span.StatusCode,
-				TraceID:     span.TraceID,
-				SpanID:      span.SpanID,
-				StartTime:   span.StartTime,
-			}
-		}
-	}
-	return nil
-}
-
 // GetWatermark returns (zero time, nil) for a never-scanned project.
 func (r *IncidentSessionRepository) GetWatermark(projectID uuid.UUID) (time.Time, error) {
 	var row watermarkRow
@@ -279,6 +186,28 @@ func (r *IncidentSessionRepository) SetWatermark(projectID uuid.UUID, t time.Tim
 		return fmt.Errorf("failed to set correlation watermark: %w", err)
 	}
 	return nil
+}
+
+// ProjectsToScan: see correlation_core.IncidentSessionRepository. Reads one
+// row per project, with index lookups on ingestion_sources (project_id,
+// last_seen) and stream_segments (project_id, stream, ...).
+func (r *IncidentSessionRepository) ProjectsToScan(floor time.Time, slack time.Duration) ([]uuid.UUID, error) {
+	var ids []uuid.UUID
+	err := storage.GetDb().Raw(`
+		SELECT p.id FROM projects p
+		LEFT JOIN correlation_watermarks w ON w.project_id = p.id
+		WHERE w.project_id IS NULL
+			OR EXISTS (SELECT 1 FROM ingestion_sources s
+				WHERE s.project_id = p.id AND s.signal IN ('logs', 'traces')
+					AND s.last_seen >= GREATEST(w.last_scanned_at, ?) - make_interval(secs => ?))
+			OR EXISTS (SELECT 1 FROM stream_segments g
+				WHERE g.project_id = p.id AND g.stream IN ('logs', 'spans')
+					AND g.max_time >= GREATEST(w.last_scanned_at, ?) - make_interval(secs => ?))`,
+		floor, slack.Seconds(), floor, slack.Seconds()).Scan(&ids).Error
+	if err != nil {
+		return nil, fmt.Errorf("failed to list projects to correlate: %w", err)
+	}
+	return ids, nil
 }
 
 func (r *IncidentSessionRepository) TestConnection() error {

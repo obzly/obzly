@@ -165,12 +165,20 @@ func SetCloudTokenSigner(signer func(subject, audience string, lifetime time.Dur
 	cloudTokenSigner = signer
 }
 
-// ListCloudConnections is every connection; who it signs in as (role or
-// client ID, external ID, tenant) only for admins.
+// ListCloudConnections is every connection for admins; everyone else gets
+// those whose results go to a project they can read, without who they sign
+// in as (role or client ID, external ID, tenant).
 func (s *Service) ListCloudConnections(user *users_models.User) ([]CloudConnectionView, error) {
 	var connections []*CloudConnection
 	if err := storage.GetDb().Order("lower(name)").Find(&connections).Error; err != nil {
 		return nil, err
+	}
+	if !user.CanUpdateSettings() {
+		canRead, err := s.cloudReader(user)
+		if err != nil {
+			return nil, err
+		}
+		connections = slices.DeleteFunc(connections, func(c *CloudConnection) bool { return !canRead(c) })
 	}
 	views, err := s.cloudViews(connections)
 	if err != nil || user.CanUpdateSettings() {
@@ -183,6 +191,19 @@ func (s *Service) ListCloudConnections(user *users_models.User) ([]CloudConnecti
 }
 
 func (s *Service) GetCloudConnection(user *users_models.User, id uuid.UUID) (*CloudConnectionView, error) {
+	if !user.CanUpdateSettings() {
+		connection, err := s.findCloudConnection(id)
+		if err != nil {
+			return nil, err
+		}
+		canRead, err := s.cloudReader(user)
+		if err != nil {
+			return nil, err
+		}
+		if !canRead(connection) {
+			return nil, ErrNotFound
+		}
+	}
 	view, err := s.cloudConnectionView(id)
 	if err != nil || user.CanUpdateSettings() {
 		return view, err
@@ -815,6 +836,19 @@ func (s *Service) issuedExternalID(value string) bool {
 
 // cloudSummary is a connection as non-admins see it: what and where it
 // scans and how that went, not who it signs in as.
+// cloudReader keeps the connections whose results go to a project user can read.
+func (s *Service) cloudReader(user *users_models.User) (func(*CloudConnection) bool, error) {
+	destinations, err := s.destinationsByID()
+	if err != nil {
+		return nil, err
+	}
+	canRead, err := projectReader(user)
+	if err != nil {
+		return nil, err
+	}
+	return func(connection *CloudConnection) bool { return canRead(destinations[connection.DestinationID]) }, nil
+}
+
 func cloudSummary(view CloudConnectionView) CloudConnectionView {
 	view.Identity, view.ExternalID, view.TenantID = "", "", ""
 	return view

@@ -140,12 +140,7 @@ func Test_EnforceProjectQuotas_WhenStorageSizeExceedsMaxLogsSizeMB_DeletesOldest
 	assert.LessOrEqual(t, statsAfterCleanup.TotalSizeMB, 0.9, "Size should be reduced to ~90% of quota (0.9MB)")
 	assert.Less(t, statsAfterCleanup.TotalLogs, statsBeforeCleanup.TotalLogs, "Should have fewer logs after cleanup")
 
-	// Verify the remaining logs are primarily the recent ones
-	if !statsAfterCleanup.OldestLogTime.IsZero() && !statsAfterCleanup.NewestLogTime.IsZero() {
-		// Most remaining logs should be from the recent time period
-		assert.True(t, statsAfterCleanup.OldestLogTime.After(oldTime.Add(30*time.Minute)),
-			"Remaining logs should be mostly from the recent time period")
-	}
+	assertOldestSegmentsWentFirst(t, statsBeforeCleanup, statsAfterCleanup, oldTime, 50)
 }
 
 func Test_EnforceProjectQuotas_WhenStorageSizeIsWithinMaxLogsSizeMB_NoLogsDeleted(t *testing.T) {
@@ -495,12 +490,7 @@ func Test_EnforceProjectQuotas_WhenStorageSizeExceedsQuota_DeletesToNinetyPercen
 	assert.Less(t, statsAfterCleanup.TotalSizeMB, statsBeforeCleanup.TotalSizeMB*0.7,
 		"Size should be reduced by at least 30% to demonstrate quota enforcement")
 
-	// Verify the remaining logs are primarily the recent ones
-	if !statsAfterCleanup.OldestLogTime.IsZero() && !statsAfterCleanup.NewestLogTime.IsZero() {
-		// Most remaining logs should be from the recent time period or close to it
-		assert.True(t, statsAfterCleanup.OldestLogTime.After(oldTime.Add(30*time.Minute)),
-			"Remaining logs should be mostly from the recent time period after cleanup")
-	}
+	assertOldestSegmentsWentFirst(t, statsBeforeCleanup, statsAfterCleanup, oldTime, 75)
 }
 
 func Test_EnforceProjectQuotas_WithDifferentProjectsSizeQuotas_DeletesOnlyTargetProjectLogs(t *testing.T) {
@@ -695,4 +685,24 @@ func Test_EnforceProjectQuotas_WithDifferentProjectsSizeQuotas_DeletesOnlyTarget
 		project2StatsBeforeCleanup.TotalSizeMB,
 		"Project2 size should not increase (quota not exceeded)",
 	)
+}
+
+// assertOldestSegmentsWentFirst: the size quota deletes whole segments,
+// oldest first, until the catalog is under the tiered target (85% of a 1 MB
+// quota), so it keeps the newest ~0.85 MB. Each log here is its own segment
+// (one flush per log), so the old logs left are the newest of them and every
+// recent one stays. The cutoff it replaced guessed a time from the oldest and
+// newest timestamps and deleted every old log, overshooting the target.
+func assertOldestSegmentsWentFirst(
+	t *testing.T,
+	before, after *logs_core.LogsStatsDTO,
+	oldTime time.Time,
+	recentLogs int64,
+) {
+	t.Helper()
+	deleted := before.TotalLogs - after.TotalLogs
+	assert.GreaterOrEqual(t, after.TotalLogs, recentLogs, "every recent log stays")
+	assert.WithinDuration(t, oldTime.Add(time.Duration(deleted)*time.Second), after.OldestLogTime, time.Millisecond,
+		"the oldest logs went first")
+	assert.WithinDuration(t, before.NewestLogTime, after.NewestLogTime, time.Millisecond)
 }

@@ -50,7 +50,7 @@ func Test_CreateAndReplaceSegments_WhenLocalWriterSet_StampWriterID(t *testing.T
 	source := segments.FromSegment(sampleSegment(projectID, stream, base, base.Add(time.Minute)))
 	require.NoError(t, repo.Create(source))
 	merged := segments.FromSegment(sampleSegment(projectID, stream, base, base.Add(time.Minute)))
-	require.NoError(t, repo.ReplaceSegments([]uuid.UUID{source.ID}, merged))
+	require.NoError(t, repo.ReplaceSegments([]*segments.SegmentRecord{source}, merged))
 
 	records, err := repo.ListByProject(projectID, stream)
 	require.NoError(t, err)

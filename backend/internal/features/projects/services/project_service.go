@@ -222,6 +222,14 @@ func (s *ProjectService) UpdateProject(
 		return nil, fmt.Errorf("failed to get project: %w", err)
 	}
 
+	// A plan's limits only apply with rate limiting on, so only a global admin
+	// switches it off; for anyone else the flag is ignored (clients that leave
+	// it out of the body send false).
+	if existingProject.IsRateLimitingEnabled && !updateDTO.IsRateLimitingEnabled &&
+		existingProject.PlanLocksRateLimits() && user.Role != users_enums.UserRoleAdmin {
+		updateDTO.IsRateLimitingEnabled = true
+	}
+
 	updateDTO.ID = projectID
 	updateDTO.CreatedAt = existingProject.CreatedAt
 

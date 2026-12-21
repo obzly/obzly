@@ -38,7 +38,8 @@ spec:
           type: RuntimeDefault
       containers:
         - name: valkey
-          image: valkey/valkey:9.2-alpine
+          # Pinned by digest (the tag is for reading); Renovate moves both.
+          image: valkey/valkey:9.2-alpine@sha256:ae04a5023e8dcdcf6aee74542ca38e1e55769bad888e7b2fb99c232b6a63b21a
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -49,11 +50,20 @@ spec:
           # reads the same key). It goes in a config file written from the
           # environment: as an argument it would show in the node's process
           # list. "$$(" keeps Kubernetes from reading "$(" as a variable.
+          # No snapshots or append-only file (nothing in it has to survive a
+          # restart; a snapshot's fork can double its memory). maxmemory is
+          # about 75% of the memory limit below, so Valkey evicts instead of
+          # being OOM-killed: only keys with a TTL, least recently used first
+          # (cold query caches before the leases and counters refreshed all
+          # the time); keys without a TTL are never evicted.
           command: ["/bin/sh", "-c"]
           args:
             - |
               umask 077
-              printf 'requirepass "%s"\n' "$$(printf '%s' "$VALKEY_PASSWORD" | sed 's/[\\"]/\\&/g')" > /run/valkey/valkey.conf
+              {
+                printf 'requirepass "%s"\n' "$$(printf '%s' "$VALKEY_PASSWORD" | sed 's/[\\"]/\\&/g')"
+                printf 'save ""\nappendonly no\nmaxmemory 384mb\nmaxmemory-policy volatile-lru\n'
+              } > /run/valkey/valkey.conf
               exec docker-entrypoint.sh /run/valkey/valkey.conf
           env:
             - name: VALKEY_PASSWORD
@@ -82,12 +92,12 @@ spec:
           resources:
             requests:
               cpu: 50m
-              memory: 64Mi
+              memory: 128Mi
             limits:
               cpu: 250m
-              memory: 256Mi
-          # The root filesystem is read-only: snapshots and the config file
-          # need these.
+              memory: 512Mi
+          # The root filesystem is read-only: the config file goes here, and
+          # /data is Valkey's working directory.
           volumeMounts:
             - name: data
               mountPath: /data

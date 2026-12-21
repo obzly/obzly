@@ -95,3 +95,40 @@ func Test_IsProxyPathAllowed(t *testing.T) {
 		})
 	}
 }
+
+func Test_ProxyStepUpRequired(t *testing.T) {
+	const keys = "/api/v1/projects/api-keys/p1"
+	cases := []struct {
+		name   string
+		method string
+		path   string
+		body   string
+		want   bool
+	}{
+		{"create", http.MethodPost, keys, `{"name":"Contoso"}`, true},
+		{"delete", http.MethodDelete, keys + "/k1", ``, true},
+		{"bulk delete", http.MethodPost, keys + "/bulk-delete", `{"ids":["k1"]}`, true},
+		{"status change", http.MethodPut, keys + "/k1", `{"status":"DISABLED"}`, true},
+		{"scope change", http.MethodPut, keys + "/k1", `{"scopes":["read"]}`, true},
+		{"status in other case", http.MethodPut, keys + "/k1", `{"STATUS":"DISABLED"}`, true},
+		{"unreadable update", http.MethodPut, keys + "/k1", `not json`, true},
+		{"rename only", http.MethodPut, keys + "/k1", `{"name":"Fabrikam"}`, false},
+		{"list", http.MethodGet, keys, ``, false},
+		{"verify", http.MethodPost, keys + "/verify", `{"token":"x"}`, false},
+		{"other route", http.MethodPost, "/api/v1/projects/p1/dashboards", `{}`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, ProxyStepUpRequired(tc.method, tc.path, []byte(tc.body)))
+		})
+	}
+}
+
+func Test_ProxyStepUpCode(t *testing.T) {
+	code := ProxyStepUpCode([]byte(`{"name":"Contoso","mfaCode":"123456"}`))
+	if assert.NotNil(t, code) {
+		assert.Equal(t, "123456", *code)
+	}
+	assert.Nil(t, ProxyStepUpCode([]byte(`{"name":"Contoso"}`)))
+	assert.Nil(t, ProxyStepUpCode(nil))
+}

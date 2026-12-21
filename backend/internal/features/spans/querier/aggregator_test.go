@@ -1,6 +1,7 @@
 package spans_querier_test
 
 import (
+	"context"
 	"fmt"
 	"testing"
 	"time"
@@ -20,7 +21,7 @@ func Test_ExecuteAggregation_Count_NoGrouping_ReturnsTotalSpanCount(t *testing.T
 	projectID, querier := seedProject(t, oneTrace("trace-a", base))
 
 	request := aggregationRequest(base.Add(-time.Hour), base.Add(time.Hour))
-	response, err := querier.ExecuteAggregation(projectID, request)
+	response, err := querier.ExecuteAggregation(context.Background(), projectID, request)
 	require.NoError(t, err)
 
 	require.Len(t, response.Buckets, 1)
@@ -33,7 +34,7 @@ func Test_ExecuteAggregation_GroupedByService_ReturnsCountPerService(t *testing.
 
 	request := aggregationRequest(base.Add(-time.Hour), base.Add(time.Hour))
 	request.GroupField = spans_core.GroupFieldServiceName
-	response, err := querier.ExecuteAggregation(projectID, request)
+	response, err := querier.ExecuteAggregation(context.Background(), projectID, request)
 	require.NoError(t, err)
 
 	counts := map[string]float64{}
@@ -52,7 +53,7 @@ func Test_ExecuteAggregation_ErrorCountMetric_CountsOnlyErrorSpans(t *testing.T)
 	request := aggregationRequest(base.Add(-time.Hour), base.Add(time.Hour))
 	request.Metric = spans_core.AggregationMetricErrorCount
 	request.GroupField = spans_core.GroupFieldServiceName
-	response, err := querier.ExecuteAggregation(projectID, request)
+	response, err := querier.ExecuteAggregation(context.Background(), projectID, request)
 	require.NoError(t, err)
 
 	counts := map[string]float64{}
@@ -75,7 +76,7 @@ func Test_ExecuteAggregation_AvgDurationMetric_ComputesAverageLatency(t *testing
 
 	request := aggregationRequest(base.Add(-time.Hour), base.Add(time.Hour))
 	request.Metric = spans_core.AggregationMetricAvgDuration
-	response, err := querier.ExecuteAggregation(projectID, request)
+	response, err := querier.ExecuteAggregation(context.Background(), projectID, request)
 	require.NoError(t, err)
 
 	require.Len(t, response.Buckets, 1)
@@ -96,7 +97,7 @@ func Test_ExecuteAggregation_P95DurationMetric_ComputesPercentile(t *testing.T) 
 
 	request := aggregationRequest(base.Add(-time.Hour), base.Add(time.Hour))
 	request.Metric = spans_core.AggregationMetricP95Duration
-	response, err := querier.ExecuteAggregation(projectID, request)
+	response, err := querier.ExecuteAggregation(context.Background(), projectID, request)
 	require.NoError(t, err)
 
 	require.Len(t, response.Buckets, 1)
@@ -109,7 +110,7 @@ func Test_ExecuteAggregation_RootSpansOnly_ExcludesChildSpans(t *testing.T) {
 
 	request := aggregationRequest(base.Add(-time.Hour), base.Add(time.Hour))
 	request.RootSpansOnly = true
-	response, err := querier.ExecuteAggregation(projectID, request)
+	response, err := querier.ExecuteAggregation(context.Background(), projectID, request)
 	require.NoError(t, err)
 
 	require.Len(t, response.Buckets, 1)
@@ -130,7 +131,7 @@ func Test_ExecuteAggregation_Bucketed_GroupsIntoTimeWindows(t *testing.T) {
 
 	request := aggregationRequest(base.Add(-time.Minute), base.Add(time.Hour))
 	request.BucketMs = 60_000
-	response, err := querier.ExecuteAggregation(projectID, request)
+	response, err := querier.ExecuteAggregation(context.Background(), projectID, request)
 	require.NoError(t, err)
 
 	require.Len(t, response.Buckets, 2)
@@ -144,6 +145,6 @@ func Test_ExecuteAggregation_InvalidGroupField_ReturnsError(t *testing.T) {
 
 	request := aggregationRequest(base.Add(-time.Hour), base.Add(time.Hour))
 	request.GroupField = "attributes.something; DROP TABLE spans"
-	_, err := querier.ExecuteAggregation(projectID, request)
+	_, err := querier.ExecuteAggregation(context.Background(), projectID, request)
 	assert.Error(t, err)
 }

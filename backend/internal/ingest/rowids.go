@@ -3,6 +3,7 @@ package ingest
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"hash"
 
 	"github.com/google/uuid"
 )
@@ -17,14 +18,37 @@ type RowIDs struct {
 	next uint64
 }
 
+// RowIDSeed builds a request's RowIDs from its canonical bytes written in
+// pieces, for a receiver that encodes the request item by item anyway.
+type RowIDSeed struct {
+	h hash.Hash
+}
+
 // NewRowIDs seeds ids from projectID and the request's canonical bytes
 // (deterministic protobuf, or JSON of the decoded request).
 func NewRowIDs(projectID uuid.UUID, request []byte) *RowIDs {
+	seed := NewRowIDSeed(projectID)
+	seed.Write(request)
+	return seed.RowIDs()
+}
+
+// NewRowIDSeed starts a seed whose RowIDs equal NewRowIDs(projectID, the
+// bytes written).
+func NewRowIDSeed(projectID uuid.UUID) *RowIDSeed {
 	h := sha256.New()
 	h.Write(projectID[:])
-	h.Write(request)
+	return &RowIDSeed{h: h}
+}
+
+// Write adds the next piece of the request's bytes.
+func (s *RowIDSeed) Write(piece []byte) {
+	s.h.Write(piece)
+}
+
+// RowIDs is the ids of the request written so far.
+func (s *RowIDSeed) RowIDs() *RowIDs {
 	ids := &RowIDs{}
-	copy(ids.base[:], h.Sum(nil))
+	copy(ids.base[:], s.h.Sum(nil))
 	return ids
 }
 

@@ -204,7 +204,7 @@ func Test_MessagePattern_Version3_MasksQuotedValuesButNotJSONKeys(t *testing.T) 
 		`level=info msg="payment authorized" said "hello"`:                   `level=<v> msg="payment authorized" said "<str>"`,
 	}
 	for message, want := range cases {
-		assert.Equal(t, want, logs_core.MessagePattern(message), message)
+		assert.Equal(t, want, logs_core.MessagePatternOf(message, logs_core.PatternVersion), message)
 	}
 	assert.Equal(t,
 		logs_core.PatternHash(`Cache miss for product "Alpine Denim Scarf" in category "Footwear"`),

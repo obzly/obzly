@@ -25,5 +25,9 @@ type IncidentSessionRepository interface {
 	// cold-start lookback cap is the worker's policy, not storage's.
 	GetWatermark(projectID uuid.UUID) (time.Time, error)
 	SetWatermark(projectID uuid.UUID, t time.Time) error
+	// ProjectsToScan is every project never scanned, or with logs or spans
+	// received (ingestion sources) or stored (segments) since slack before
+	// its watermark (or since floor): the rest have nothing new to correlate.
+	ProjectsToScan(floor time.Time, slack time.Duration) ([]uuid.UUID, error)
 	TestConnection() error
 }

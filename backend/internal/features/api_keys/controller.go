@@ -1,10 +1,8 @@
 package api_keys
 
 import (
-	"errors"
 	"net/http"
 
-	mfa_services "obzly/internal/features/users/mfa/services"
 	users_middleware "obzly/internal/features/users/middleware"
 
 	"github.com/gin-gonic/gin"
@@ -28,7 +26,7 @@ func (c *ApiKeyController) RegisterRoutes(router *gin.RouterGroup) {
 
 // CreateApiKey
 // @Summary Create a new API key
-// @Description Create a new API key for the project
+// @Description Create a new API key for the project. mfaCode is required when the caller has MFA enabled.
 // @Tags api-keys
 // @Accept json
 // @Produce json
@@ -39,6 +37,7 @@ func (c *ApiKeyController) RegisterRoutes(router *gin.RouterGroup) {
 // @Failure 400 {object} map[string]string
 // @Failure 401 {object} map[string]string
 // @Failure 403 {object} map[string]string
+// @Failure 422 {object} map[string]string "MFA code required or invalid"
 // @Router /projects/api-keys/{projectId} [post]
 func (c *ApiKeyController) CreateApiKey(ctx *gin.Context) {
 	user, ok := users_middleware.GetUserFromContext(ctx)
@@ -60,8 +59,12 @@ func (c *ApiKeyController) CreateApiKey(ctx *gin.Context) {
 		return
 	}
 
-	response, err := c.apiKeyService.CreateApiKey(projectID, &request, user)
+	response, err := c.apiKeyService.CreateApiKey(projectID, &request, user,
+		users_middleware.StepUpFrom(ctx, request.MFACode))
 	if err != nil {
+		if users_middleware.WriteStepUpError(ctx, err) {
+			return
+		}
 		if err.Error() == "insufficient permissions to create API keys" {
 			ctx.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
 			return
@@ -114,7 +117,8 @@ func (c *ApiKeyController) GetApiKeys(ctx *gin.Context) {
 
 // UpdateApiKey
 // @Summary Update API key
-// @Description Update API key name, status or scopes (scope changes are audited)
+// @Description Update API key name, status (ACTIVE or DISABLED) or scopes (scope changes are audited).
+// @Description A status or scope change needs mfaCode when the caller has MFA enabled.
 // @Tags api-keys
 // @Accept json
 // @Produce json
@@ -126,6 +130,7 @@ func (c *ApiKeyController) GetApiKeys(ctx *gin.Context) {
 // @Failure 400 {object} map[string]string
 // @Failure 401 {object} map[string]string
 // @Failure 403 {object} map[string]string
+// @Failure 422 {object} map[string]string "MFA code required or invalid"
 // @Router /projects/api-keys/{projectId}/{apiKeyId} [put]
 func (c *ApiKeyController) UpdateApiKey(ctx *gin.Context) {
 	user, ok := users_middleware.GetUserFromContext(ctx)
@@ -154,7 +159,12 @@ func (c *ApiKeyController) UpdateApiKey(ctx *gin.Context) {
 		return
 	}
 
-	if err := c.apiKeyService.UpdateApiKey(projectID, apiKeyID, &request, user); err != nil {
+	err = c.apiKeyService.UpdateApiKey(projectID, apiKeyID, &request, user,
+		users_middleware.StepUpFrom(ctx, request.MFACode))
+	if err != nil {
+		if users_middleware.WriteStepUpError(ctx, err) {
+			return
+		}
 		if err.Error() == "insufficient permissions to update API keys" {
 			ctx.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
 			return
@@ -203,7 +213,8 @@ func (c *ApiKeyController) DeleteApiKey(ctx *gin.Context) {
 	var request DeleteApiKeyRequestDTO
 	_ = ctx.ShouldBindJSON(&request)
 
-	if err := c.apiKeyService.DeleteApiKey(projectID, apiKeyID, user, request.MFACode); err != nil {
+	if err := c.apiKeyService.DeleteApiKey(projectID, apiKeyID, user,
+		users_middleware.StepUpFrom(ctx, request.MFACode)); err != nil {
 		writeApiKeyServiceError(ctx, err)
 		return
 	}
@@ -249,7 +260,7 @@ func (c *ApiKeyController) BulkDeleteApiKeys(ctx *gin.Context) {
 		projectID,
 		request.ApiKeyIDs,
 		user,
-		request.MFACode,
+		users_middleware.StepUpFrom(ctx, request.MFACode),
 	)
 	if err != nil {
 		writeApiKeyServiceError(ctx, err)
@@ -260,13 +271,12 @@ func (c *ApiKeyController) BulkDeleteApiKeys(ctx *gin.Context) {
 }
 
 func writeApiKeyServiceError(ctx *gin.Context, err error) {
+	if users_middleware.WriteStepUpError(ctx, err) {
+		return
+	}
 	switch {
 	case err.Error() == "insufficient permissions to delete API keys":
 		ctx.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
-	case errors.Is(err, ErrMFACodeRequired), errors.Is(err, ErrMFACodeInvalid):
-		ctx.JSON(http.StatusUnprocessableEntity, gin.H{"error": err.Error()})
-	case errors.Is(err, mfa_services.ErrTooManyAttempts):
-		ctx.JSON(http.StatusTooManyRequests, gin.H{"error": err.Error()})
 	default:
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 	}

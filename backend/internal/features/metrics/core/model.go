@@ -14,6 +14,12 @@ import (
 // rows waited for rollup retention; lookups starting earlier read series.
 const LabelIndexKeep = 7 * 24 * time.Hour
 
+// LabelIndexLastSeenStep: a flush moves a metric_label_index or
+// metric_name_index row's last_seen only once it is this much newer, instead
+// of rewriting every active row (and its index entries) on each flush.
+// Readers widen their windows by it.
+const LabelIndexLastSeenStep = 10 * time.Minute
+
 // MetricSample is one value at one instant for one series. As in
 // Prometheus, each distinct MetricName + Labels set is its own series.
 type MetricSample struct {

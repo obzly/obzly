@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"strconv"
 	"sync"
 	"time"
 
@@ -18,6 +19,8 @@ import (
 	"obzly/internal/util/leaderlock"
 
 	"github.com/google/uuid"
+	"github.com/valkey-io/valkey-go"
+	"golang.org/x/sync/semaphore"
 )
 
 const (
@@ -36,6 +39,9 @@ const (
 	// splitMemoryTTL: how long an hour that had to be split sets the slice
 	// a project's next hours start with.
 	splitMemoryTTL = 24 * time.Hour
+	// splitKeyPrefix keys a project's remembered split in Valkey.
+	splitKeyPrefix    = "webanalytics:split:"
+	splitStoreTimeout = 2 * time.Second
 	// rowsPerSlice: access lines one slice of an hour is sized for, from
 	// the busiest hour built lately (a slice past the caps is split anyway).
 	rowsPerSlice = 1_000_000
@@ -59,6 +65,10 @@ const (
 	hourScanCap   = 1_000_000_000
 	// hourScanThreads: each thread holds its own Parquet row-group buffers.
 	hourScanThreads = 1
+	// buildParallelism: projects built at once. Each gets 1/buildParallelism
+	// of the builder's scan memory; a busy project (its hours are sliced or
+	// were split lately) takes every share, so it still scans alone with all of it.
+	buildParallelism = 2
 )
 
 // Builder summarises each closed hour of the projects that use Web
@@ -75,9 +85,12 @@ type Builder struct {
 
 // splitMemory keeps, per project, the shortest slice its hours were split
 // to lately, so the next hour doesn't time out at each length again first.
+// With a store it is shared through Valkey, so a report's live read on an
+// API replica starts at the slice the builder (on a worker) found.
 type splitMemory struct {
 	mu        sync.Mutex
 	byProject map[uuid.UUID]rememberedSplit
+	store     func() valkey.Client
 }
 
 type rememberedSplit struct {
@@ -115,28 +128,63 @@ func (b *Builder) Start(ctx context.Context) {
 	}()
 }
 
-// BuildAll builds every active project's missing hours and days, one
-// project at a time (each scan is a DuckDB handle under the worker's
-// query memory cap), and applies retention.
+// BuildAll builds every active project's missing hours and days, up to
+// buildParallelism projects at once (each scan is a DuckDB handle under the
+// worker's query memory cap), and applies retention.
 func (b *Builder) BuildAll(ctx context.Context) error {
 	projects, err := b.repo.activeProjects(ctx)
 	if err != nil {
 		return err
 	}
-	for i := range projects {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if err := b.BuildProject(ctx, &projects[i]); err != nil {
-			b.log.Warn("web analytics rollups failed for project", "projectId", projects[i].ProjectID, "error", err)
-		}
-	}
-	return nil
+	return b.buildProjects(ctx, projects)
 }
 
 // BuildProject builds up to hoursPerPass of the project's missing closed
 // hours, newest first, then its closed days, then drops expired rows.
 func (b *Builder) BuildProject(ctx context.Context, settings *Settings) error {
+	return b.buildProject(ctx, settings, buildParallelism)
+}
+
+// buildProjects builds projects on a pool: a small project takes one of
+// buildParallelism memory shares, a busy one all of them. Each keeps its own
+// passTimeBudget, so one slow project no longer holds up the rest.
+func (b *Builder) buildProjects(ctx context.Context, projects []Settings) error {
+	shares := semaphore.NewWeighted(buildParallelism)
+	var wg sync.WaitGroup
+	for i := range projects {
+		settings := &projects[i]
+		weight := int64(1)
+		if b.busy(ctx, settings.ProjectID) {
+			weight = buildParallelism
+		}
+		if err := shares.Acquire(ctx, weight); err != nil {
+			break
+		}
+		wg.Go(func() {
+			defer shares.Release(weight)
+			if err := b.buildProject(ctx, settings, int(weight)); err != nil {
+				b.log.Warn("web analytics rollups failed for project", "projectId", settings.ProjectID, "error", err)
+			}
+		})
+	}
+	wg.Wait()
+	return ctx.Err()
+}
+
+// busy: the project's recent hours are sliced, or one was split lately.
+func (b *Builder) busy(ctx context.Context, projectID uuid.UUID) bool {
+	if b.splits.get(projectID, b.now()) > 0 {
+		return true
+	}
+	now := b.now()
+	built, err := b.repo.builds(ctx, projectID, granularityHour, now.Truncate(time.Hour).Add(-backfillWindow),
+		now.Add(time.Hour))
+	return err != nil || sliceFor(built) > 0
+}
+
+// buildProject is BuildProject with shares of buildParallelism of the
+// builder's scan memory.
+func (b *Builder) buildProject(ctx context.Context, settings *Settings, shares int) error {
 	now := b.now()
 	newest := lastBuildableHour(now)
 	horizon := now.Truncate(time.Hour).Add(-backfillWindow)
@@ -145,6 +193,7 @@ func (b *Builder) BuildProject(ctx context.Context, settings *Settings) error {
 		return err
 	}
 	sized := sliceFor(built)
+	memory := hourScanMemory() * int64(shares) / buildParallelism
 	started := time.Now()
 	done, failed := 0, 0
 	for hour := newest; !hour.Before(horizon); hour = hour.Add(-time.Hour) {
@@ -162,7 +211,7 @@ func (b *Builder) BuildProject(ctx context.Context, settings *Settings) error {
 			slice = split
 		}
 		hourStarted := time.Now()
-		if err := b.buildHour(ctx, settings, hour, slice); err != nil {
+		if err := b.buildHour(ctx, settings, hour, slice, memory); err != nil {
 			// Logged here, with what the scan got through; older hours still build.
 			failed++
 			attrs := []any{"projectId", settings.ProjectID, "hour", hour.Format(time.RFC3339),
@@ -184,18 +233,21 @@ func (b *Builder) BuildProject(ctx context.Context, settings *Settings) error {
 // BuildHour summarises one closed hour of raw logs and stores it. An hour
 // without access logs is stored too (no rows), so reports read it as built.
 func (b *Builder) BuildHour(ctx context.Context, settings *Settings, hour time.Time) error {
-	return b.buildHour(ctx, settings, hour, 0)
+	return b.buildHour(ctx, settings, hour, 0, hourScanMemory())
 }
 
-// buildHour is BuildHour reading the hour in slices of slice (0: whole).
-func (b *Builder) buildHour(ctx context.Context, settings *Settings, hour time.Time, slice time.Duration) error {
+// buildHour is BuildHour reading the hour in slices of slice (0: whole)
+// with memory bytes of DuckDB memory.
+func (b *Builder) buildHour(
+	ctx context.Context, settings *Settings, hour time.Time, slice time.Duration, memory int64,
+) error {
 	started := time.Now()
 	result, err := runScan(b.logs(), scanRequest{
 		projectID: settings.ProjectID, from: hour, to: hour.Add(time.Hour), keysFrom: hour, bucket: time.Hour,
 		options: optionsOf(settings), timeout: hourScanTimeout, slice: slice,
 		deadline: started.Add(hourScanBudget), splitOnTimeout: true,
 		onSplit:     func(split time.Duration) { b.splits.put(settings.ProjectID, split, b.now()) },
-		memoryLimit: hourScanMemory(), threads: hourScanThreads,
+		memoryLimit: memory, threads: hourScanThreads,
 	})
 	if err != nil {
 		return err
@@ -434,27 +486,47 @@ func hourScanMemory() int64 {
 		segments.ContainerShare(segments.ContainerMemoryLimit(), hourScanShare, hourScanFloor, hourScanCap))
 }
 
-func newSplitMemory() *splitMemory {
-	return &splitMemory{byProject: map[uuid.UUID]rememberedSplit{}}
+// newSharedSplitMemory is a splitMemory every replica sees (store nil: this
+// process only).
+func newSharedSplitMemory(store func() valkey.Client) *splitMemory {
+	return &splitMemory{byProject: map[uuid.UUID]rememberedSplit{}, store: store}
 }
 
 // get is the project's remembered slice (0: none, or older than
 // splitMemoryTTL).
 func (m *splitMemory) get(projectID uuid.UUID, now time.Time) time.Duration {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	split, ok := m.byProject[projectID]
-	if !ok || now.Sub(split.at) > splitMemoryTTL {
+	m.mu.Unlock()
+	if ok && now.Sub(split.at) <= splitMemoryTTL {
+		return split.slice
+	}
+	if m.store == nil {
 		return 0
 	}
-	return split.slice
+	ctx, cancel := context.WithTimeout(context.Background(), splitStoreTimeout)
+	defer cancel()
+	client := m.store()
+	value, err := client.Do(ctx, client.B().Get().Key(splitKeyPrefix+projectID.String()).Build()).AsInt64()
+	if err != nil || value <= 0 {
+		return 0
+	}
+	return time.Duration(value)
 }
 
 func (m *splitMemory) put(projectID uuid.UUID, slice time.Duration, now time.Time) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if split, ok := m.byProject[projectID]; ok && now.Sub(split.at) <= splitMemoryTTL && split.slice < slice {
 		slice = split.slice
 	}
 	m.byProject[projectID] = rememberedSplit{slice: slice, at: now}
+	m.mu.Unlock()
+	if m.store == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), splitStoreTimeout)
+	defer cancel()
+	client := m.store()
+	_ = client.Do(ctx, client.B().Set().Key(splitKeyPrefix+projectID.String()).
+		Value(strconv.FormatInt(int64(slice), 10)).ExSeconds(int64(splitMemoryTTL/time.Second)).Build()).Error()
 }

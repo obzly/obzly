@@ -119,11 +119,7 @@ func seedHourlyFixture(t *testing.T, messages [][]string) hourlyFixture {
 	require.NoError(t, err)
 	require.Len(t, records, len(messages))
 	sort.Slice(records, func(i, j int) bool { return records[i].MinTime.Before(records[j].MinTime) })
-	ids := make([]uuid.UUID, len(records))
-	for i, record := range records {
-		ids[i] = record.ID
-	}
-	require.NoError(t, repo.SetLevel(ids, segments.LevelCompacted))
+	require.NoError(t, repo.SetLevel(records, segments.LevelCompacted))
 
 	querier, err := logs_querier.NewLogQuerier()
 	require.NoError(t, err)

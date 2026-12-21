@@ -14,4 +14,6 @@ export interface UpdateSSOConnectorRequest {
   mfaTrust: SSOMFATrust;
   buttonLabel: string;
   enabled: boolean;
+  /** Step-up code, required when the user has MFA enabled. */
+  mfaCode?: string;
 }

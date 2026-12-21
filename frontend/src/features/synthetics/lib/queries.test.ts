@@ -10,6 +10,7 @@ import {
   mergedQuantile,
   passRatio,
   quantileResolution,
+  rangeResolution,
   ratioBy,
   sameSeries,
   selector,
@@ -46,6 +47,17 @@ describe('aggregation across split series', () => {
     expect(mergedQuantile(0.95, 'location', 'd', 3600, 30)).toBe(
       'quantile_over_time(0.95, (max by (location) (max_over_time(d[30s])))[3600s:30s])',
     );
+  });
+
+  it('takes 5-minute windows from a day up, which storage answers from partials', () => {
+    expect(mergedQuantile(0.95, 'location', 'd', 604800, 30)).toBe(
+      'quantile_over_time(0.95, (max by (location) (max_over_time(d[300s])))[604800s:300s])',
+    );
+    expect(mergedQuantile(0.95, 'location', 'd', 86400, 450)).toBe(
+      'quantile_over_time(0.95, (max by (location) (max_over_time(d[600s])))[86400s:600s])',
+    );
+    expect(rangeResolution(86399, 30)).toBe(30);
+    expect(rangeResolution(86400, 300)).toBe(300);
   });
 
   it('keeps windows under the interval and status windows at two runs and a minute', () => {

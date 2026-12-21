@@ -63,6 +63,27 @@ func ConvertResourceMetrics(
 	return result
 }
 
+// CountDataPoints counts the data points ConvertResourceMetrics converts,
+// each at least one sample (a histogram point several), without converting.
+func CountDataPoints(resourceMetricsList []*metricsv1.ResourceMetrics) int {
+	points := 0
+	for _, resourceMetrics := range resourceMetricsList {
+		for _, scopeMetrics := range resourceMetrics.GetScopeMetrics() {
+			for _, metric := range scopeMetrics.GetMetrics() {
+				switch {
+				case metric.GetGauge() != nil:
+					points += len(metric.GetGauge().GetDataPoints())
+				case metric.GetSum() != nil:
+					points += len(metric.GetSum().GetDataPoints())
+				case metric.GetHistogram() != nil:
+					points += len(metric.GetHistogram().GetDataPoints())
+				}
+			}
+		}
+	}
+	return points
+}
+
 func (c *Conversion) add(samples []*metrics_core.MetricSample, delta bool) {
 	if !delta {
 		c.Samples = append(c.Samples, samples...)

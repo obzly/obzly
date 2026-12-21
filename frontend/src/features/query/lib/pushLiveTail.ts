@@ -9,8 +9,10 @@ import { accessTokenHelper } from '../../../shared/api';
 const READY_TIMEOUT_MS = 4000;
 
 interface TailFrame {
-  type: 'ready' | 'heartbeat' | 'log';
+  type: 'ready' | 'heartbeat' | 'log' | 'end';
   log?: LogItem;
+  /** On "end": "max_age" (open a new tail now) or "forbidden" (access is gone). */
+  reason?: string;
 }
 
 export interface PushLiveTailCallbacks {
@@ -22,6 +24,11 @@ export interface PushLiveTailCallbacks {
    * back to polling. Never called after `stop()`.
    */
   onError: () => void;
+  /**
+   * The server ended a working stream at its maximum age; open a new one
+   * right away. Never called after `stop()`.
+   */
+  onExpired: () => void;
 }
 
 export interface PushLiveTailHandle {
@@ -36,6 +43,7 @@ export function startPushLiveTail(
   const controller = new AbortController();
   let stopped = false;
   let sawReady = false;
+  let endReason: string | undefined;
 
   const readyTimer = setTimeout(() => {
     if (stopped || sawReady) return;
@@ -92,15 +100,20 @@ export function startPushLiveTail(
             callbacks.onReady();
           } else if (frame.type === 'log' && frame.log) {
             callbacks.onLog(frame.log);
+          } else if (frame.type === 'end') {
+            endReason = frame.reason;
           }
           // Heartbeats only keep the connection alive.
         }
       }
 
-      // The server closed the stream; treat it as a failure so the caller falls back.
-      if (!stopped) {
-        callbacks.onError();
+      if (stopped) return;
+      if (endReason === 'max_age') {
+        callbacks.onExpired();
+        return;
       }
+      // The server closed the stream; treat it as a failure so the caller falls back.
+      callbacks.onError();
     } catch {
       if (stopped) return; // our own abort, not a real error
       clearTimeout(readyTimer);

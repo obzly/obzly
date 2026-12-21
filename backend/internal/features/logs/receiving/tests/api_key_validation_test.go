@@ -242,7 +242,8 @@ func submitTestLogsExpectingError(
 func disableApiKey(t *testing.T, router *gin.Engine, projectID, apiKeyID uuid.UUID, userToken string) {
 	status := api_keys.ApiKeyStatusDisabled
 	updateRequest := api_keys.UpdateApiKeyRequestDTO{
-		Status: &status,
+		Status:  &status,
+		MFACode: users_testing.StepUpCodeForToken(userToken),
 	}
 	test_utils.MakePutRequest(
 		t,

@@ -14,6 +14,7 @@ import (
 	projects_testing "obzly/internal/features/projects/testing"
 	users_enums "obzly/internal/features/users/enums"
 	users_testing "obzly/internal/features/users/testing"
+	"obzly/internal/storage"
 	test_utils "obzly/internal/util/testing"
 
 	"github.com/gin-gonic/gin"
@@ -168,6 +169,34 @@ func Test_GetIngestionStatus_WithSourcesLastSeenAtDifferentTimes_ReportsSendingQ
 	assert.Zero(t, stopped.Signals[0].PerMinute)
 }
 
+// Every replica used to rewrite every active source's row on each flush; a
+// row now moves only once its last sighting is lastSeenStep newer, and the
+// source still reads as sending.
+func Test_GetIngestionStatus_SourceSeenAgainWithinTheStep_KeepsItsRowAndStaysSending(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Minute)
+	router, project, ownerToken := newStatusRouter(t, func() time.Time { return now })
+	seed := func(at time.Time) {
+		tracker := newTestTracker(func() time.Time { return at })
+		tracker.ObserveLogs(project.ID, []*logs_core.LogItem{logItem(map[string]any{"service_name": "api"})})
+		require.NoError(t, tracker.Flush(context.Background()))
+	}
+	lastSeen := func() time.Time {
+		var status IngestionStatusDTO
+		test_utils.MakeGetRequestAndUnmarshal(t, router, statusURL(project.ID), "Bearer "+ownerToken,
+			http.StatusOK, &status)
+		require.Len(t, status.Sources, 1)
+		assert.Equal(t, HealthSending, status.Sources[0].Health)
+		return status.Sources[0].LastSeen
+	}
+
+	seed(now.Add(-3 * time.Minute))
+	seed(now.Add(-150 * time.Second))
+	assert.WithinDuration(t, now.Add(-3*time.Minute), lastSeen(), time.Second, "within the step: row unchanged")
+
+	seed(now.Add(-time.Minute))
+	assert.WithinDuration(t, now.Add(-time.Minute), lastSeen(), time.Second)
+}
+
 func Test_GetIngestionStatus_WhenNothingWasSent_ReturnsNoSources(t *testing.T) {
 	router, project, ownerToken := newStatusRouter(t, func() time.Time { return time.Now().UTC() })
 
@@ -275,4 +304,36 @@ func gauge(name string, points int) *metricsv1.Metric {
 		dataPoints[i] = &metricsv1.NumberDataPoint{Value: &metricsv1.NumberDataPoint_AsDouble{AsDouble: 1}}
 	}
 	return &metricsv1.Metric{Name: name, Data: &metricsv1.Metric_Gauge{Gauge: &metricsv1.Gauge{DataPoints: dataPoints}}}
+}
+
+// Every ingest replica runs a tracker; only the first to reach a prune
+// interval deletes, the others skip until the next one.
+func Test_PruneIfDue_TwoReplicasInOneInterval_OnlyTheFirstPrunes(t *testing.T) {
+	pruneTask = "ingestion-status-prune-test-" + uuid.NewString()
+	t.Cleanup(func() { pruneTask = "ingestion-status-prune" })
+	now := time.Now().UTC()
+	_, project, _ := newStatusRouter(t, func() time.Time { return now })
+	seedOld := func(service string) {
+		tracker := newTestTracker(func() time.Time { return now.Add(-sourceRetention - time.Hour) })
+		tracker.ObserveLogs(project.ID, []*logs_core.LogItem{logItem(map[string]any{"service_name": service})})
+		require.NoError(t, tracker.Flush(context.Background()))
+	}
+	sources := func() []string {
+		var keys []string
+		require.NoError(t, storage.GetDb().Table("ingestion_sources").Where("project_id = ?", project.ID).
+			Order("source_key").Pluck("source_key", &keys).Error)
+		return keys
+	}
+
+	seedOld("first")
+	ran, err := newTestTracker(func() time.Time { return now }).pruneIfDue(context.Background())
+	require.NoError(t, err)
+	assert.True(t, ran)
+	assert.Empty(t, sources(), "past sourceRetention")
+
+	seedOld("second")
+	ran, err = newTestTracker(func() time.Time { return now }).pruneIfDue(context.Background())
+	require.NoError(t, err)
+	assert.False(t, ran, "pruned this interval already")
+	assert.Len(t, sources(), 1)
 }

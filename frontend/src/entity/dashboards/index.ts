@@ -5,7 +5,7 @@ export type {
   AggregationResponse,
   PanelTable,
 } from './model/AggregationResponse';
-export type { Dashboard } from './model/Dashboard';
+export type { Dashboard, DashboardSummary } from './model/Dashboard';
 export type {
   CreateDashboardRequest,
   DashboardImportFormat,

@@ -83,7 +83,10 @@ func Test_PromapiReads_AfterTheReadScopeIsEdited_FollowTheKeysScopes(t *testing.
 	setScopes := func(scopes []string) {
 		test_utils.MakeRequest(t, fixture.router, test_utils.RequestOptions{
 			Method: http.MethodPut, URL: "/api/v1/projects/api-keys/" + fixture.projectID.String() + "/" + key.ID.String(),
-			AuthToken: "Bearer " + fixture.owner.Token, Body: api_keys.UpdateApiKeyRequestDTO{Scopes: &scopes},
+			AuthToken: "Bearer " + fixture.owner.Token,
+			Body: api_keys.UpdateApiKeyRequestDTO{
+				Scopes: &scopes, MFACode: users_testing.StepUpCodeForToken(fixture.owner.Token),
+			},
 			ExpectedStatus: http.StatusOK,
 		})
 	}

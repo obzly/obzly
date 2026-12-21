@@ -99,9 +99,10 @@ func (q *LogQuerier) groupWindows(
 	built := make([]query.Source, 0, len(sources))
 	for _, source := range sources {
 		sqlText, args := q.windowFragment(projectID, request, source)
+		skips := ternarySkips(!source.rollup, request.Query)
 		built = append(built, query.Source{
 			Stream: source.stream, Segments: source.records, LocalFiles: source.tail,
-			FragmentSQL: sqlText, FragmentArgs: args, Tokens: ternaryTokens(!source.rollup, request.Query),
+			FragmentSQL: sqlText, FragmentArgs: args, Tokens: skips.tokens, TraceIDs: skips.traceIDs,
 		})
 	}
 	finalSQL, finalArgs := windowMergeSQL(request)
@@ -109,6 +110,7 @@ func (q *LogQuerier) groupWindows(
 	err = q.coordinator.Query(ctx, query.Request{
 		Stream: main.Stream, Segments: main.Segments, LocalFiles: main.LocalFiles,
 		FragmentSQL: main.FragmentSQL, FragmentArgs: main.FragmentArgs, Tokens: main.Tokens,
+		TraceIDs: main.TraceIDs,
 		Sources:  built[1:],
 		FinalSQL: finalSQL, FinalArgs: finalArgs, ScanBudget: request.ScanBudget,
 	}, func(rows *sql.Rows) error {
@@ -501,11 +503,11 @@ func toAny(values []string) []any {
 	return result
 }
 
-func ternaryTokens(raw bool, filter *logs_core.QueryNode) []string {
+func ternarySkips(raw bool, filter *logs_core.QueryNode) segmentSkips {
 	if !raw {
-		return nil
+		return segmentSkips{}
 	}
-	return requiredTokens(filter)
+	return requiredSkips(filter)
 }
 
 // recordsInRanges is the records with rows that can fall in any of ranges

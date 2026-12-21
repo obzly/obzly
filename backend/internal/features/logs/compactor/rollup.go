@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"time"
 
@@ -41,6 +42,10 @@ const (
 
 var rollupSelectList = rollupSelect + logs_core.StoredPatternHashSQL + " AS pattern_hash, count(*) AS cnt"
 
+// mergedRollupSelectList re-adds logs_1m counts (rollupFromSources).
+const mergedRollupSelectList = `project_id, timestamp, level, service_name, k8s_namespace_name,
+	k8s_container_name, k8s_pod_name, pattern_hash, sum(cnt)::BIGINT AS cnt`
+
 // derivedTier is a rollup built from a segment's logs_1m rollup.
 type derivedTier struct {
 	stream, selectList, groupBy string
@@ -70,7 +75,7 @@ func (c *LogCompactor) RollupSegments(projectID uuid.UUID) error {
 	if c.stream != logs_core.StreamLogs {
 		return nil
 	}
-	records, err := c.segmentRepo.ListByProject(projectID, c.stream)
+	records, err := c.segmentRepo.ListSlim(projectID, c.stream)
 	if err != nil {
 		return fmt.Errorf("failed to list segments: %w", err)
 	}
@@ -79,14 +84,14 @@ func (c *LogCompactor) RollupSegments(projectID uuid.UUID) error {
 		present[record.ID.String()] = true
 	}
 
-	rollups, err := c.segmentRepo.ListByProject(projectID, logs_core.StreamLogsRollup)
+	rollups, err := c.segmentRepo.ListSlim(projectID, logs_core.StreamLogsRollup)
 	if err != nil {
 		return fmt.Errorf("failed to list log rollups: %w", err)
 	}
 	built, orphans := rollupsBySource(rollups, present)
 	derived := make(map[string]map[string]*segments.SegmentRecord, len(derivedTiers))
 	for _, tier := range derivedTiers {
-		tierRollups, err := c.segmentRepo.ListByProject(projectID, tier.stream)
+		tierRollups, err := c.segmentRepo.ListSlim(projectID, tier.stream)
 		if err != nil {
 			return fmt.Errorf("failed to list %s rollups: %w", tier.stream, err)
 		}
@@ -147,6 +152,54 @@ func (c *LogCompactor) RollupSegments(projectID uuid.UUID) error {
 		}
 	}
 	return nil
+}
+
+// rollupFromSources records a cold merge's logs_1m rollup from its sources'
+// rollups (all among rollups): a cold merge concatenates its sources, so
+// their counts add up to its own, and RollupSegments then needn't read the
+// merged file (downloading it when another replica merged it). When a
+// source has none, or one can't be read, RollupSegments builds it from the
+// merged file as before.
+func (c *LogCompactor) rollupFromSources(
+	sources []*segments.SegmentRecord, merged *segments.SegmentRecord, rollups []*segments.SegmentRecord,
+) {
+	present := make(map[string]bool, len(sources))
+	for _, source := range sources {
+		present[source.ID.String()] = true
+	}
+	bySource, _ := rollupsBySource(slices.Clone(rollups), present)
+	inputs := make([]*segments.SegmentRecord, 0, len(sources))
+	for _, source := range sources {
+		rollup := bySource[source.ID.String()]
+		if rollup == nil {
+			return
+		}
+		inputs = append(inputs, rollup)
+	}
+	for _, input := range inputs {
+		if _, err := os.Stat(input.Path); err != nil {
+			defer func() { _ = os.Remove(input.Path) }() // only what this downloads
+		}
+	}
+	ready, err := segments.EnsureLocalFiles(context.Background(), c.objectStore, inputs)
+	if err != nil || !ready {
+		return
+	}
+	rollup, err := c.compactor.MergeGroupedRollups(merged, inputs, logs_core.StreamLogsRollup,
+		mergedRollupSelectList, rollupGroupBy, c.dataDir)
+	if err != nil || rollup == nil {
+		if err != nil {
+			logger.GetLogger().Warn(
+				"Failed to merge a cold segment's per-minute counts - built from the segment instead",
+				"segmentId", merged.ID, "error", err)
+		}
+		return
+	}
+	if err := c.segmentRepo.Create(segments.FromSegment(*rollup)); err != nil {
+		_ = os.Remove(rollup.Path)
+		logger.GetLogger().Warn("Failed to record a cold segment's merged per-minute counts", "segmentId", merged.ID,
+			"error", err)
+	}
 }
 
 // rollUp builds and records one segment's rollup (nil when it has no rows

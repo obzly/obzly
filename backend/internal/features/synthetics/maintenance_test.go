@@ -42,6 +42,9 @@ func Test_MaintenanceAPI_AdminsManage_MembersRead_StaleVersionRefused(t *testing
 	var listed []synthetics.MaintenanceView
 	test_utils.MakeGetRequestAndUnmarshal(t, router, "/api/v1/synthetics/maintenance", bearer(member),
 		http.StatusOK, &listed)
+	require.Empty(t, listed, "members see only windows covering monitors whose project they can read")
+	test_utils.MakeGetRequestAndUnmarshal(t, router, "/api/v1/synthetics/maintenance", bearer(readerFor(t, destination)),
+		http.StatusOK, &listed)
 	require.Len(t, listed, 1)
 
 	path := "/api/v1/synthetics/maintenance/" + created.ID.String()
@@ -69,6 +72,9 @@ func Test_MaintenanceAPI_AdminsManage_MembersRead_StaleVersionRefused(t *testing
 
 func Test_EndAndStartMaintenance_MoveTheOccurrence_AndAreAudited(t *testing.T) {
 	router, admin, member := maintenanceSetup(t)
+	destination := createDestination(t, router, admin, "results")
+	createCheck(t, router, admin, httpCheckRequest("Checkout", destination.ID))
+	reader := readerFor(t, destination)
 	now := time.Now().UTC()
 	start, end := now.Add(-10*time.Minute), now.Add(time.Hour)
 	active := createWindow(t, router, admin, synthetics.MaintenanceRequest{
@@ -86,7 +92,7 @@ func Test_EndAndStartMaintenance_MoveTheOccurrence_AndAreAudited(t *testing.T) {
 	require.NotNil(t, ended.LastEnded)
 	require.WithinDuration(t, time.Now(), *ended.LastEnded, 5*time.Second)
 	test_utils.MakePostRequest(t, router, activePath+"/end", bearer(admin), nil, http.StatusBadRequest)
-	occurrences := occurrencesBetween(t, router, member, now.Add(-time.Hour), now.Add(2*time.Hour))
+	occurrences := occurrencesBetween(t, router, reader, now.Add(-time.Hour), now.Add(2*time.Hour))
 	require.Len(t, occurrences, 1)
 	require.WithinDuration(t, time.Now(), occurrences[0].End, 5*time.Second, "ended early")
 	requireAudit(t, `Synthetics maintenance window "Cluster upgrade" ended early`)
@@ -132,7 +138,7 @@ func Test_MaintenanceOccurrences_CoverFoldersWithSubfolders(t *testing.T) {
 		Schedule: spec.MaintenanceSchedule{Kind: spec.ScheduleOnce, StartsAt: &start, EndsAt: &end},
 	})
 
-	occurrences := occurrencesBetween(t, router, member, start.Add(-time.Hour), start.Add(time.Hour))
+	occurrences := occurrencesBetween(t, router, readerFor(t, destination), start.Add(-time.Hour), start.Add(time.Hour))
 
 	require.Len(t, occurrences, 1, "a paused window has none")
 	require.Equal(t, "Checkout release", occurrences[0].Name)
@@ -312,4 +318,51 @@ func requireAudit(t *testing.T, prefix string) {
 			time.Now().Add(-time.Minute)).Count(&count)
 		return count > 0
 	}, 5*time.Second, 50*time.Millisecond, prefix)
+}
+
+// A member sees a window only through the monitors they can see: other
+// projects' monitors and folders stay out of its scope.
+func Test_MaintenanceAPI_ForAMember_OnlyTheirMonitorsAndFolders(t *testing.T) {
+	router, admin, member := maintenanceSetup(t)
+	ours := createDestination(t, router, admin, "ours")
+	theirs := createDestination(t, router, admin, "theirs")
+	mineRequest := httpCheckRequest("Contoso checkout", ours.ID)
+	mineRequest.Folder = "Contoso"
+	mine := createCheck(t, router, admin, mineRequest)
+	otherRequest := httpCheckRequest("Fabrikam billing", theirs.ID)
+	otherRequest.Folder = "Fabrikam"
+	other := createCheck(t, router, admin, otherRequest)
+	start := time.Now().UTC().Add(time.Hour).Truncate(time.Minute)
+	end := start.Add(30 * time.Minute)
+	both := createWindow(t, router, admin, synthetics.MaintenanceRequest{
+		Name: "Shared patching", Enabled: true,
+		Scope:    synthetics.MaintenanceScope{MonitorIDs: []uuid.UUID{mine.ID, other.ID}, Folders: []string{"Fabrikam"}},
+		Schedule: spec.MaintenanceSchedule{Kind: spec.ScheduleOnce, StartsAt: &start, EndsAt: &end},
+	})
+	onlyTheirs := createWindow(t, router, admin, synthetics.MaintenanceRequest{
+		Name: "Fabrikam release", Enabled: true, Scope: synthetics.MaintenanceScope{Folders: []string{"Fabrikam"}},
+		Schedule: spec.MaintenanceSchedule{Kind: spec.ScheduleOnce, StartsAt: &start, EndsAt: &end},
+	})
+	reader := readerFor(t, ours)
+
+	var listed []synthetics.MaintenanceView
+	response := test_utils.MakeGetRequestAndUnmarshal(t, router, "/api/v1/synthetics/maintenance", bearer(reader),
+		http.StatusOK, &listed)
+
+	require.Len(t, listed, 1)
+	require.Equal(t, both.ID, listed[0].ID)
+	require.Equal(t, []uuid.UUID{mine.ID}, listed[0].MonitorIDs)
+	require.Equal(t, []uuid.UUID{mine.ID}, listed[0].Scope.MonitorIDs)
+	require.Empty(t, listed[0].Scope.Folders)
+	require.NotContains(t, string(response.Body), "Fabrikam")
+	test_utils.MakeGetRequest(t, router, "/api/v1/synthetics/maintenance/"+onlyTheirs.ID.String(), bearer(reader),
+		http.StatusNotFound)
+	occurrences := occurrencesBetween(t, router, reader, start.Add(-time.Hour), start.Add(time.Hour))
+	require.Len(t, occurrences, 1)
+	require.Equal(t, []uuid.UUID{mine.ID}, occurrences[0].MonitorIDs)
+	require.Empty(t, occurrencesBetween(t, router, member, start.Add(-time.Hour), start.Add(time.Hour)))
+	var all []synthetics.MaintenanceView
+	test_utils.MakeGetRequestAndUnmarshal(t, router, "/api/v1/synthetics/maintenance", bearer(admin),
+		http.StatusOK, &all)
+	require.Len(t, all, 2, "admins see every window")
 }

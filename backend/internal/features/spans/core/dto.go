@@ -268,6 +268,9 @@ type LLMCallsQueryDTO struct {
 	// columns; normal attribute names (attrnames), "" for none.
 	CustomerAttribute string
 	FeatureAttribute  string
+	// MaxRows caps the statement's rows (0: the default, 10,000); Truncated
+	// says it was reached.
+	MaxRows int
 }
 
 // LLMCallColumns are the columns of "llm" and "genai": ts (TIMESTAMP_NS),
@@ -288,5 +291,6 @@ var LLMCallColumns = []string{
 }
 
 type LLMCallsResultDTO struct {
-	Rows [][]any
+	Rows      [][]any
+	Truncated bool
 }

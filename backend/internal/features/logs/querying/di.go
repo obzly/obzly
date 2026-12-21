@@ -4,12 +4,10 @@ import (
 	"obzly/internal/cache"
 	projects_services "obzly/internal/features/projects/services"
 	"obzly/internal/util/logger"
+	"obzly/internal/util/querylimit"
 )
 
-var concurrentQueryLimiter = &ConcurrentQueryLimiter{
-	cache.GetCache(),
-	logger.GetLogger(),
-}
+var concurrentQueryLimiter = NewConcurrentQueryLimiter(querylimit.NewSlots(cache.GetCache(), 0), logger.GetLogger())
 
 var queryValidator = &QueryValidator{
 	logger.GetLogger(),

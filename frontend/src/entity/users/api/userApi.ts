@@ -2,6 +2,7 @@ import { getApiBase, getApplicationServer } from '../../../constants';
 import RequestOptions from '../../../shared/api/RequestOptions';
 import { accessTokenHelper } from '../../../shared/api/accessTokenHelper';
 import { apiHelper } from '../../../shared/api/apiHelper';
+import { announceSignOut, refreshSession } from '../../../shared/api/session';
 import type { ChangePasswordRequest } from '../model/ChangePasswordRequest';
 import type { InviteUserRequest } from '../model/InviteUserRequest';
 import type { InviteUserResponse } from '../model/InviteUserResponse';
@@ -19,9 +20,22 @@ import { logoutRequest } from './logoutRequest';
 
 const listeners: (() => void)[] = [];
 
+interface SessionRenewal {
+  message: string;
+  token?: string;
+  userId?: string;
+}
+
 const saveAuthorizedData = (accessToken: string, userId: string) => {
   accessTokenHelper.saveAccessToken(accessToken);
   accessTokenHelper.saveUserId(userId);
+};
+
+const keepRenewedSession = (response: SessionRenewal): SessionRenewal => {
+  if (response.token && response.userId) {
+    saveAuthorizedData(response.token, response.userId);
+  }
+  return response;
 };
 
 const notifyAuthListeners = () => {
@@ -84,13 +98,16 @@ export const userApi = {
     );
   },
 
-  async changePassword(request: ChangePasswordRequest): Promise<{ message: string }> {
+  // The change ends every session; the answer carries a new one for this browser.
+  async changePassword(request: ChangePasswordRequest): Promise<SessionRenewal> {
     const requestOptions: RequestOptions = new RequestOptions();
     requestOptions.setBody(JSON.stringify(request));
-    return apiHelper.fetchPutJson(
-      `${getApplicationServer()}/api/v1/users/change-password`,
-      requestOptions,
-    );
+    return apiHelper
+      .fetchPutJson<SessionRenewal>(
+        `${getApplicationServer()}/api/v1/users/change-password`,
+        requestOptions,
+      )
+      .then(keepRenewedSession);
   },
 
   async inviteUser(request: InviteUserRequest): Promise<InviteUserResponse> {
@@ -112,11 +129,28 @@ export const userApi = {
     return apiHelper.fetchGetJson(`${getApiBase()}/users/me`, requestOptions);
   },
 
-  async updateUserInfo(request: UpdateUserInfoRequest): Promise<{ message: string }> {
+  // An email change ends every other session and renews this one.
+  async updateUserInfo(request: UpdateUserInfoRequest): Promise<SessionRenewal> {
     const requestOptions: RequestOptions = new RequestOptions();
     requestOptions.setBody(JSON.stringify(request));
-    return apiHelper.fetchPutJson(`${getApplicationServer()}/api/v1/users/me`, requestOptions);
+    return apiHelper
+      .fetchPutJson<SessionRenewal>(`${getApplicationServer()}/api/v1/users/me`, requestOptions)
+      .then(keepRenewedSession);
   },
+
+  // Ends every session of this account, in this browser too.
+  async logoutEverywhere(): Promise<void> {
+    await apiHelper.fetchPostJson(
+      `${getApplicationServer()}/api/v1/users/logout-all`,
+      new RequestOptions(),
+    );
+    accessTokenHelper.cleanAccessToken();
+    announceSignOut();
+  },
+
+  // Restores the session after a page load from the refresh cookie (or a token
+  // an older version kept in localStorage).
+  restoreSession: refreshSession,
 
   // Saves the caller's own preferences to their profile (central on a control plane).
   async updatePreferences(preferences: UIPreferences): Promise<UIPreferences> {
@@ -176,12 +210,12 @@ export const userApi = {
   logout: () => {
     const token = accessTokenHelper.getAccessToken();
     accessTokenHelper.cleanAccessToken();
-    if (token) {
-      // Plain fetch: apiHelper would read the already-cleared token.
-      fetch(`${getApplicationServer()}/api/v1/users/logout`, logoutRequest(token)).catch(() => {
-        // best-effort - see doc comment above
-      });
-    }
+    announceSignOut();
+    // Plain fetch: apiHelper would read the already-cleared token. Always sent:
+    // it also ends the refresh cookie's session.
+    fetch(`${getApplicationServer()}/api/v1/users/session/end`, logoutRequest(token)).catch(() => {
+      // best-effort - see doc comment above
+    });
   },
 
   addAuthListener: (listener: () => void) => {

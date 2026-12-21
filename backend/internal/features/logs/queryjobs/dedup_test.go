@@ -9,6 +9,7 @@ import (
 
 	"obzly/internal/cache"
 	logs_core "obzly/internal/features/logs/core"
+	"obzly/internal/util/querylimit"
 	test_utils "obzly/internal/util/testing"
 
 	"github.com/stretchr/testify/assert"
@@ -40,9 +41,11 @@ func Test_DocumentJob_KeepsTheInsightsAnswerForEveryReplica(t *testing.T) {
 func Test_DocumentJob_WhenTheUsersQuerySlotsAreTaken_StillRuns(t *testing.T) {
 	site := newSite(t)
 	owner, projectID := site.seededProject(t, 5)
-	key := "concurrent_queries:user:" + owner.UserID.String()
+	key := querylimit.UserKey("logs", owner.UserID)
 	client := cache.GetCache()
-	require.NoError(t, client.Do(context.Background(), client.B().Set().Key(key).Value("3").Build()).Error())
+	held := float64(time.Now().UTC().Add(time.Hour).UnixMilli())
+	require.NoError(t, client.Do(context.Background(), client.B().Zadd().Key(key).ScoreMember().
+		ScoreMember(held, "a").ScoreMember(held, "b").ScoreMember(held, "c").Build()).Error())
 	t.Cleanup(func() { client.Do(context.Background(), client.B().Del().Key(key).Build()) })
 	request, err := json.Marshal(logs_core.VolumeRequestDTO{Days: 1})
 	require.NoError(t, err)

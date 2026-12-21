@@ -40,19 +40,35 @@ spec:
       serviceAccountName: obzly
       # Obzly never calls the Kubernetes API (IRSA mounts its own token).
       automountServiceAccountToken: false
+      # The image's obzly user from the start (up to v1.3.4 the container
+      # started as root, chowned /obzly-data/segments to it and dropped to it,
+      # so existing data is already its own). fsGroup makes volumes writable by
+      # gid 1000; OnRootMismatch re-owns a volume once, only when its top
+      # directory isn't group 1000 yet.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+      # A stopping worker flushes its buffers, uploads them and releases its
+      # shards: up to about 90 s (a 15 s upload cap, then a minute per shard
+      # release, in parallel). Kubernetes' default 30 s cut that off.
+      terminationGracePeriodSeconds: 180
       nodeSelector:
         kubernetes.io/arch: arm64
       containers:
         - name: obzly
           image: ghcr.io/obzly/obzly:v1.3.4
           imagePullPolicy: Always
-          # Starts as root only to chown /obzly-data and write
-          # runtime-config.js, then drops to uid 1000 with no capabilities.
+          # Runs as uid 1000 (the pod's securityContext) with no capabilities
+          # and a read-only root filesystem: /tmp is an emptyDir, and
+          # runtime-config.js goes there (RUNTIME_CONFIG_FILE in the ConfigMap).
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
-              add: ["CHOWN", "DAC_OVERRIDE", "SETUID", "SETGID"]
             seccompProfile:
               type: RuntimeDefault
           env:
@@ -74,12 +90,17 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /obzly-data
+            - name: tmp
+              mountPath: /tmp
           # DuckDB is capped at 1 GB for compaction and 1 GB for searches
-          # (quota cutoffs, correlation), plus Go heap and ingest buffers.
+          # (quota cutoffs, correlation), plus Go heap and ingest buffers
+          # (an eighth of the limit). Memory request = limit: use climbs to
+          # the limit under load, and a node packed by requests evicts or
+          # OOM-kills the worker first.
           resources:
             requests:
               cpu: 100m
-              memory: 1Gi
+              memory: 3Gi
             limits:
               cpu: "1"
               memory: 3Gi
@@ -87,3 +108,5 @@ spec:
         - name: data
           emptyDir:
             sizeLimit: 10Gi
+        - name: tmp
+          emptyDir: {}

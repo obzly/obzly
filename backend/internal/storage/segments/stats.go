@@ -39,6 +39,20 @@ type SegmentStats struct {
 	// TokenBloom (logs, ai_logs): a token filter was uploaded next to the
 	// file (tokenbloom.go), so an ID search can skip it.
 	TokenBloom bool `json:"token_bloom,omitempty"`
+	// TraceBloom (logs, ai_logs, spans): true when a trace id filter was
+	// uploaded next to the file (tokenbloom.go), false when it gets none (too
+	// many trace ids, a failed backfill), nil when not built yet.
+	TraceBloom *bool `json:"trace_bloom,omitempty"`
+}
+
+// HasTokenBloom: a token filter is kept beside the file.
+func (s *SegmentStats) HasTokenBloom() bool {
+	return s != nil && s.TokenBloom
+}
+
+// HasTraceBloom: a trace filter is kept beside the file.
+func (s *SegmentStats) HasTraceBloom() bool {
+	return s != nil && s.TraceBloom != nil && *s.TraceBloom
 }
 
 // statsColumn is one SegmentStats list and the SQL expression it collects.

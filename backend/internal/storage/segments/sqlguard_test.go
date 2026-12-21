@@ -312,3 +312,111 @@ func Test_ValidateSingleStatementSelect_FunctionNamesAsDataOrColumns_Accepted(t 
 		assert.NoError(t, err, query)
 	}
 }
+
+// DuckDB reads Unicode spaces as plain ones; the ASCII-only scans did not.
+func Test_ValidateSingleStatementSelect_NonASCIISpaceOrControlOutsideQuotes_Rejected(t *testing.T) {
+	for _, query := range []string{
+		"SELECT current_setting\u3000('temp_directory')",
+		"SELECT current_setting\u00a0('temp_directory')",
+		"SELECT\u2003* FROM logs",
+		"SELECT * FROM logs\u200b",
+		"SELECT current_setting\v('temp_directory')",
+		"SELECT * FROM logs WHERE level = 'error'\u0000",
+	} {
+		_, err := segments.ValidateSingleStatementSelect(query)
+		assert.ErrorContains(t, err, "only allowed inside quotes", "%q", query)
+	}
+}
+
+func Test_ValidateSingleStatementSelect_NonASCIIInQuotesOrAsLetters_Accepted(t *testing.T) {
+	for _, query := range []string{
+		"SELECT * FROM logs WHERE message = 'caf\u00e9\u3000\u00a0 ok'",
+		`SELECT level AS "r\u00e9sum\u00e9\u3000" FROM logs`,
+		"SELECT level AS r\u00e9sum\u00e9 FROM logs",
+		"SELECT\tlevel\r\nFROM logs",
+	} {
+		_, err := segments.ValidateSingleStatementSelect(query)
+		assert.NoError(t, err, "%q", query)
+	}
+}
+
+// DuckDB's parse tree drops a named window that no OVER uses.
+func Test_ParsesAsSingleSelect_WindowClauseReadingOtherTables_IsRefused(t *testing.T) {
+	db, err := sql.Open("duckdb", "")
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	for _, statement := range []string{
+		"SELECT * FROM logs WINDOW w AS (ORDER BY (SELECT count(*) FROM pg_settings)) LIMIT 1",
+		"SELECT * FROM logs WINDOW w AS (ORDER BY (SELECT count(*) FROM nonexistent_tbl)) LIMIT 1",
+		"SELECT * FROM logs window ok AS (ORDER BY level), w AS (PARTITION BY (SELECT 1 FROM duckdb_tables))",
+		`SELECT * FROM logs WINDOW "w)" AS (ORDER BY (SELECT count(*) FROM pg_settings WHERE name = ')'))`,
+		"SELECT (SELECT 1 FROM logs WINDOW w AS (ORDER BY (SELECT 1 FROM pg_settings))) FROM logs",
+		"SELECT count(*) OVER w2 FROM logs WINDOW w AS (ORDER BY (SELECT count(*) FROM pg_settings)), w2 AS (w) LIMIT 1",
+	} {
+		assert.ErrorContains(t, segments.ParsesAsSingleSelect(db, statement, "logs"), "query reads", statement)
+	}
+	assert.ErrorContains(t, segments.ParsesAsSingleSelect(db,
+		"SELECT * FROM logs WINDOW w AS (ORDER BY (SELECT current_setting('temp_directory')))", "logs"),
+		"disallowed function")
+}
+
+func Test_ParsesAsSingleSelect_WindowClauses_AreAccepted(t *testing.T) {
+	db, err := sql.Open("duckdb", "")
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	for _, statement := range []string{
+		"SELECT count(*) OVER w FROM logs WINDOW w AS (PARTITION BY level ORDER BY timestamp)",
+		"SELECT count(*) OVER w2 FROM logs WINDOW w AS (PARTITION BY level), w2 AS (w ORDER BY timestamp)",
+		"WITH e AS (SELECT * FROM logs) SELECT count(*) OVER w FROM e WINDOW w AS (ORDER BY (SELECT max(level) FROM e))",
+		"SELECT * FROM logs WHERE message = 'WINDOW w AS (SELECT 1 FROM pg_settings)'",
+		`SELECT "window" FROM logs`,
+	} {
+		assert.NoError(t, segments.ParsesAsSingleSelect(db, statement, "logs"), statement)
+	}
+}
+
+func Test_LockSandbox_ExtensionsAndSettings_StayOff(t *testing.T) {
+	db, err := sql.Open("duckdb", "")
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	db.SetMaxOpenConns(1)
+
+	require.NoError(t, segments.LockSandbox(t.Context(), db))
+
+	for _, setting := range []string{"autoload_known_extensions", "autoinstall_known_extensions", "enable_external_access"} {
+		var value string
+		require.NoError(t, db.QueryRow("SELECT current_setting('"+setting+"')::VARCHAR").Scan(&value))
+		assert.Equal(t, "false", value, setting)
+	}
+	_, err = db.Exec("SET autoload_known_extensions = true")
+	assert.Error(t, err, "configuration is locked")
+	var n int
+	require.NoError(t, db.QueryRow("SELECT json_extract('{\"a\": 2}', '$.a')::INT").Scan(&n), "built-in json still works")
+	assert.Equal(t, 2, n)
+}
+
+// histogram is a table macro, not a known-bad name: only the allowlist stops
+// it reading a catalog view.
+func Test_ParsesAsSingleSelect_TableFunctionOutsideAllowlist_IsRefused(t *testing.T) {
+	db, err := sql.Open("duckdb", "")
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	refused := []string{
+		"SELECT * FROM histogram('pg_settings', name)",
+		"SELECT * FROM logs WHERE level IN (SELECT bin FROM histogram('pg_settings', name))",
+		"SELECT * FROM summary((SELECT 1))",
+	}
+	for _, query := range refused {
+		assert.Error(t, segments.ParsesAsSingleSelect(db, query, "logs"), query)
+	}
+	allowed := []string{
+		"SELECT * FROM range(3)",
+		"SELECT * FROM logs, unnest([1, 2]) AS u(x)",
+	}
+	for _, query := range allowed {
+		assert.NoError(t, segments.ParsesAsSingleSelect(db, query, "logs"), query)
+	}
+}

@@ -1,4 +1,4 @@
-import type { Dashboard } from './Dashboard';
+import type { Dashboard, DashboardSummary } from './Dashboard';
 import type { Folder } from './Folder';
 import type { Panel } from './Panel';
 import type { Tab } from './Tab';
@@ -20,7 +20,7 @@ export interface UpdateDashboardRequest {
 }
 
 export interface ListDashboardsResponse {
-  dashboards: Dashboard[];
+  dashboards: DashboardSummary[];
 }
 
 export interface ListFoldersResponse {

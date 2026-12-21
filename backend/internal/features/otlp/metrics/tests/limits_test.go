@@ -80,3 +80,29 @@ func Test_OtlpHttpExport_OverProjectSampleRate_Returns429WithRetryAfter(t *testi
 	require.Equal(t, http.StatusTooManyRequests, code)
 	assert.NotEmpty(t, retryAfter)
 }
+
+// A throttled project's export is refused before it is converted: an export
+// over the per-request sample limit, which conversion would find, gets the
+// retryable 429 instead of 400.
+func Test_OtlpHttpExport_WhileThrottled_RefusedBeforeConversion(t *testing.T) {
+	restore := otlp.SetIngestRatesForTest(1, 1)
+	defer restore()
+	fixture := SetUpFixture("OTLP Metrics Throttled Before Conversion")
+	for i := 0; i < 10; i++ {
+		recorder := postOtlpMetrics(t, fixture, fixture.ApiKey.Token, BuildGaugeExportRequest("throttled_gauge"))
+		if recorder.Code == http.StatusTooManyRequests {
+			break
+		}
+	}
+	oversized := BuildGaugeExportRequest("throttled_gauge")
+	gauge := oversized.ResourceMetrics[0].ScopeMetrics[0].Metrics[0].GetGauge()
+	point := gauge.DataPoints[0]
+	for range 200_001 {
+		gauge.DataPoints = append(gauge.DataPoints, point)
+	}
+
+	recorder := postOtlpMetrics(t, fixture, fixture.ApiKey.Token, oversized)
+
+	assert.Equal(t, http.StatusTooManyRequests, recorder.Code, recorder.Body.String())
+	assert.NotEmpty(t, recorder.Header().Get("Retry-After"))
+}

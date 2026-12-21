@@ -23,6 +23,9 @@ type RateLimiter struct {
 	breaker *cache.Breaker
 	// prefix keeps separate limiters' buckets for one project apart.
 	prefix string
+	// refused: what Valkey last said of buckets that refused a batch here,
+	// for Refuses.
+	refused refusedBuckets
 }
 
 type RateLimitResult struct {
@@ -39,6 +42,18 @@ type BatchResult struct {
 	RetryAfter time.Duration
 	// Local: Valkey was unreachable and this replica's own bucket decided.
 	Local bool
+}
+
+// refusedBuckets remembers, per project, the tokens Valkey reported when it
+// last refused a batch from this replica (removed once one is admitted).
+type refusedBuckets struct {
+	mu      sync.Mutex
+	buckets map[uuid.UUID]refusedBucket
+}
+
+type refusedBucket struct {
+	tokens float64
+	at     time.Time
 }
 
 // localBuckets is the same token bucket per key in this process's memory.
@@ -67,6 +82,8 @@ const (
 	// maxLocalBuckets bounds memory during a long outage: at the cap the full
 	// buckets go, and all of them only if that frees nothing.
 	maxLocalBuckets = 100_000
+	// maxRefusedBuckets bounds Refuses' memory; past it the oldest go.
+	maxRefusedBuckets = 10_000
 )
 
 // tokenBucketLuaScript atomically refills the bucket by elapsed time, admits a
@@ -119,8 +136,13 @@ elseif tokens < burst then
     wait = math.ceil((burst - tokens) * 1000 / rate)
 end
 
-return {allowed, math.floor(math.max(tokens, 0)), wait}
+return {allowed, math.floor(math.max(tokens, 0)), wait, math.floor(tokens * 1000)}
 `
+
+// tokenBucket runs the script by its SHA (EVALSHA), sending its text only
+// when Valkey doesn't know it yet (NOSCRIPT): the text, about 1.5 KB, went
+// with every ingest batch.
+var tokenBucket = valkey.NewLuaScript(tokenBucketLuaScript)
 
 func NewRateLimiter() *RateLimiter {
 	return &RateLimiter{
@@ -185,9 +207,13 @@ func (r *RateLimiter) TakeBatch(projectID uuid.UUID, n, rps, burst int) BatchRes
 	allowed, waitMs, err := false, int64(0), error(cache.ErrUnavailable)
 	if r.breaker.Available() {
 		ctx, cancel := context.WithTimeout(context.Background(), batchTimeout)
-		allowed, _, waitMs, err = r.take(ctx, projectID, rps, burst, n, need)
+		var tokens float64
+		allowed, waitMs, tokens, err = r.takeTokens(ctx, projectID, rps, burst, n, need)
 		cancel()
 		_ = r.breaker.Observe(err)
+		if err == nil {
+			r.refused.observe(projectID, allowed, tokens, time.Now())
+		}
 	}
 	if err != nil {
 		telemetry.RateLimitLocalDecisions.Inc()
@@ -200,11 +226,25 @@ func (r *RateLimiter) TakeBatch(projectID uuid.UUID, n, rps, burst int) BatchRes
 	return BatchResult{RetryAfter: time.Duration(waitMs) * time.Millisecond}
 }
 
+// Refuses reports, without asking Valkey, that TakeBatch would refuse a
+// batch of at least n rows: Valkey refused one here before, and its bucket
+// can't have refilled enough since. Other replicas only take more, so a
+// refusal here is never one Valkey would admit. A receiver checks it before
+// converting a large request.
+func (r *RateLimiter) Refuses(projectID uuid.UUID, n, rps, burst int) (bool, time.Duration) {
+	if n <= 0 || rps <= 0 {
+		return false, 0
+	}
+	burst = max(burst, rps)
+	return r.refused.refuses(projectID, float64(min(n, burst)), float64(rps), float64(burst), time.Now())
+}
+
 func (r *RateLimiter) ResetRateLimit(projectID uuid.UUID) error {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
 	defer cancel()
 
 	r.local.reset(projectID)
+	r.refused.forget(projectID)
 	key := r.prefix + projectID.String()
 
 	result := r.client.Do(ctx, r.client.B().Del().Key(key).Build())
@@ -216,32 +256,88 @@ func (r *RateLimiter) take(
 	projectID uuid.UUID,
 	rps, burst, cost, need int,
 ) (allowed bool, remaining int, waitMs int64, err error) {
-	key := r.prefix + projectID.String()
-	result := r.client.Do(ctx, r.client.B().Eval().
-		Script(tokenBucketLuaScript).
-		Numkeys(1).
-		Key(key).
-		Arg(strconv.FormatInt(time.Now().UnixMilli(), 10)).
-		Arg(strconv.Itoa(rps)).
-		Arg(strconv.Itoa(burst)).
-		Arg(strconv.FormatInt(int64(minTTL/time.Second), 10)).
-		Arg(strconv.Itoa(cost)).
-		Arg(strconv.Itoa(need)).
-		Build())
-
-	if result.Error() != nil {
-		return false, 0, 0, fmt.Errorf("rate limit check failed: %w", result.Error())
+	values, err := r.run(ctx, projectID, rps, burst, cost, need)
+	if err != nil {
+		return false, 0, 0, err
 	}
+	return values[0] == 1, int(values[1]), values[2], nil
+}
 
+// takeTokens is take with the bucket's tokens after it (negative in debt).
+func (r *RateLimiter) takeTokens(
+	ctx context.Context,
+	projectID uuid.UUID,
+	rps, burst, cost, need int,
+) (allowed bool, waitMs int64, tokens float64, err error) {
+	values, err := r.run(ctx, projectID, rps, burst, cost, need)
+	if err != nil {
+		return false, 0, 0, err
+	}
+	return values[0] == 1, values[2], float64(values[3]) / 1000, nil
+}
+
+func (r *RateLimiter) run(ctx context.Context, projectID uuid.UUID, rps, burst, cost, need int) ([]int64, error) {
+	result := tokenBucket.Exec(ctx, r.client, []string{r.prefix + projectID.String()}, []string{
+		strconv.FormatInt(time.Now().UnixMilli(), 10),
+		strconv.Itoa(rps),
+		strconv.Itoa(burst),
+		strconv.FormatInt(int64(minTTL/time.Second), 10),
+		strconv.Itoa(cost),
+		strconv.Itoa(need),
+	})
+	if result.Error() != nil {
+		return nil, fmt.Errorf("rate limit check failed: %w", result.Error())
+	}
 	values, err := result.AsIntSlice()
 	if err != nil {
-		return false, 0, 0, fmt.Errorf("failed to parse rate limit result: %w", err)
+		return nil, fmt.Errorf("failed to parse rate limit result: %w", err)
 	}
-	if len(values) < 3 {
-		return false, 0, 0, fmt.Errorf("invalid rate limit result: expected 3 values, got %d", len(values))
+	if len(values) < 4 {
+		return nil, fmt.Errorf("invalid rate limit result: expected 4 values, got %d", len(values))
 	}
+	return values, nil
+}
 
-	return values[0] == 1, int(values[1]), values[2], nil
+func (b *refusedBuckets) observe(projectID uuid.UUID, allowed bool, tokens float64, now time.Time) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if allowed {
+		delete(b.buckets, projectID)
+		return
+	}
+	if b.buckets == nil {
+		b.buckets = map[uuid.UUID]refusedBucket{}
+	}
+	if _, ok := b.buckets[projectID]; !ok && len(b.buckets) >= maxRefusedBuckets {
+		oldest, oldestAt := uuid.Nil, now
+		for id, bucket := range b.buckets {
+			if bucket.at.Before(oldestAt) {
+				oldest, oldestAt = id, bucket.at
+			}
+		}
+		delete(b.buckets, oldest)
+	}
+	b.buckets[projectID] = refusedBucket{tokens: tokens, at: now}
+}
+
+func (b *refusedBuckets) refuses(projectID uuid.UUID, need, rate, burst float64, now time.Time) (bool, time.Duration) {
+	b.mu.Lock()
+	bucket, ok := b.buckets[projectID]
+	b.mu.Unlock()
+	if !ok {
+		return false, 0
+	}
+	tokens := math.Min(burst, bucket.tokens+max(now.Sub(bucket.at).Seconds(), 0)*rate)
+	if tokens >= need {
+		return false, 0
+	}
+	return true, time.Duration(math.Ceil((need-tokens)/rate*1000)) * time.Millisecond
+}
+
+func (b *refusedBuckets) forget(projectID uuid.UUID) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.buckets, projectID)
 }
 
 func (l *localBuckets) take(key uuid.UUID, rate, burst, cost, need float64, now time.Time) (bool, time.Duration) {

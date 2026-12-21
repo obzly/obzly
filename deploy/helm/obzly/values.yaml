@@ -72,6 +72,9 @@ config:
   # service account (IRSA) or the node role.
   objectStorageUrl: ""
   # CIDRs of the load balancer / ingress whose X-Forwarded-For is trusted.
+  # Unset behind a proxy, every client shares the proxy's IP (sign-in limits,
+  # IP allow-lists): the api warns at start, and Site health shows "Client IPs"
+  # while requests arrive with X-Forwarded-For from a peer not listed here.
   trustedProxies: ""
   adminEmail: admin
   selfTracingSampleRate: "0.01"
@@ -81,8 +84,49 @@ config:
   publicUrl: ""
   # Anything else, as environment variables (e.g. QUERY_MAX_SCAN_GB,
   # METRICS_PARTIALS_1M_DAYS, SITE_ID, CONTROL_PLANE_ISSUER to enroll a Site
-  # in a control plane).
+  # in a control plane, QUERY_SQL_STREAMING: "false" to have SQL mode copy
+  # the window into a table first, as before 1.3.5). The Prometheus-compatible
+  # API runs each call for at most PROMETHEUS_API_TIMEOUT_SECONDS (30),
+  # PROMETHEUS_API_CONCURRENCY (6) at once per reader and
+  # PROMETHEUS_API_REPLICA_CONCURRENCY (16) per api replica; more wait up to
+  # 15 s, then get 429 (docs/configuration.md). Query sharing and limits
+  # (1.3.5): QUERY_RESULT_CACHE ("true": panels, range queries and the
+  # Synthetics uptime and p95 shared in Valkey for a step), QUERY_SQL_DISTRIBUTED ("true": aggregate SQL on the
+  # queriers), QUERY_FRAGMENT_MAX_MB (512), QUERY_PROJECT_CONCURRENCY (24)
+  # and QUERY_SQL_PROJECT_CONCURRENCY (8) queries at once per project.
+  # Ingest (1.3.5): a worker
+  # writes buffered rows after INGEST_L0_MAX_AGE (10m), holds at most
+  # INGEST_BUFFER_MAX_BYTES unwritten (an eighth of its memory limit), and
+  # its shard consumers hold at most INGEST_MAX_ACK_PENDING (50000) unacked
+  # batches; INGEST_CONSUMER_REPLICAS is empty (JETSTREAM_REPLICAS).
+  # INGEST_COMPACT_JSON_MESSAGES ("true"; "false" before 1.3.5) stores JSON
+  # messages as sent; the UI indents them and patterns don't change.
+  # AI usage (1.3.5): AI_USAGE_ROLLUPS ("true": the AI usage and LLM overviews
+  # read closed hours from hourly rollups a worker builds; "false" reads raw).
+  # Retention, in days, run once a day ("0" keeps forever; docs/configuration.md):
+  # AUDIT_LOG_RETENTION_DAYS (365; audit entries other than MCP activity - set
+  # "0" if compliance needs them all), INCIDENT_SESSION_RETENTION_DAYS (90),
+  # CLOUD_COST_RETENTION_DAYS (1900), COST_ANOMALY_RETENTION_DAYS (90),
+  # POSTURE_RESOLVED_RETENTION_DAYS (90; resolved posture findings),
+  # POSTURE_SCORE_RETENTION_DAYS (1900).
   extra: {}
+
+# Each pod's Postgres connection pool (DATABASE_* settings); empty keeps the
+# app's default. A tier's own database block (api.database, worker.database,
+# querier.database, single.database, controlPlane.database) wins over this.
+# Postgres needs max_connections above maxOpenConns summed over every pod.
+database:
+  # Connections per pod (default 20) and how many may stay idle (default:
+  # maxOpenConns).
+  maxOpenConns: ""
+  maxIdleConns: ""
+  # A connection is replaced after this long (default 1800), and closed
+  # after being idle this long (default 300).
+  connMaxLifetimeSeconds: ""
+  connMaxIdleSeconds: ""
+  # A statement running longer is cancelled (default 300; 0 none).
+  # Migrations connect without it.
+  statementTimeoutSeconds: ""
 
 # Optional TLS from kubernetes.io/tls Secrets you manage (e.g. written by a
 # cert-manager Certificate). Off while secretName is empty. The Secret is
@@ -121,7 +165,17 @@ tls:
 # password and only this release's pods may connect.
 valkey:
   enabled: true
-  image: valkey/valkey:9.2-alpine
+  # Pinned by digest (the tag is for reading); Renovate moves both.
+  image: valkey/valkey:9.2-alpine@sha256:ae04a5023e8dcdcf6aee74542ca38e1e55769bad888e7b2fb99c232b6a63b21a
+  # About 75% of resources.limits.memory: above it Valkey evicts instead of
+  # being OOM-killed, which would drop every lease and session revocation at
+  # once. Change both together.
+  maxmemory: 384mb
+  # Only keys with a TTL are evicted, least recently used first: cold query
+  # caches go before the leases, rate-limit counters and delta-metric totals
+  # that are refreshed all the time. Keys without a TTL (ingest lane state,
+  # queues) are never evicted.
+  maxmemoryPolicy: volatile-lru
   # requirepass with a password generated once (kept across upgrades) in
   # the <release>-valkey Secret; secrets.valkeyPassword sets it instead.
   auth:
@@ -141,9 +195,11 @@ valkey:
       drop: ["ALL"]
   # Only this release's pods may reach 6379 (needs a CNI that enforces it).
   networkPolicy: true
+  # No snapshots or append-only file (nothing in it has to survive a
+  # restart): a snapshot's fork can double its memory.
   resources:
-    requests: {cpu: 50m, memory: 64Mi}
-    limits: {cpu: 250m, memory: 256Mi}
+    requests: {cpu: 50m, memory: 128Mi}
+    limits: {cpu: 250m, memory: 512Mi}
   external:
     host: ""
     port: 6379
@@ -159,25 +215,47 @@ metrics:
     enabled: false
     interval: 30s
     labels: {}
+  # Who may reach the metrics port of brokers and queriers, and the brokers'
+  # NATS monitoring port (8222), through their NetworkPolicies: "from" peers.
+  # The default is any pod in the cluster (nothing outside it). Narrow it to
+  # your Prometheus, e.g.
+  #   - namespaceSelector:
+  #       matchLabels: {kubernetes.io/metadata.name: monitoring}
+  #     podSelector:
+  #       matchLabels: {app.kubernetes.io/name: prometheus}
+  # Kubelet probes always get through; a scraper outside the cluster or on
+  # the host network needs an ipBlock peer. [] allows any source (the
+  # behaviour up to v1.3.4).
+  scrapers:
+    - namespaceSelector: {}
 
 # Defaults for every pod; each tier below can override them.
 nodeSelector: {}
 tolerations: []
 affinity: {}
 podAnnotations: {}
-# fsGroup makes new volumes (broker JetStream, querier cache) writable by the
-# image's user; a fresh EBS volume is root-owned otherwise.
+# The app runs as the image's obzly user (uid/gid 1000) from the start, with
+# no capabilities and a read-only root filesystem: /tmp, and /obzly-data on
+# pods without a data volume, are emptyDirs, and runtime-config.js goes to
+# /tmp (RUNTIME_CONFIG_FILE). fsGroup makes volumes (broker JetStream,
+# querier cache, the single pod's PVC) writable by gid 1000; with
+# OnRootMismatch only a volume whose top directory isn't group 1000 yet is
+# re-owned, once. Up to v1.3.4 the container started as root, chowned
+# LOGS_DATA_DIR to uid 1000 and dropped to it, so data it wrote is owned by
+# 1000 already. The old way: runAsNonRoot, runAsUser and runAsGroup null here,
+# and in securityContext readOnlyRootFilesystem: false and
+# capabilities.add: [CHOWN, DAC_OVERRIDE, SETUID, SETGID].
 podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
   fsGroup: 1000
   fsGroupChangePolicy: OnRootMismatch
-# The image starts as root only to chown the data volume and write
-# runtime-config.js, then drops to uid 1000 (setpriv): these four
-# capabilities are all that needs, and the app itself runs with none.
 securityContext:
   allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
   capabilities:
     drop: ["ALL"]
-    add: ["CHOWN", "DAC_OVERRIDE", "SETUID", "SETGID"]
   seccompProfile:
     type: RuntimeDefault
 
@@ -212,7 +290,8 @@ broker:
   # midway starts the rebuild over.
   startupSeconds: 1800
   # Only this release's pods may reach the client (4222) and cluster (6222)
-  # ports; monitoring and metrics stay open (needs a CNI that enforces it).
+  # ports, and only metrics.scrapers the monitoring (8222) and metrics ports
+  # (needs a CNI that enforces it).
   networkPolicy: true
   # Keep brokers off Spot: they hold acknowledged, unwritten batches.
   nodeSelector: {}
@@ -243,6 +322,8 @@ api:
   # doesn't cut queries off. The pod's termination grace covers it.
   requestGraceSeconds: 180
   dataSizeLimit: 20Gi
+  # Postgres pool overrides for these pods (see database above).
+  database: {}
   nodeSelector: {}
   tolerations: []
   affinity: {}
@@ -266,11 +347,21 @@ worker:
   # More replicas share the 64 ingest/compaction shards per signal.
   replicas: 1
   dataSizeLimit: 10Gi
+  # DuckDB threads a sorting compaction merge runs on (COMPACTION_THREADS);
+  # other merges use one. Empty: the CPU limit in resources (rounded up), at
+  # most 4.
+  compactionThreads: ""
+  # Postgres pool overrides for these pods (see database above).
+  database: {}
   nodeSelector: {}
   tolerations: []
   affinity: {}
+  # Memory request = limit (since 1.3.5; was 1Gi): a worker's use climbs to
+  # its limit under load (ingest buffers, DuckDB), and a node packed by
+  # requests evicts or OOM-kills it first. Ingest buffers are held to an
+  # eighth of the limit (INGEST_BUFFER_MAX_BYTES in config.extra).
   resources:
-    requests: {cpu: 100m, memory: 1Gi}
+    requests: {cpu: 100m, memory: 3Gi}
     limits: {cpu: "1", memory: 3Gi}
 
 querier:
@@ -288,6 +379,13 @@ querier:
   # before it takes queries, for up to this long, and the rollout waits for
   # it; the others serve meanwhile. 0 joins at once.
   warmWaitSeconds: 300
+  # Fragments a querier runs at once (QUERIER_CONCURRENCY) and its DuckDB's
+  # threads, shared by them (QUERIER_THREADS). Empty: the CPU limit in
+  # resources (rounded up, at least 2), or the node's cores without one.
+  concurrency: ""
+  threads: ""
+  # Postgres pool overrides for these pods (see database above).
+  database: {}
   # A volume per querier, so the cache survives restarts: otherwise the
   # first wide search after a rollout reads everything from object storage.
   # Switching it on replaces the Deployment with a StatefulSet.
@@ -316,6 +414,8 @@ querier:
 
 # ---- single mode ----
 single:
+  # Postgres pool overrides for this pod (see database above).
+  database: {}
   persistence:
     size: 20Gi
     storageClass: ""
@@ -326,6 +426,8 @@ single:
 # ---- control-plane mode ----
 controlPlane:
   replicas: 2
+  # Postgres pool overrides for these pods (see database above).
+  database: {}
   drainSeconds: 15
   # Seconds proxied Site requests may then finish (SHUTDOWN_REQUEST_GRACE_SECONDS).
   requestGraceSeconds: 180

@@ -15,17 +15,22 @@ volume):
 | Search handles | `worker` | 1/16 of the container each (with a floor and a ceiling) |
 | Executor | `querier` | 60% of the container |
 | SQL mode, one per running query (`logs_sql_sandbox`); also the AI usage pages and web analytics | `api`, `all`; `worker` for web analytics | the search cap (web analytics: its own budget), or less from the memory gate |
-| Writer, tail mergers, token filters, compactor | every storage replica | fixed: 1 GB (compactor), 384 MB, 256 MB |
+| Writer, tail mergers, token and trace filters, compactor | every storage replica | fixed: 1 GB (compactor), 384 MB, 256 MB |
 
 The caps add up to more than the container, deliberately: handles rarely fill their caps at the same
 time, and capping each one lower would make every query spill and slow down. At startup each replica
 logs `DuckDB memory budget` with every cap and warns when the sum is over the container limit.
 
-The handle that can multiply is SQL mode's: each query opens a new DuckDB and **copies the whole
-time window into it** before running the statement. So its memory follows the window, not the
-query: in the lab a 30-minute window of about 6.5 million lines (3,600 lines per second) took an
-API pod from 0.3 GB to 2.7 GB, about 350 bytes per line, before spilling. Before the memory gate,
-one such query beside ingest traffic OOM-killed a 4 GiB API pod, and every request on it failed.
+The handle that can multiply is SQL mode's: each query opens a new DuckDB. Before 1.3.5 it
+**copied the whole time window into it** before running the statement, so its memory followed the
+window, not the query: in the lab a 30-minute window of about 6.5 million lines (3,600 lines per
+second) took an API pod from 0.3 GB to 2.7 GB, about 350 bytes per line, before spilling. Before the
+memory gate, one such query beside ingest traffic OOM-killed a 4 GiB API pod, and every request on it
+failed. Since 1.3.5 (`QUERY_SQL_STREAMING`, default on) `logs` is a view over the window's files
+that reads only the columns the SQL names, so a count or group-by streams through the window and
+its memory follows the query (its groups, sorts and joins) instead. A streamed query that still
+runs out of memory is run again over a copied table, which can spill. On 3.7 million synthetic lines
+under a 1 GB limit, a group-by went from 1.2 GB and 1.4 s to 70 MB and 40 ms.
 
 ## What protects a replica
 
@@ -106,9 +111,11 @@ when a pod is OOM-killed.
 | `worker` | 3 GiB, 1 CPU | 4-6 GiB, 2+ CPU | Ingest, compaction, rollups and web analytics; at least 2 CPU for a busy project |
 | `broker` | 4 GiB, 1 CPU request | 4 GiB or more, 1-2 CPU, requests = limits | Memory follows the ingest buffer and the streams' Raft logs, not queries: a broker replays its Raft logs into memory when it starts (keep `obzly_broker_raft_log_bytes` under a third of the limit, see [broker-memory.md](runbooks/broker-memory.md)). A starved broker misses heartbeats and stream leaders move while ingest stalls: give brokers Guaranteed QoS on busy nodes |
 
-A rough guide for SQL mode: about 350 bytes per line in the window before it spills. A one-hour
-window of a project ingesting 3,600 lines per second (13 million lines) needs about 4.5 GB to run
-without spilling: give `api` 8 GiB, or expect that query to spill and take longer.
+A rough guide for SQL mode with `QUERY_SQL_STREAMING=false`, or a query run again over a table:
+about 350 bytes per line in the window before it spills. A one-hour window of a project ingesting
+3,600 lines per second (13 million lines) needs about 4.5 GB to run without spilling: give `api`
+8 GiB, or expect that query to spill and take longer. Streamed queries need far less for counts and
+groups, but still read every file of the window, so long windows stay slower.
 
 Give the data volume (`emptyDir.sizeLimit` or the PVC) room for the cache plus
 `QUERIER_SPILL_MAX_SIZE` for each SQL query you expect at once, and prefer local NVMe for it.
@@ -117,7 +124,7 @@ Give the data volume (`emptyDir.sizeLimit` or the PVC) room for the cache plus
 
 - **Use the built-in views for counts over days.** Volume & noise, Patterns, the health map and
   dashboards read hourly and per-minute rollups and cached partitions; SQL mode reads raw logs.
-- **Keep SQL windows short and aggregate.** Pick the range you need (the window is what is copied),
+- **Keep SQL windows short and aggregate.** Pick the range you need (the window is what is read),
   return counts and groups rather than rows (results are capped at 10,000 rows), and move repeated
   questions to a dashboard panel, whose finished hours are cached (`QUERY_CACHE_TTL_HOURS`).
 - **Give SQL panels a filter.** A SQL panel's *Read only logs matching* filter loads only those logs

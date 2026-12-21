@@ -24,6 +24,7 @@ import type { UserProfile } from '../../../entity/users/model/UserProfile';
 import { UserRole } from '../../../entity/users/model/UserRole';
 import type { UsersSummary } from '../../../entity/users/model/UsersSummary';
 import { getUserShortTimeFormat } from '../../../shared/time';
+import { isStepUpCancelled, useStepUp } from '../../../shared/ui/useStepUp';
 import { Card, PageHeader } from '../../../shared/ui/v2';
 import { InviteUserModalComponent } from './InviteUserModalComponent';
 import { SetUserPasswordModalComponent } from './SetUserPasswordModalComponent';
@@ -94,6 +95,7 @@ const PILL_NEUTRAL = `${PILL} bg-gray-100 text-gray-600 dark:bg-gray-700 dark:te
 
 export function UsersComponent({ contentHeight, currentUserId }: Props) {
   const { message } = App.useApp();
+  const { withStepUp, stepUpModal } = useStepUp();
   const [users, setUsers] = useState<UserProfile[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
@@ -111,6 +113,7 @@ export function UsersComponent({ contentHeight, currentUserId }: Props) {
   const [processingUsers, setProcessingUsers] = useState<Set<string>>(new Set());
   const [changingRoleUsers, setChangingRoleUsers] = useState<Set<string>>(new Set());
   const [resettingMfaUsers, setResettingMfaUsers] = useState<Set<string>>(new Set());
+  const [clearingLockoutUsers, setClearingLockoutUsers] = useState<Set<string>>(new Set());
   const [deletingUsers, setDeletingUsers] = useState<Set<string>>(new Set());
 
   const [selectedUser, setSelectedUser] = useState<UserProfile | null>(null);
@@ -262,12 +265,21 @@ export function UsersComponent({ contentHeight, currentUserId }: Props) {
 
     try {
       const request: ChangeUserRoleRequest = { role: newRole };
-      await userManagementApi.changeUserRole(userId, request);
+      await withStepUp(
+        {
+          title: 'Confirm role change',
+          action: `changing ${currentUser?.email ?? 'this user'}'s role`,
+          confirmText: 'Change role',
+        },
+        (mfaCode) => userManagementApi.changeUserRole(userId, { ...request, mfaCode }),
+      );
       message.success('User role changed successfully');
       loadSummary();
     } catch (error: unknown) {
-      const errorMessage = error instanceof Error ? error.message : 'Failed to change user role';
-      message.error(errorMessage);
+      if (!isStepUpCancelled(error)) {
+        const errorMessage = error instanceof Error ? error.message : 'Failed to change user role';
+        message.error(errorMessage);
+      }
 
       if (originalRole) {
         setUsers((prev) =>
@@ -287,17 +299,44 @@ export function UsersComponent({ contentHeight, currentUserId }: Props) {
     setResettingMfaUsers((prev) => new Set(prev).add(userId));
 
     try {
-      await mfaApi.resetUserMFA(userId);
+      const target = users.find((user) => user.id === userId);
+      await withStepUp(
+        {
+          title: 'Confirm MFA reset',
+          action: `resetting MFA for ${target?.email ?? 'this user'}`,
+          confirmText: 'Reset MFA',
+          danger: true,
+        },
+        (mfaCode) => mfaApi.resetUserMFA(userId, mfaCode),
+      );
       message.success('MFA reset successfully - the user will need to set it up again');
       loadSummary();
     } catch (error: unknown) {
-      const errorMessage = error instanceof Error ? error.message : 'Failed to reset MFA';
-      message.error(errorMessage);
+      if (!isStepUpCancelled(error)) {
+        const errorMessage = error instanceof Error ? error.message : 'Failed to reset MFA';
+        message.error(errorMessage);
+      }
     } finally {
       setResettingMfaUsers((prev) => {
         const newSet = new Set(prev);
         newSet.delete(userId);
         return newSet;
+      });
+    }
+  };
+
+  const handleClearLockouts = async (userId: string) => {
+    setClearingLockoutUsers((prev) => new Set(prev).add(userId));
+    try {
+      await userManagementApi.clearLockouts(userId);
+      message.success('Sign-in lockouts cleared');
+    } catch (error: unknown) {
+      message.error(error instanceof Error ? error.message : 'Failed to clear lockouts');
+    } finally {
+      setClearingLockoutUsers((prev) => {
+        const next = new Set(prev);
+        next.delete(userId);
+        return next;
       });
     }
   };
@@ -371,6 +410,11 @@ export function UsersComponent({ contentHeight, currentUserId }: Props) {
                   />
                   MFA {record.mfaEnabled ? 'on' : 'off'}
                 </span>
+              )}
+              {record.emailVerified === false && (
+                <Tooltip title="Nobody has confirmed this email (self sign-up or a self-service change). If its real owner can't sign in with SSO because of this account, delete it or change its email.">
+                  <span className={PILL_NEUTRAL}>email unverified</span>
+                </Tooltip>
               )}
               {record.id === currentUserId && <span className={PILL_NEUTRAL}>you</span>}
             </div>
@@ -473,6 +517,16 @@ export function UsersComponent({ contentHeight, currentUserId }: Props) {
           >
             Reset MFA
           </Button>
+          <Tooltip title="End a lockout after too many wrong MFA codes or passwords, once the owner confirms it was them">
+            <Button
+              size="small"
+              loading={clearingLockoutUsers.has(record.id)}
+              disabled={clearingLockoutUsers.has(record.id)}
+              onClick={() => handleClearLockouts(record.id)}
+            >
+              Clear lockouts
+            </Button>
+          </Tooltip>
           {record.id !== currentUserId && (
             <Popconfirm
               title={`Delete ${record.email}?`}
@@ -613,6 +667,8 @@ export function UsersComponent({ contentHeight, currentUserId }: Props) {
       >
         {selectedUser && <UserAuditLogsSidebarComponent user={selectedUser} />}
       </Drawer>
+
+      {stepUpModal}
 
       <UserDetailDrawerComponent
         user={detailUser}

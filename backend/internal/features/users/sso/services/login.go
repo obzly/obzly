@@ -67,9 +67,16 @@ type oidcClaims struct {
 	AMR any `json:"amr"`
 }
 
-// mfaAMRValues are RFC 8176 methods that mean a second factor was used, plus
-// Cognito's "email_otp".
-var mfaAMRValues = []string{"mfa", "otp", "hwk", "swk", "sms", "fido", "email_otp"}
+// amrFactorClasses sorts RFC 8176 methods (plus Cognito's "email_otp" and
+// "fido") into knowledge, possession and inherence. One method alone is one
+// factor, however strong: an IdP's passwordless email or SMS code is still a
+// single factor.
+var amrFactorClasses = map[string]string{
+	"pwd": "knowledge", "pin": "knowledge", "kba": "knowledge",
+	"otp": "possession", "hwk": "possession", "swk": "possession", "sms": "possession", "tel": "possession",
+	"sc": "possession", "pop": "possession", "fido": "possession", "email_otp": "possession",
+	"face": "inherence", "fpt": "inherence", "iris": "inherence", "retina": "inherence", "vbm": "inherence",
+}
 
 // mfaTrustSatisfied reports whether a sign-in through a connector in this
 // mode may skip local TOTP.
@@ -96,12 +103,18 @@ func amrShowsMFA(amr any) bool {
 	case string:
 		methods = strings.Fields(strings.ReplaceAll(v, ",", " "))
 	}
+	// "mfa" is the provider's own statement; otherwise two different classes.
+	classes := map[string]bool{}
 	for _, method := range methods {
-		if slices.Contains(mfaAMRValues, strings.ToLower(method)) {
+		method = strings.ToLower(strings.TrimSpace(method))
+		if method == "mfa" {
 			return true
 		}
+		if class, ok := amrFactorClasses[method]; ok {
+			classes[class] = true
+		}
 	}
-	return false
+	return len(classes) >= 2
 }
 
 // HandleCallback verifies the signed state, exchanges the code with the
@@ -148,7 +161,11 @@ func (s *ConnectorService) HandleCallback(request *sso_dto.SSOCallbackRequestDTO
 		Scopes:       []string{"openid"},
 	}
 
-	token, err := oauthConfig.Exchange(ctx, request.Code)
+	var exchangeOptions []oauth2.AuthCodeOption
+	if request.CodeVerifier != "" {
+		exchangeOptions = append(exchangeOptions, oauth2.VerifierOption(request.CodeVerifier))
+	}
+	token, err := oauthConfig.Exchange(ctx, request.Code, exchangeOptions...)
 	if err != nil {
 		return nil, describeExchangeError(connector, err)
 	}
@@ -174,6 +191,10 @@ func (s *ConnectorService) HandleCallback(request *sso_dto.SSOCallbackRequestDTO
 		return nil, fmt.Errorf("failed to decode id_token claims: %w", err)
 	}
 
+	// sub is what the account is linked by; an empty one would match every other empty one.
+	if strings.TrimSpace(claims.Subject) == "" {
+		return nil, fmt.Errorf("%s returned an ID token without a subject (sub)", connector.Name)
+	}
 	if claims.Email == "" {
 		return nil, fmt.Errorf("%s account has no email claim", connector.Name)
 	}

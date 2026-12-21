@@ -47,8 +47,11 @@ func ConvertResourceLogs(resourceLogsList []*logsv1.ResourceLogs) []logs_receivi
 				addAttributes(scopeFields, "scope.", scope.GetAttributes())
 			}
 
+			// Renamed once per scope, not per record: a record's own
+			// attributes win over these anyway (attrnames.NormalizeMap).
+			inherited := attrnames.NormalizeMap(scopeFields)
 			for _, logRecord := range scopeLogs.GetLogRecords() {
-				items = append(items, convertLogRecord(logRecord, scopeFields))
+				items = append(items, convertLogRecord(logRecord, inherited))
 			}
 		}
 	}
@@ -56,20 +59,25 @@ func ConvertResourceLogs(resourceLogsList []*logsv1.ResourceLogs) []logs_receivi
 	return items
 }
 
+// convertLogRecord: inheritedFields are the resource's and scope's, already
+// normalized.
 func convertLogRecord(logRecord *logsv1.LogRecord, inheritedFields map[string]any) logs_receiving.LogItemRequestDTO {
-	fields := make(map[string]any, len(inheritedFields)+len(logRecord.GetAttributes()))
+	own := make(map[string]any, len(logRecord.GetAttributes())+1)
+	addAttributes(own, "", logRecord.GetAttributes())
+	// OTLP's own event name; an event.name attribute (older senders) wins.
+	if name := logRecord.GetEventName(); name != "" {
+		if _, ok := own["event.name"]; !ok {
+			own["event.name"] = name
+		}
+	}
+	eventName, _ := own["event.name"].(string)
+	fields := make(map[string]any, len(inheritedFields)+len(own))
 	for key, value := range inheritedFields {
 		fields[key] = value
 	}
-	addAttributes(fields, "", logRecord.GetAttributes())
-	// OTLP's own event name; an event.name attribute (older senders) wins.
-	if name := logRecord.GetEventName(); name != "" {
-		if _, ok := fields["event.name"]; !ok {
-			fields["event.name"] = name
-		}
+	for key, value := range attrnames.NormalizeMap(own) {
+		fields[key] = value
 	}
-	eventName, _ := fields["event.name"].(string)
-	fields = attrnames.NormalizeMap(fields)
 
 	message := messageFor(logRecord)
 	// Events often have no body; an empty message would be refused.

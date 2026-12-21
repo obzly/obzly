@@ -3,6 +3,7 @@ package webanalytics
 import (
 	"time"
 
+	"obzly/internal/cache"
 	"obzly/internal/config"
 	"obzly/internal/features/audit_logs"
 	logs_core "obzly/internal/features/logs/core"
@@ -13,10 +14,12 @@ var repo = &repository{}
 
 var geo = newCountryDB(func() string { return config.GetEnv().WebAnalyticsGeoIPDB }, logger.GetLogger())
 
-var builder = &Builder{repo, logs_core.GetLogCoreRepository, geo, logger.GetLogger(), utcNow, newSplitMemory()}
+var splits = newSharedSplitMemory(cache.GetCache)
+
+var builder = &Builder{repo, logs_core.GetLogCoreRepository, geo, logger.GetLogger(), utcNow, splits}
 
 var service = &Service{repo, logs_core.GetLogCoreRepository, geo, audit_logs.GetAuditLogService(), utcNow,
-	newLiveCache(utcNow)}
+	newLiveCache(utcNow), splits, newSliceCache(cache.GetCache)}
 
 var controller = &Controller{service}
 

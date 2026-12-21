@@ -73,6 +73,14 @@ export const userManagementApi = {
     );
   },
 
+  // Ends the user's MFA code lockout and the email-wide sign-in slowdown.
+  async clearLockouts(userId: string): Promise<{ message: string }> {
+    return apiHelper.fetchPostJson(
+      `${getApplicationServer()}/api/v1/users/${userId}/clear-lockouts`,
+      new RequestOptions(),
+    );
+  },
+
   async deleteUser(userId: string): Promise<{ message: string }> {
     const requestOptions: RequestOptions = new RequestOptions();
     return apiHelper.fetchDeleteJson(
@@ -102,9 +110,13 @@ export const userManagementApi = {
   },
 
   // Lets an admin unblock an invited user when no SMTP is configured.
-  async setUserPassword(userId: string, password: string): Promise<{ message: string }> {
+  async setUserPassword(
+    userId: string,
+    password: string,
+    mfaCode?: string,
+  ): Promise<{ message: string }> {
     const requestOptions: RequestOptions = new RequestOptions();
-    requestOptions.setBody(JSON.stringify({ password }));
+    requestOptions.setBody(JSON.stringify({ password, mfaCode }));
     return apiHelper.fetchPostJson(
       `${getApplicationServer()}/api/v1/users/${userId}/set-password`,
       requestOptions,

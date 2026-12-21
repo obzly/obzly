@@ -186,6 +186,48 @@ func Test_ServePrefetch_FetchesUploadedSegmentsThisExecutorOwns(t *testing.T) {
 	}
 }
 
+// Uploads are fetched several at a time: one slow download no longer holds
+// up every notice behind it.
+func Test_ServePrefetch_FetchesSeveralSegmentsAtOnce(t *testing.T) {
+	client := startBroker(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	served := make(chan error, 1)
+	go func() {
+		served <- query.Serve(ctx, query.ServeConfig{
+			Conn: client.Conn, ResultsDir: t.TempDir(), ListenAddr: "127.0.0.1:0", Token: "secret",
+			Concurrency: 1, Log: discard(), Executor: query.NewLocalExecutor("served", duckDB(t), nil, "", nil),
+			Affinity: "disk-a",
+		})
+	}()
+	registry := query.NewRegistry(client.Conn, "secret", nil, discard())
+	require.Eventually(t, func() bool { return len(registry.Executors()) == 1 }, 10*time.Second, 100*time.Millisecond)
+	release := make(chan struct{})
+	var running, peak atomic.Int32
+	go func() {
+		_ = query.ServePrefetch(ctx, client.Conn, registry, "disk-a", func(*segments.SegmentRecord) {
+			now := running.Add(1)
+			for old := peak.Load(); now > old && !peak.CompareAndSwap(old, now); old = peak.Load() {
+			}
+			<-release
+			running.Add(-1)
+		}, discard())
+	}()
+	t.Cleanup(func() {
+		close(release)
+		cancel()
+		<-served
+	})
+	time.Sleep(200 * time.Millisecond) // subscription in place
+
+	for range 6 {
+		query.PublishUploaded(client.Conn, &segments.SegmentRecord{ID: uuid.New(), ProjectID: uuid.New(),
+			Stream: "logs", ObjectKey: "logs/x.parquet"})
+	}
+
+	require.Eventually(t, func() bool { return peak.Load() == 4 }, 5*time.Second, 20*time.Millisecond,
+		"four downloads run at once")
+}
+
 // A coordinator that gives up (the user left, a newer search) cancels the
 // fragment on the executor instead of leaving it a slot until the deadline.
 func Test_RemoteExecutor_CoordinatorGivesUp_CancelsTheFragmentOnTheExecutor(t *testing.T) {

@@ -59,7 +59,7 @@ func (c *Controller) RegisterRoutes(router *gin.RouterGroup) {
 
 // ListChecks
 // @Summary List synthetic monitors
-// @Description Admins get whole definitions; other users a summary (no request headers, body, assertions or secret names)
+// @Description Admins get whole definitions; other users a summary (no request headers, body, assertions or secret names) of the monitors whose project they can read
 // @Tags synthetics
 // @Produce json
 // @Security BearerAuth
@@ -77,7 +77,7 @@ func (c *Controller) ListChecks(ctx *gin.Context) {
 
 // GetCheck
 // @Summary Get a synthetic monitor
-// @Description Admins get the whole definition; other users a summary
+// @Description Admins get the whole definition; other users a summary, 404 unless they can read its project
 // @Tags synthetics
 // @Produce json
 // @Security BearerAuth

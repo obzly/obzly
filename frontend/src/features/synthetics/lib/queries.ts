@@ -32,6 +32,26 @@ export const mean = (by: string, metricSelector: string, windowSeconds: number):
 export const passRatio = (by: string, match: string | undefined, windowSeconds: number): string =>
   mean(by, selector('synthetics_up', match), windowSeconds);
 
+/** Ranges from a day up take quantiles over 5-minute windows (LONG_RESOLUTION). */
+const LONG_RANGE_SECONDS = 86400;
+
+/**
+ * Subquery resolution for long ranges: storage answers whole 5-minute
+ * windows from its partials, where 30-second ones read every sample of the
+ * week (the ~30 s cold 7-day view).
+ */
+const LONG_RESOLUTION = 300;
+
+/**
+ * The subquery resolution mergedQuantile uses over windowSeconds: from a day
+ * up, a multiple of 5 minutes, so each window's sample is its slowest run
+ * (a little above the per-run p95 for monitors that run more often).
+ */
+export const rangeResolution = (windowSeconds: number, resolution: number): number =>
+  windowSeconds >= LONG_RANGE_SECONDS
+    ? Math.ceil(resolution / LONG_RESOLUTION) * LONG_RESOLUTION
+    : resolution;
+
 /**
  * A quantile per `by` over windowSeconds of the samples of every series
  * merged: the subquery takes each resolution-long window's sample (at most
@@ -45,8 +65,10 @@ export const mergedQuantile = (
   metricSelector: string,
   windowSeconds: number,
   resolution: number,
-): string =>
-  `quantile_over_time(${quantile}, (max by (${by}) (max_over_time(${metricSelector}[${resolution}s])))[${windowSeconds}s:${resolution}s])`;
+): string => {
+  const step = rangeResolution(windowSeconds, resolution);
+  return `quantile_over_time(${quantile}, (max by (${by}) (max_over_time(${metricSelector}[${step}s])))[${windowSeconds}s:${step}s])`;
+};
 
 /** Subquery resolution for a monitor interval: under half of it, so two runs rarely share a window. */
 export const quantileResolution = (intervalSeconds: number): number =>

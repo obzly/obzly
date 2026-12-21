@@ -178,7 +178,7 @@ func Test_InventorySummary_WithHistory_ReturnsHourlyCountsAndThoseOfADayAgo(t *t
 	test_utils.MakeGetRequestAndUnmarshal(t, router, "/api/v1/inventory/summary", auth, http.StatusOK, &plain)
 	assert.Nil(t, plain.History, "only with history=true")
 
-	require.NoError(t, repo.deleteCountsBefore(testNow.Add(time.Hour)))
+	require.NoError(t, repo.deleteCountsBefore(context.Background(), testNow.Add(time.Hour)))
 	now = testNow.Add(25 * time.Hour)
 	assert.Len(t, summaryOf().History.Hours, 1, "counts past retention are deleted")
 }

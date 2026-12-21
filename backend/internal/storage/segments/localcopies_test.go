@@ -17,7 +17,7 @@ import (
 func Test_VerifyUploaded_SegmentMergedAwayAfterListing_IsNoLoss(t *testing.T) {
 	repo := &segments.SegmentRepository{}
 	merged, kept := uploadedWithoutCopies(t), uploadedWithoutCopies(t)
-	require.NoError(t, repo.DeleteByIDs([]uuid.UUID{merged.ID}))
+	require.NoError(t, repo.DeleteRecords([]*segments.SegmentRecord{merged}))
 
 	result, err := segments.VerifyUploaded(context.Background(), newMemObjectStore(t), repo,
 		[]*segments.SegmentRecord{merged, kept}, time.Second)

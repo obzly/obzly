@@ -44,8 +44,9 @@ func (s *Service) projectsFor(user *users_models.User, projectID string) ([]uuid
 }
 
 // StartMaintenance drops the chunks of batches that never completed and measures realized
-// savings, once an hour across replicas (leader-locked).
+// savings, once an hour across replicas (leader-locked), and starts the daily retention.
 func (s *Service) StartMaintenance(ctx context.Context) {
+	startRetention(ctx)
 	go func() {
 		ticker := time.NewTicker(maintenanceEvery)
 		defer ticker.Stop()

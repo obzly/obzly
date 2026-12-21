@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"obzly/internal/storage"
+	"obzly/internal/util/retention"
 
 	"github.com/google/uuid"
 )
@@ -20,6 +21,10 @@ const (
 	minuteRetention = time.Hour
 	// maxSourceRows bounds one status read (sources x signals).
 	maxSourceRows = 1000
+	// lastSeenStep: a write moves a source's last_seen only once it is this
+	// much newer, instead of rewriting every active source's row each flush.
+	// Well under quietAfter, so a sending source never reads as quiet.
+	lastSeenStep = time.Minute
 )
 
 type repository struct{}
@@ -101,10 +106,17 @@ func (r *repository) write(ctx context.Context, projectID uuid.UUID, entries map
 				THEN EXCLUDED.data_source ELSE ingestion_sources.data_source END,
 			data_source_rank = GREATEST(ingestion_sources.data_source_rank, EXCLUDED.data_source_rank),
 			first_seen = LEAST(ingestion_sources.first_seen, EXCLUDED.first_seen),
-			last_seen = GREATEST(ingestion_sources.last_seen, EXCLUDED.last_seen)`,
+			last_seen = GREATEST(ingestion_sources.last_seen, EXCLUDED.last_seen)
+		WHERE EXCLUDED.last_seen > ingestion_sources.last_seen + make_interval(secs => ?)
+			OR EXCLUDED.first_seen < ingestion_sources.first_seen
+			OR EXCLUDED.data_source_rank > ingestion_sources.data_source_rank
+			OR (EXCLUDED.data_source_rank = ingestion_sources.data_source_rank
+				AND EXCLUDED.data_source IS DISTINCT FROM ingestion_sources.data_source)
+			OR EXCLUDED.identified_by IS DISTINCT FROM ingestion_sources.identified_by
+			OR EXCLUDED.attributes IS DISTINCT FROM ingestion_sources.attributes`,
 		projectID, storage.TextArray(sourceKeys), storage.TextArray(signals), storage.TextArray(identifiedBy),
 		storage.TextArray(kinds), storage.TextArray(ranks), storage.TextArray(attributes),
-		storage.TimeArray(firsts), storage.TimeArray(lasts), projectID,
+		storage.TimeArray(firsts), storage.TimeArray(lasts), projectID, lastSeenStep.Seconds(),
 	).Error; err != nil {
 		return fmt.Errorf("failed to write ingestion sources: %w", err)
 	}
@@ -125,24 +137,20 @@ func (r *repository) write(ctx context.Context, projectID uuid.UUID, entries map
 }
 
 // prune drops counts past minuteRetention, sources unseen for
-// sourceRetention and refusals past refusalRetention.
+// sourceRetention and refusals past refusalRetention, a batch at a time.
 func (r *repository) prune(ctx context.Context, now time.Time) error {
-	db := storage.GetDb().WithContext(ctx)
-	if err := db.Exec(`DELETE FROM ingestion_source_minutes WHERE minute < ?`, now.Add(-minuteRetention)).
-		Error; err != nil {
-		return fmt.Errorf("failed to prune ingestion counts: %w", err)
-	}
-	if err := db.Exec(`DELETE FROM ingestion_sources WHERE last_seen < ?`, now.Add(-sourceRetention)).
-		Error; err != nil {
-		return fmt.Errorf("failed to prune ingestion sources: %w", err)
-	}
-	if err := db.Exec(`DELETE FROM ingestion_refusals WHERE hour < ?`, now.Add(-refusalRetention)).
-		Error; err != nil {
-		return fmt.Errorf("failed to prune ingestion refusals: %w", err)
-	}
-	if err := db.Exec(`DELETE FROM ingestion_refusal_sources WHERE hour < ?`, now.Add(-refusalRetention)).
-		Error; err != nil {
-		return fmt.Errorf("failed to prune ingestion refusal sources: %w", err)
+	for _, old := range []struct {
+		table, where string
+		before       time.Time
+	}{
+		{"ingestion_source_minutes", "minute < ?", now.Add(-minuteRetention)},
+		{"ingestion_sources", "last_seen < ?", now.Add(-sourceRetention)},
+		{"ingestion_refusals", "hour < ?", now.Add(-refusalRetention)},
+		{"ingestion_refusal_sources", "hour < ?", now.Add(-refusalRetention)},
+	} {
+		if _, err := retention.DeleteBatched(ctx, old.table, old.where, old.before); err != nil {
+			return fmt.Errorf("failed to prune ingestion status: %w", err)
+		}
 	}
 	return nil
 }

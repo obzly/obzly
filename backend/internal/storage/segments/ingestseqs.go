@@ -8,8 +8,6 @@ import (
 	"time"
 
 	"obzly/internal/storage"
-
-	"github.com/google/uuid"
 )
 
 // A worker's L0 segment becomes readable (on its disk, or uploaded) before
@@ -88,11 +86,12 @@ func AwaitingAck(record *SegmentRecord, now time.Time) bool {
 	return len(record.IngestSeqs) > 0 && now.Sub(record.CreatedAt) < IngestAckGrace
 }
 
-// ClearIngestSeqs records that the batches of segments ids are acked.
-func (r *SegmentRepository) ClearIngestSeqs(ids []uuid.UUID) error {
-	if len(ids) == 0 {
+// ClearIngestSeqs records that the batches of records are acked.
+func (r *SegmentRepository) ClearIngestSeqs(records []*SegmentRecord) error {
+	if len(records) == 0 {
 		return nil
 	}
-	return storage.GetDb().Exec(`UPDATE stream_segments SET ingest_seqs = NULL, acked_at = ?
-		WHERE id IN ? AND ingest_seqs IS NOT NULL`, time.Now().UTC(), ids).Error
+	return byRecords(storage.GetDb().Model(&SegmentRecord{}), records).
+		Where("ingest_seqs IS NOT NULL").
+		UpdateColumns(map[string]any{"ingest_seqs": nil, "acked_at": time.Now().UTC()}).Error
 }

@@ -9,10 +9,13 @@ import {
   type ProbeTokenResponse,
   syntheticsApi,
 } from '../../../entity/synthetics';
+import { lazyComponent } from '../../../shared/ui/lazyComponent';
 import { Card } from '../../../shared/ui/v2';
 import { browserState } from '../lib/probeInstall';
-import { ProbeWizard } from './ProbeWizard';
 import { IconAction, StatusDot } from './parts';
+
+// Loads when opened.
+const ProbeWizard = lazyComponent(() => import('./ProbeWizard'), 'ProbeWizard', { fallback: null });
 
 interface Props {
   probes: Probe[];

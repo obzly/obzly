@@ -38,6 +38,38 @@ func (c *Compactor) BuildRollupQueries(
 	record *SegmentRecord, sourceStream, stream string, queries []string, combine, dataDir string, joins bool,
 ) (*Segment, error) {
 	source, sourceArgs := SourceExpr(sourceStream, []ResolvedFile{{Path: record.Path, Legacy: record.IsLegacy()}})
+	return c.buildRollup(record, source, sourceArgs, stream, queries, combine, dataDir, joins)
+}
+
+// MergeGroupedRollups writes merged's stream rollup from its sources'
+// rollups (rollups, all of stream): SELECT selectList FROM them GROUP BY
+// groupBy, which re-adds their counts. A merge that only concatenates its
+// sources (a cold merge) has exactly their rows, so this equals a rollup
+// of merged itself without reading it (often a download of up to 1 GB).
+func (c *Compactor) MergeGroupedRollups(
+	merged *SegmentRecord, rollups []*SegmentRecord, stream, selectList, groupBy, dataDir string,
+) (*Segment, error) {
+	if len(rollups) == 0 {
+		return nil, fmt.Errorf("no %s rollups to merge", stream)
+	}
+	paths := make([]string, len(rollups))
+	for i, rollup := range rollups {
+		if rollup.Stream != stream {
+			return nil, fmt.Errorf("rollup %s is not of stream %s", rollup.ID, stream)
+		}
+		paths[i] = rollup.Path
+	}
+	source, sourceArgs := ParquetFilesExpr(paths)
+	query := "SELECT " + selectList + " FROM " + RollupSourcePlaceholder + " GROUP BY " + groupBy
+	return c.buildRollup(merged, source, sourceArgs, stream, []string{query}, "", dataDir, false)
+}
+
+// buildRollup is BuildRollupQueries reading source (with sourceArgs) at
+// each RollupSourcePlaceholder, for record.
+func (c *Compactor) buildRollup(
+	record *SegmentRecord, source string, sourceArgs []any, stream string, queries []string, combine,
+	dataDir string, joins bool,
+) (*Segment, error) {
 	segmentDir := filepath.Join(dataDir, stream, record.ProjectID.String())
 	if err := os.MkdirAll(segmentDir, 0o755); err != nil {
 		return nil, fmt.Errorf("failed to create rollup directory: %w", err)

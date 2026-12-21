@@ -186,10 +186,11 @@ func (s *Service) EvaluateRule(
 		}
 	}
 	var findings []Finding
-	err := storage.GetDb().WithContext(ctx).Where(`project_id = ? AND status = 'open' AND NOT suppressed
+	err := storage.GetDb().WithContext(ctx).Omit(listOmits...).
+		Where(`project_id = ? AND status = 'open' AND NOT suppressed
 		AND severity IN ? AND id IN (SELECT finding_id FROM posture_finding_events
 			WHERE project_id = ? AND kind IN ('opened', 'reopened') AND at > ?)`,
-		rule.ProjectID, severities, rule.ProjectID, now.Add(-alertLookback)).
+			rule.ProjectID, severities, rule.ProjectID, now.Add(-alertLookback)).
 		Order(severityOrder).Limit(200).Find(&findings).Error
 	if err != nil {
 		return nil, err
@@ -224,8 +225,9 @@ func (s *Service) projectsFor(user *users_models.User, projectID string) ([]uuid
 }
 
 // StartMaintenance lifts expired suppressions and drops chunks of batches that never completed,
-// once an hour across replicas (leader-locked).
+// once an hour across replicas (leader-locked), and starts the daily retention.
 func (s *Service) StartMaintenance(ctx context.Context) {
+	startRetention(ctx)
 	go func() {
 		ticker := time.NewTicker(maintenanceEvery)
 		defer ticker.Stop()

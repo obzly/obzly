@@ -11,6 +11,7 @@ import (
 var serviceMapService = &ServiceMapService{
 	projects_services.GetProjectService(),
 	querylimit.New(cache.GetCache(), "servicemap", 4, 30*time.Second),
+	&mapCache{entries: map[mapCacheKey]cachedMap{}},
 }
 
 var serviceMapController = &ServiceMapController{

@@ -144,13 +144,15 @@ var patternRuleNeeds = []func(string) bool{
 	has(" HTTP/"), has(`"`),
 }
 
-// MessagePattern returns message's template under PatternVersion, at most
-// PatternMaxChars code points.
+// MessagePattern returns a stored message's template under PatternVersion,
+// at most PatternMaxChars code points. A JSON message is templated as ingest
+// indents it by default (patternText), however it was stored.
 func MessagePattern(message string) string {
-	return MessagePatternOf(message, PatternVersion)
+	return MessagePatternOf(patternText(message), PatternVersion)
 }
 
-// MessagePatternOf is message's template under the given version.
+// MessagePatternOf is the template of message's text, as given, under the
+// given version.
 func MessagePatternOf(message string, version int) string {
 	spec := patternVersions[version]
 	input := cutCodePoints(message, spec.inputChars)
@@ -169,7 +171,8 @@ func MessagePatternOf(message string, version int) string {
 // stopped where the current one started, so against that baseline it
 // looks new (or, under the old hash, dropped).
 func PatternRegrouped(message string, from time.Time) bool {
-	current := MessagePattern(message)
+	message = patternText(message)
+	current := MessagePatternOf(message, PatternVersion)
 	for _, version := range PatternVersionsReached(from) {
 		if MessagePatternOf(message, version) != current {
 			return true
@@ -273,9 +276,13 @@ func cutCodePoints(text string, limit int) string {
 // earlier version where it differs, newest first: what a rule saved before
 // a version change matches.
 func PatternHashes(message string) []string {
-	hashes := []string{PatternHash(message)}
+	return patternHashesOfText(patternText(message))
+}
+
+func patternHashesOfText(text string) []string {
+	hashes := []string{PatternHashOf(MessagePatternOf(text, PatternVersion))}
 	for version := PatternVersion - 1; version >= 1; version-- {
-		if hash := PatternHashOf(MessagePatternOf(message, version)); !slices.Contains(hashes, hash) {
+		if hash := PatternHashOf(MessagePatternOf(text, version)); !slices.Contains(hashes, hash) {
 			hashes = append(hashes, hash)
 		}
 	}
@@ -289,14 +296,35 @@ func PatternHashOf(pattern string) string {
 	return hex.EncodeToString(sum[:])[:PatternHashLength]
 }
 
-// PatternHash returns the PatternHashField value for a raw message.
+// PatternHash returns the PatternHashField value for a stored message.
 func PatternHash(message string) string {
 	return PatternHashOf(MessagePattern(message))
 }
 
+// PatternHash is the log's PatternHashField value. Only a message that may be
+// JSON kept as sent needs patternText's decoding: any other is stored as
+// default ingest leaves it.
+func (l *LogItem) PatternHash() string {
+	return PatternHashOf(MessagePatternOf(l.patternText(), PatternVersion))
+}
+
+// PatternHashes is PatternHashes for the log (LogItem.PatternHash's shortcut).
+func (l *LogItem) PatternHashes() []string {
+	return patternHashesOfText(l.patternText())
+}
+
+func (l *LogItem) patternText() string {
+	if l.JSONAsSent {
+		return patternText(l.Message)
+	}
+	return l.Message
+}
+
 // PatternTemplateSQL compiles PatternRules into nested DuckDB
-// regexp_replace() calls over column, the SQL twin of MessagePattern. Rules
-// are constants; single quotes are still doubled to keep the literal closed.
+// regexp_replace() calls over column, the SQL twin of MessagePatternOf at
+// PatternVersion (it can't re-indent JSON: it only runs for rows stored
+// before pattern_hash, whose JSON messages were all indented). Rules are
+// constants; single quotes are still doubled to keep the literal closed.
 func PatternTemplateSQL(column string) string {
 	spec := patternVersions[PatternVersion]
 	input := fmt.Sprintf("left(COALESCE(%s, ''), %d)", column, spec.inputChars)

@@ -36,7 +36,7 @@ type facts struct {
 type checkFunc func(f *facts) Check
 
 func evaluate(f *facts) []Check {
-	run := []checkFunc{replicasCheck, databaseCheck, valkeyCheck}
+	run := []checkFunc{replicasCheck, databaseCheck, valkeyCheck, proxiesCheck}
 	if !f.controlPlane {
 		run = append(run, ingestCheck, queriesCheck)
 		if f.jetStream {
@@ -152,6 +152,22 @@ func valkeyCheck(f *facts) Check {
 		return check.finish([]string{fmt.Sprintf("Unreachable %s in the last 10 minutes", times(int(count)))}, "")
 	}
 	return check.finish(nil, "Reachable")
+}
+
+// proxiesCheck: with a load balancer in front but TRUSTED_PROXIES unset, every
+// client has the balancer's IP, so one client's failed sign-ins throttle everyone.
+// Shown without alerting: it is a setting to fix, not an outage.
+func proxiesCheck(f *facts) Check {
+	check := Check{ID: "proxies", Title: "Client IPs", Hint: "Set TRUSTED_PROXIES to the load balancer or " +
+		"ingress addresses (CIDRs) so client IPs come from X-Forwarded-For; until then sign-in limits and " +
+		"IP allow-lists see the proxy's IP for every client."}
+	if count := f.recent().UntrustedForwarded; count > 0 {
+		check.escalateIf(StatusWarning, false)
+		return check.finish([]string{fmt.Sprintf(
+			"%.0f requests in the last 10 minutes sent X-Forwarded-For from a proxy not in TRUSTED_PROXIES", count,
+		)}, "")
+	}
+	return check.finish(nil, "No requests through an untrusted proxy")
 }
 
 func ingestCheck(f *facts) Check {

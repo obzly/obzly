@@ -147,22 +147,43 @@ func (q *LogQuerier) executeAggregation(
 	// every group's full count); the merge sums them, then orders and limits.
 	fromWhere := " FROM " + query.SourcePlaceholder + " WHERE " + whereClause + plan.groupClause
 	selectArgs := append(append([]any{}, plan.selectArgs...), whereArgs...)
-	buckets := make([]logs_core.AggregationBucketDTO, 0, limit)
+	fragmentSQL, fragmentArgs := "SELECT "+plan.selectClause+fromWhere, selectArgs
+	finalSQL := "SELECT " + plan.mergeClause + " FROM " + query.ResultsPlaceholder + plan.groupClause +
+		plan.orderClause + " LIMIT ?"
+	// A measure merges from fragments in its own shape (sum and count, the
+	// distinct values, a percentile's sketch); a percentile reads whole, and
+	// exactly, unless it is too big for one fragment.
+	approximate := false
+	singleFragment := false
+	if !request.Measure.IsCount() {
+		sketch := q.coordinator.RemoteExecutors() > 0 && plannedBytes(ordered) > query.FragmentMaxBytes()
+		merged, ok := mergeablePlan(request, builder, whereClause, whereArgs, sketch)
+		if ok {
+			fragmentSQL, fragmentArgs = merged.fragmentSQL, merged.fragmentArgs
+			finalSQL = "SELECT * FROM (" + merged.finalSQL + ")" + plan.orderClause + " LIMIT ?"
+			approximate = merged.approximate
+		} else {
+			singleFragment = true
+		}
+	}
+	// Grown as rows come: limit is the caller's, and most answers are far shorter.
+	buckets := []logs_core.AggregationBucketDTO{}
+	skips := requiredSkips(request.Query)
 	err = q.coordinator.Query(ctx, query.Request{
 		Stream:       q.stream,
 		Segments:     ordered,
 		LocalFiles:   tail,
-		FragmentSQL:  "SELECT " + plan.selectClause + fromWhere,
-		FragmentArgs: selectArgs,
-		FinalSQL: "SELECT " + plan.mergeClause + " FROM " + query.ResultsPlaceholder +
-			plan.groupClause + plan.orderClause + " LIMIT ?",
-		FinalArgs:  []any{limit},
-		SingleSQL:  "SELECT " + plan.selectClause + fromWhere + plan.orderClause + " LIMIT ?",
-		SingleArgs: append(selectArgs, limit),
-		ScanBudget: request.ScanBudget,
-		Tokens:     requiredTokens(request.Query),
-		// A distinct count or a percentile can't be merged from fragments.
-		SingleFragment: !request.Measure.IsCount(),
+		FragmentSQL:  fragmentSQL,
+		FragmentArgs: fragmentArgs,
+		FinalSQL:     finalSQL,
+		FinalArgs:    []any{limit},
+		// One fragment in-process answers exactly, whatever the measure.
+		SingleSQL:      "SELECT " + plan.selectClause + fromWhere + plan.orderClause + " LIMIT ?",
+		SingleArgs:     append(selectArgs, limit),
+		ScanBudget:     request.ScanBudget,
+		Tokens:         skips.tokens,
+		TraceIDs:       skips.traceIDs,
+		SingleFragment: singleFragment,
 	}, func(rows *sql.Rows) error {
 		for rows.Next() {
 			bucket, err := plan.scan(rows)
@@ -186,7 +207,7 @@ func (q *LogQuerier) executeAggregation(
 		}
 	}
 
-	return &logs_core.AggregationResponseDTO{Buckets: buckets}, nil
+	return &logs_core.AggregationResponseDTO{Buckets: buckets, Approximate: approximate}, nil
 }
 
 // aggregationPlan is the SQL shape for a (BucketMs, GroupField) combination
@@ -199,6 +220,10 @@ type aggregationPlan struct {
 	groupClause string
 	orderClause string
 	scan        func(rowScanner) (logs_core.AggregationBucketDTO, error)
+	// keySelect selects the bucket and group keys (selectArgs are its
+	// arguments), named keys; both empty without either.
+	keySelect string
+	keys      []string
 }
 
 // rowScanner is the subset of *sql.Rows the scan functions need.
@@ -283,6 +308,8 @@ func buildAggregationPlanCounting(
 		groupClause:  groupClause,
 		orderClause:  orderClause,
 		scan:         scannerFor(bucketed, grouped),
+		keySelect:    strings.Join(selectParts, ", "),
+		keys:         groupParts,
 	}
 }
 

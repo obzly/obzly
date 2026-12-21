@@ -45,8 +45,9 @@ func createLiveTailTestRouter() *gin.Engine {
 }
 
 type tailFrame struct {
-	Type string                `json:"type"`
-	Log  *logs_core.LogItemDTO `json:"log,omitempty"`
+	Type   string                `json:"type"`
+	Log    *logs_core.LogItemDTO `json:"log,omitempty"`
+	Reason string                `json:"reason,omitempty"`
 }
 
 // readFrame reads one NDJSON line off r, failing after timeout so a stalled

@@ -26,11 +26,7 @@ func Test_AgeOut_KeepsRollups_ReadAtAnyStep(t *testing.T) {
 	repo := &segments.SegmentRepository{}
 	records, err := repo.ListByProject(projectID, "metrics")
 	require.NoError(t, err)
-	ids := make([]uuid.UUID, len(records))
-	for i, record := range records {
-		ids[i] = record.ID
-	}
-	require.NoError(t, repo.SetLevel(ids, segments.LevelCold))
+	require.NoError(t, repo.SetLevel(records, segments.LevelCold))
 	compactor := newTestMetricCompactor(t)
 	q := newParityQuerier(t, nil)
 	from, to := now.Add(-time.Hour), now.Add(time.Hour)
@@ -116,7 +112,7 @@ func Test_RollupColdSegments_DeletesOrphanRollups(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	projectID, records := coldRolledUpProject(t, now)
 	repo := &segments.SegmentRepository{}
-	require.NoError(t, repo.DeleteByIDs([]uuid.UUID{records[0].ID}))
+	require.NoError(t, repo.DeleteRecords([]*segments.SegmentRecord{records[0]}))
 
 	require.NoError(t, newTestMetricCompactor(t).RollupColdSegments(projectID))
 	for stream := range segments.RollupStreams {
@@ -173,11 +169,7 @@ func coldRolledUpProject(t *testing.T, now time.Time) (uuid.UUID, []*segments.Se
 	repo := &segments.SegmentRepository{}
 	records, err := repo.ListByProject(projectID, "metrics")
 	require.NoError(t, err)
-	ids := make([]uuid.UUID, len(records))
-	for i, record := range records {
-		ids[i] = record.ID
-	}
-	require.NoError(t, repo.SetLevel(ids, segments.LevelCold))
+	require.NoError(t, repo.SetLevel(records, segments.LevelCold))
 	compactor := newTestMetricCompactor(t)
 	for range len(records) {
 		require.NoError(t, compactor.RollupColdSegments(projectID))

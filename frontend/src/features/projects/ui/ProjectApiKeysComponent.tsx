@@ -41,6 +41,7 @@ import { ProjectRole } from '../../../entity/users/model/ProjectRole';
 import { UserRole } from '../../../entity/users/model/UserRole';
 import { copyToClipboard } from '../../../shared/lib';
 import { MFAConfirmModal } from '../../../shared/ui/MFAConfirmModal';
+import { isStepUpCancelled, useStepUp } from '../../../shared/ui/useStepUp';
 import { Card } from '../../../shared/ui/v2';
 import {
   OPTIONAL_SCOPES,
@@ -67,6 +68,7 @@ interface Props {
 
 export function ProjectApiKeysComponent({ contentHeight, projectResponse, user, embedded }: Props) {
   const { message } = App.useApp();
+  const { withStepUp, stepUpModal } = useStepUp();
 
   const [project, setProject] = useState<Project | undefined>(undefined);
   const [apiKeys, setApiKeys] = useState<ApiKey[]>([]);
@@ -160,7 +162,14 @@ export function ProjectApiKeysComponent({ contentHeight, projectResponse, user, 
         name: createForm.name.trim(),
         scopes: requestScopes(createForm.scopes),
       };
-      const newApiKey = await apiKeyApi.createApiKey(projectResponse.id, request);
+      const newApiKey = await withStepUp(
+        {
+          title: 'Confirm new API key',
+          action: `creating the API key "${request.name}"`,
+          confirmText: 'Create API key',
+        },
+        (mfaCode) => apiKeyApi.createApiKey(projectResponse.id, { ...request, mfaCode }),
+      );
 
       setCreateForm(EMPTY_CREATE_FORM);
       setIsCreateModalOpen(false);
@@ -180,6 +189,7 @@ export function ProjectApiKeysComponent({ contentHeight, projectResponse, user, 
 
       setApiKeys((prev) => [newApiKey, ...prev]);
     } catch (error: unknown) {
+      if (isStepUpCancelled(error)) return;
       const errorMessage = error instanceof Error ? error.message : 'Failed to create API key';
       message.error(errorMessage);
     } finally {
@@ -228,14 +238,19 @@ export function ProjectApiKeysComponent({ contentHeight, projectResponse, user, 
 
     try {
       const request: UpdateApiKeyRequest = { status: newStatus };
-      await apiKeyApi.updateApiKey(projectResponse.id, apiKeyId, request);
+      const verb = newStatus === ApiKeyStatus.ACTIVE ? 'enabling' : 'disabling';
+      await withStepUp({ title: 'Confirm key change', action: `${verb} the API key` }, (mfaCode) =>
+        apiKeyApi.updateApiKey(projectResponse.id, apiKeyId, { ...request, mfaCode }),
+      );
 
       const statusText = newStatus === ApiKeyStatus.ACTIVE ? 'enabled' : 'disabled';
       message.success(`API key ${statusText} successfully`);
     } catch (error: unknown) {
-      const errorMessage =
-        error instanceof Error ? error.message : 'Failed to update API key status';
-      message.error(errorMessage);
+      if (!isStepUpCancelled(error)) {
+        const errorMessage =
+          error instanceof Error ? error.message : 'Failed to update API key status';
+        message.error(errorMessage);
+      }
 
       const revertStatus =
         newStatus === ApiKeyStatus.ACTIVE ? ApiKeyStatus.DISABLED : ApiKeyStatus.ACTIVE;
@@ -260,14 +275,24 @@ export function ProjectApiKeysComponent({ contentHeight, projectResponse, user, 
     setProcessingKeys((prev) => new Set(prev).add(apiKey.id));
 
     try {
-      await apiKeyApi.updateApiKey(projectResponse.id, apiKey.id, {
-        scopes: requestScopes(nextScopes),
-      });
+      await withStepUp(
+        {
+          title: 'Confirm key change',
+          action: `${on ? 'adding' : 'removing'} the ${SCOPE_LABELS[scope]} scope on "${apiKey.name}"`,
+        },
+        (mfaCode) =>
+          apiKeyApi.updateApiKey(projectResponse.id, apiKey.id, {
+            scopes: requestScopes(nextScopes),
+            mfaCode,
+          }),
+      );
       message.success(
         `${SCOPE_LABELS[scope]} scope ${on ? 'added to' : 'removed from'} "${apiKey.name}"`,
       );
     } catch (error: unknown) {
-      message.error(error instanceof Error ? error.message : 'Failed to change the key scopes');
+      if (!isStepUpCancelled(error)) {
+        message.error(error instanceof Error ? error.message : 'Failed to change the key scopes');
+      }
       setApiKeys((prev) =>
         prev.map((key) => (key.id === apiKey.id ? { ...key, scopes: previousScopes } : key)),
       );
@@ -907,6 +932,8 @@ export function ProjectApiKeysComponent({ contentHeight, projectResponse, user, 
           }}
         />
       )}
+
+      {stepUpModal}
 
       {pendingBulkDelete && (
         <MFAConfirmModal
