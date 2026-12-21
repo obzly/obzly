@@ -60,6 +60,9 @@ const (
 	transferStallTimeout = 2 * time.Minute
 )
 
+// defaultUploadChunk is the GCS client's own chunk size.
+const defaultUploadChunk = 16 << 20
+
 var errTransferStalled = errors.New("object storage transfer stalled")
 
 // readOptions keep the AWS SDK from logging "Skipped validation of multipart
@@ -86,6 +89,9 @@ type ObjectStore struct {
 	// batchDeleteRefused: the S3-compatible store doesn't do DeleteObjects
 	// (Incus buckets, GCS's S3 interop), so DeleteBatch deletes one by one.
 	batchDeleteRefused atomic.Bool
+	// sizeUploadBuffer: the driver allocates a whole upload chunk (16 MB on
+	// GCS) for every object, however small, so Upload asks for less.
+	sizeUploadBuffer bool
 }
 
 // progressReader calls progress on every read that returns bytes.
@@ -110,9 +116,20 @@ func (o *ObjectStore) Upload(ctx context.Context, key, localPath string) (err er
 
 	ctx, progress, stop := watchTransfer(ctx, transferStallTimeout)
 	defer stop()
-	writer, err := o.bucket.NewWriter(ctx, key, writerOptions(key))
+	options := writerOptions(key)
+	if o.sizeUploadBuffer {
+		info, err := file.Stat()
+		if err != nil {
+			return fmt.Errorf("failed to read the size of %q: %w", localPath, err)
+		}
+		if options == nil {
+			options = &blob.WriterOptions{}
+		}
+		options.BufferSize = uploadBufferSize(info.Size())
+	}
+	writer, err := o.bucket.NewWriter(ctx, key, options)
 	if err != nil {
-		return fmt.Errorf("failed to open object storage writer for %q: %w", key, err)
+		return fmt.Errorf("failed to open object storage writer for %q: %w", key, hideQuery(err))
 	}
 
 	written, err := io.Copy(writer, &progressReader{reader: file, progress: progress})
@@ -143,7 +160,7 @@ func (o *ObjectStore) Download(ctx context.Context, key, localPath string) (err 
 	defer stop()
 	reader, err := o.bucket.NewReader(ctx, key, readOptions)
 	if err != nil {
-		return fmt.Errorf("failed to open object storage reader for %q: %w", key, err)
+		return fmt.Errorf("failed to open object storage reader for %q: %w", key, hideQuery(err))
 	}
 	defer func() { _ = reader.Close() }()
 
@@ -262,7 +279,7 @@ func (o *ObjectStore) CopyRange(ctx context.Context, key string, offset, length 
 	defer stop()
 	reader, err := o.bucket.NewRangeReader(ctx, key, offset, length, readOptions)
 	if err != nil {
-		return fmt.Errorf("failed to open a range of %q: %w", key, err)
+		return fmt.Errorf("failed to open a range of %q: %w", key, hideQuery(err))
 	}
 	defer func() { _ = reader.Close() }()
 	written, err := io.Copy(io.NewOffsetWriter(file, offset), &progressReader{reader: reader, progress: progress})
@@ -282,12 +299,12 @@ func (o *ObjectStore) ReadRange(ctx context.Context, key string, offset, length 
 	defer observeObjectStoreOp(opDownload, time.Now(), &err)
 	reader, err := o.bucket.NewRangeReader(ctx, key, offset, length, readOptions)
 	if err != nil {
-		return nil, fmt.Errorf("failed to open a range of %q: %w", key, err)
+		return nil, fmt.Errorf("failed to open a range of %q: %w", key, hideQuery(err))
 	}
 	defer func() { _ = reader.Close() }()
 	data, err = io.ReadAll(reader)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read a range of %q: %w", key, err)
+		return nil, fmt.Errorf("failed to read a range of %q: %w", key, hideQuery(err))
 	}
 	telemetry.ObjectStoreBytes.WithLabelValues(opDownload).Add(float64(len(data)))
 	return data, nil
@@ -302,7 +319,7 @@ func (o *ObjectStore) Size(ctx context.Context, key string) (size int64, found b
 	}
 	observeObjectStoreOp(opExists, start, &err)
 	if err != nil {
-		return 0, false, fmt.Errorf("failed to read attributes of %q: %w", key, err)
+		return 0, false, fmt.Errorf("failed to read attributes of %q: %w", key, hideQuery(err))
 	}
 	return attrs.Size, true, nil
 }
@@ -316,7 +333,7 @@ func (o *ObjectStore) List(ctx context.Context, prefix string, fn func(ObjectInf
 			return nil
 		}
 		if err != nil {
-			return fmt.Errorf("failed to list %q: %w", prefix, err)
+			return fmt.Errorf("failed to list %q: %w", prefix, hideQuery(err))
 		}
 		if object.IsDir {
 			continue
@@ -337,7 +354,7 @@ func (o *ObjectStore) Delete(ctx context.Context, key string) error {
 	}
 	observeObjectStoreOp(opDelete, start, &err)
 	if err != nil {
-		return fmt.Errorf("failed to delete %q: %w", key, err)
+		return fmt.Errorf("failed to delete %q: %w", key, hideQuery(err))
 	}
 	return nil
 }
@@ -463,6 +480,12 @@ func ObjectTags(key string) map[string]string {
 	}
 }
 
+// uploadBufferSize fits an object of size bytes in one upload chunk (one byte
+// over, as a full chunk means that more may follow), up to defaultUploadChunk.
+func uploadBufferSize(size int64) int {
+	return int(min(size+1, defaultUploadChunk))
+}
+
 // writerOptions tags an S3 upload with ObjectTags; other stores ignore it.
 func writerOptions(key string) *blob.WriterOptions {
 	tags := ObjectTags(key)
@@ -516,8 +539,9 @@ func watchTransfer(ctx context.Context, stall time.Duration) (context.Context, f
 	return ctx, progress, stop
 }
 
-// stalledOr names a stall as the cause of err.
+// stalledOr names a stall as the cause of err, the driver's.
 func stalledOr(ctx context.Context, err error) error {
+	err = hideQuery(err)
 	if errors.Is(context.Cause(ctx), errTransferStalled) {
 		return fmt.Errorf("%w (no bytes moved for %s): %w", errTransferStalled, transferStallTimeout, err)
 	}

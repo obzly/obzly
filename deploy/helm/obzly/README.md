@@ -83,7 +83,9 @@ podLabels:
 
 `obzly/obzly` and `obzly:obzly` above are the namespace and the service account
 (`<fullname>`); with `serviceAccount.perTier`, trust each tier's account. Keys work too, through
-`secrets.extra` (e.g. `AZURE_STORAGE_KEY`). Account settings worth checking on Google Cloud and
+`secrets.extra` (e.g. `AZURE_STORAGE_KEY`). `Storage Blob Data Contributor` may also delete the
+container itself: turn on container soft delete, or use a custom role with only the blob `read`,
+`write`, `add/action` and `delete` data actions. Account settings worth checking on Google Cloud and
 Azure (soft delete, storage class, account type) are in
 [docs/configuration.md](../../../docs/configuration.md#object-storage).
 

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 
 	"cloud.google.com/go/storage"
@@ -32,6 +33,12 @@ const (
 	// missing container or account.
 	azureBlobNotFound = "BlobNotFound"
 )
+
+// urlQuery is the query string of a URL in an error message.
+var urlQuery = regexp.MustCompile(`(https?://[^\s"?]+)\?[^\s"]*`)
+
+// queryHiddenError is err with its URLs' query strings left out of the message.
+type queryHiddenError struct{ err error }
 
 // NewObjectStore opens OBJECT_STORAGE_URL's bucket. Nothing is requested from
 // it yet, so a wrong bucket name or missing permission shows on first use.
@@ -67,6 +74,7 @@ func NewObjectStore(ctx context.Context, bucketURL string) (*ObjectStore, error)
 		// is idempotent in general. Obzly's are: a key's contents never change
 		// and a repeated delete is fine.
 		var client *storage.Client
+		store.sizeUploadBuffer = true
 		if bucket.As(&client) {
 			client.SetRetry(storage.WithPolicy(storage.RetryAlways), storage.WithMaxAttempts(gcsMaxAttempts))
 		}
@@ -108,4 +116,19 @@ func IsNotFound(err error) bool {
 	}
 	var dnsErr *net.DNSError
 	return !errors.As(err, &dnsErr)
+}
+
+func (e *queryHiddenError) Error() string {
+	return urlQuery.ReplaceAllString(e.err.Error(), "$1")
+}
+
+func (e *queryHiddenError) Unwrap() error { return e.err }
+
+// hideQuery keeps secrets out of logs: a failed connection's error names the
+// whole request URL, which on Azure ends in the SAS token's signature.
+func hideQuery(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &queryHiddenError{err}
 }

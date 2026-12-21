@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -267,6 +268,28 @@ func Test_Delete_OnGCS_RetriesAnUnavailableServer(t *testing.T) {
 	require.NoError(t, openStore(t, "gs://segments").Delete(context.Background(), "logs/a.parquet"))
 
 	require.EqualValues(t, 2, calls.Load())
+}
+
+// The GCS client's default is a 16 MB buffer for every upload, and an ingest
+// pod uploads many small segments at once.
+func Test_Upload_OnGCS_SmallFile_DoesNotAllocateAWholeChunk(t *testing.T) {
+	storetest.UseGCSEndpoint(t, denyingServer(t, func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"name":"a.parquet","bucket":"segments"}`)
+	}))
+	store := openStore(t, "gs://segments")
+	local := writeLocalFile(t, strings.Repeat("x", 100<<10))
+	require.NoError(t, store.Upload(context.Background(), "logs/warm-up.parquet", local))
+	const uploads = 10
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+
+	for range uploads {
+		require.NoError(t, store.Upload(context.Background(), "logs/a.parquet", local))
+	}
+
+	runtime.ReadMemStats(&after)
+	require.Less(t, (after.TotalAlloc-before.TotalAlloc)/uploads, uint64(8<<20))
 }
 
 // denyingServer answers every request with respond; its host:port.
