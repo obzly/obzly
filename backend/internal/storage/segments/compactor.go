@@ -15,6 +15,7 @@ import (
 	"obzly/internal/telemetry"
 
 	"github.com/google/uuid"
+	"github.com/marcboeker/go-duckdb/v2"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -372,8 +373,25 @@ func (c *Compactor) copyToSegment(query string, args []any, outputPath string, s
 	return nil
 }
 
-// execGated runs a statement that reads or writes whole segments once the
-// gate admits it (see sortingWeight).
+// Unreadable reports whether reading columns of record's local file fails: a
+// damaged file, not a statement that ran out of memory or was cancelled.
+func (c *Compactor) Unreadable(record *SegmentRecord, columns ...string) bool {
+	if err := c.gate.Acquire(context.Background(), streamingWeight); err != nil {
+		return false
+	}
+	defer c.gate.Release(streamingWeight)
+	// The hash makes DuckDB read every value; a count needs only the footer.
+	var hash sql.NullString
+	err := c.db.QueryRow("SELECT bit_xor(hash("+strings.Join(columns, ", ")+"))::VARCHAR FROM read_parquet(?)",
+		record.Path).Scan(&hash)
+	var duckErr *duckdb.Error
+	if errors.As(err, &duckErr) &&
+		(duckErr.Type == duckdb.ErrorTypeOutOfMemory || duckErr.Type == duckdb.ErrorTypeInterrupt) {
+		return false
+	}
+	return err != nil
+}
+
 // withoutRepeatedIDs is fromExpr keeping one row per CompactionUniqueColumn
 // value, or fromExpr itself when no id repeats. The check reads only the id
 // column, so a merge without repeats (nearly all) costs little more.
@@ -407,6 +425,8 @@ func (c *Compactor) withoutRepeatedIDs(stream, fromExpr string, args []any) (str
 		column + `") = 1)`, nil
 }
 
+// execGated runs a statement that reads or writes whole segments once the
+// gate admits it (see sortingWeight).
 func (c *Compactor) execGated(sorts bool, statement string, args ...any) error {
 	weight := int64(streamingWeight)
 	if sorts {

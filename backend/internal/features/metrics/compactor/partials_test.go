@@ -3,6 +3,7 @@ package metrics_compactor_test
 import (
 	"database/sql"
 	"math"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -246,6 +247,103 @@ func Test_Partials1m_ExpireAfterTheirDays_WithoutRefolding(t *testing.T) {
 	require.NoError(t, compactor.BuildPartials(projectID))
 	require.Empty(t, list(segments.MetricPartials1mStream))
 	require.ElementsMatch(t, idsOf(coarse), idsOf(list(segments.MetricPartialsStream)))
+}
+
+// The newest hours are folded first, a budget a pass: ones that always failed
+// ended the pass, so no older hour was ever folded.
+func Test_BuildPartials_NewerHoursCannotBeFolded_OlderOnesStillAre(t *testing.T) {
+	const damaged = 25 // more than a pass folds
+	dataDir := t.TempDir()
+	projectID := uuid.New()
+	newest := time.Now().UTC().Truncate(time.Hour).Add(-2 * time.Hour)
+	for i := range damaged + 1 {
+		seedTinySegments(t, dataDir, projectID, 1, newest.Add(time.Duration(-i)*time.Hour).Add(10*time.Minute))
+	}
+	repository := &segments.SegmentRepository{}
+	records, err := repository.ListByProject(projectID, "metrics")
+	require.NoError(t, err)
+	require.Len(t, records, damaged+1)
+	for _, record := range records[1:] {
+		require.NoError(t, os.WriteFile(record.Path, []byte("not parquet"), 0o644))
+	}
+	compactor, err := metrics_compactor.NewMetricCompactor(dataDir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = compactor.Close() })
+	partials := func() []*segments.SegmentRecord {
+		partials, err := repository.ListByProject(projectID, segments.MetricPartialsStream)
+		require.NoError(t, err)
+		return partials
+	}
+
+	for range segments.MaxCompactionAttempts {
+		require.Error(t, compactor.BuildPartials(projectID))
+	}
+	_ = compactor.BuildPartials(projectID) // the 25th hour's first tries
+
+	require.Len(t, partials(), 1)
+	require.Equal(t, segments.MetricPartialsSourceKey(records[:1]), partials()[0].Stats.Source)
+
+	// A failed hour whose segments change (here: the damaged one is gone)
+	// doesn't wait.
+	last := records[damaged]
+	seedTinySegments(t, dataDir, projectID, 1, newest.Add(20*time.Minute))
+	require.NoError(t, repository.DeleteRecords([]*segments.SegmentRecord{last}))
+	_ = compactor.BuildPartials(projectID)
+	require.Len(t, partials(), 2)
+}
+
+func Test_BuildPartials_AnHourFails_TheNextIsFoldedInTheSamePass(t *testing.T) {
+	dataDir := t.TempDir()
+	projectID := uuid.New()
+	newest := time.Now().UTC().Truncate(time.Hour).Add(-2 * time.Hour)
+	seedTinySegments(t, dataDir, projectID, 1, newest.Add(-time.Hour).Add(10*time.Minute))
+	seedTinySegments(t, dataDir, projectID, 1, newest.Add(10*time.Minute))
+	repository := &segments.SegmentRepository{}
+	records, err := repository.ListByProject(projectID, "metrics")
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(records[1].Path, []byte("not parquet"), 0o644))
+	compactor, err := metrics_compactor.NewMetricCompactor(dataDir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = compactor.Close() })
+
+	require.Error(t, compactor.BuildPartials(projectID))
+
+	partials, err := repository.ListByProject(projectID, segments.MetricPartialsStream)
+	require.NoError(t, err)
+	require.Len(t, partials, 1)
+}
+
+// A segment merged across a gap spans hours without samples: folded to
+// nothing, they were missing again every pass and took all its turns.
+func Test_BuildPartials_ManyHoursWithoutSamples_OlderHoursAreStillFolded(t *testing.T) {
+	dataDir := t.TempDir()
+	projectID := uuid.New()
+	newest := time.Now().UTC().Truncate(time.Hour).Add(-2 * time.Hour)
+	oldest := newest.Add(-30 * time.Hour)
+	ingester, err := metrics_ingester.NewMetricIngester(dataDir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ingester.Close() })
+	var batch []*metrics_core.MetricSample
+	for _, hour := range []time.Time{oldest, newest} {
+		batch = append(batch, &metrics_core.MetricSample{
+			ID: uuid.New(), ProjectID: projectID, MetricName: "cpu_usage", Value: 1,
+			Timestamp: hour.Add(10 * time.Minute), Type: metrics_core.MetricTypeGauge,
+		})
+	}
+	require.NoError(t, ingester.StoreSamplesBatch(map[uuid.UUID][]*metrics_core.MetricSample{projectID: batch}))
+	_, err = ingester.FlushAll()
+	require.NoError(t, err)
+	compactor, err := metrics_compactor.NewMetricCompactor(dataDir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = compactor.Close() })
+
+	for range 2 {
+		require.NoError(t, compactor.BuildPartials(projectID))
+	}
+
+	partials, err := (&segments.SegmentRepository{}).ListByProject(projectID, segments.MetricPartialsStream)
+	require.NoError(t, err)
+	require.Len(t, partials, 2)
 }
 
 func idsOf(records []*segments.SegmentRecord) []uuid.UUID {

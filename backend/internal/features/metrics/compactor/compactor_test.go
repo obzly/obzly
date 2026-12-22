@@ -1,6 +1,8 @@
 package metrics_compactor_test
 
 import (
+	"database/sql"
+	"os"
 	"testing"
 	"time"
 
@@ -113,4 +115,149 @@ func Test_CompactSmallSegments_MergesConsecutiveSmallSegmentsIntoOne(t *testing.
 	require.NoError(t, err)
 	require.Len(t, remaining, 1)
 	require.EqualValues(t, 4, remaining[0].RowCount)
+}
+
+func Test_CompactSmallSegments_MergeFails_RetriesSoonerThanAfterACrash(t *testing.T) {
+	dataDir := t.TempDir()
+	projectID := uuid.New()
+	seedTinySegments(t, dataDir, projectID, 3, time.Now().UTC())
+	segmentRepo := &segments.SegmentRepository{}
+	records, err := segmentRepo.ListByProject(projectID, "metrics")
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(records[0].Path, []byte("not parquet"), 0o644))
+	compactor, err := metrics_compactor.NewMetricCompactor(dataDir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = compactor.Close() })
+	test_utils.AgeSegments(t, projectID, "metrics", 48*time.Hour)
+	test_utils.AgeSegments(t, projectID, "metrics_series", 48*time.Hour)
+
+	result, err := compactor.CompactSmallSegments(projectID)
+
+	require.Error(t, err)
+	require.Equal(t, 1, result.MergedGroups, "the series stream still merges")
+	after, err := segmentRepo.ListByProject(projectID, "metrics")
+	require.NoError(t, err)
+	require.Len(t, after, 3)
+	for _, record := range after {
+		require.Equal(t, 1, record.CompactionAttempts)
+		require.NotNil(t, record.CompactionRetryAt)
+		require.WithinDuration(t, time.Now().Add(time.Hour), *record.CompactionRetryAt, time.Minute)
+	}
+}
+
+// coldSegments seeds count cold one-sample segments, oldest first, a day apart.
+func coldSegments(t *testing.T, dataDir string, projectID uuid.UUID, count int) []*segments.SegmentRecord {
+	t.Helper()
+	for i := range count {
+		seedTinySegments(t, dataDir, projectID, 1, time.Now().UTC().AddDate(0, 0, i-10))
+	}
+	repo := &segments.SegmentRepository{}
+	records, err := repo.ListByProject(projectID, "metrics")
+	require.NoError(t, err)
+	require.Len(t, records, count)
+	require.NoError(t, repo.SetLevel(records, segments.LevelCold))
+	return records
+}
+
+// rolledUp is the segments that have a rollup of stream.
+func rolledUp(t *testing.T, projectID uuid.UUID, stream string) []string {
+	t.Helper()
+	rollups, err := (&segments.SegmentRepository{}).ListByProject(projectID, stream)
+	require.NoError(t, err)
+	sources := []string{}
+	for _, rollup := range rollups {
+		sources = append(sources, rollup.Stats.Source)
+	}
+	return sources
+}
+
+// A pass rolls up one segment, the oldest first: one that always failed took
+// every pass, and no newer segment was ever rolled up.
+func Test_RollupColdSegments_OneCannotBeBuilt_TheNewerOnesStillAre(t *testing.T) {
+	dataDir := t.TempDir()
+	projectID := uuid.New()
+	records := coldSegments(t, dataDir, projectID, 2)
+	require.NoError(t, os.WriteFile(records[0].Path, []byte("not parquet"), 0o644))
+	compactor, err := metrics_compactor.NewMetricCompactor(dataDir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = compactor.Close() })
+
+	for range segments.MaxCompactionAttempts {
+		require.Error(t, compactor.RollupColdSegments(projectID))
+	}
+	require.NoError(t, compactor.RollupColdSegments(projectID))
+
+	for stream := range segments.RollupStreams {
+		require.Equal(t, []string{records[1].ID.String()}, rolledUp(t, projectID, stream))
+	}
+	after, err := (&segments.SegmentRepository{}).ListByProject(projectID, "metrics")
+	require.NoError(t, err)
+	require.Equal(t, segments.MaxCompactionAttempts, after[0].CompactionAttempts)
+	require.WithinDuration(t, time.Now().Add(time.Hour), *after[0].CompactionRetryAt, time.Minute)
+	require.Zero(t, after[1].CompactionAttempts)
+	require.Nil(t, after[1].CompactionRetryAt)
+}
+
+func Test_RollupColdSegments_OneIsNotReadableYet_TheNextIsBuiltAtOnce(t *testing.T) {
+	dataDir := t.TempDir()
+	projectID := uuid.New()
+	records := coldSegments(t, dataDir, projectID, 2)
+	require.NoError(t, os.Remove(records[0].Path))
+	compactor, err := metrics_compactor.NewMetricCompactor(dataDir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = compactor.Close() })
+
+	require.NoError(t, compactor.RollupColdSegments(projectID))
+
+	require.Equal(t, []string{records[1].ID.String()}, rolledUp(t, projectID, "metrics_1h"))
+	after, err := (&segments.SegmentRepository{}).ListByProject(projectID, "metrics")
+	require.NoError(t, err)
+	require.Zero(t, after[0].CompactionAttempts, "waiting for an upload is no failure")
+}
+
+// A segment without rows gets no rollup, so it lacks one every pass.
+func Test_RollupColdSegments_OneHasNoRows_TheNewerOnesStillAreBuilt(t *testing.T) {
+	dataDir := t.TempDir()
+	projectID := uuid.New()
+	records := coldSegments(t, dataDir, projectID, 2)
+	db, err := sql.Open("duckdb", "")
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	empty := records[0].Path + ".empty"
+	_, err = db.Exec("COPY (SELECT * FROM read_parquet(?) WHERE false) TO '"+empty+"' (FORMAT parquet)", records[0].Path)
+	require.NoError(t, err)
+	require.NoError(t, os.Rename(empty, records[0].Path))
+	compactor, err := metrics_compactor.NewMetricCompactor(dataDir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = compactor.Close() })
+
+	for range segments.MaxCompactionAttempts + 1 {
+		require.NoError(t, compactor.RollupColdSegments(projectID))
+	}
+
+	require.Equal(t, []string{records[1].ID.String()}, rolledUp(t, projectID, "metrics_1h"))
+}
+
+func Test_AgeOut_ASegmentsRollupsKeepFailing_IsKeptAndTheOthersAge(t *testing.T) {
+	dataDir := t.TempDir()
+	projectID := uuid.New()
+	records := coldSegments(t, dataDir, projectID, 2)
+	require.NoError(t, os.WriteFile(records[0].Path, []byte("not parquet"), 0o644))
+	compactor, err := metrics_compactor.NewMetricCompactor(dataDir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = compactor.Close() })
+	for range segments.MaxCompactionAttempts {
+		_, err := compactor.AgeOut(projectID, time.Now().UTC(), time.Now().UTC().AddDate(0, 0, -30))
+		require.Error(t, err)
+	}
+
+	_, err = compactor.AgeOut(projectID, time.Now().UTC(), time.Now().UTC().AddDate(0, 0, -30))
+
+	require.NoError(t, err, "not tried again before its wait is over")
+	after, err := (&segments.SegmentRepository{}).ListByProject(projectID, "metrics")
+	require.NoError(t, err)
+	require.Len(t, after, 1)
+	require.Equal(t, records[0].ID, after[0].ID)
+	require.Equal(t, segments.MaxCompactionAttempts, after[0].CompactionAttempts)
+	require.Equal(t, []string{records[1].ID.String()}, rolledUp(t, projectID, "metrics_1h"))
 }

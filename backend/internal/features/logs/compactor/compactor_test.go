@@ -448,6 +448,64 @@ func testCompactionDownloadsInput(t *testing.T, bucketURL string) {
 	require.Equal(t, int64(3), totalRows(t, repo, projectID), "the downloaded segment's row is kept")
 }
 
+// A download failure ended the pass uncounted, so one lost object stopped
+// every later merge of its project.
+func Test_CompactSmallSegments_InputCannotBeDownloaded_CountsTheAttemptAndOtherGroupsMerge(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		breakIt      func(t *testing.T, store *segments.ObjectStore, record *segments.SegmentRecord)
+		wantAttempts int
+		wantWait     time.Duration
+	}{
+		{"object lost", func(t *testing.T, store *segments.ObjectStore, record *segments.SegmentRecord) {
+			require.NoError(t, store.Delete(context.Background(), record.ObjectKey))
+		}, segments.MaxCompactionAttempts + 1, 2 * time.Hour},
+		{"download fails", func(t *testing.T, _ *segments.ObjectStore, record *segments.SegmentRecord) {
+			require.NoError(t, os.MkdirAll(filepath.Join(record.Path+".tmp", "in the way"), 0o755))
+		}, segments.MaxCompactionAttempts, time.Hour},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			test_utils.UseIsolatedSegmentWriter(t)
+			dataDir := t.TempDir()
+			projectID := uuid.New()
+			dayOne := time.Now().UTC().AddDate(0, 0, -3).Truncate(24 * time.Hour).Add(time.Hour)
+			seedTinySegments(t, dataDir, projectID, 2, dayOne)
+			seedTinySegments(t, dataDir, projectID, 2, dayOne.AddDate(0, 0, 1))
+			store, err := segments.NewObjectStore(context.Background(), "mem://")
+			require.NoError(t, err)
+			defer func() { _ = store.Close() }()
+			_, err = logs_uploader.NewLogUploader(store).UploadPending(context.Background(), 10)
+			require.NoError(t, err)
+			repo := &segments.SegmentRepository{}
+			records, err := repo.ListByProject(projectID, "logs")
+			require.NoError(t, err)
+			require.Len(t, records, 4)
+			require.NoError(t, repo.SetLevel(records, segments.LevelCompacted))
+			require.NoError(t, storage.GetDb().Exec(
+				"UPDATE stream_segments SET compaction_attempts = ? WHERE id IN ?",
+				segments.MaxCompactionAttempts, []uuid.UUID{records[0].ID, records[1].ID}).Error)
+			require.NoError(t, os.Remove(records[0].Path))
+			tt.breakIt(t, store, records[0])
+			compactor, err := logs_compactor.NewLogCompactor(dataDir, logs_compactor.WithObjectStore(store))
+			require.NoError(t, err)
+			defer compactor.Close()
+
+			result, err := compactor.CompactSmallSegments(projectID)
+
+			require.Error(t, err, "the failed group is still reported")
+			require.Equal(t, 1, result.MergedGroups)
+			after, err := repo.ListByProject(projectID, "logs")
+			require.NoError(t, err)
+			require.Len(t, after, 3)
+			for _, record := range after[:2] {
+				require.Equal(t, tt.wantAttempts, record.CompactionAttempts)
+				require.NotNil(t, record.CompactionRetryAt)
+				require.WithinDuration(t, time.Now().Add(tt.wantWait), *record.CompactionRetryAt, time.Minute)
+			}
+		})
+	}
+}
+
 func Test_CompactSmallSegments_InputNeitherLocalNorUploaded_SkipsTheGroup(t *testing.T) {
 	test_utils.UseIsolatedSegmentWriter(t)
 	dataDir := t.TempDir()
@@ -496,6 +554,8 @@ func Test_CompactSmallSegments_MergeFails_CountsTheAttemptAndKeepsTheSegments(t 
 	require.Len(t, after, 3)
 	for _, record := range after {
 		require.Equal(t, 1, record.CompactionAttempts)
+		require.NotNil(t, record.CompactionRetryAt)
+		require.WithinDuration(t, time.Now().Add(time.Hour), *record.CompactionRetryAt, time.Minute)
 	}
 	files, err := os.ReadDir(filepath.Dir(records[0].Path))
 	require.NoError(t, err)
@@ -514,8 +574,8 @@ func Test_CompactSmallSegments_SegmentsAtMaxAttempts_AreLeftOutAndTheRestMerge(t
 	require.NoError(t, err)
 	quarantined := []uuid.UUID{records[0].ID, records[1].ID}
 	require.NoError(t, storage.GetDb().Exec(
-		"UPDATE stream_segments SET compaction_attempts = ? WHERE id IN ?",
-		segments.MaxCompactionAttempts, quarantined).Error)
+		"UPDATE stream_segments SET compaction_attempts = ?, compaction_retry_at = now() + interval '1 hour' "+
+			"WHERE id IN ?", segments.MaxCompactionAttempts, quarantined).Error)
 
 	compactor, err := logs_compactor.NewLogCompactor(dataDir)
 	require.NoError(t, err)
@@ -537,6 +597,27 @@ func Test_CompactSmallSegments_SegmentsAtMaxAttempts_AreLeftOutAndTheRestMerge(t
 	}
 	require.ElementsMatch(t, quarantined, kept)
 	require.Equal(t, int64(5), totalRows(t, repo, projectID), "left-out segments stay queryable")
+}
+
+// A worker still on the old version during an upgrade counts attempts without
+// setting a retry time.
+func Test_CompactSmallSegments_SegmentsAtMaxAttemptsWithoutARetryTime_Merge(t *testing.T) {
+	dataDir := t.TempDir()
+	projectID := uuid.New()
+	seedTinySegments(t, dataDir, projectID, 3, time.Now().UTC())
+	require.NoError(t, storage.GetDb().Exec(
+		"UPDATE stream_segments SET compaction_attempts = ? WHERE project_id = ?",
+		segments.MaxCompactionAttempts, projectID).Error)
+	compactor, err := logs_compactor.NewLogCompactor(dataDir)
+	require.NoError(t, err)
+	defer compactor.Close()
+	test_utils.AgeSegments(t, projectID, "logs", 48*time.Hour)
+
+	result, err := compactor.CompactSmallSegments(projectID)
+
+	require.NoError(t, err)
+	require.Equal(t, 1, result.MergedGroups)
+	require.Equal(t, 3, result.SegmentsRemoved)
 }
 
 func Test_CompactSmallSegments_OneGroupFails_OtherGroupsStillMerge(t *testing.T) {
@@ -637,6 +718,51 @@ func Test_CompactSmallSegments_PublishFails_KeepsTheSources(t *testing.T) {
 	files, err := filepath.Glob(filepath.Join(filepath.Dir(before[0].Path), "*.parquet"))
 	require.NoError(t, err)
 	require.Len(t, files, len(before), "the discarded merge leaves no file behind")
+}
+
+// An outage longer than MaxCompactionAttempts passes left its segments
+// unmerged for good.
+func Test_CompactSmallSegments_PublishFailsPastMaxAttempts_MergesOnceStorageIsBack(t *testing.T) {
+	test_utils.UseIsolatedSegmentWriter(t)
+	dataDir := t.TempDir()
+	projectID := uuid.New()
+	seedTinySegments(t, dataDir, projectID, 3, time.Now().UTC())
+	repo := &segments.SegmentRepository{}
+	compactor, err := logs_compactor.NewLogCompactor(dataDir)
+	require.NoError(t, err)
+	defer compactor.Close()
+	compactor.SetPublisher(failingPublisher{})
+	test_utils.AgeSegments(t, projectID, "logs", 48*time.Hour)
+	for range segments.MaxCompactionAttempts {
+		_, err = compactor.CompactSmallSegments(projectID)
+		require.ErrorIs(t, err, segments.ErrMergeNotPublished, "tried again every pass at first")
+	}
+
+	_, err = compactor.CompactSmallSegments(projectID)
+	require.NoError(t, err, "then not every pass")
+	waiting, err := repo.ListByProject(projectID, "logs")
+	require.NoError(t, err)
+	require.Len(t, waiting, 3)
+	for _, record := range waiting {
+		require.Equal(t, segments.MaxCompactionAttempts, record.CompactionAttempts)
+		require.NotNil(t, record.CompactionRetryAt)
+		require.WithinDuration(t, time.Now().Add(time.Hour), *record.CompactionRetryAt, time.Minute)
+	}
+
+	compactor.SetPublisher(nil)
+	require.NoError(t, storage.GetDb().Exec(
+		"UPDATE stream_segments SET compaction_retry_at = now() - interval '1 minute' WHERE project_id = ?",
+		projectID).Error)
+	result, err := compactor.CompactSmallSegments(projectID)
+
+	require.NoError(t, err)
+	require.Equal(t, 1, result.MergedGroups)
+	require.Equal(t, 3, result.SegmentsRemoved)
+	merged, err := repo.ListByProject(projectID, "logs")
+	require.NoError(t, err)
+	require.Len(t, merged, 1)
+	require.Zero(t, merged[0].CompactionAttempts)
+	require.Equal(t, int64(3), totalRows(t, repo, projectID))
 }
 
 type failingPublisher struct{}

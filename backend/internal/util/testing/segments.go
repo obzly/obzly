@@ -30,9 +30,16 @@ func UseIsolatedSegmentWriter(t *testing.T) {
 // waiting for more data.
 func AgeSegments(t *testing.T, projectID uuid.UUID, stream string, age time.Duration) {
 	t.Helper()
+	// Rows without a writer would look orphaned at that age to another
+	// package's orphan sweep (see UseIsolatedSegmentWriter).
+	const writer = "test-aged"
+	if err := segments.HeartbeatWriter(writer, time.Now().UTC()); err != nil {
+		t.Fatalf("failed to mark the test segment writer alive: %v", err)
+	}
 	err := storage.GetDb().Exec(
-		"UPDATE stream_segments SET created_at = created_at - make_interval(secs => ?) WHERE project_id = ? AND stream = ?",
-		age.Seconds(), projectID, stream,
+		"UPDATE stream_segments SET created_at = created_at - make_interval(secs => ?), "+
+			"writer_id = coalesce(writer_id, ?) WHERE project_id = ? AND stream = ?",
+		age.Seconds(), writer, projectID, stream,
 	).
 		Error
 	if err != nil {

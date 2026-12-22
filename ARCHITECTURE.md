@@ -1224,8 +1224,20 @@ minutes, and rows from before `writer_id` existed after 24 hours (`segments.Mark
 **Compaction attempts (2026-10-08).** A merge that crashed DuckDB killed the worker on every pass,
 so the project's small segments piled up until searches timed out. Each merge attempt is counted
 on its segments *before* it runs (`stream_segments.compaction_attempts`, so a crash still counts);
-segments at `MaxCompactionAttempts` (3) are left out of compaction and stay queryable, logged each
-pass. A failed merge no longer aborts the project's other groups and removes its partial file.
+from `MaxCompactionAttempts` (3) on a segment waits until `compaction_retry_at` before each further
+try, stays queryable and is logged each pass. A failed merge no longer aborts the project's other
+groups and removes its partial file.
+
+**Merge retries (2026-12-23).** Three attempts used to be final, so a 10-minute storage outage left
+segments unmerged for good. The wait is now 1 hour doubling to a day after a failed merge, and a day
+doubling to a week after one that took the worker down. The first retry is whole; each later one
+halves the group (`splitRetried`), so healthy files leave a bad one behind. An outage (upload,
+download, catalog) doesn't count past 3 and is tried whole every hour; if the catalog can't be
+written at that moment, the wait is the one after a crash. Rollups of cold metrics segments count
+and wait the same way, on their segment, so one that can't be built no longer takes every pass's
+turn from the newer ones. Hours that can't be folded into partials wait too, and ones without
+samples until their segments change, but in memory (`foldRetry`): an hour has no catalog row, and a
+restart just tries it again.
 
 **What this session's HA work fixed** - four real cross-replica races, all closed via
 `internal/util/leaderlock` (a small Valkey-backed renewable lease - `SET NX PX` to acquire, a
@@ -2118,7 +2130,10 @@ spans agree at one rate):
   traces, late spans included). A lone L1 file of an ended day is now rewritten cold too, so every
   day is sampled (and, for metrics, rolled up). Limits: the last ~30 h stay unsampled until their
   day merges; a trace crossing UTC midnight is decided per day; an error span arriving after its
-  day merged doesn't bring back spans already dropped. `obzly_spans_sampled_out_total`.
+  day merged doesn't bring back spans already dropped. A damaged or lost file of the day used to fail
+  its every merge; it is now left out, and since it may have held a trace's only error, every trace
+  with a readable span overlapping that file's time is kept (for a cold file, up to the whole day).
+  `obzly_spans_sampled_out_total`.
 - Logs (`sample_rules`: `[{service, level, rate}]`, first match wins, unmatched kept): head
   sampling at ingest before the broker publish, by trace id when present (else the log id);
   sampled-out logs still count as accepted. Rules are cached 30 s per replica.
@@ -2145,7 +2160,7 @@ are safe today).
 Rollup-only aging (6b, as built): a metrics policy's `rollup_days` (0 = off) keeps metrics'
 `metrics_5m`/`metrics_1h` rollups after raw samples age out at the metrics retention. The retention
 pass (`MetricCompactor.AgeOut`) builds any rollup a retiring raw segment is missing (keeping the
-segment for the next pass if that fails), marks its rollups `stats.aged`, then deletes it; the
+segment until it has them, tried again as merges are), marks its rollups `stats.aged`, then deletes it; the
 rollups, the `metrics_series` stream and the label index age out at the rollup cutoff instead, so
 label lookups and the series-id select keep working over aged time. Queries read aged rollups at
 any step - the 5 m one below a 5 m step - as the only data left for that time (M4 points: charts and

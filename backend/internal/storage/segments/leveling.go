@@ -1,6 +1,7 @@
 package segments
 
 import (
+	"slices"
 	"time"
 )
 
@@ -55,6 +56,8 @@ type run struct {
 	// closed: the next segment would have taken it past a cap, so it is as
 	// full as it gets.
 	closed bool
+	// split: part of a group that kept failing (splitRetried).
+	split bool
 }
 
 // EffectiveLevel is a segment's level, counting a large pre-level row as L1.
@@ -103,17 +106,63 @@ func PlanCompaction(records []*SegmentRecord, now time.Time) CompactionPlan {
 		// A lone L1 of an ended day is rewritten too, so every day ends cold:
 		// rollups (metrics) and trace sampling apply only there.
 		if dayOver || (len(run.records) >= 2 && run.bytes >= L2MinBytes) {
-			plan.Merges = append(plan.Merges, CompactionGroup{Records: run.records, Level: LevelCold})
+			level := LevelCold
+			if run.split && run.bytes < legacyCompactedBytes && run.raw < L1MaxRawBytes {
+				// Cold is final: a small part that merges after all rejoins its
+				// day as a new L1 first, instead of staying a tiny cold file.
+				level = LevelCompacted
+			}
+			plan.Merges = append(plan.Merges, CompactionGroup{Records: run.records, Level: level})
 		}
 	}
 	plan.Merges = withinBudget(plan.Merges)
 	return plan
 }
 
-// runs splits records into consecutive runs of at most capBytes (and
-// capRawBytes of raw size, 0 for none), legacy or not and, with
-// splitByDay, one UTC day of earliest rows.
+// runs is consecutiveRuns of the segments being retried (MaxCompactionAttempts),
+// then of the others, so that a file that keeps failing takes none of them with
+// it.
 func runs(records []*SegmentRecord, capBytes, capRawBytes int64, splitByDay bool) []run {
+	var retried, others []*SegmentRecord
+	for _, record := range records {
+		if record.CompactionAttempts >= MaxCompactionAttempts {
+			retried = append(retried, record)
+		} else {
+			others = append(others, record)
+		}
+	}
+	return append(splitRetried(consecutiveRuns(retried, capBytes, capRawBytes, splitByDay)),
+		consecutiveRuns(others, capBytes, capRawBytes, splitByDay)...)
+}
+
+// splitRetried halves a group with every try past the first retry (which is
+// whole: most causes pass), so the healthy files that failed beside a bad one
+// merge without it, and a merge too big for the process shrinks.
+func splitRetried(retried []run) []run {
+	var result []run
+	for _, whole := range retried {
+		further := whole.records[0].CompactionAttempts - MaxCompactionAttempts
+		if further <= 0 {
+			result = append(result, whole)
+			continue
+		}
+		for part := range slices.Chunk(whole.records, max(len(whole.records)>>further, 1)) {
+			split := run{records: part, closed: true, split: true}
+			for _, record := range part {
+				split.bytes += record.SizeBytes
+				split.raw += record.RawSizeBytes
+			}
+			result = append(result, split)
+		}
+	}
+	return result
+}
+
+// consecutiveRuns splits records into consecutive runs of at most capBytes (and
+// capRawBytes of raw size, 0 for none), legacy or not and, with
+// splitByDay, one UTC day of earliest rows. Segments being retried only run
+// with those tried as often.
+func consecutiveRuns(records []*SegmentRecord, capBytes, capRawBytes int64, splitByDay bool) []run {
 	var result []run
 	var current run
 	for _, record := range records {
@@ -121,7 +170,10 @@ func runs(records []*SegmentRecord, capBytes, capRawBytes int64, splitByDay bool
 			(capRawBytes > 0 && current.raw+record.RawSizeBytes > capRawBytes)
 		newDay := splitByDay && len(current.records) > 0 &&
 			!utcDay(record.MinTime).Equal(utcDay(current.records[0].MinTime))
-		if len(current.records) > 0 && (overCap || newDay || record.IsLegacy() != current.records[0].IsLegacy()) {
+		otherTries := len(current.records) > 0 && record.CompactionAttempts >= MaxCompactionAttempts &&
+			record.CompactionAttempts != current.records[0].CompactionAttempts
+		if len(current.records) > 0 &&
+			(overCap || newDay || otherTries || record.IsLegacy() != current.records[0].IsLegacy()) {
 			current.closed = overCap
 			result = append(result, current)
 			current = run{}
@@ -136,7 +188,7 @@ func runs(records []*SegmentRecord, capBytes, capRawBytes int64, splitByDay bool
 	return result
 }
 
-// withinBudget keeps merges, oldest first, until PassBudgetBytes of input
+// withinBudget keeps merges, retries first, then oldest first, until PassBudgetBytes of input
 // per level; at least one per level, however large. One budget for both let
 // a busy project's L0 merges, planned first, crowd out its L1 merges (which
 // are bigger than the budget on their own) in every pass, so L1 piled up.

@@ -12,7 +12,7 @@ import (
 )
 
 // ErrMergeNotPublished: a merge's upload failed, so it was discarded and its
-// sources kept; the next pass merges them again.
+// sources kept; a later pass merges them again (MaxCompactionAttempts).
 var ErrMergeNotPublished = errors.New("merged segment not uploaded")
 
 // Publisher uploads a merged segment before it replaces its sources: a worker's
@@ -43,6 +43,7 @@ func CommitMerge(
 		if err := publisher.Publish(ctx, merged); err != nil {
 			return false, errors.Join(
 				fmt.Errorf("%w: %w", ErrMergeNotPublished, err),
+				repo.RecordCompactionOutage(sources),
 				discard([]*SegmentRecord{merged}),
 			)
 		}
@@ -51,13 +52,14 @@ func CommitMerge(
 	if err := repo.ReplaceSegments(sources, merged); err != nil {
 		// Discard the merge; its rows are either still in the sources or were
 		// deliberately deleted.
+		recordErr := repo.RecordCompactionOutage(sources)
 		if cleanupErr := discard([]*SegmentRecord{merged}); cleanupErr != nil {
 			return false, fmt.Errorf("failed to discard merged segment: %w", cleanupErr)
 		}
 		if errors.Is(err, ErrSegmentsGone) {
-			return false, nil
+			return false, recordErr
 		}
-		return false, fmt.Errorf("failed to record merged segment: %w", err)
+		return false, errors.Join(fmt.Errorf("failed to record merged segment: %w", err), recordErr)
 	}
 
 	if publisher != nil {

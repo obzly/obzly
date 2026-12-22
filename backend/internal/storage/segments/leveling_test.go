@@ -1,6 +1,7 @@
 package segments_test
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -177,6 +178,80 @@ func Test_PlanCompaction_L0MergesAndALargeColdMerge_BothRunEachPass(t *testing.T
 	}
 	require.Equal(t, 1, levels[segments.LevelCold], "the ended day's 880 MB goes cold")
 	require.Equal(t, 2, levels[segments.LevelCompacted], "both full 240 MB raw L0 runs still merge; the 9th waits")
+}
+
+// Files that failed together are due together: tried whole again and again,
+// the healthy ones would never merge.
+func Test_PlanCompaction_RetriesOfAGroupWithABadFile_LeaveOnlyTheBadFile(t *testing.T) {
+	left := flushes(segments.L0MaxFiles, 1<<20, 48*time.Hour)
+	bad := left[5]
+	for _, record := range left {
+		record.CompactionAttempts = segments.MaxCompactionAttempts
+	}
+
+	tries := 0
+	for ; len(left) > 1 && tries < 10; tries++ {
+		plan := segments.PlanCompaction(left, planNow)
+		gone := map[uuid.UUID]bool{}
+		for _, record := range plan.Promote {
+			gone[record.ID] = record != bad
+		}
+		for _, group := range plan.Merges {
+			failed := slices.Contains(group.Records, bad)
+			for _, record := range group.Records {
+				record.CompactionAttempts++
+				gone[record.ID] = !failed
+			}
+		}
+		left = slices.DeleteFunc(left, func(r *segments.SegmentRecord) bool { return gone[r.ID] })
+	}
+
+	require.Equal(t, []uuid.UUID{bad.ID}, idsOf(left))
+	require.LessOrEqual(t, tries, 5)
+}
+
+func Test_PlanCompaction_RetriedSegments_NeverMergeWithOthers(t *testing.T) {
+	retried := flushes(2, 1<<20, 48*time.Hour)
+	for _, record := range retried {
+		record.CompactionAttempts = segments.MaxCompactionAttempts
+	}
+	others := flushes(3, 1<<20, 47*time.Hour)
+
+	plan := segments.PlanCompaction(append(slices.Clone(retried), others...), planNow)
+
+	require.Len(t, plan.Merges, 2)
+	require.Equal(t, idsOf(retried), idsOf(plan.Merges[0].Records))
+	require.Equal(t, idsOf(others), idsOf(plan.Merges[1].Records))
+}
+
+// The planner starts from the group's own size: a cap in files left a few large
+// ones together for several more crashes.
+func Test_PlanCompaction_SecondRetryOfAFewLargeFiles_IsSmaller(t *testing.T) {
+	l1 := withLevel(flushes(4, 135<<20, 48*time.Hour), segments.LevelCompacted)
+	for attempts, want := range map[int]int{3: 4, 4: 2, 5: 1} {
+		for _, record := range l1 {
+			record.CompactionAttempts = attempts
+		}
+		for _, group := range segments.PlanCompaction(l1, planNow).Merges {
+			require.Len(t, group.Records, want, "attempts %d", attempts)
+			require.Equal(t, segments.LevelCold, group.Level)
+		}
+	}
+}
+
+// Cold files never merge again.
+func Test_PlanCompaction_SmallPartsOfASplitGroup_StayL1(t *testing.T) {
+	l1 := withLevel(flushes(8, 2<<20, 48*time.Hour), segments.LevelCompacted)
+	for _, record := range l1 {
+		record.CompactionAttempts = segments.MaxCompactionAttempts + 2
+	}
+
+	plan := segments.PlanCompaction(l1, planNow)
+
+	require.NotEmpty(t, plan.Merges)
+	for _, group := range plan.Merges {
+		require.Equal(t, segments.LevelCompacted, group.Level)
+	}
 }
 
 // flushes returns n time-ordered L0 records of size bytes, created age ago.
