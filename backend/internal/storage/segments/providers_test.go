@@ -326,6 +326,25 @@ func Test_Delete_OnGCS_RetriesAnUnavailableServer(t *testing.T) {
 	require.EqualValues(t, 2, calls.Load())
 }
 
+// Five attempts, the limit for other requests, are over within 1.5 s here.
+func Test_Upload_OnGCS_RetriesLongerThanOtherRequests(t *testing.T) {
+	const failures = 5
+	var calls atomic.Int32
+	storetest.UseGCSEndpoint(t, denyingServer(t, func(w http.ResponseWriter) {
+		if calls.Add(1) <= failures {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"name":"a.parquet","bucket":"segments"}`)
+	}))
+	store := openStore(t, "gs://segments")
+
+	require.NoError(t, store.Upload(context.Background(), "logs/a.parquet", writeLocalFile(t, "rows")))
+
+	require.EqualValues(t, failures+1, calls.Load())
+}
+
 // The GCS client's default is a 16 MB buffer for every upload, and an ingest
 // pod uploads many small segments at once.
 func Test_Upload_OnGCS_SmallFile_DoesNotAllocateAWholeChunk(t *testing.T) {
