@@ -111,7 +111,7 @@ func Test_IngestRelay_ForwardsTheExportSignedAndWithoutTheSendersCredentials(t *
 
 	rec := postRelay(r, siteID, "metrics", relayTestKey, strings.NewReader("gzipped-otlp"), map[string]string{
 		"Content-Encoding": "gzip", "Cookie": "session=abc", "Authorization": "Bearer user-token",
-		"X-Forwarded-For": "198.51.100.1",
+		"X-Forwarded-For": "198.51.100.1", "Origin": "https://shop.example.com",
 	})
 
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
@@ -125,6 +125,7 @@ func Test_IngestRelay_ForwardsTheExportSignedAndWithoutTheSendersCredentials(t *
 	assert.Equal(t, "gzipped-otlp", string(site.body), "the body is passed through untouched")
 	assert.Equal(t, relayTestKey, site.request.Header.Get("X-API-Key"))
 	assert.Equal(t, "gzip", site.request.Header.Get("Content-Encoding"))
+	assert.Equal(t, "https://shop.example.com", site.request.Header.Get("Origin"), "for the project's domain filter")
 	assert.Empty(t, site.request.Header.Get("Cookie"))
 	assert.Empty(t, site.request.Header.Get("Authorization"))
 	assert.Empty(t, site.request.Header.Get("X-Forwarded-For"))

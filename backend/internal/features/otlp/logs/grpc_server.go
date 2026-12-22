@@ -32,7 +32,7 @@ func (s *GRPCServer) Export(
 	var accepted, rejected int
 	var err error
 	if projectID, ok := otlp.ProjectFromContext(ctx); ok {
-		accepted, rejected, err = s.service.ExportForProject(projectID, apiKey, clientIP, request.GetResourceLogs())
+		accepted, rejected, err = s.service.ExportForProject(projectID, apiKey, clientIP, "", request.GetResourceLogs())
 	} else {
 		accepted, rejected, err = s.service.Export(apiKey, clientIP, request.GetResourceLogs())
 	}

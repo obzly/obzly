@@ -7,7 +7,6 @@ import (
 	logs_core "obzly/internal/features/logs/core"
 	"obzly/internal/ingest"
 	"strconv"
-	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -80,7 +79,7 @@ func (c *ReceivingController) SubmitLogs(ctx *gin.Context) {
 	}
 
 	apiKey := ctx.GetHeader("X-API-Key")
-	origin := c.extractOrigin(ctx)
+	origin := OriginHost(ctx.Request.Header)
 	clientIP := ctx.ClientIP()
 
 	response, err := c.logReceivingService.SubmitLogs(projectID, &request, clientIP, apiKey, origin)
@@ -90,47 +89,6 @@ func (c *ReceivingController) SubmitLogs(ctx *gin.Context) {
 	}
 
 	ctx.JSON(http.StatusAccepted, response)
-}
-
-func (c *ReceivingController) extractOrigin(ctx *gin.Context) string {
-	origin := ctx.GetHeader("Origin")
-	if origin != "" {
-		if after, ok := strings.CutPrefix(origin, "http://"); ok {
-			origin = after
-		} else if after, ok := strings.CutPrefix(origin, "https://"); ok {
-			origin = after
-		}
-
-		if idx := strings.Index(origin, ":"); idx != -1 {
-			origin = origin[:idx]
-		}
-
-		return origin
-	}
-
-	referer := ctx.GetHeader("Referer")
-	if referer != "" {
-		if after, ok := strings.CutPrefix(referer, "http://"); ok {
-			referer = after
-		} else if after, ok := strings.CutPrefix(referer, "https://"); ok {
-			referer = after
-		}
-
-		if idx := strings.Index(referer, "/"); idx != -1 {
-			referer = referer[:idx]
-		}
-		if idx := strings.Index(referer, "?"); idx != -1 {
-			referer = referer[:idx]
-		}
-
-		if idx := strings.Index(referer, ":"); idx != -1 {
-			referer = referer[:idx]
-		}
-
-		return referer
-	}
-
-	return ""
 }
 
 func (c *ReceivingController) handleError(ctx *gin.Context, err error) {

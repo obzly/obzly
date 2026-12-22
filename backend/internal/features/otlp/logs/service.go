@@ -50,7 +50,7 @@ func (s *OtlpLogsService) Export(
 	if err != nil {
 		return 0, 0, err
 	}
-	return s.ExportForProject(projectID, apiKey, clientIP, resourceLogs)
+	return s.ExportForProject(projectID, apiKey, clientIP, "", resourceLogs)
 }
 
 // Resolve returns the project apiKey sends to. The key is always required:
@@ -74,10 +74,10 @@ func (s *OtlpLogsService) Resolve(apiKey string) (uuid.UUID, error) {
 }
 
 // ExportForProject submits the converted records to a project Resolve
-// returned for apiKey.
+// returned for apiKey. origin is the browser's host, empty for other senders.
 func (s *OtlpLogsService) ExportForProject(
 	projectID uuid.UUID,
-	apiKey, clientIP string,
+	apiKey, clientIP, origin string,
 	resourceLogs []*logsv1.ResourceLogs,
 ) (accepted, rejected int, err error) {
 	items := ConvertResourceLogs(resourceLogs)
@@ -88,7 +88,7 @@ func (s *OtlpLogsService) ExportForProject(
 
 	request := &logs_receiving.SubmitLogsRequestDTO{Logs: items}
 
-	response, err := s.logReceivingService.SubmitLogs(projectID, request, clientIP, apiKey, "")
+	response, err := s.logReceivingService.SubmitKeyedLogs(projectID, request, clientIP, apiKey, origin)
 	if err != nil {
 		return 0, 0, mapSubmitError(err)
 	}
