@@ -135,7 +135,8 @@ func Test_GetLLMOverview_WithBuiltHours_MatchesTheRawAnswerForEveryGrouping(t *t
 	require.NoError(t, err)
 	t.Cleanup(func() { aicontent.ForgetCached(project.ID) })
 
-	hour := time.Now().UTC().Truncate(time.Hour).Add(-4 * time.Hour)
+	// Ends an hour ago: an hour that has only just closed is not built yet.
+	hour := time.Now().UTC().Truncate(time.Hour).Add(-5 * time.Hour)
 	for _, base := range []time.Time{
 		hour.Add(-10 * time.Minute), hour.Add(30 * time.Minute), hour.Add(time.Hour), // spans across the boundary
 		hour.Add(2*time.Hour + 15*time.Minute), hour.Add(3*time.Hour + 45*time.Minute),
