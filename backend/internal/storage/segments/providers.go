@@ -29,8 +29,12 @@ const (
 	// supportedSchemes is what OBJECT_STORAGE_URL may start with (mem:// is
 	// for tests).
 	supportedSchemes = "s3://, gs://, azblob:// or file://"
-	// gcsMaxAttempts: how often one GCS request is tried, about 15 s in all.
+	// gcsMaxAttempts: how often one GCS request is tried, up to 15 s in all.
 	gcsMaxAttempts = 5
+	// gcsUploadMaxAttempts is more than fit in any upload's own timeout.
+	gcsUploadMaxAttempts = 100
+	// gcsUploadChunk is the GCS client's own chunk size.
+	gcsUploadChunk = 16 << 20
 	// azureBlobNotFound is Azure's code for a missing blob, as opposed to a
 	// missing container or account.
 	azureBlobNotFound = "BlobNotFound"
@@ -80,12 +84,37 @@ func NewObjectStore(ctx context.Context, bucketURL string) (*ObjectStore, error)
 		// is idempotent in general. Obzly's are: a key's contents never change
 		// and a repeated delete is fine.
 		var client *storage.Client
-		store.sizeUploadBuffer = true
+		store.isGCS = true
 		if bucket.As(&client) {
 			client.SetRetry(storage.WithPolicy(storage.RetryAlways), storage.WithMaxAttempts(gcsMaxAttempts))
 		}
 	}
 	return store, nil
+}
+
+// gcsWriterOptions are for uploading an object of size bytes.
+func gcsWriterOptions(size int64) *blob.WriterOptions {
+	return &blob.WriterOptions{
+		// The driver allocates a whole chunk for every object, so this fits a
+		// small one (one byte over, as a full chunk means that more may follow).
+		BufferSize: int(min(size+1, gcsUploadChunk)),
+		// Retry until the upload's timeout or the stall watchdog ends it: three
+		// failed uploads of a merge leave its segments unmerged for good. An
+		// upload's retries start 100 ms apart, so gcsMaxAttempts (which counts
+		// for uploads since storage v1.71.1) would be over within 1.5 s, and a
+		// chunk of a large one is given up after 32 s by default.
+		BeforeWrite: func(as func(any) bool) error {
+			var object **storage.ObjectHandle // before the writer, made from it
+			if as(&object) {
+				*object = (*object).Retryer(storage.WithMaxAttempts(gcsUploadMaxAttempts))
+			}
+			var writer *storage.Writer
+			if as(&writer) {
+				writer.ChunkRetryDeadline = transferStallTimeout
+			}
+			return nil
+		},
+	}
 }
 
 // checkGoogleCredentials fails without Application Default Credentials. The

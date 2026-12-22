@@ -63,9 +63,6 @@ const (
 	transferStallTimeout = 2 * time.Minute
 )
 
-// defaultUploadChunk is the GCS client's own chunk size.
-const defaultUploadChunk = 16 << 20
-
 var errTransferStalled = errors.New("object storage transfer stalled")
 
 // readOptions keep the AWS SDK from logging "Skipped validation of multipart
@@ -94,9 +91,8 @@ type ObjectStore struct {
 	// batchDeleteRefused: the S3-compatible store doesn't do DeleteObjects
 	// (Incus buckets, GCS's S3 interop), so DeleteBatch deletes one by one.
 	batchDeleteRefused atomic.Bool
-	// sizeUploadBuffer: the driver allocates a whole upload chunk (16 MB on
-	// GCS) for every object, however small, so Upload asks for less.
-	sizeUploadBuffer bool
+	// isGCS: uploads need gcsWriterOptions.
+	isGCS bool
 }
 
 // RefusedDeletesError: the store refused to delete some of a batch's objects,
@@ -139,15 +135,12 @@ func (o *ObjectStore) Upload(ctx context.Context, key, localPath string) (err er
 	ctx, progress, stop := watchTransfer(ctx, transferStallTimeout)
 	defer stop()
 	options := writerOptions(key)
-	if o.sizeUploadBuffer {
+	if o.isGCS {
 		info, err := file.Stat()
 		if err != nil {
 			return fmt.Errorf("failed to read the size of %q: %w", localPath, err)
 		}
-		if options == nil {
-			options = &blob.WriterOptions{}
-		}
-		options.BufferSize = uploadBufferSize(info.Size())
+		options = gcsWriterOptions(info.Size())
 	}
 	writer, err := o.bucket.NewWriter(ctx, key, options)
 	if err != nil {
@@ -554,12 +547,6 @@ func ObjectTags(key string) map[string]string {
 		"obzly-project": parts[1],
 		"obzly-level":   parts[5],
 	}
-}
-
-// uploadBufferSize fits an object of size bytes in one upload chunk (one byte
-// over, as a full chunk means that more may follow), up to defaultUploadChunk.
-func uploadBufferSize(size int64) int {
-	return int(min(size+1, defaultUploadChunk))
 }
 
 // writerOptions tags an S3 upload with ObjectTags; other stores ignore it.
