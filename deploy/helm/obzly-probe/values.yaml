@@ -50,7 +50,7 @@ browsers:
     # the maintainers of the library the probe drives it with.
     image:
       repository: docker.io/chromedp/headless-shell
-      tag: 160.0.8195.45@sha256:4e0b5aa7371da0f37d5aec4287254ee074753ad220a25206332a11459ae2e0b0
+      tag: 161.0.8212.0@sha256:ca060e1eff9381b0b81280c49a60a609850aafc7037dfcc33093622d31eeccf3
       pullPolicy: IfNotPresent
     command: [/headless-shell/headless-shell]
     # Its own sandbox. It needs unprivileged user namespaces, which the

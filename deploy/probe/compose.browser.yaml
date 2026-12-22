@@ -23,7 +23,7 @@ services:
   # Shares the probe's network, so its DevTools port is reachable from the probe only. It gets none
   # of the probe's settings.
   chromium:
-    image: chromedp/headless-shell:160.0.8195.45@sha256:4e0b5aa7371da0f37d5aec4287254ee074753ad220a25206332a11459ae2e0b0
+    image: chromedp/headless-shell:161.0.8212.0@sha256:ca060e1eff9381b0b81280c49a60a609850aafc7037dfcc33093622d31eeccf3
     restart: unless-stopped
     depends_on: [probe]
     network_mode: service:probe
