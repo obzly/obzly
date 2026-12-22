@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"obzly/internal/storage/segments"
@@ -48,6 +49,8 @@ type MetricCompactor struct {
 	// publisher uploads each merge before it replaces its sources (nil
 	// without object storage).
 	publisher segments.Publisher
+	// foldRetries: per project, the periods whose partials failed.
+	foldRetries sync.Map
 }
 
 type Option func(*options)
@@ -133,29 +136,35 @@ func (c *MetricCompactor) rollupColdSegments(projectID uuid.UUID, records []*seg
 		return err
 	}
 
-	done := 0
+	var lacking []*segments.SegmentRecord
 	for _, record := range records {
-		if done >= rollupBudget {
-			return nil
-		}
-		if record.Level != segments.LevelCold {
-			continue
-		}
-		if missing := missingRollups(built, record); len(missing) > 0 {
-			done++
-			if err := c.rollUp(record, missing); err != nil && !errors.Is(err, errNotReadable) {
-				return err
-			}
+		if record.Level == segments.LevelCold && len(missingRollups(built, record)) > 0 {
+			lacking = append(lacking, record)
 		}
 	}
-	return nil
+	var errs []error
+	done := 0
+	// One that keeps failing waits (Compactable), so the others get their turn.
+	for _, record := range segments.Compactable(lacking, time.Now().UTC()) {
+		if done >= rollupBudget {
+			break
+		}
+		err := c.rollUp(record, missingRollups(built, record))
+		if errors.Is(err, errNotReadable) {
+			continue
+		}
+		done++
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
 // AgeOut retires raw samples older than rawBefore, 1-minute partials past
 // METRICS_PARTIALS_1M_DAYS, and rollups and the series stream older than
-// rollupsBefore (the same time for no aging). A raw segment aging out gets its rollups first (kept for
-// the next pass if that fails), marked aged so queries read them as the
-// only data for that time.
+// rollupsBefore (the same time for no aging). A raw segment aging out gets its
+// rollups first, marked aged so queries read them as the only data for that
+// time. It is kept until it has them, and tried again as merges are
+// (MaxCompactionAttempts).
 func (c *MetricCompactor) AgeOut(projectID uuid.UUID, rawBefore, rollupsBefore time.Time) (int, error) {
 	if rollupsBefore.After(rawBefore) {
 		rollupsBefore = rawBefore
@@ -195,13 +204,22 @@ func (c *MetricCompactor) AgeOut(projectID uuid.UUID, rawBefore, rollupsBefore t
 			return 0, err
 		}
 		var aged []string
+		var lacking, rolledUp []*segments.SegmentRecord
 		for _, record := range aging {
-			if missing := missingRollups(built, record); len(missing) > 0 {
-				if err := c.rollUp(record, missing); err != nil {
-					errs = append(errs, fmt.Errorf("segment %s kept until its rollups exist: %w", record.ID, err))
-					continue
-				}
+			if len(missingRollups(built, record)) > 0 {
+				lacking = append(lacking, record)
+			} else {
+				rolledUp = append(rolledUp, record)
 			}
+		}
+		for _, record := range segments.Compactable(lacking, time.Now().UTC()) {
+			if err := c.rollUp(record, missingRollups(built, record)); err != nil {
+				errs = append(errs, fmt.Errorf("segment %s kept until its rollups exist: %w", record.ID, err))
+				continue
+			}
+			rolledUp = append(rolledUp, record)
+		}
+		for _, record := range rolledUp {
 			aged = append(aged, record.ID.String())
 			expired = append(expired, record)
 		}
@@ -272,29 +290,42 @@ func missingRollups(built map[string]map[string]*segments.SegmentRecord, record 
 	return missing
 }
 
-// rollUp builds record's missing rollups.
+// rollUp builds record's missing rollups, counting the try on record as a
+// merge does (RecordCompactionAttempt).
 func (c *MetricCompactor) rollUp(record *segments.SegmentRecord, missing []string) error {
-	ready, err := segments.EnsureLocalFiles(context.Background(), c.objectStore, []*segments.SegmentRecord{record})
+	counted := []*segments.SegmentRecord{record}
+	ready, err := segments.EnsureMergeFiles(context.Background(), c.segmentRepo, c.objectStore, counted)
 	if err != nil {
 		return err
 	}
 	if !ready {
 		return fmt.Errorf("segment %s: %w", record.ID, errNotReadable)
 	}
+	if err := c.segmentRepo.RecordCompactionAttempt(counted); err != nil {
+		return fmt.Errorf("failed to record rollup attempt: %w", err)
+	}
+	empty := false
 	for _, stream := range missing {
 		rollup, err := c.compactor.BuildRollup(record, stream, c.dataDir)
 		if err != nil {
-			return err
+			return errors.Join(err, c.segmentRepo.RecordCompactionFailure(counted))
 		}
 		if rollup == nil {
+			empty = true
 			continue
 		}
 		if err := c.segmentRepo.Create(segments.FromSegment(*rollup)); err != nil {
 			_ = os.Remove(rollup.Path)
-			return fmt.Errorf("failed to record rollup: %w", err)
+			return errors.Join(fmt.Errorf("failed to record rollup: %w", err),
+				c.segmentRepo.RecordCompactionOutage(counted))
 		}
 	}
-	return nil
+	if empty {
+		// Still missing next pass: it waits like a failed one, or it would
+		// take every pass's turn.
+		return c.segmentRepo.RecordCompactionFailure(counted)
+	}
+	return c.segmentRepo.ResetCompactionAttempts(record)
 }
 
 func (c *MetricCompactor) compactStream(projectID uuid.UUID, stream string, result *CompactionResult) error {
@@ -382,6 +413,7 @@ func (c *MetricCompactor) DeleteAllForProject(projectID uuid.UUID) (int, error) 
 		}
 		all = append(all, records...)
 	}
+	c.foldRetries.Delete(projectID)
 	return len(all), c.deleteSegmentData(all)
 }
 

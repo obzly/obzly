@@ -225,6 +225,16 @@ func (r *SegmentRepository) RecordCompactionOutage(records []*SegmentRecord) err
 	return nil
 }
 
+// ResetCompactionAttempts forgets the counted tries of a segment that stays
+// (its rollups were built; a merged one's row is gone).
+func (r *SegmentRepository) ResetCompactionAttempts(record *SegmentRecord) error {
+	if err := byRecords(storage.GetDb().Model(&SegmentRecord{}), []*SegmentRecord{record}).
+		UpdateColumns(map[string]any{"compaction_attempts": 0, "compaction_retry_at": nil}).Error; err != nil {
+		return fmt.Errorf("failed to reset compaction attempts: %w", err)
+	}
+	return nil
+}
+
 // MarkRollupsAged flags the rollups built from sourceIDs as aged, before
 // retention retires those sources.
 func (r *SegmentRepository) MarkRollupsAged(projectID uuid.UUID, sourceIDs []string) error {

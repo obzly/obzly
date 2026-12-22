@@ -13,6 +13,7 @@ import (
 	spans_core "obzly/internal/features/spans/core"
 	"obzly/internal/storage/segments"
 	"obzly/internal/telemetry"
+	"obzly/internal/util/logger"
 	obzly_sampling "obzly/internal/util/sampling"
 
 	"github.com/google/uuid"
@@ -100,6 +101,7 @@ func (c *SpanCompactor) CompactSmallSegments(
 	}
 
 	var mergeErrs []error
+	unreadable := map[uuid.UUID]bool{}
 	for _, planned := range plan.Merges {
 		group := planned.Records
 		ready, err := segments.EnsureMergeFiles(context.Background(), c.segmentRepo, c.objectStore, group)
@@ -112,23 +114,19 @@ func (c *SpanCompactor) CompactSmallSegments(
 			continue
 		}
 
-		var where string
-		var whereArgs []any
-		if planned.Level == segments.LevelCold && sampling.Active() {
-			day := dayOf(group[0])
-			// Every level's files of the day, cold ones included, which the
-			// compaction listing leaves out.
-			dayRecords, err := c.segmentRepo.ListSlimBetween(projectID, streamSpans, day, day.Add(24*time.Hour))
+		sampled := planned.Level == segments.LevelCold && sampling.Active()
+		var siblings []*segments.SegmentRecord
+		if sampled {
+			siblings, err = c.daySiblings(projectID, dayOf(group[0]))
 			if err != nil {
-				return result, fmt.Errorf("failed to list the day's segments: %w", err)
+				return result, err
 			}
-			var siblings []*segments.SegmentRecord
-			for _, record := range dayRecords {
-				if dayOf(record).Equal(day) {
-					siblings = append(siblings, record)
-				}
+			for _, record := range group {
+				// Fetched just now, and samplingFilter must see its spans. One
+				// that is damaged after all fails its own merge.
+				delete(unreadable, record.ID)
 			}
-			ready, err := segments.EnsureLocalFiles(context.Background(), c.objectStore, siblings)
+			ready, err := c.ensureSiblings(siblings, unreadable)
 			if err != nil {
 				// The group's own files are here, so it isn't to blame.
 				mergeErrs = append(mergeErrs, err,
@@ -138,7 +136,6 @@ func (c *SpanCompactor) CompactSmallSegments(
 			if !ready {
 				continue
 			}
-			where, whereArgs = samplingFilter(siblings, sampling)
 		}
 
 		if err := c.segmentRepo.LoadStats(group); err != nil {
@@ -147,14 +144,32 @@ func (c *SpanCompactor) CompactSmallSegments(
 		if err := c.segmentRepo.RecordCompactionAttempt(group); err != nil {
 			return result, fmt.Errorf("failed to record compaction attempt: %w", err)
 		}
-		merged, err := c.compactor.MergeSegmentsWhere(group, c.dataDir, planned.Level, where, whereArgs)
+		merge := func() (*segments.Segment, error) {
+			var where string
+			var whereArgs []any
+			if sampled {
+				where, whereArgs = samplingFilter(siblings, unreadable, sampling)
+			}
+			return c.compactor.MergeSegmentsWhere(group, c.dataDir, planned.Level, where, whereArgs)
+		}
+		merged, err := merge()
+		recordFailure := c.segmentRepo.RecordCompactionFailure
+		if err != nil {
+			found, checkErr := c.findUnreadable(siblings, group, unreadable)
+			if checkErr != nil {
+				err = errors.Join(err, checkErr)
+				recordFailure = c.segmentRepo.RecordCompactionOutage
+			} else if found {
+				merged, err = merge()
+			}
+		}
 		if err != nil {
 			// The other groups still merge; this one is retried (MaxCompactionAttempts).
 			mergeErrs = append(mergeErrs, fmt.Errorf("failed to merge segment group: %w", err),
-				c.segmentRepo.RecordCompactionFailure(group))
+				recordFailure(group))
 			continue
 		}
-		if where != "" {
+		if sampled {
 			var inputRows int64
 			for _, record := range group {
 				inputRows += record.RowCount
@@ -181,6 +196,82 @@ func (c *SpanCompactor) CompactSmallSegments(
 	}
 
 	return result, errors.Join(mergeErrs...)
+}
+
+// daySiblings is every file of day, at any level: cold ones too, which the
+// compaction listing leaves out.
+func (c *SpanCompactor) daySiblings(projectID uuid.UUID, day time.Time) ([]*segments.SegmentRecord, error) {
+	records, err := c.segmentRepo.ListSlimBetween(projectID, streamSpans, day, day.Add(24*time.Hour))
+	if err != nil {
+		return nil, fmt.Errorf("failed to list the day's segments: %w", err)
+	}
+	var siblings []*segments.SegmentRecord
+	for _, record := range records {
+		if dayOf(record).Equal(day) {
+			siblings = append(siblings, record)
+		}
+	}
+	return siblings, nil
+}
+
+// ensureSiblings is EnsureLocalFiles for a day's files, adding the ones that
+// are gone for good to unreadable. False too when one was replaced since the
+// day was listed: the next pass lists it again.
+func (c *SpanCompactor) ensureSiblings(
+	siblings []*segments.SegmentRecord, unreadable map[uuid.UUID]bool,
+) (bool, error) {
+	for _, record := range siblings {
+		if unreadable[record.ID] {
+			continue
+		}
+		ready, err := segments.EnsureLocalFiles(context.Background(), c.objectStore, []*segments.SegmentRecord{record})
+		switch {
+		case segments.IsNotFound(err), !ready && err == nil && c.objectStore == nil:
+			if listed, err := c.segmentRepo.Exists(record); err != nil || !listed {
+				return false, err
+			}
+			markUnreadable(record, unreadable)
+		case err != nil || !ready:
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// findUnreadable adds the damaged ones among siblings, group's own aside, to
+// unreadable, and reports whether there are any new. It reads the files, so
+// only after a failed merge. An error when one was replaced since the day was
+// listed (the legacy rewrite deletes its source at once).
+func (c *SpanCompactor) findUnreadable(
+	siblings, group []*segments.SegmentRecord, unreadable map[uuid.UUID]bool,
+) (bool, error) {
+	own := make(map[uuid.UUID]bool, len(group))
+	for _, record := range group {
+		own[record.ID] = true
+	}
+	found := false
+	for _, record := range siblings {
+		if own[record.ID] || unreadable[record.ID] ||
+			!c.compactor.Unreadable(record, "trace_id", "status_code", "start_time", "end_time") {
+			continue
+		}
+		listed, err := c.segmentRepo.Exists(record)
+		if err != nil {
+			return false, fmt.Errorf("failed to look up segment %s: %w", record.ID, err)
+		}
+		if !listed {
+			return false, fmt.Errorf("segment %s of the day was replaced meanwhile", record.ID)
+		}
+		markUnreadable(record, unreadable)
+		found = true
+	}
+	return found, nil
+}
+
+func markUnreadable(record *segments.SegmentRecord, unreadable map[uuid.UUID]bool) {
+	unreadable[record.ID] = true
+	logger.GetLogger().Warn("Spans segment can't be read - traces of its time are kept without sampling",
+		"segmentId", record.ID, "projectId", record.ProjectID, "from", record.MinTime, "to", record.MaxTime)
 }
 
 // EnforceRetention deletes every segment for the project whose newest span
@@ -260,22 +351,33 @@ func (c *SpanCompactor) MigrateLegacySegment(ctx context.Context, record *segmen
 // decides each trace the same way, so a trace is kept or dropped whole.
 // The hash (util/sampling) is the one log head sampling uses, and unlike
 // DuckDB's hash() the same on every version.
-func samplingFilter(siblings []*segments.SegmentRecord, sampling spans_core.SpanSampling) (string, []any) {
-	paths := make([]string, len(siblings))
-	for i, record := range siblings {
-		paths[i] = record.Path
+//
+// An unreadable sibling may hold a trace's only error, so every trace with a
+// readable span overlapping its time is kept too: failing instead would keep
+// the day from ever merging.
+func samplingFilter(
+	siblings []*segments.SegmentRecord, unreadable map[uuid.UUID]bool, sampling spans_core.SpanSampling,
+) (string, []any) {
+	var paths []string
+	keep := "status_code = ?"
+	keepArgs := []any{string(spans_core.StatusCodeError)}
+	if sampling.SlowMs > 0 {
+		keep += " OR date_diff('millisecond', start_time, end_time) >= ?"
+		keepArgs = append(keepArgs, sampling.SlowMs)
+	}
+	for _, record := range siblings {
+		if !unreadable[record.ID] {
+			paths = append(paths, record.Path)
+			continue
+		}
+		// The catalog's times are rounded to microseconds, start_time isn't.
+		keep += " OR (greatest(start_time, end_time) >= ? AND start_time <= ?)"
+		keepArgs = append(keepArgs, record.MinTime.Add(-time.Millisecond), record.MaxTime.Add(time.Millisecond))
 	}
 	dayFiles, dayArgs := segments.ParquetFilesExpr(paths)
-	where := "coalesce(trace_id, '') = '' OR " + obzly_sampling.SQLBucket("trace_id") + " < ? " +
-		"OR trace_id IN (SELECT trace_id FROM " + dayFiles + " WHERE status_code = ?"
-	args := []any{obzly_sampling.Threshold(sampling.Rate)}
-	args = append(args, dayArgs...)
-	args = append(args, string(spans_core.StatusCodeError))
-	if sampling.SlowMs > 0 {
-		where += " OR date_diff('millisecond', start_time, end_time) >= ?"
-		args = append(args, sampling.SlowMs)
-	}
-	return where + ")", args
+	args := append([]any{obzly_sampling.Threshold(sampling.Rate)}, dayArgs...)
+	return "coalesce(trace_id, '') = '' OR " + obzly_sampling.SQLBucket("trace_id") + " < ? " +
+		"OR trace_id IN (SELECT trace_id FROM " + dayFiles + " WHERE " + keep + ")", append(args, keepArgs...)
 }
 
 // dayOf is the UTC day a cold file holds: that of its earliest row.

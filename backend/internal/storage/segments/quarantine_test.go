@@ -114,3 +114,13 @@ func Test_CommitMerge_ASourceIsGone_TheOthersDoNotWaitAsAfterACrash(t *testing.T
 	require.NotNil(t, stored[0].CompactionRetryAt)
 	require.WithinDuration(t, time.Now().Add(time.Hour), *stored[0].CompactionRetryAt, time.Minute)
 }
+
+func Test_FailedRetryWait_StartsAfterMaxAttemptsAndDoublesToADay(t *testing.T) {
+	for tries, want := range map[int]time.Duration{
+		0: 0, segments.MaxCompactionAttempts - 1: 0, segments.MaxCompactionAttempts: time.Hour,
+		segments.MaxCompactionAttempts + 1: 2 * time.Hour, segments.MaxCompactionAttempts + 5: 24 * time.Hour,
+		1000: 24 * time.Hour,
+	} {
+		require.Equal(t, want, segments.FailedRetryWait(tries), "tries %d", tries)
+	}
+}

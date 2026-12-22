@@ -27,7 +27,7 @@ const (
 	maxCrashedMergeWait = 7 * 24 * time.Hour
 )
 
-// Compactable drops the segments waiting for their next merge
+// Compactable drops the segments waiting for their next merge or rollup
 // (MaxCompactionAttempts). They stay queryable meanwhile.
 func Compactable(records []*SegmentRecord, now time.Time) []*SegmentRecord {
 	kept := make([]*SegmentRecord, 0, len(records))
@@ -44,7 +44,7 @@ func Compactable(records []*SegmentRecord, now time.Time) []*SegmentRecord {
 		}
 	}
 	if len(waiting) > 0 {
-		logger.GetLogger().Warn("segments left out of compaction for now after repeated failed merges",
+		logger.GetLogger().Warn("segments left out of compaction for now after repeated failures",
 			"stream", records[0].Stream, "projectId", records[0].ProjectID, "count", len(waiting),
 			"nextRetry", nextRetry.UTC(), "segmentIds", waiting[:min(len(waiting), 10)])
 	}
@@ -71,6 +71,16 @@ func EnsureMergeFiles(
 		record = repo.RecordCompactionFailure
 	}
 	return false, errors.Join(err, repo.RecordCompactionAttempt(group), record(group))
+}
+
+// FailedRetryWait is how long something without a catalog row to count on
+// waits after failing tries times: none before MaxCompactionAttempts, then as
+// RecordCompactionFailure.
+func FailedRetryWait(tries int) time.Duration {
+	if tries < MaxCompactionAttempts {
+		return 0
+	}
+	return min(failedMergeWait<<min(tries-MaxCompactionAttempts, 10), maxFailedMergeWait)
 }
 
 // retryAfter is the time of the next merge of a segment tried attempts (an SQL
