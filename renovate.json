@@ -99,6 +99,16 @@
       "allowedVersions": "/^v?1\\.11\\.0$|^v?2\\.30\\./"
     },
     {
+      "description": "TypeScript 7 is installed under an alias (@typescript/native) beside the 6.x typescript-eslint needs. Renovate updates the lockfile as `typescript@<version>`, which replaces the 6.x and fails the whole npm update - hold it and bump it by hand: npm install -D @typescript/native@npm:typescript@<version>",
+      "matchManagers": [
+        "npm"
+      ],
+      "matchDepNames": [
+        "@typescript/native"
+      ],
+      "allowedVersions": "<=7.0.2"
+    },
+    {
       "description": "Images stay pinned by digest (tag@sha256): Dockerfile base images, the Helm charts and Compose files, and the regex manager's manifests; Renovate moves the digest with the tag",
       "matchManagers": [
         "dockerfile",
