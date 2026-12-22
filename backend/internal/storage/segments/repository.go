@@ -180,13 +180,49 @@ func (r *SegmentRepository) SetLevel(records []*SegmentRecord, level int) error 
 
 // RecordCompactionAttempt counts a merge of records before it runs, since a
 // crash during it can't count it afterwards. A merge that succeeds replaces
-// the rows, so only failed attempts stay counted.
+// the rows, so only failed attempts stay counted. The next try is set as after
+// a crash; RecordCompactionFailure and RecordCompactionOutage bring it forward.
 func (r *SegmentRepository) RecordCompactionAttempt(records []*SegmentRecord) error {
 	if len(records) == 0 {
 		return nil
 	}
 	return byRecords(storage.GetDb().Model(&SegmentRecord{}), records).
-		UpdateColumn("compaction_attempts", gorm.Expr("compaction_attempts + 1")).Error
+		UpdateColumns(map[string]any{
+			"compaction_attempts": gorm.Expr("compaction_attempts + 1"),
+			"compaction_retry_at": retryAfter("compaction_attempts + 1", crashedMergeWait, maxCrashedMergeWait),
+		}).Error
+}
+
+// RecordCompactionFailure sets the next try of records whose counted merge
+// failed without taking the process down.
+func (r *SegmentRepository) RecordCompactionFailure(records []*SegmentRecord) error {
+	if len(records) == 0 {
+		return nil
+	}
+	if err := byRecords(storage.GetDb().Model(&SegmentRecord{}), records).
+		UpdateColumn("compaction_retry_at",
+			retryAfter("compaction_attempts", failedMergeWait, maxFailedMergeWait)).Error; err != nil {
+		return fmt.Errorf("failed to record the failed merge: %w", err)
+	}
+	return nil
+}
+
+// RecordCompactionOutage is RecordCompactionFailure for a merge its files are
+// not to blame for (storage or the catalog failed): however long that lasts,
+// they are tried again soon and merged whole. With the catalog itself down this
+// can't be written either, and the wait stays the one after a crash.
+func (r *SegmentRepository) RecordCompactionOutage(records []*SegmentRecord) error {
+	if len(records) == 0 {
+		return nil
+	}
+	if err := byRecords(storage.GetDb().Model(&SegmentRecord{}), records).
+		UpdateColumns(map[string]any{
+			"compaction_attempts": gorm.Expr("least(compaction_attempts, ?)", MaxCompactionAttempts),
+			"compaction_retry_at": gorm.Expr("now() + interval '1 second' * ?", failedMergeWait.Seconds()),
+		}).Error; err != nil {
+		return fmt.Errorf("failed to record the failed merge: %w", err)
+	}
+	return nil
 }
 
 // MarkRollupsAged flags the rollups built from sourceIDs as aged, before
@@ -314,7 +350,7 @@ func (r *SegmentRepository) ListByProject(projectID uuid.UUID, stream string) ([
 // Records listed this way carry slimStats; LoadStats fills in the rest.
 const planningColumns = "id, project_id, stream, path, row_count, size_bytes, raw_size_bytes, min_time, " +
 	"max_time, created_at, uploaded_at, object_key, schema_version, level, writer_id, compaction_attempts, " +
-	"ingest_seqs, acked_at, CASE WHEN stats IS NULL THEN NULL ELSE jsonb_strip_nulls(jsonb_build_object(" +
+	"compaction_retry_at, ingest_seqs, acked_at, CASE WHEN stats IS NULL THEN NULL ELSE jsonb_strip_nulls(jsonb_build_object(" +
 	"'source', stats->'source', 'aged', stats->'aged', 'token_bloom', stats->'token_bloom', " +
 	"'trace_bloom', stats->'trace_bloom', 'promoted_full', stats->'promoted_full')) END AS stats"
 

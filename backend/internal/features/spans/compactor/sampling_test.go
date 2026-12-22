@@ -1,21 +1,26 @@
 package spans_compactor_test
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"math/rand"
+	"os"
 	"testing"
 	"time"
 
 	spans_compactor "obzly/internal/features/spans/compactor"
 	spans_core "obzly/internal/features/spans/core"
 	spans_ingester "obzly/internal/features/spans/ingester"
+	spans_uploader "obzly/internal/features/spans/uploader"
+	"obzly/internal/storage"
 	"obzly/internal/storage/segments"
 	test_utils "obzly/internal/util/testing"
 
 	"github.com/google/uuid"
 	_ "github.com/marcboeker/go-duckdb/v2"
 	"github.com/stretchr/testify/require"
+	_ "gocloud.dev/blob/memblob"
 )
 
 const fanOut = 6
@@ -186,4 +191,51 @@ func spansPerTrace(t *testing.T, projectID uuid.UUID) map[string]int {
 		counts[traceID] = n
 	}
 	return counts
+}
+
+// Sampling a day reads all its files, also those of other merges: one that
+// is lost says nothing about the group being merged.
+func Test_CompactSmallSegments_ASampledDaysOtherFileIsLost_IsAnOutageForTheGroup(t *testing.T) {
+	test_utils.UseIsolatedSegmentWriter(t)
+	dataDir := t.TempDir()
+	projectID := uuid.New()
+	dayOne := time.Now().UTC().AddDate(0, 0, -4).Truncate(24 * time.Hour).Add(time.Hour)
+	seedTinySegments(t, dataDir, projectID, 3, dayOne)
+	seedTinySegments(t, dataDir, projectID, 2, dayOne.AddDate(0, 0, 1))
+	store, err := segments.NewObjectStore(context.Background(), "mem://")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	_, err = spans_uploader.NewSpanUploader(store).UploadPending(context.Background(), 10)
+	require.NoError(t, err)
+	repo := &segments.SegmentRepository{}
+	records, err := repo.ListByProject(projectID, "spans")
+	require.NoError(t, err)
+	require.Len(t, records, 5)
+	lost, group := records[0], records[1:3]
+	require.NoError(t, repo.SetLevel([]*segments.SegmentRecord{lost}, segments.LevelCold))
+	require.NoError(t, repo.SetLevel(records[1:], segments.LevelCompacted))
+	for range segments.MaxCompactionAttempts {
+		require.NoError(t, repo.RecordCompactionAttempt(group))
+	}
+	require.NoError(t, storage.GetDb().Exec(
+		"UPDATE stream_segments SET compaction_retry_at = NULL WHERE project_id = ?", projectID).Error)
+	require.NoError(t, os.Remove(lost.Path))
+	require.NoError(t, store.Delete(context.Background(), lost.ObjectKey))
+	compactor, err := spans_compactor.NewSpanCompactor(dataDir, spans_compactor.WithObjectStore(store))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = compactor.Close() })
+
+	result, err := compactor.CompactSmallSegments(projectID, spans_core.SpanSampling{Rate: 0.5})
+
+	require.Error(t, err)
+	require.Equal(t, 1, result.MergedGroups, "the other day still merges")
+	after, err := repo.ListByProject(projectID, "spans")
+	require.NoError(t, err)
+	require.Len(t, after, 4)
+	require.Zero(t, after[0].CompactionAttempts)
+	for _, record := range after[1:3] {
+		require.Equal(t, segments.MaxCompactionAttempts, record.CompactionAttempts)
+		require.NotNil(t, record.CompactionRetryAt)
+		require.WithinDuration(t, time.Now().Add(time.Hour), *record.CompactionRetryAt, time.Minute)
+	}
 }

@@ -98,17 +98,18 @@ func (c *MetricCompactor) Close() error {
 func (c *MetricCompactor) CompactSmallSegments(projectID uuid.UUID) (*CompactionResult, error) {
 	segments.SweepDue(c.objectStore, allStreams)
 	result := &CompactionResult{}
+	var errs []error
 	for _, stream := range streams {
-		if err := c.compactStream(projectID, stream, result); err != nil {
-			return result, err
-		}
+		// A failed merge holds up neither the other stream nor the rollups.
+		errs = append(errs, c.compactStream(projectID, stream, result))
 	}
 	// One listing (after the merges) serves both.
 	records, err := c.segmentRepo.ListSlim(projectID, "metrics")
 	if err != nil {
-		return result, fmt.Errorf("failed to list segments: %w", err)
+		return result, errors.Join(append(errs, fmt.Errorf("failed to list segments: %w", err))...)
 	}
-	return result, errors.Join(c.rollupColdSegments(projectID, records), c.buildPartials(projectID, records))
+	return result, errors.Join(append(errs,
+		c.rollupColdSegments(projectID, records), c.buildPartials(projectID, records))...)
 }
 
 // RollupColdSegments builds the 5m and 1h rollups of cold (L2) metrics
@@ -302,7 +303,8 @@ func (c *MetricCompactor) compactStream(projectID uuid.UUID, stream string, resu
 		return fmt.Errorf("failed to list segments: %w", err)
 	}
 
-	plan := segments.PlanCompaction(segments.Compactable(records), time.Now().UTC())
+	now := time.Now().UTC()
+	plan := segments.PlanCompaction(segments.Compactable(records, now), now)
 	if err := c.segmentRepo.SetLevel(plan.Promote, segments.LevelCompacted); err != nil {
 		return fmt.Errorf("failed to promote segments: %w", err)
 	}
@@ -310,9 +312,10 @@ func (c *MetricCompactor) compactStream(projectID uuid.UUID, stream string, resu
 	var mergeErrs []error
 	for _, planned := range plan.Merges {
 		group := planned.Records
-		ready, err := segments.EnsureLocalFiles(context.Background(), c.objectStore, group)
+		ready, err := segments.EnsureMergeFiles(context.Background(), c.segmentRepo, c.objectStore, group)
 		if err != nil {
-			return err
+			mergeErrs = append(mergeErrs, err)
+			continue
 		}
 		if !ready {
 			// Another replica's segment, not uploaded yet: next pass.
@@ -327,9 +330,9 @@ func (c *MetricCompactor) compactStream(projectID uuid.UUID, stream string, resu
 		}
 		merged, err := c.compactor.MergeSegmentsAt(group, c.dataDir, planned.Level)
 		if err != nil {
-			// The other groups still merge; this one is retried until
-			// MaxCompactionAttempts.
-			mergeErrs = append(mergeErrs, fmt.Errorf("failed to merge segment group: %w", err))
+			// The other groups still merge; this one is retried (MaxCompactionAttempts).
+			mergeErrs = append(mergeErrs, fmt.Errorf("failed to merge segment group: %w", err),
+				c.segmentRepo.RecordCompactionFailure(group))
 			continue
 		}
 

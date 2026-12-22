@@ -93,7 +93,8 @@ func (c *SpanCompactor) CompactSmallSegments(
 
 	result := &CompactionResult{}
 
-	plan := segments.PlanCompaction(segments.Compactable(records), time.Now().UTC())
+	now := time.Now().UTC()
+	plan := segments.PlanCompaction(segments.Compactable(records, now), now)
 	if err := c.segmentRepo.SetLevel(plan.Promote, segments.LevelCompacted); err != nil {
 		return result, fmt.Errorf("failed to promote segments: %w", err)
 	}
@@ -101,9 +102,10 @@ func (c *SpanCompactor) CompactSmallSegments(
 	var mergeErrs []error
 	for _, planned := range plan.Merges {
 		group := planned.Records
-		ready, err := segments.EnsureLocalFiles(context.Background(), c.objectStore, group)
+		ready, err := segments.EnsureMergeFiles(context.Background(), c.segmentRepo, c.objectStore, group)
 		if err != nil {
-			return result, err
+			mergeErrs = append(mergeErrs, err)
+			continue
 		}
 		if !ready {
 			// Another replica's segment, not uploaded yet: next pass.
@@ -128,7 +130,10 @@ func (c *SpanCompactor) CompactSmallSegments(
 			}
 			ready, err := segments.EnsureLocalFiles(context.Background(), c.objectStore, siblings)
 			if err != nil {
-				return result, err
+				// The group's own files are here, so it isn't to blame.
+				mergeErrs = append(mergeErrs, err,
+					c.segmentRepo.RecordCompactionAttempt(group), c.segmentRepo.RecordCompactionOutage(group))
+				continue
 			}
 			if !ready {
 				continue
@@ -144,9 +149,9 @@ func (c *SpanCompactor) CompactSmallSegments(
 		}
 		merged, err := c.compactor.MergeSegmentsWhere(group, c.dataDir, planned.Level, where, whereArgs)
 		if err != nil {
-			// The other groups still merge; this one is retried until
-			// MaxCompactionAttempts.
-			mergeErrs = append(mergeErrs, fmt.Errorf("failed to merge segment group: %w", err))
+			// The other groups still merge; this one is retried (MaxCompactionAttempts).
+			mergeErrs = append(mergeErrs, fmt.Errorf("failed to merge segment group: %w", err),
+				c.segmentRepo.RecordCompactionFailure(group))
 			continue
 		}
 		if where != "" {

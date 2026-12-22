@@ -1,30 +1,82 @@
 package segments
 
 import (
+	"context"
+	"errors"
+	"time"
+
 	"obzly/internal/util/logger"
+
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // MaxCompactionAttempts: a segment whose merge failed, or crashed the process,
-// this many times is left out of compaction, so one bad file can't stall a
+// this many times waits before each further try, so one bad file can't stall a
 // project's compaction every pass.
 const MaxCompactionAttempts = 3
 
-// Compactable drops the segments that reached MaxCompactionAttempts. They
-// stay queryable, just never merged.
-func Compactable(records []*SegmentRecord) []*SegmentRecord {
+// The wait doubles with every further try, but is never final: most causes
+// (storage or disk trouble, restarts) pass. A merge that took the process down
+// waits far longer than one that only failed, since its next try may do so
+// again.
+const (
+	failedMergeWait     = time.Hour
+	maxFailedMergeWait  = 24 * time.Hour
+	crashedMergeWait    = 24 * time.Hour
+	maxCrashedMergeWait = 7 * 24 * time.Hour
+)
+
+// Compactable drops the segments waiting for their next merge
+// (MaxCompactionAttempts). They stay queryable meanwhile.
+func Compactable(records []*SegmentRecord, now time.Time) []*SegmentRecord {
 	kept := make([]*SegmentRecord, 0, len(records))
-	var skipped []string
+	var waiting []string
+	var nextRetry time.Time
 	for _, record := range records {
-		if record.CompactionAttempts >= MaxCompactionAttempts {
-			skipped = append(skipped, record.ID.String())
+		if !awaitsRetry(record, now) {
+			kept = append(kept, record)
 			continue
 		}
-		kept = append(kept, record)
+		waiting = append(waiting, record.ID.String())
+		if nextRetry.IsZero() || record.CompactionRetryAt.Before(nextRetry) {
+			nextRetry = *record.CompactionRetryAt
+		}
 	}
-	if len(skipped) > 0 {
-		logger.GetLogger().Warn("segments left out of compaction after repeated failed merges",
-			"stream", records[0].Stream, "projectId", records[0].ProjectID,
-			"count", len(skipped), "segmentIds", skipped[:min(len(skipped), 10)])
+	if len(waiting) > 0 {
+		logger.GetLogger().Warn("segments left out of compaction for now after repeated failed merges",
+			"stream", records[0].Stream, "projectId", records[0].ProjectID, "count", len(waiting),
+			"nextRetry", nextRetry.UTC(), "segmentIds", waiting[:min(len(waiting), 10)])
 	}
 	return kept
+}
+
+func awaitsRetry(record *SegmentRecord, now time.Time) bool {
+	return record.CompactionAttempts >= MaxCompactionAttempts &&
+		record.CompactionRetryAt != nil && now.Before(*record.CompactionRetryAt)
+}
+
+// EnsureMergeFiles is EnsureLocalFiles for a merge of group. A failed download
+// counts as a failed merge, so that one missing object doesn't hold up the
+// project's other merges every pass.
+func EnsureMergeFiles(
+	ctx context.Context, repo *SegmentRepository, store *ObjectStore, group []*SegmentRecord,
+) (bool, error) {
+	ready, err := EnsureLocalFiles(ctx, store, group)
+	if err == nil {
+		return ready, nil
+	}
+	record := repo.RecordCompactionOutage
+	if IsNotFound(err) {
+		record = repo.RecordCompactionFailure
+	}
+	return false, errors.Join(err, repo.RecordCompactionAttempt(group), record(group))
+}
+
+// retryAfter is the time of the next merge of a segment tried attempts (an SQL
+// expression) times: first after MaxCompactionAttempts, then doubling to most.
+func retryAfter(attempts string, first, most time.Duration) clause.Expr {
+	return gorm.Expr(
+		"now() + interval '1 second' * least(? * power(2, least(greatest("+attempts+" - ?, 0), 10)), ?)",
+		first.Seconds(), MaxCompactionAttempts, most.Seconds())
 }

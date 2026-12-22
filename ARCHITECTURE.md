@@ -1224,8 +1224,16 @@ minutes, and rows from before `writer_id` existed after 24 hours (`segments.Mark
 **Compaction attempts (2026-10-08).** A merge that crashed DuckDB killed the worker on every pass,
 so the project's small segments piled up until searches timed out. Each merge attempt is counted
 on its segments *before* it runs (`stream_segments.compaction_attempts`, so a crash still counts);
-segments at `MaxCompactionAttempts` (3) are left out of compaction and stay queryable, logged each
-pass. A failed merge no longer aborts the project's other groups and removes its partial file.
+from `MaxCompactionAttempts` (3) on a segment waits until `compaction_retry_at` before each further
+try, stays queryable and is logged each pass. A failed merge no longer aborts the project's other
+groups and removes its partial file.
+
+**Merge retries (2026-12-23).** Three attempts used to be final, so a 10-minute storage outage left
+segments unmerged for good. The wait is now 1 hour doubling to a day after a failed merge, and a day
+doubling to a week after one that took the worker down. The first retry is whole; each later one
+halves the group (`splitRetried`), so healthy files leave a bad one behind. An outage (upload,
+download, catalog) doesn't count past 3 and is tried whole every hour; if the catalog can't be
+written at that moment, the wait is the one after a crash.
 
 **What this session's HA work fixed** - four real cross-replica races, all closed via
 `internal/util/leaderlock` (a small Valkey-backed renewable lease - `SET NX PX` to acquire, a

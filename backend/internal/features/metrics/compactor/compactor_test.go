@@ -1,6 +1,7 @@
 package metrics_compactor_test
 
 import (
+	"os"
 	"testing"
 	"time"
 
@@ -113,4 +114,32 @@ func Test_CompactSmallSegments_MergesConsecutiveSmallSegmentsIntoOne(t *testing.
 	require.NoError(t, err)
 	require.Len(t, remaining, 1)
 	require.EqualValues(t, 4, remaining[0].RowCount)
+}
+
+func Test_CompactSmallSegments_MergeFails_RetriesSoonerThanAfterACrash(t *testing.T) {
+	dataDir := t.TempDir()
+	projectID := uuid.New()
+	seedTinySegments(t, dataDir, projectID, 3, time.Now().UTC())
+	segmentRepo := &segments.SegmentRepository{}
+	records, err := segmentRepo.ListByProject(projectID, "metrics")
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(records[0].Path, []byte("not parquet"), 0o644))
+	compactor, err := metrics_compactor.NewMetricCompactor(dataDir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = compactor.Close() })
+	test_utils.AgeSegments(t, projectID, "metrics", 48*time.Hour)
+	test_utils.AgeSegments(t, projectID, "metrics_series", 48*time.Hour)
+
+	result, err := compactor.CompactSmallSegments(projectID)
+
+	require.Error(t, err)
+	require.Equal(t, 1, result.MergedGroups, "the series stream still merges")
+	after, err := segmentRepo.ListByProject(projectID, "metrics")
+	require.NoError(t, err)
+	require.Len(t, after, 3)
+	for _, record := range after {
+		require.Equal(t, 1, record.CompactionAttempts)
+		require.NotNil(t, record.CompactionRetryAt)
+		require.WithinDuration(t, time.Now().Add(time.Hour), *record.CompactionRetryAt, time.Minute)
+	}
 }

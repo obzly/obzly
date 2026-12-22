@@ -42,6 +42,9 @@ type SegmentRecord struct {
 	// CompactionAttempts: merges of this segment started and not completed
 	// (see RecordCompactionAttempt); a merged-away segment's row is gone.
 	CompactionAttempts int `json:"compactionAttempts" gorm:"column:compaction_attempts"`
+	// CompactionRetryAt: from MaxCompactionAttempts on, when it may merge
+	// again; nil is now.
+	CompactionRetryAt *time.Time `json:"compactionRetryAt,omitempty" gorm:"column:compaction_retry_at"`
 
 	// IngestSeqs: the JetStream batches whose rows it holds, until their
 	// acks are confirmed (see IngestSeqs); AckedAt: when they were.
