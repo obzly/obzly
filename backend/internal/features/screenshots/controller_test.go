@@ -86,6 +86,43 @@ func Test_Screenshot_UploadsBeyondTheRate_AreRefused(t *testing.T) {
 	assert.Positive(t, refused)
 }
 
+func Test_Screenshot_PassedRunsUploads_LeaveFailuresTheirRate(t *testing.T) {
+	f := newFixture(t, "")
+	picture := testPicture(t)
+	refused := 0
+	for range uploadBurst/uploadCost + 5 {
+		if f.postTo(report.ScreenshotPath+"?passed=true", f.key, picture).Code == http.StatusTooManyRequests {
+			refused++
+		}
+	}
+	require.Positive(t, refused)
+	f.upload(t, f.key, picture, http.StatusOK)
+}
+
+func Test_Sweep_TooManyPassedPictures_NeverPushOutAFailures(t *testing.T) {
+	f := newFixture(t, "")
+	failure := f.upload(t, f.key, testPicture(t), http.StatusOK)
+	answer := f.postTo(report.ScreenshotPath+"?passed=true", f.key, testPicture(t))
+	require.Equal(t, http.StatusOK, answer.Code, answer.Body.String())
+	db := storage.GetDb()
+	require.NoError(t, db.Exec("UPDATE synthetic_screenshots SET created_at = ? WHERE id = ?",
+		f.now.Add(-time.Hour), failure).Error)
+	// Newer than both, and enough to fill the passed runs' share.
+	require.NoError(t, db.Exec(`
+		INSERT INTO synthetic_screenshots (id, project_id, path, in_bucket, size_bytes, created_at)
+		SELECT gen_random_uuid(), ?, 'synthetic-screenshots/x/passed/2026-12-25/' || n || '.jpg', FALSE, 1, ?
+		FROM generate_series(1, ?) AS n`, f.project, f.now.Add(time.Minute), maxPerProject).Error)
+
+	require.NoError(t, f.service.sweep(context.Background()))
+
+	var passed, failed int64
+	require.NoError(t, db.Model(&screenshot{}).Where("project_id = ? AND path LIKE '%/passed/%'", f.project).Count(&passed).Error)
+	require.NoError(t, db.Model(&screenshot{}).Where("project_id = ? AND path NOT LIKE '%/passed/%'", f.project).Count(&failed).Error)
+	assert.EqualValues(t, maxPerProject, passed, "the oldest passed one went")
+	assert.EqualValues(t, 1, failed)
+	assert.Equal(t, http.StatusOK, f.read(f.project, failure, "Bearer "+f.owner).Code)
+}
+
 func Test_Sweep_DeletesOldAndOrphanedScreenshots_KeepsTheRest(t *testing.T) {
 	f := newFixture(t, "")
 	old, kept := f.upload(t, f.key, testPicture(t), http.StatusOK), f.upload(t, f.key, testPicture(t), http.StatusOK)
@@ -131,7 +168,10 @@ func newFixture(t *testing.T, bucketURL string) *fixture {
 	now := time.Now().UTC()
 	service := &Service{slog.New(slog.DiscardHandler), &store{bucketURL: bucketURL, directory: t.TempDir()},
 		func() time.Time { return now }}
-	controller := &Controller{service, rate_limit.NewNamedRateLimiter("synthetic-screenshots")}
+	controller := &Controller{
+		service, rate_limit.NewNamedRateLimiter("synthetic-screenshots"),
+		rate_limit.NewNamedRateLimiter("synthetic-screenshots-passed"),
+	}
 	router := projects_testing.CreateTestRouter(projects_controllers.GetProjectController(),
 		projects_controllers.GetMembershipController(), api_keys.GetApiKeyController(), controller)
 	controller.RegisterReceiver(router)
@@ -142,7 +182,11 @@ func newFixture(t *testing.T, bucketURL string) *fixture {
 }
 
 func (f *fixture) post(key string, picture []byte) *httptest.ResponseRecorder {
-	request := httptest.NewRequest(http.MethodPost, report.ScreenshotPath, bytes.NewReader(picture))
+	return f.postTo(report.ScreenshotPath, key, picture)
+}
+
+func (f *fixture) postTo(path, key string, picture []byte) *httptest.ResponseRecorder {
+	request := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(picture))
 	request.Header.Set("X-API-Key", key)
 	recorder := httptest.NewRecorder()
 	f.router.ServeHTTP(recorder, request)

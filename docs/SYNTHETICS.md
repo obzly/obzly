@@ -762,19 +762,24 @@ nor `OBZLY_PROBE_DENY_CIDRS`. A refused subresource is listed as blocked; a refu
 with the reason `blocked`. QUIC, WebTransport, WebRTC outside the proxy and Chromium's own DNS are off,
 and a run stops receiving after 256 MB.
 
-### Failure screenshots
+### Screenshots
 
-- A failed run keeps a JPEG of the viewport, at most 300 KB. The quality is lowered to fit; when it
+- **When:** a monitor takes one when a run fails (the default), on every run
+  (`browser.screenshot_every_run: true`, since v1.3.7) or never (`browser.screenshot: false`). The monitor
+  shows the latest one, and each run its own.
+- It is a JPEG of the viewport, at most 300 KB. The quality is lowered to fit; when it
   still doesn't, the run says there is none.
-- **A picture can show personal data and can't be redacted**, unlike the run's texts. Turn it off per
-  monitor with `browser.screenshot: false`.
+- **A picture can show personal data and can't be redacted**, unlike the run's texts. Turn it off for
+  monitors of such pages.
 - The probe posts it to the destination Site's `POST /v1/synthetics/screenshots` with the project's
   ingest key, beside `/v1/metrics`, so the Site's ingress must admit that path from probes. The
   control plane's ingest relay doesn't carry it.
-- The Site takes 600 an hour per project (20 at once). They are kept in object storage under
-  `synthetic-screenshots/`, or below `LOGS_DATA_DIR` without it, for
-  `SYNTHETICS_SCREENSHOT_RETENTION_DAYS` (default 14) and at most 2000 per project. Anyone who can read
-  the project can see them.
+- The Site takes 600 an hour per project (20 at once) of failed runs, and as many of runs that passed.
+  They are kept in object storage under `synthetic-screenshots/`
+  (passed runs' in each project's `passed/`), or below `LOGS_DATA_DIR` without it,
+  for `SYNTHETICS_SCREENSHOT_RETENTION_DAYS` (default 14) and at most 2000 of each per project: one
+  monitor at one location that takes one every minute keeps about the last 33 hours, every 15 minutes
+  all 14 days. Anyone who can read the project can see them.
 - A Test shows its picture in the editor and stores nothing.
 - When the Site refuses the picture (older than v1.3.1, or the path is blocked), the run is reported
   without it.

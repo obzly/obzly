@@ -1,7 +1,16 @@
 import { describe, expect, it } from 'vitest';
 
-import type { Probe } from '../../../entity/synthetics';
-import { formatVital, locationsWithoutBrowser, rateVital, vitalsOf } from './browser';
+import type { Probe, RunResult } from '../../../entity/synthetics';
+import {
+  formatVital,
+  latestPictured,
+  locationsWithoutBrowser,
+  noPictureReason,
+  rateVital,
+  screenshotMode,
+  screenshotOptions,
+  vitalsOf,
+} from './browser';
 
 const probe = (location: string, browser: boolean): Probe => ({
   id: location,
@@ -53,5 +62,37 @@ describe('web vitals', () => {
       ttfb: undefined,
       cls: 0,
     });
+  });
+});
+
+describe('screenshots', () => {
+  const run = (browser: RunResult['browser']) => ({ browser }) as RunResult;
+
+  it('takes one of failed runs unless the monitor says otherwise', () => {
+    expect(screenshotMode(undefined)).toBe('failed');
+    expect(screenshotMode({ screenshot: true })).toBe('failed');
+    expect(screenshotMode({ screenshot: false, screenshotEveryRun: true })).toBe('never');
+    for (const mode of ['failed', 'every', 'never'] as const) {
+      expect(screenshotMode(screenshotOptions(mode))).toBe(mode);
+    }
+  });
+
+  it('shows the newest stored one, passing over runs without', () => {
+    const older = run({ screenshotId: 'b' });
+    expect(latestPictured([run({}), run(undefined), older, run({ screenshotId: 'a' })])).toBe(
+      older,
+    );
+    expect(latestPictured([run({})])).toBeUndefined();
+  });
+
+  it('says why there is none', () => {
+    expect(noPictureReason(undefined, [run({})])).toContain('only when a run fails');
+    expect(noPictureReason({ screenshot: false }, [])).toContain('takes no screenshots');
+    expect(noPictureReason({ screenshotEveryRun: true }, [])).toContain('yet');
+    const unopened = [{ status: 'down' } as RunResult];
+    expect(noPictureReason(undefined, unopened)).toContain('page never opened');
+    expect(noPictureReason({ screenshotEveryRun: true }, unopened)).toContain('page never opened');
+    const refused = [run({ screenshotNote: "the Site didn't take the screenshot" })];
+    expect(noPictureReason({ screenshotEveryRun: true }, refused)).toContain("didn't take");
   });
 });

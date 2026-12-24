@@ -1,5 +1,5 @@
 import { Image, Spin } from 'antd';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import {
   type BrowserResult,
@@ -45,7 +45,7 @@ export const VitalTiles = ({ values }: { values: ReturnType<typeof vitalsOf> }) 
   </div>
 );
 
-/** A failed run's picture: in the result itself for a test, else read from the destination's Site. */
+/** A run's picture: in the result itself for a test, else read from the destination's Site. */
 export const Screenshot = ({
   page,
   destination,
@@ -59,27 +59,40 @@ export const Screenshot = ({
   const siteId = destination?.siteId;
   const projectId = destination?.projectId;
 
+  // The shown picture stays until the next one is here: taking it away closes its enlarged view.
+  const objectUrl = useRef<string>(undefined);
+  const show = (next?: string, reason?: string) => {
+    if (objectUrl.current) URL.revokeObjectURL(objectUrl.current);
+    objectUrl.current = next;
+    setUrl(next);
+    setProblem(reason);
+  };
+  useEffect(
+    () => () => {
+      if (objectUrl.current) URL.revokeObjectURL(objectUrl.current);
+    },
+    [],
+  );
+
   useEffect(() => {
-    setUrl(undefined);
-    setProblem(undefined);
-    if (!stored || !siteId || !projectId) return;
+    if (!stored || !siteId || !projectId) {
+      show(undefined);
+      return;
+    }
     const controller = new AbortController();
-    let objectUrl: string | undefined;
     syntheticsApi
       .screenshot(siteId, projectId, stored, controller.signal)
       .then((blob) => {
-        if (controller.signal.aborted) return;
-        objectUrl = URL.createObjectURL(blob);
-        setUrl(objectUrl);
+        if (!controller.signal.aborted) show(URL.createObjectURL(blob));
       })
       .catch((reason: Error) => {
         if (controller.signal.aborted) return;
-        setProblem(getHttpStatus(reason) === 404 ? 'No longer kept on the Site.' : reason.message);
+        show(
+          undefined,
+          getHttpStatus(reason) === 404 ? 'No longer kept on the Site.' : reason.message,
+        );
       });
-    return () => {
-      controller.abort();
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-    };
+    return () => controller.abort();
   }, [stored, siteId, projectId]);
 
   const source = page.screenshot ? `data:image/jpeg;base64,${page.screenshot}` : url;
@@ -87,7 +100,7 @@ export const Screenshot = ({
     return (
       <Image
         src={source}
-        alt="The page when the run failed"
+        alt="The page as this run saw it"
         className="rounded-xl border border-gray-200 dark:border-gray-700"
         style={{ maxHeight: 320, width: 'auto', maxWidth: '100%' }}
       />
@@ -116,10 +129,12 @@ const requestProblem = (request: FailedRequest) =>
 export const BrowserRunDetail = ({
   page,
   destination,
+  failed,
   Section,
 }: {
   page: BrowserResult;
   destination?: DestinationRef;
+  failed: boolean;
   Section: React.ComponentType<{ title: string; children: React.ReactNode }>;
 }) => {
   const requests = page.failedRequests ?? [];
@@ -137,11 +152,18 @@ export const BrowserRunDetail = ({
       <Section title="Web Vitals">
         <VitalTiles values={vitalsOf(page)} />
       </Section>
-      {(page.screenshot || page.screenshotId || page.screenshotNote) && (
+      {page.screenshot || page.screenshotId || page.screenshotNote ? (
         <Section title="Screenshot">
           <Screenshot page={page} destination={destination} />
         </Section>
-      )}
+      ) : destination && !failed ? (
+        <Section title="Screenshot">
+          <span className="text-xs text-gray-500 dark:text-gray-400">
+            None taken: this run didn&apos;t fail. The monitor&apos;s Screenshots setting can keep
+            one of every run.
+          </span>
+        </Section>
+      ) : null}
       {page.pageErrors?.length ? (
         <Section
           title={listTitle(

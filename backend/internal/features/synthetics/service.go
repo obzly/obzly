@@ -626,6 +626,7 @@ func (s *Service) summary(
 	if full.Browser != nil {
 		view.Definition.Browser = &spec.BrowserOptions{
 			Viewport: full.Browser.Viewport, WaitFor: full.Browser.WaitFor, Screenshot: full.Browser.Screenshot,
+			ScreenshotEveryRun: full.Browser.ScreenshotEveryRun,
 		}
 	}
 	for _, step := range full.Steps {

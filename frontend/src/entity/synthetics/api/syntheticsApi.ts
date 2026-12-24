@@ -67,17 +67,21 @@ export const syntheticsApi = {
     apiHelper.fetchPostJson(`${base()}/tests`, body(request)),
   getTest: (id: string): Promise<TestRun> => apiHelper.fetchGetJson(`${base()}/tests/${id}`),
 
-  /** Mints an ingest key on a destination's Site (not the Site picked in the UI). */
-  /** scopes: beyond ingest; 'cloud' lets cloud connections post cost and posture data with it. */
+  /**
+   * Mints an ingest key on a destination's Site (not the Site picked in the UI).
+   * scopes: beyond ingest; 'cloud' lets cloud connections post cost and posture data with it.
+   * mfaCode is required when the user has MFA enabled.
+   */
   async createSiteApiKey(
     siteId: string,
     projectId: string,
     name: string,
     scopes: string[] = [],
+    mfaCode?: string,
   ): Promise<string> {
     const key: { token?: string } = await apiHelper.fetchPostJson(
       `${siteBase(siteId)}/projects/api-keys/${projectId}`,
-      body({ name, scopes }),
+      body({ name, scopes, mfaCode }),
     );
     if (!key.token) throw new Error('The Site returned no key');
     return key.token;
@@ -95,7 +99,7 @@ export const syntheticsApi = {
       body(request).setSignal(signal),
     ),
 
-  /** A failed browser run's screenshot, kept on the destination's Site. */
+  /** A browser run's screenshot, kept on the destination's Site. */
   screenshot: (
     siteId: string,
     projectId: string,

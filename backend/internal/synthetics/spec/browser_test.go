@@ -1,6 +1,7 @@
 package spec
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -55,6 +56,19 @@ func Test_ParseMonitorList_ABrowserMonitor_RoundTripsThroughExport(t *testing.T)
 	assert.Equal(t, parsed.Monitors, again.Monitors)
 }
 
+func Test_ParseMonitorList_ScreenshotEveryRun_SurvivesExport(t *testing.T) {
+	parsed, problems := ParseMonitorList([]byte(strings.Replace(browserYAML,
+		"screenshot: false", "screenshot_every_run: true", 1)))
+	require.Empty(t, problems)
+	assert.True(t, parsed.Monitors[0].Definition.KeepsEveryScreenshot())
+	exported, err := MarshalMonitorList(parsed.Monitors)
+	require.NoError(t, err)
+	assert.Contains(t, string(exported), "screenshot_every_run: true")
+	again, problems := ParseMonitorList(exported)
+	require.Empty(t, problems, string(exported))
+	assert.Equal(t, parsed.Monitors, again.Monitors)
+}
+
 func Test_NormalizeBrowser_RefusesWhatABrowserCheckCantDo(t *testing.T) {
 	off := false
 	for want, change := range map[string]func(*Monitor){
@@ -65,7 +79,10 @@ func Test_NormalizeBrowser_RefusesWhatABrowserCheckCantDo(t *testing.T) {
 		"Host header":                   func(m *Monitor) { m.Definition.Request.Headers = map[string]string{"host": "x"} },
 		"browser.viewport":              func(m *Monitor) { m.Definition.Browser = &BrowserOptions{Viewport: "watch"} },
 		"browser.wait_for":              func(m *Monitor) { m.Definition.Browser = &BrowserOptions{WaitFor: "never"} },
-		"browser.selector":              func(m *Monitor) { m.Definition.Browser = &BrowserOptions{WaitFor: WaitSelector} },
+		"browser.screenshot_every_run": func(m *Monitor) {
+			m.Definition.Browser = &BrowserOptions{Screenshot: &off, ScreenshotEveryRun: true}
+		},
+		"browser.selector": func(m *Monitor) { m.Definition.Browser = &BrowserOptions{WaitFor: WaitSelector} },
 		"load_time_ms": func(m *Monitor) {
 			m.Definition.Assertions = []Assertion{{Kind: AssertResponseTime, Op: OpBelow, Number: 5}}
 		},

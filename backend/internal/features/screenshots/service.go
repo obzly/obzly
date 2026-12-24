@@ -22,7 +22,8 @@ import (
 const (
 	sweepEvery = time.Hour
 	sweepBatch = 500
-	// maxPerProject: the sweep keeps each project's newest ones (at most about 600 MB).
+	// maxPerProject: the sweep keeps each project's newest ones, failed and passed runs' apart (at
+	// most about 600 MB each).
 	maxPerProject = 2000
 	// maxSide bounds a picture's width and height in pixels.
 	maxSide = 4096
@@ -40,8 +41,8 @@ type Service struct {
 	now   func() time.Time
 }
 
-// Save stores one picture for a project and returns its ID.
-func (s *Service) Save(ctx context.Context, projectID uuid.UUID, picture []byte) (uuid.UUID, error) {
+// Save stores one picture for a project and returns its ID; passed is for a run that didn't fail.
+func (s *Service) Save(ctx context.Context, projectID uuid.UUID, picture []byte, passed bool) (uuid.UUID, error) {
 	if len(picture) == 0 || len(picture) > spec.MaxScreenshotBytes {
 		return uuid.Nil, ErrInvalid
 	}
@@ -51,9 +52,13 @@ func (s *Service) Save(ctx context.Context, projectID uuid.UUID, picture []byte)
 	}
 	now := s.now()
 	id := uuid.New()
+	folder := projectID.String()
+	if passed {
+		folder += "/" + passedFolder
+	}
 	shot := screenshot{
 		ID: id, ProjectID: &projectID, InBucket: s.store.inBucket(), SizeBytes: len(picture), CreatedAt: now,
-		Path: fmt.Sprintf("%s/%s/%s/%s.jpg", keyPrefix, projectID, now.Format("2006-01-02"), id),
+		Path: fmt.Sprintf("%s/%s/%s/%s.jpg", keyPrefix, folder, now.Format("2006-01-02"), id),
 	}
 	// The row first: a picture without one would never be swept.
 	if err := storage.GetDb().WithContext(ctx).Create(&shot).Error; err != nil {
@@ -104,13 +109,14 @@ func (s *Service) sweep(ctx context.Context) error {
 	for {
 		var due []screenshot
 		err := storage.GetDb().WithContext(ctx).Raw(`
-			SELECT * FROM synthetic_screenshots WHERE project_id IS NULL OR created_at < ?
+			SELECT id, project_id, path, in_bucket, size_bytes, created_at
+			FROM synthetic_screenshots WHERE project_id IS NULL OR created_at < ?
 			UNION
 			SELECT id, project_id, path, in_bucket, size_bytes, created_at FROM (
-				SELECT *, row_number() OVER (PARTITION BY project_id ORDER BY created_at DESC) AS position
+				SELECT *, row_number() OVER (PARTITION BY project_id, path LIKE ? ORDER BY created_at DESC) AS position
 				FROM synthetic_screenshots WHERE project_id IS NOT NULL
 			) ranked WHERE position > ?
-			LIMIT ?`, cutoff, maxPerProject, sweepBatch).Scan(&due).Error
+			LIMIT ?`, cutoff, keyPrefix+"/%/"+passedFolder+"/%", maxPerProject, sweepBatch).Scan(&due).Error
 		if err != nil || len(due) == 0 {
 			return err
 		}

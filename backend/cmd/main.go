@@ -1244,7 +1244,7 @@ func setUpSiteRoutes(r *gin.Engine, v1 *gin.RouterGroup, protected *gin.RouterGr
 	// API-key auth like OTLP/HTTP, but the key needs the cloud scope.
 	cloudcost.GetController().RegisterReceiver(r)
 	posture.GetController().RegisterReceiver(r)
-	// Browser monitors' failure screenshots from probes.
+	// Browser monitors' screenshots from probes.
 	screenshots.GetController().RegisterReceiver(r)
 
 	// Jaeger- and Prometheus-compatible query APIs: root-mounted with their own

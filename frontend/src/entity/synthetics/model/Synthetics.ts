@@ -88,6 +88,8 @@ export interface BrowserOptions {
   selector?: string;
   /** Keep a picture of a failed run; on unless false. */
   screenshot?: boolean;
+  /** Also keep pictures of runs that didn't fail. */
+  screenshotEveryRun?: boolean;
 }
 
 export interface Definition {
@@ -326,7 +328,7 @@ export interface BrowserResult {
   consoleErrors?: string[];
   failedRequestCount?: number;
   failedRequests?: FailedRequest[];
-  /** A failure screenshot stored on the destination's Site. */
+  /** A screenshot stored on the destination's Site. */
   screenshotId?: string;
   /** The picture itself (base64 JPEG), for tests only: those store nothing. */
   screenshot?: string;

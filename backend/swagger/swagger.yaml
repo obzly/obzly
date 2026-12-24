@@ -6849,6 +6849,9 @@ definitions:
         description: Screenshot false keeps no picture of a failed run (pages can
           show personal data).
         type: boolean
+      screenshotEveryRun:
+        description: ScreenshotEveryRun also keeps pictures of runs that didn't fail.
+        type: boolean
       selector:
         type: string
       viewport:
@@ -6901,7 +6904,7 @@ definitions:
         type: array
       screenshotId:
         description: |-
-          ScreenshotID is a stored failure screenshot on the Site the results go to. Screenshot holds
+          ScreenshotID is a stored screenshot on the Site the results go to. Screenshot holds
           the picture itself for an editor Test only, which stores nothing. ScreenshotNote says why
           there is none.
         type: string
@@ -18113,7 +18116,7 @@ paths:
             type: object
       security:
       - BearerAuth: []
-      summary: A browser monitor's failure screenshot
+      summary: A browser monitor's screenshot
       tags:
       - synthetics
   /projects/{id}/web-analytics/report:
@@ -24528,6 +24531,10 @@ paths:
         name: X-API-Key
         required: true
         type: string
+      - description: The run didn't fail
+        in: query
+        name: passed
+        type: boolean
       produces:
       - application/json
       responses:
@@ -24561,7 +24568,7 @@ paths:
             additionalProperties:
               type: string
             type: object
-      summary: Receive a browser monitor's failure screenshot from a probe
+      summary: Receive a browser monitor's screenshot from a probe
       tags:
       - synthetics
 schemes:

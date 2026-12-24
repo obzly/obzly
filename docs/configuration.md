@@ -169,7 +169,7 @@ identity ([Helm setup for each](../deploy/helm/obzly/README.md#object-storage)):
 | --- | --- | --- |
 | `ALERT_EVAL_SHARDS` | `1` | Rule evaluation split this many ways, each under its own leader lock |
 | `INVENTORY_RETENTION_DAYS` | `30` | Infrastructure inventory: an asset not seen for this many days is dropped (terminated pods and containers after 24 hours, deleted workloads after 7 days; a Job or CronJob run's pod once it succeeds, or a day after it failed) |
-| `SYNTHETICS_SCREENSHOT_RETENTION_DAYS` | `14` | Browser monitors' failure screenshots older than this are deleted, hourly; a project also keeps at most its newest 2000 (1 to 365) |
+| `SYNTHETICS_SCREENSHOT_RETENTION_DAYS` | `14` | Browser monitors' screenshots older than this are deleted, hourly; a project also keeps at most its newest 2000 of failed runs and 2000 of passed ones (1 to 365) |
 | `INCIDENT_SESSION_RETENTION_DAYS` | `90` | Correlated sessions (incidents) whose window started longer ago than this are deleted once a day with their signals; the logs and spans they point at follow their own retention. `0` keeps them (0 to 36500) |
 | `CLOUD_COST_RETENTION_DAYS` | `1900` | Cloud cost daily rows older than this are deleted once a day; the default covers the longest range Cost Explorer offers. `0` keeps them (0 to 36500) |
 | `COST_ANOMALY_RETENTION_DAYS` | `90` | Cost anomalies older than this are deleted once a day; the Anomalies page shows the last 90 days. `0` keeps them (0 to 36500) |

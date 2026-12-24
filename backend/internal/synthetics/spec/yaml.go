@@ -90,10 +90,11 @@ type yamlMonitor struct {
 }
 
 type yamlBrowser struct {
-	Viewport   string `yaml:"viewport,omitempty"`
-	WaitFor    string `yaml:"wait_for,omitempty"`
-	Selector   string `yaml:"selector,omitempty"`
-	Screenshot *bool  `yaml:"screenshot,omitempty"`
+	Viewport           string `yaml:"viewport,omitempty"`
+	WaitFor            string `yaml:"wait_for,omitempty"`
+	Selector           string `yaml:"selector,omitempty"`
+	Screenshot         *bool  `yaml:"screenshot,omitempty"`
+	ScreenshotEveryRun bool   `yaml:"screenshot_every_run,omitempty"`
 }
 
 type yamlStep struct {
