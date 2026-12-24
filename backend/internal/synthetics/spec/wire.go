@@ -208,7 +208,7 @@ type BrowserResult struct {
 	FailedRequestCount int             `json:"failedRequestCount,omitempty"`
 	FailedRequests     []FailedRequest `json:"failedRequests,omitempty"`
 
-	// ScreenshotID is a stored failure screenshot on the Site the results go to. Screenshot holds
+	// ScreenshotID is a stored screenshot on the Site the results go to. Screenshot holds
 	// the picture itself for an editor Test only, which stores nothing. ScreenshotNote says why
 	// there is none.
 	ScreenshotID   string `json:"screenshotId,omitempty"`

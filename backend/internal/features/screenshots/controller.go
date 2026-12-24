@@ -18,6 +18,7 @@ import (
 )
 
 // One upload costs uploadCost tokens of a bucket refilled at 1/s: 600 an hour per project, 20 at once.
+// Failed and passed runs' pictures have a bucket each.
 const (
 	uploadCost  = 6
 	uploadBurst = 120
@@ -26,6 +27,8 @@ const (
 type Controller struct {
 	service *Service
 	limiter *rate_limit.RateLimiter
+	// passedLimiter is for pictures of runs that didn't fail.
+	passedLimiter *rate_limit.RateLimiter
 }
 
 // RegisterReceiver mounts the probes' upload at the root, next to OTLP: it authenticates with the
@@ -39,12 +42,13 @@ func (c *Controller) RegisterRoutes(router *gin.RouterGroup) {
 }
 
 // Receive
-// @Summary Receive a browser monitor's failure screenshot from a probe
+// @Summary Receive a browser monitor's screenshot from a probe
 // @Description obzly-probe sends the JPEG (at most 300 KB) with the X-API-Key of the destination project, then names the returned ID in the run's log line
 // @Tags synthetics
 // @Accept jpeg
 // @Produce json
 // @Param X-API-Key header string true "An API key of the destination project"
+// @Param passed query bool false "The run didn't fail"
 // @Success 200 {object} map[string]string
 // @Failure 400 {object} map[string]string
 // @Failure 401 {object} map[string]string
@@ -65,7 +69,12 @@ func (c *Controller) Receive(ctx *gin.Context) {
 		ctx.JSON(http.StatusForbidden, gin.H{"error": "this API key can't send telemetry"})
 		return
 	}
-	if decision := c.limiter.TakeBatch(resolved.ProjectID, uploadCost, 1, uploadBurst); !decision.Allowed {
+	passed := ctx.Query(report.ScreenshotPassedParam) == "true"
+	limiter := c.limiter
+	if passed {
+		limiter = c.passedLimiter
+	}
+	if decision := limiter.TakeBatch(resolved.ProjectID, uploadCost, 1, uploadBurst); !decision.Allowed {
 		ctx.Header("Retry-After", strconv.Itoa(max(1, int((decision.RetryAfter+time.Second-1)/time.Second))))
 		ctx.JSON(http.StatusTooManyRequests, gin.H{"error": "too many screenshots for this project, retry later"})
 		return
@@ -75,7 +84,7 @@ func (c *Controller) Receive(ctx *gin.Context) {
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": ErrInvalid.Error()})
 		return
 	}
-	id, err := c.service.Save(ctx.Request.Context(), resolved.ProjectID, picture)
+	id, err := c.service.Save(ctx.Request.Context(), resolved.ProjectID, picture, passed)
 	switch {
 	case errors.Is(err, ErrInvalid):
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -88,7 +97,7 @@ func (c *Controller) Receive(ctx *gin.Context) {
 }
 
 // Get
-// @Summary A browser monitor's failure screenshot
+// @Summary A browser monitor's screenshot
 // @Description The JPEG a run's log line names; deleted after SYNTHETICS_SCREENSHOT_RETENTION_DAYS
 // @Tags synthetics
 // @Produce jpeg

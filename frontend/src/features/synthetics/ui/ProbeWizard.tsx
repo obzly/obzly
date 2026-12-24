@@ -207,8 +207,8 @@ export const ProbeWizard = ({ replaced, onChanged, onClose }: Props) => {
           <div className="flex flex-col gap-3.5">
             <p className="m-0 text-gray-500 dark:text-gray-400">
               Should this group run browser monitors? They load a page in a real browser, measure
-              Web Vitals and keep a screenshot when a run fails. Every other monitor type works
-              without a browser.
+              Web Vitals and keep screenshots, by default of runs that fail. Every other monitor
+              type works without a browser.
             </p>
             {PROBE_BROWSERS.map(({ name, label, note }) => {
               const on = browsers.includes(name);

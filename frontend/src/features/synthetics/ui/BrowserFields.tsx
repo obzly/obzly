@@ -1,6 +1,7 @@
-import { Alert, Input, Select, Switch } from 'antd';
+import { Alert, Input, Select } from 'antd';
 
 import type { BrowserOptions, Definition, Viewport, WaitFor } from '../../../entity/synthetics';
+import { SCREENSHOT_MODES, screenshotMode, screenshotOptions } from '../lib/browser';
 import { Field } from './editorParts';
 
 const VIEWPORTS: { value: Viewport; label: string }[] = [
@@ -13,7 +14,7 @@ const WAITS: { value: WaitFor; label: string }[] = [
   { value: 'selector', label: 'Element (CSS selector)' },
 ];
 
-/** How a browser monitor opens its page: viewport, when it counts as loaded, failure screenshot. */
+/** How a browser monitor opens its page: viewport, when it counts as loaded, screenshots. */
 export const BrowserFields = ({
   definition,
   onChange,
@@ -56,17 +57,15 @@ export const BrowserFields = ({
         </Field>
       )}
       <Field
-        label="Failure screenshot"
-        hint="Keeps a picture of the page when a run fails, readable by the destination project's members. Turn it off for pages that show personal data."
+        label="Screenshots"
+        hint="Pictures of the page, kept on the destination's Site and readable by its project's members. Choose Never for pages that show personal data."
       >
-        <label className="flex items-center gap-2 text-sm">
-          <Switch
-            size="small"
-            checked={options.screenshot !== false}
-            onChange={(screenshot) => update({ screenshot })}
-          />{' '}
-          Take a screenshot when a run fails
-        </label>
+        <Select
+          aria-label="Screenshots"
+          value={screenshotMode(options)}
+          options={SCREENSHOT_MODES}
+          onChange={(mode) => update(screenshotOptions(mode))}
+        />
       </Field>
     </>
   );

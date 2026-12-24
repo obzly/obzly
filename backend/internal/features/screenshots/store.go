@@ -16,6 +16,10 @@ import (
 // keyPrefix is outside the signal streams' prefixes, which are all `obzly reconcile` lists.
 const keyPrefix = "synthetic-screenshots"
 
+// passedFolder, below the project's, holds pictures of runs that didn't fail. The path says so rather
+// than a column: the sweep of releases before v1.3.7 can't read a wider table, so a rollback would stop it.
+const passedFolder = "passed"
+
 // store writes pictures to the bucket, or below directory without one.
 type store struct {
 	bucketURL string

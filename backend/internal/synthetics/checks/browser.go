@@ -143,7 +143,7 @@ func (r *Runner) runBrowser(ctx context.Context, policy egress.Policy, definitio
 				return false
 			}
 			finish(definition, result)
-			return r.AlwaysScreenshot || result.Status == spec.StatusDown
+			return r.AlwaysScreenshot || definition.KeepsEveryScreenshot() || result.Status == spec.StatusDown
 		},
 	}, result)
 }

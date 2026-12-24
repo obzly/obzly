@@ -288,7 +288,12 @@ export const RunDetail = ({
       </Section>
     ) : null}
     {run.browser && (
-      <BrowserRunDetail page={run.browser} destination={destination} Section={Section} />
+      <BrowserRunDetail
+        page={run.browser}
+        destination={destination}
+        failed={run.status === 'down'}
+        Section={Section}
+      />
     )}
     {run.httpStatus ? (
       <Section title="Response">

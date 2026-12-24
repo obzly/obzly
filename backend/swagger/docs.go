@@ -14334,7 +14334,7 @@ const docTemplate = `{
                 "tags": [
                     "synthetics"
                 ],
-                "summary": "A browser monitor's failure screenshot",
+                "summary": "A browser monitor's screenshot",
                 "parameters": [
                     {
                         "type": "string",
@@ -22100,7 +22100,7 @@ const docTemplate = `{
                 "tags": [
                     "synthetics"
                 ],
-                "summary": "Receive a browser monitor's failure screenshot from a probe",
+                "summary": "Receive a browser monitor's screenshot from a probe",
                 "parameters": [
                     {
                         "type": "string",
@@ -22108,6 +22108,12 @@ const docTemplate = `{
                         "name": "X-API-Key",
                         "in": "header",
                         "required": true
+                    },
+                    {
+                        "type": "boolean",
+                        "description": "The run didn't fail",
+                        "name": "passed",
+                        "in": "query"
                     }
                 ],
                 "responses": {
@@ -31980,6 +31986,10 @@ const docTemplate = `{
                     "description": "Screenshot false keeps no picture of a failed run (pages can show personal data).",
                     "type": "boolean"
                 },
+                "screenshotEveryRun": {
+                    "description": "ScreenshotEveryRun also keeps pictures of runs that didn't fail.",
+                    "type": "boolean"
+                },
                 "selector": {
                     "type": "string"
                 },
@@ -32051,7 +32061,7 @@ const docTemplate = `{
                     }
                 },
                 "screenshotId": {
-                    "description": "ScreenshotID is a stored failure screenshot on the Site the results go to. Screenshot holds\nthe picture itself for an editor Test only, which stores nothing. ScreenshotNote says why\nthere is none.",
+                    "description": "ScreenshotID is a stored screenshot on the Site the results go to. Screenshot holds\nthe picture itself for an editor Test only, which stores nothing. ScreenshotNote says why\nthere is none.",
                     "type": "string"
                 },
                 "screenshotNote": {

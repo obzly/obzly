@@ -285,6 +285,9 @@ func (b *BrowserOptions) normalize() error {
 	if b.Viewport != ViewportDesktop && b.Viewport != ViewportMobile {
 		return fmt.Errorf("browser.viewport must be desktop or mobile (got %q)", b.Viewport)
 	}
+	if b.ScreenshotEveryRun && b.Screenshot != nil && !*b.Screenshot {
+		return errors.New("browser.screenshot_every_run needs browser.screenshot, which is off")
+	}
 	b.WaitFor = strings.ToLower(strings.TrimSpace(b.WaitFor))
 	b.Selector = strings.TrimSpace(b.Selector)
 	if b.WaitFor == "" {

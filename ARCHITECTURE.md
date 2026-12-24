@@ -2842,10 +2842,11 @@ Diagram: `docs/ARCHITECTURE.drawio`, page "Synthetics and cloud" (`docs/ARCHITEC
   on every poll (`synthetic_probe_members.browser`, `.browsers`); members with a working one
   share the browser monitors by the same hashing, and a location without one shows a warning instead
   of results. All of a page's traffic goes through an in-process proxy on the guarded dialer HTTP
-  checks use. Chromium's sandbox stays on unless turned off explicitly. Failure screenshots go to the
-  destination Site (`POST /v1/synthetics/screenshots`, the project's ingest key), which keeps them in
-  object storage or on local disk (`synthetic_screenshots`, swept hourly) and serves them to project
-  readers through the proxy.
+  checks use. Chromium's sandbox stays on unless turned off explicitly. Screenshots (of failed
+  runs, or of every run when the monitor asks) go to the destination Site
+  (`POST /v1/synthetics/screenshots`, the project's ingest key), which keeps them in object storage or
+  on local disk (`synthetic_screenshots`, swept hourly; passed runs' have a rate and a cap of their own,
+  so they never push a failure's out) and serves them to project readers through the proxy.
 - **Alerts per monitor (v0.56.0):** central notification channels per monitor, delivered as
   managed alert rules on the destination Site (see "Alerting": Managed rules).
 

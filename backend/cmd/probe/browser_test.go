@@ -90,11 +90,11 @@ func Test_Supervise_RetestsAfterARunThatCouldntStartTheBrowser(t *testing.T) {
 
 func Test_StoreScreenshot_KeepsOnlyItsIDInTheResult(t *testing.T) {
 	var received []byte
-	var key string
+	var key, query string
 	status := http.StatusOK
 	site := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		received, _ = io.ReadAll(request.Body)
-		key = request.Header.Get("X-API-Key")
+		key, query = request.Header.Get("X-API-Key"), request.URL.RawQuery
 		writer.WriteHeader(status)
 		_, _ = writer.Write([]byte(`{"id":"shot-1"}`))
 	}))
@@ -103,11 +103,17 @@ func Test_StoreScreenshot_KeepsOnlyItsIDInTheResult(t *testing.T) {
 	out := &report.Sender{Client: site.Client()}
 	destination := spec.Destination{OTLPURL: site.URL + "/", APIKey: "project-key"}
 
-	result := spec.RunResult{Browser: &spec.BrowserResult{Screenshot: []byte("jpeg")}}
+	result := spec.RunResult{Status: spec.StatusDown, Browser: &spec.BrowserResult{Screenshot: []byte("jpeg")}}
 	storeScreenshot(t.Context(), out, destination, &result, log)
 	assert.Equal(t, "shot-1", result.Browser.ScreenshotID)
 	assert.Equal(t, "jpeg", string(received))
 	assert.Equal(t, "project-key", key)
+	assert.Empty(t, query)
+
+	passing := spec.RunResult{Status: spec.StatusUp, Browser: &spec.BrowserResult{Screenshot: []byte("jpeg")}}
+	storeScreenshot(t.Context(), out, destination, &passing, log)
+	assert.Equal(t, "shot-1", passing.Browser.ScreenshotID)
+	assert.Equal(t, "passed=true", query, "the Site keeps it apart from failures")
 
 	status = http.StatusNotFound
 	refused := spec.RunResult{Browser: &spec.BrowserResult{Screenshot: []byte("jpeg")}}

@@ -447,7 +447,7 @@ type EnvVariables struct {
 	// McpActivityRetentionDays: MCP activity entries (one per tool call) older
 	// than this are deleted from the audit log; other entries are kept.
 	McpActivityRetentionDays int `env:"MCP_ACTIVITY_RETENTION_DAYS"`
-	// SyntheticsScreenshotRetentionDays: browser monitors' failure screenshots
+	// SyntheticsScreenshotRetentionDays: browser monitors' screenshots
 	// older than this are deleted.
 	SyntheticsScreenshotRetentionDays int `env:"SYNTHETICS_SCREENSHOT_RETENTION_DAYS"`
 	// Retention of Postgres records, in days (docs/configuration.md

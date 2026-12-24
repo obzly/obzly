@@ -136,7 +136,7 @@ func notify(channel chan struct{}) {
 	}
 }
 
-// storeScreenshot moves a failed run's picture to the Site its results go to, so the log line only
+// storeScreenshot moves a run's picture to the Site its results go to, so the log line only
 // names it.
 func storeScreenshot(
 	ctx context.Context, out *report.Sender, destination spec.Destination, result *spec.RunResult, log *slog.Logger,
@@ -147,7 +147,7 @@ func storeScreenshot(
 	}
 	ctx, cancel := context.WithTimeout(ctx, screenshotTimeout)
 	defer cancel()
-	id, err := out.SendScreenshot(ctx, destination, page.Screenshot)
+	id, err := out.SendScreenshot(ctx, destination, page.Screenshot, result.Status != spec.StatusDown)
 	page.Screenshot = nil
 	if err != nil {
 		page.ScreenshotNote = "the Site didn't take the screenshot"

@@ -1,6 +1,6 @@
 import { DeleteOutlined, EditOutlined, PlusOutlined } from '@ant-design/icons';
 import { App, Button, Checkbox, Drawer, Input, Popconfirm, Radio, Select, Table } from 'antd';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import { projectApi } from '../../../entity/projects/api/projectApi';
 import type { ProjectResponse } from '../../../entity/projects/model/ProjectResponse';
@@ -10,6 +10,7 @@ import {
   syntheticsApi,
 } from '../../../entity/synthetics';
 import { useSite } from '../../../shared/site';
+import { isStepUpCancelled, useStepUp } from '../../../shared/ui/useStepUp';
 import { Card } from '../../../shared/ui/v2';
 import { IconAction } from './parts';
 
@@ -25,12 +26,15 @@ const empty: DestinationRequest = { name: '', siteId: '', projectId: '', otlpUrl
 export const DestinationsComponent = ({ destinations, onChanged }: Props) => {
   const { message } = App.useApp();
   const { sites } = useSite();
+  const { withStepUp, stepUpModal } = useStepUp();
   const [editing, setEditing] = useState<Destination | 'new'>();
   const [form, setForm] = useState<DestinationRequest>(empty);
   const [keySource, setKeySource] = useState<KeySource>('create');
   const [cloudScope, setCloudScope] = useState(false);
   const [projects, setProjects] = useState<ProjectResponse[]>([]);
   const [saving, setSaving] = useState(false);
+  // Saving again after the destination was refused uses the key already made for it.
+  const madeKey = useRef<{ source: string; key: string }>(undefined);
 
   useEffect(() => {
     if (!form.siteId) {
@@ -47,6 +51,7 @@ export const DestinationsComponent = ({ destinations, onChanged }: Props) => {
     setEditing(destination ?? 'new');
     setKeySource(destination ? 'paste' : 'create');
     setCloudScope(false);
+    madeKey.current = undefined;
     setForm(
       destination
         ? {
@@ -64,15 +69,29 @@ export const DestinationsComponent = ({ destinations, onChanged }: Props) => {
     setSaving(true);
     try {
       let request = form;
-      if (keySource === 'create' && (editing === 'new' || form.apiKey === '')) {
-        // A key minted on the Site through the proxy, for the probes only.
-        const key = await syntheticsApi.createSiteApiKey(
-          form.siteId,
-          form.projectId,
-          `${cloudScope ? 'cloud and synthetics' : 'synthetics'} probes (${form.name})`,
-          cloudScope ? ['cloud'] : [],
-        );
-        request = { ...form, apiKey: key };
+      if (keySource === 'create') {
+        const source = `${form.siteId}/${form.projectId}/${cloudScope}`;
+        if (madeKey.current?.source !== source) {
+          // A key minted on the Site through the proxy, for the probes only.
+          const name = `${cloudScope ? 'cloud and synthetics' : 'synthetics'} probes (${form.name})`;
+          const key = await withStepUp(
+            {
+              title: 'Confirm new API key',
+              action: `creating the API key "${name}" on the Site`,
+              confirmText: 'Create API key',
+            },
+            (mfaCode) =>
+              syntheticsApi.createSiteApiKey(
+                form.siteId,
+                form.projectId,
+                name,
+                cloudScope ? ['cloud'] : [],
+                mfaCode,
+              ),
+          );
+          madeKey.current = { source, key };
+        }
+        request = { ...form, apiKey: madeKey.current.key };
       }
       if (editing === 'new') {
         await syntheticsApi.createDestination(request);
@@ -83,7 +102,7 @@ export const DestinationsComponent = ({ destinations, onChanged }: Props) => {
       setEditing(undefined);
       onChanged();
     } catch (reason) {
-      message.error((reason as Error).message);
+      if (!isStepUpCancelled(reason)) message.error((reason as Error).message);
     } finally {
       setSaving(false);
     }
@@ -262,6 +281,8 @@ export const DestinationsComponent = ({ destinations, onChanged }: Props) => {
             )}
           </Labelled>
         </div>
+        {/* Inside the drawer, so the code prompt opens above it. */}
+        {stepUpModal}
       </Drawer>
     </Card>
   );

@@ -19,6 +19,7 @@ import {
   syntheticsApi,
 } from '../../../entity/synthetics';
 import { useTheme } from '../../../shared/theme';
+import { latestPictured, noPictureReason } from '../lib/browser';
 import { baseOption, timeAxis, valueAxis } from '../lib/chartOptions';
 import { formatInterval, formatMs, formatPercent, targetOf } from '../lib/format';
 import { heatmapGrid, hourLabel, hourWindow } from '../lib/heatmap';
@@ -60,6 +61,7 @@ import {
   stripWindow,
 } from '../lib/useMonitorData';
 import { NoBrowserAlert } from './BrowserFields';
+import { Screenshot } from './BrowserRunDetail';
 import { type ChartColors, EChart } from './EChart';
 import { MaintenanceBanner } from './MaintenanceBanner';
 import { MonitorStepsPanel, RunSteps } from './MonitorStepsPanel';
@@ -386,6 +388,7 @@ export const MonitorDetailDrawer = ({
     [detail, location],
   );
   const recentRows = useMemo(() => recentRunRows(runs, failures), [runs, failures]);
+  const pictured = useMemo(() => latestPictured(recentRows), [recentRows]);
   const recentFilters = useMemo(() => recentRunFilters(recentRows), [recentRows]);
   // The run lists are capped: say what they cover rather than imply the whole range.
   const runsCapped = (detail?.runs.length ?? 0) >= RUN_LIMIT;
@@ -933,6 +936,37 @@ export const MonitorDetailDrawer = ({
 
           {check.type === 'browser' && (
             <WebVitalsPanel check={check} range={range} location={location} refresh={refresh} />
+          )}
+          {check.type === 'browser' && (
+            <Panel
+              title="Latest screenshot"
+              subtitle={
+                pictured &&
+                `${pictured.location} · ${new Date(pictured.startedAt).toLocaleString()} · ${pictured.status === 'down' ? 'the run failed' : pictured.status === 'warn' ? 'the run passed with warnings' : 'the run passed'}`
+              }
+              extra={
+                pictured && (
+                  <Button size="small" onClick={() => setOpenRun(pictured)}>
+                    Open run
+                  </Button>
+                )
+              }
+            >
+              {pictured?.browser ? (
+                // Holds its height, so a refresh with a newer picture doesn't move the page.
+                <div className="min-h-[320px]">
+                  <Screenshot
+                    key={location ?? ''}
+                    page={pictured.browser}
+                    destination={check.destination}
+                  />
+                </div>
+              ) : (
+                <span className="text-sm text-gray-500 dark:text-gray-400">
+                  {noPictureReason(check.definition.browser, recentRows)}
+                </span>
+              )}
+            </Panel>
           )}
 
           <div className="grid gap-4 lg:grid-cols-2">

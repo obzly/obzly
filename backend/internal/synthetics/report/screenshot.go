@@ -13,12 +13,21 @@ import (
 	"obzly/internal/synthetics/spec"
 )
 
-// ScreenshotPath is where a Site receives browser monitors' failure screenshots.
+// ScreenshotPath is where a Site receives browser monitors' screenshots.
 const ScreenshotPath = "/v1/synthetics/screenshots"
 
-// SendScreenshot stores a JPEG on the destination's Site and returns its ID.
-func (s *Sender) SendScreenshot(ctx context.Context, destination spec.Destination, picture []byte) (string, error) {
+// ScreenshotPassedParam set to true says the pictured run didn't fail. Sites before v1.3.7 ignore it.
+const ScreenshotPassedParam = "passed"
+
+// SendScreenshot stores a JPEG on the destination's Site and returns its ID; passed is for a run
+// that didn't fail.
+func (s *Sender) SendScreenshot(
+	ctx context.Context, destination spec.Destination, picture []byte, passed bool,
+) (string, error) {
 	url := strings.TrimRight(destination.OTLPURL, "/") + ScreenshotPath
+	if passed {
+		url += "?" + ScreenshotPassedParam + "=true"
+	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(picture))
 	if err != nil {
 		return "", err

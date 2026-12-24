@@ -1,4 +1,4 @@
-// Package screenshots keeps the failure screenshots of browser monitors on the Site their results
+// Package screenshots keeps the screenshots of browser monitors on the Site their results
 // go to: in object storage, or on local disk without it. See docs/SYNTHETICS.md "Browser checks".
 package screenshots
 

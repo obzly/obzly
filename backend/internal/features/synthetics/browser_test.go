@@ -143,6 +143,28 @@ func Test_BrowserTest_FromTheControlPlane_IsRefused(t *testing.T) {
 	assert.Contains(t, string(response.Body), "run on probes only")
 }
 
+func Test_BrowserCheck_ScreenshotEveryRun_ReachesReadersAndProbes(t *testing.T) {
+	router, admin, _ := browserSetup(t)
+	destination := createDestination(t, router, admin, "results")
+	request := browserCheckRequest("Shop", destination.ID, "office-blr")
+	request.Definition.Browser = &spec.BrowserOptions{ScreenshotEveryRun: true}
+	created := createCheck(t, router, admin, request)
+	probe := createProbe(t, router, admin, "probe-blr", "office-blr")
+
+	// Readers' summary has it, so the page can say when a run keeps a picture.
+	var seen synthetics.CheckView
+	test_utils.MakeGetRequestAndUnmarshal(t, router, "/api/v1/synthetics/checks/"+created.ID.String(),
+		bearer(readerFor(t, destination)), http.StatusOK, &seen)
+	assert.True(t, seen.Definition.KeepsEveryScreenshot())
+
+	response := probeRequest(t, router, probe.Token, http.MethodGet, "/api/v1/synthetics/probe/config", nil,
+		map[string]string{spec.HeaderInstance: "one", spec.HeaderCapabilities: "browser"}, http.StatusOK)
+	var config spec.ProbeConfig
+	require.NoError(t, json.Unmarshal(response.Body, &config))
+	require.Len(t, config.Checks, 1)
+	assert.True(t, config.Checks[0].Definition.KeepsEveryScreenshot())
+}
+
 func browserSetup(t *testing.T) (*gin.Engine, string, string) {
 	t.Helper()
 	require.NoError(t, storage.GetDb().Exec("DELETE FROM synthetic_probe_members").Error)

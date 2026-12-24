@@ -14,7 +14,10 @@ var service = sync.OnceValue(func() *Service {
 })
 
 var controller = sync.OnceValue(func() *Controller {
-	return &Controller{service(), rate_limit.NewNamedRateLimiter("synthetic-screenshots")}
+	return &Controller{
+		service(), rate_limit.NewNamedRateLimiter("synthetic-screenshots"),
+		rate_limit.NewNamedRateLimiter("synthetic-screenshots-passed"),
+	}
 })
 
 func GetService() *Service { return service() }

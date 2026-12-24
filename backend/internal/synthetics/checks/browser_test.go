@@ -50,15 +50,17 @@ func Test_Run_BrowserCheck_RedactsSecretsInWhatThePageSaid_BeforeShortening(t *t
 	assert.LessOrEqual(t, len([]rune(result.Browser.PageErrors[0])), maxPageText+1)
 }
 
-func Test_Run_BrowserCheck_WantsAScreenshotOnlyOfFailures_UnlessAlwaysOrOff(t *testing.T) {
+func Test_Run_BrowserCheck_WantsAScreenshotOnlyOfFailures_UnlessEveryRunAlwaysOrOff(t *testing.T) {
 	off := false
 	for name, test := range map[string]struct {
-		failed, always bool
-		keep           *bool
-		want           bool
+		failed, always, every bool
+		keep                  *bool
+		want                  bool
 	}{
 		"passed": {}, "failed": {failed: true, want: true}, "failed, off": {failed: true, keep: &off},
 		"test of a passing page": {always: true, want: true}, "test, off": {always: true, keep: &off},
+		"passed, every run": {every: true, want: true}, "failed, every run": {failed: true, every: true, want: true},
+		"every run, off": {every: true, keep: &off},
 	} {
 		t.Run(name, func(t *testing.T) {
 			wanted := false
@@ -68,7 +70,7 @@ func Test_Run_BrowserCheck_WantsAScreenshotOnlyOfFailures_UnlessAlwaysOrOff(t *t
 					wanted = load.WantScreenshot(result)
 				})}
 			check := browserProbeCheck()
-			check.Definition.Browser = &spec.BrowserOptions{Screenshot: test.keep}
+			check.Definition.Browser = &spec.BrowserOptions{Screenshot: test.keep, ScreenshotEveryRun: test.every}
 			runner.Run(t.Context(), check)
 			assert.Equal(t, test.want, wanted)
 		})

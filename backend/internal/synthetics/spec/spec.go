@@ -111,7 +111,7 @@ const (
 	MinBrowserIntervalSeconds     = 60
 	DefaultBrowserTimeoutSeconds  = 30
 	MaxBrowserTimeoutSeconds      = 60
-	// MaxScreenshotBytes caps a failure screenshot (a JPEG of the viewport).
+	// MaxScreenshotBytes caps a screenshot (a JPEG of the viewport).
 	MaxScreenshotBytes = 300 << 10
 
 	// MaxValueBytes caps a variable's or an extracted value.
@@ -186,6 +186,8 @@ type BrowserOptions struct {
 	Selector string `json:"selector,omitempty"`
 	// Screenshot false keeps no picture of a failed run (pages can show personal data).
 	Screenshot *bool `json:"screenshot,omitempty"`
+	// ScreenshotEveryRun also keeps pictures of runs that didn't fail.
+	ScreenshotEveryRun bool `json:"screenshotEveryRun,omitempty"`
 }
 
 // Step is one request of a multi-step check. Its URL, header values, body
@@ -326,6 +328,11 @@ func (d Definition) KeepsCookies() bool {
 // KeepsScreenshot reports whether a failed browser run keeps a screenshot (the default).
 func (d Definition) KeepsScreenshot() bool {
 	return d.Browser == nil || d.Browser.Screenshot == nil || *d.Browser.Screenshot
+}
+
+// KeepsEveryScreenshot reports whether runs that didn't fail keep one too.
+func (d Definition) KeepsEveryScreenshot() bool {
+	return d.KeepsScreenshot() && d.Browser != nil && d.Browser.ScreenshotEveryRun
 }
 
 // DefaultTimeoutFor is checkType's timeout when none is set, in seconds.
