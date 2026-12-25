@@ -19,7 +19,7 @@ const (
 )
 
 // "4.17.21" and "3.4.0-beta.1": no mail server. The browser script has the same pattern.
-var version = regexp.MustCompile(`(?i)^\d+(?:\.\d+){1,2}(?:-[a-z]+(?:\.?\d+)*)?$`)
+var version = regexp.MustCompile(`(?i)^\d+(?:\.\d+){1,2}(?:-[a-z]+\d*(?:\.\d+)*)?$`)
 
 // IsVersion tells a package ("lodash@4.17.21") from an email by what follows the @.
 func IsVersion(domain string) bool {

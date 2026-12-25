@@ -34,6 +34,9 @@ export const script = readFileSync(
   'utf8',
 );
 
+/** The longest ?wait= the APIs follow. */
+const MAX_WAIT_MS = 5000;
+
 const listen = async (handler: (req: IncomingMessage, res: ServerResponse) => void) => {
   const server = createServer(handler);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -152,7 +155,7 @@ export class Servers {
       return;
     }
     const wait = Number(/[?&]wait=(\d+)/.exec(url)?.[1] ?? 0);
-    if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
+    if (wait > 0 && wait <= MAX_WAIT_MS) await new Promise((resolve) => setTimeout(resolve, wait));
     const status = Number(/[?&]status=(\d+)/.exec(url)?.[1] ?? 200);
     if (status === 0) {
       res.destroy();

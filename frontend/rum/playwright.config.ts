@@ -24,7 +24,12 @@ export default defineConfig({
     },
     {
       name: 'firefox',
-      use: { browserName: 'firefox', channel: installed ? 'moz-firefox' : undefined },
+      use: {
+        browserName: 'firefox',
+        channel: installed ? 'moz-firefox' : undefined,
+        // As above: without it, back loads the page again from the HTTP cache.
+        launchOptions: { firefoxUserPrefs: { 'fission.bfcacheInParent': true } },
+      },
     },
   ],
 });

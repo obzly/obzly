@@ -11,7 +11,8 @@ const isId = (text: string): boolean =>
     (/^(\d+|[\da-f]{8,})$/i.test(text) || (text.length >= 20 && /[a-z]/i.test(text))));
 
 // "lodash@4.17.21", "vue@3.4.0-beta.1": what follows the @ is no mail server.
-const VERSION = /^\d+(\.\d+){1,2}(-[a-z]+(\.?\d+)*)?$/i;
+// One way only to match any digits: a choice would take exponential time.
+const VERSION = /^\d+(\.\d+){1,2}(-[a-z]+\d*(\.\d+)*)?$/i;
 
 const maskSegment = (segment: string): string => {
   let plain = segment;

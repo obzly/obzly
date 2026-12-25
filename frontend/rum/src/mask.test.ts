@@ -82,6 +82,15 @@ describe('maskText', () => {
     // 8 times as long; the square would be 64 times.
     expect(fastest(65_536)).toBeLessThan(30 * fastest(8192) + 5);
   });
+
+  // Took seconds, and twice as long with each further digit.
+  it('takes no time for a long version that is none', () => {
+    const version = 'a@1.0-a' + '0'.repeat(30);
+    const began = performance.now();
+    expect(maskText(version + '-')).toBe('{email}');
+    expect(maskPath('/' + version + '-')).toBe('/{email}');
+    expect(performance.now() - began).toBeLessThan(100);
+  });
 });
 
 describe('maskSelector', () => {
