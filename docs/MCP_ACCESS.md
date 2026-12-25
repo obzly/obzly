@@ -127,7 +127,7 @@ secrets.
   that used a cost, posture, inventory, synthetics, dashboard, incident, AI usage or web analytics
   tool needs a token with that toolset.
 - The `rum` toolset is new in v1.3.7: tokens and connected apps from before v1.2.5 that still have
-  every toolset get it on upgrade, so they can read visitor sessions. Edit them to leave it out.
-  All others need it turned on.
+  every toolset get it on upgrade, so they can read visitor sessions. Edit the tokens to leave it
+  out; disconnect the apps and connect them again. All others need it turned on.
 - Write tokens need the `write` toolset on (it is on for write tokens created in the dialog, and
   for every older token).

@@ -9,7 +9,7 @@ name: obzly-probe
 
 services:
   probe:
-    image: ghcr.io/obzly/obzly-probe:v1.3.6
+    image: ghcr.io/obzly/obzly-probe:v1.3.7
     restart: unless-stopped
     # Monitors' OBZLY_SECRET_* values go in .env as well.
     env_file: .env

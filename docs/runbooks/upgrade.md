@@ -1072,11 +1072,14 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
     hold up the rest of the queue.
   - **Deletes with `?prefix=` in an `s3://` URL** use the prefix. Objects that earlier versions
     failed to delete stay in the bucket.
-- **v1.3.7** - real user monitoring (RUM), see [RUM.md](../RUM.md). Nothing is collected until a
-  project admin adds a web app. Sites and the control plane run new migrations.
-  - **Order:** in each Site the workers first, then the api, then the control plane, and only then
-    add a web app. A worker older than v1.3.7 files visitor events under logs. For the same reason,
-    turn web apps off and let the ingest buffer drain before you roll back.
+- **v1.3.7** - real user monitoring (RUM), see [RUM.md](../RUM.md), and fixes. Nothing is collected
+  until a project admin adds a web app. Sites and the control plane run new migrations.
+  - **Order:** in each Site the workers first, then the api, then the control plane, then the probes,
+    and only then add a web app. A worker older than v1.3.7 files visitor events under logs. For the
+    same reason, turn web apps off and let the ingest buffer drain before you roll back.
+  - **Before a rollback**, also take the RUM host name off the public load balancer. v1.3.6 ignores
+    `RUM_PUBLIC_HOSTS` and would serve the sign-in page, the UI and the API on it. Publish the name only
+    after the upgrade.
   - **After a rollback:** while a Site runs v1.3.6, stored visitor data doesn't expire, and deleting a
     project there leaves its visitor events behind. Both are cleaned up after you upgrade again. If you
     will stay on v1.3.6, turn the web apps off and wait 14 days before rolling back (90 for the
@@ -1093,10 +1096,20 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
   - **`TRUSTED_PROXIES`** must list the load balancer in front of the RUM paths, or all visitors share
     one address's limits.
   - **MCP:** tokens and connected apps that still have every toolset (from before v1.2.5) gain the
-    RUM tools and can read visitor sessions. Edit them to leave `rum` out. All others need it
-    turned on.
-  - **Invalid relay tokens** on a Site's OTLP endpoints now get 503 instead of 401, so the control
-    plane tries again and doesn't remember a good key as refused. Either side can be upgraded first.
+    RUM tools and can read visitor sessions. Edit the tokens to leave `rum` out; disconnect the apps
+    and connect them again. All others need it turned on.
+  - **Invalid relay tokens** on a Site's OTLP endpoints now get 503 instead of 401, so the sender
+    tries again and the control plane doesn't remember a good key as refused. Either side can be
+    upgraded first.
+  - **Merges given up on** after 3 failed tries are tried again, spread over the first day after the
+    upgrade, so expect more compaction work that day. A merge that took a worker down before may do
+    so once more; it then waits days. From now on a merge that failed 3 times waits an hour, doubling
+    to a day (a day, doubling to a week, if it took the worker down). From the second retry on it is
+    halved each time, to leave the damaged file behind.
+  - **Browser monitors** can keep a screenshot of every run. It is off until you choose it in a
+    monitor, and needs the Site, the control plane and the probe on v1.3.7. Passed runs' screenshots
+    are kept beside the failed ones, at most 2000 more per project
+    ([SYNTHETICS.md](../SYNTHETICS.md#screenshots)).
 
 ## Order
 
