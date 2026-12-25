@@ -39,7 +39,7 @@ const (
 type ingestionStatusArgs struct {
 	projectArgs
 	Health string `json:"health,omitempty" jsonschema:"Only sources in this state: sending, quiet or stopped"`
-	Signal string `json:"signal,omitempty" jsonschema:"Only sources sending this signal: logs, traces or metrics"`
+	Signal string `json:"signal,omitempty" jsonschema:"Only sources sending this signal: logs, traces, metrics or rum (visitors' browsers; see rum_apps)"`
 	Limit  int    `json:"limit,omitempty"  jsonschema:"Max sources (default 50, max 200)"`
 	Cursor string `json:"cursor,omitempty" jsonschema:"nextCursor from the previous page (same other arguments)"`
 }

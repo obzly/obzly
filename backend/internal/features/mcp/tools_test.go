@@ -11,6 +11,7 @@ import (
 	"time"
 
 	logs_core "obzly/internal/features/logs/core"
+	logs_queryjobs "obzly/internal/features/logs/queryjobs"
 	users_models "obzly/internal/features/users/models"
 	"obzly/internal/util/rate_limit"
 
@@ -315,6 +316,33 @@ func Test_SearchLogs_PartialSearch_ReportsWhatWasNotSearched(t *testing.T) {
 	assert.Contains(t, result["note"], "cursor=nextCursor")
 }
 
+// Without searchedThrough the search read its whole window, except for some of
+// the newest logs: nothing to search again further back.
+func Test_SearchLogs_WhenOnlyTheNewestLogsMayBeMissing_SaysSo(t *testing.T) {
+	engine := jsonEngine(t, func(r *http.Request) any {
+		if strings.Contains(r.URL.Path, "/jobs/") {
+			through := time.Now().UTC().Add(-time.Hour)
+			return logs_queryjobs.JobDTO{ID: "job-1", Kind: "search", Status: "done", Partial: true,
+				SearchedThrough: &through, Page: &logs_queryjobs.PageDTO{}}
+		}
+		return logs_core.LogQueryResponseDTO{Total: 0, Partial: true}
+	})
+	tools := &toolSet{exec: &apiExecutor{engine: engine}}
+	for _, counted := range []bool{true, false} {
+		out, err := tools.searchLogs(context.Background(), &users_models.User{ID: uuid.New()}, searchLogsArgs{
+			projectArgs: projectArgs{Project: uuid.NewString()}, CountTotal: counted,
+		})
+
+		require.NoError(t, err)
+		result := out.(map[string]any)
+		assert.Equal(t, true, result["partial"], counted)
+		assert.Contains(t, result["note"], "logs of the last minutes", counted)
+		assert.NotContains(t, result["note"], "time limit", counted)
+		assert.NotContains(t, result, "searchedThrough", counted)
+		assert.NotContains(t, result, "unsearched", counted)
+	}
+}
+
 func Test_QueryMetrics_PassesMaxSeriesAndCompactsPoints(t *testing.T) {
 	var seen map[string]any
 	engine := jsonEngine(t, func(r *http.Request) any {
@@ -403,6 +431,7 @@ func Test_ToolList_MatchesTheSnapshot(t *testing.T) {
 		"ai_usage_overview", "ai_budget_status", "list_monitors", "monitor_status", "web_analytics_report",
 		"get_query_result", "query_result_sql", "metric_labels", "list_saved_queries", "run_saved_query",
 		"cost_budgets", "list_projects", "list_sites", "posture_coverage", "posture_scores", "inventory_summary",
+		"rum_apps", "rum_overview", "rum_pages", "rum_errors", "rum_error", "rum_sessions", "rum_session",
 	}
 	trustedTools := []string{"alert_summary", "trace_summary", "cancel_query", "whoami"}
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()

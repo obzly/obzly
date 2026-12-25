@@ -27,12 +27,17 @@ const (
 	// AIContentScope marks the items aicontent builds for StreamAIContent.
 	AIContentScope = "obzly.ai_content"
 
+	// StreamRUM holds visitors' browser events (features/rum), with their own
+	// retention; RUMScope marks the items its receiver builds.
+	StreamRUM = "rum"
+	RUMScope  = "obzly.rum"
+
 	// Claude Code's OTel instrumentation scope, flattened into fields at ingest.
 	claudeCodeScope = "com.anthropic.claude_code"
 )
 
 // LogSchemaStreams are the streams stored with the logs schema.
-var LogSchemaStreams = []string{StreamLogs, StreamAILogs, StreamAIContent}
+var LogSchemaStreams = []string{StreamLogs, StreamAILogs, StreamAIContent, StreamRUM}
 
 // aiEventPrefixes: event names routed to StreamAILogs.
 var aiEventPrefixes = []string{"codex.", "gemini_cli.", "gen_ai.evaluation."}
@@ -47,10 +52,20 @@ func StreamOf(item *LogItem) string {
 	if scope == AIContentScope {
 		return StreamAIContent
 	}
+	if scope == RUMScope {
+		return StreamRUM
+	}
 	if IsAIEvent(item) {
 		return StreamAILogs
 	}
 	return StreamLogs
+}
+
+// HasReservedScope: the item carries a scope only Obzly's own code may set,
+// because it picks the item's stream.
+func HasReservedScope(item *LogItem) bool {
+	scope, _ := item.Fields["scope_name"].(string)
+	return scope == AIContentScope || scope == RUMScope
 }
 
 // IsAIEvent reports whether a log item belongs in StreamAILogs: Claude

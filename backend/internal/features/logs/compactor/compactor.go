@@ -217,8 +217,10 @@ func (c *LogCompactor) DeleteAllForProject(projectID uuid.UUID) (int, error) {
 
 // EnforceCountQuota deletes the oldest segments for a project until its
 // total row count is at or below maxLogsAmount. A no-op if maxLogsAmount <= 0
-// (unlimited).
-func (c *LogCompactor) EnforceCountQuota(projectID uuid.UUID, maxLogsAmount int64) (int, error) {
+// (unlimited). deleting: see logs_core.LogRepository.EnforceQuotas.
+func (c *LogCompactor) EnforceCountQuota(
+	projectID uuid.UUID, maxLogsAmount int64, deleting func([]logs_core.TimeSpan) error,
+) (int, error) {
 	if maxLogsAmount <= 0 {
 		return 0, nil
 	}
@@ -241,12 +243,14 @@ func (c *LogCompactor) EnforceCountQuota(projectID uuid.UUID, maxLogsAmount int6
 	if len(victims) == 0 {
 		return 0, nil
 	}
-	return len(victims), c.deleteSegments(victims)
+	return c.deleteOverQuota(victims, deleting)
 }
 
 // EnforceSizeQuota deletes the oldest segments until the project is under a
 // tiered target derived from maxLogsSizeMB. No-op if maxLogsSizeMB <= 0.
-func (c *LogCompactor) EnforceSizeQuota(projectID uuid.UUID, maxLogsSizeMB int) (int, error) {
+func (c *LogCompactor) EnforceSizeQuota(
+	projectID uuid.UUID, maxLogsSizeMB int, deleting func([]logs_core.TimeSpan) error,
+) (int, error) {
 	if maxLogsSizeMB <= 0 {
 		return 0, nil
 	}
@@ -269,6 +273,21 @@ func (c *LogCompactor) EnforceSizeQuota(projectID uuid.UUID, maxLogsSizeMB int) 
 	}
 	if len(victims) == 0 {
 		return 0, nil
+	}
+	return c.deleteOverQuota(victims, deleting)
+}
+
+func (c *LogCompactor) deleteOverQuota(
+	victims []*segments.SegmentRecord, deleting func([]logs_core.TimeSpan) error,
+) (int, error) {
+	if deleting != nil {
+		spans := make([]logs_core.TimeSpan, len(victims))
+		for i, victim := range victims {
+			spans[i] = logs_core.TimeSpan{From: victim.MinTime, To: victim.MaxTime}
+		}
+		if err := deleting(spans); err != nil {
+			return 0, err
+		}
 	}
 	return len(victims), c.deleteSegments(victims)
 }

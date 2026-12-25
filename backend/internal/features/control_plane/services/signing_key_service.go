@@ -40,6 +40,14 @@ type SigningKeyService struct {
 		value   *jose.JSONWebKeySet
 		expires time.Time
 	}
+	// signer spares relayed requests, whose number strangers decide, a query and a
+	// decryption each. A key rotated away stays published far longer than this.
+	signer struct {
+		sync.Mutex
+		kid     string
+		key     *ecdsa.PrivateKey
+		expires time.Time
+	}
 }
 
 func (s *SigningKeyService) SetAuditLogWriter(writer users_interfaces.AuditLogWriter) {
@@ -92,7 +100,7 @@ func (s *SigningKeyService) generateAndStore() (kid string, err error) {
 	if err := s.repository.Create(record); err != nil {
 		return "", err
 	}
-	s.forgetJWKS()
+	s.forgetKeys()
 	return record.Kid, nil
 }
 
@@ -110,6 +118,7 @@ func (s *SigningKeyService) Rotate(user *users_models.User) error {
 	if err := s.repository.RetireAllActiveExcept(newKid); err != nil {
 		return fmt.Errorf("failed to retire previous signing key: %w", err)
 	}
+	s.forgetKeys()
 	if s.auditLogWriter != nil {
 		s.auditLogWriter.WriteAuditLog("Control-plane signing key rotated", &user.ID, nil)
 	}
@@ -143,6 +152,21 @@ func (s *SigningKeyService) activeSigner() (kid string, key *ecdsa.PrivateKey, e
 	return active.Kid, parsed, nil
 }
 
+// cachedSigner is activeSigner at most jwksCacheTTL old.
+func (s *SigningKeyService) cachedSigner() (kid string, key *ecdsa.PrivateKey, err error) {
+	s.signer.Lock()
+	defer s.signer.Unlock()
+	if s.signer.key != nil && time.Now().Before(s.signer.expires) {
+		return s.signer.kid, s.signer.key, nil
+	}
+	kid, key, err = s.activeSigner()
+	if err != nil {
+		return "", nil, err
+	}
+	s.signer.kid, s.signer.key, s.signer.expires = kid, key, time.Now().Add(jwksCacheTTL)
+	return kid, key, nil
+}
+
 // JWKS returns the active key plus keys retired within jwksRetentionAfterRotation.
 // Cached for jwksCacheTTL since the endpoint is public.
 func (s *SigningKeyService) JWKS() (jose.JSONWebKeySet, error) {
@@ -159,10 +183,13 @@ func (s *SigningKeyService) JWKS() (jose.JSONWebKeySet, error) {
 	return jwks, nil
 }
 
-func (s *SigningKeyService) forgetJWKS() {
+func (s *SigningKeyService) forgetKeys() {
 	s.jwksCache.Lock()
 	s.jwksCache.value = nil
 	s.jwksCache.Unlock()
+	s.signer.Lock()
+	s.signer.key = nil
+	s.signer.Unlock()
 }
 
 func (s *SigningKeyService) loadJWKS() (jose.JSONWebKeySet, error) {

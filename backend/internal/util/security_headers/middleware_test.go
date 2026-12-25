@@ -138,10 +138,12 @@ func Test_Middleware_SetsPermissionsAndCrossOriginPolicies(t *testing.T) {
 	assert.Equal(t, "same-origin", page.Get("Cross-Origin-Opener-Policy"))
 	assert.Equal(t, "same-origin", page.Get("Cross-Origin-Resource-Policy"))
 	assert.Equal(t, "same-origin", headers(http.MethodGet, "/api/v1/users/me").Get("Cross-Origin-Resource-Policy"))
+	assert.Equal(t, "same-origin", headers(http.MethodGet, "/api/v1/projects/1/rum/overview").Get("Cross-Origin-Resource-Policy"))
+	assert.Equal(t, "same-origin", headers(http.MethodGet, "/rum").Get("Cross-Origin-Resource-Policy"), "a UI page")
 }
 
 // Browser OTLP exporters and browser-based OAuth/MCP clients on other sites
-// call these, and an MCP client may run the consent page in a popup.
+// call these, their pages load the RUM script, and an MCP client may run the consent page in a popup.
 func Test_Middleware_CrossOriginEndpointsAndSignInPages_StayUsableFromOtherSites(t *testing.T) {
 	router := testRouter()
 	router.NoRoute(func(ctx *gin.Context) { ctx.Status(http.StatusOK) })
@@ -153,7 +155,7 @@ func Test_Middleware_CrossOriginEndpointsAndSignInPages_StayUsableFromOtherSites
 	}
 
 	for _, path := range []string{
-		"/v1/traces", "/ingest/eu/v1/logs", "/.well-known/oauth-authorization-server", "/oauth/token",
+		"/v1/traces", "/ingest/eu/v1/logs", "/rum/v1/obzly-rum.js", "/ingest/eu/v1/rum", "/.well-known/oauth-authorization-server", "/oauth/token",
 		"/oauth/register", "/mcp",
 	} {
 		assert.Equal(t, "cross-origin", headers(path).Get("Cross-Origin-Resource-Policy"), path)

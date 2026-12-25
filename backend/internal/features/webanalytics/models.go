@@ -6,6 +6,8 @@ import (
 	"strings"
 	"time"
 
+	"obzly/internal/util/sketch"
+
 	"github.com/google/uuid"
 )
 
@@ -128,7 +130,7 @@ func totalsRowOf(projectID uuid.UUID, granularity string, key bucketKey, totals 
 		DurationHist: encodeHist(totals.hist), WithClient: totals.with[withClient], WithBytes: totals.with[withBytes],
 		WithReferer: totals.with[withReferer], WithUA: totals.with[withUA], WithDuration: totals.with[withDuration],
 		WithTLS: totals.with[withTLS], WithHost: totals.with[withHost], WithProtocol: totals.with[withProtocol],
-		VisitorsHLL: totals.visitors.encode(),
+		VisitorsHLL: totals.visitors.Encode(),
 	}
 }
 
@@ -143,7 +145,7 @@ func (row TotalsRow) aggregate() *totalsAgg {
 	totals.with = [withCount]int64{row.WithClient, row.WithBytes, row.WithReferer, row.WithUA, row.WithDuration,
 		row.WithTLS, row.WithHost, row.WithProtocol}
 	totals.hist = decodeHist(row.DurationHist)
-	if visitors, err := decodeSketch(row.VisitorsHLL, totalPrecision); err == nil {
+	if visitors, err := sketch.ParseHLL(row.VisitorsHLL, totalPrecision); err == nil {
 		totals.visitors = visitors
 	}
 	totals.format, totals.formatWeight = row.Format, row.Requests
@@ -162,7 +164,7 @@ func keyRowOf(projectID uuid.UUID, granularity string, bucket time.Time, sh srcH
 		row.LastSeen = &lastSeen
 	}
 	if agg.visitors != nil {
-		row.VisitorsHLL = agg.visitors.encode()
+		row.VisitorsHLL = agg.visitors.Encode()
 	}
 	return row
 }
@@ -173,7 +175,7 @@ func (row KeyRow) aggregate() *keyAgg {
 		agg.lastSeen = row.LastSeen.UTC()
 	}
 	if sketchDims[int(row.Dim)] {
-		if visitors, err := decodeSketch(row.VisitorsHLL, keyPrecision); err == nil {
+		if visitors, err := sketch.ParseHLL(row.VisitorsHLL, keyPrecision); err == nil {
 			agg.visitors = visitors
 		}
 	}

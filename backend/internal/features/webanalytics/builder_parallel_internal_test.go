@@ -8,6 +8,7 @@ import (
 	"time"
 
 	logs_core "obzly/internal/features/logs/core"
+	"obzly/internal/util/geoip"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -71,5 +72,5 @@ func Test_BuildProjects_WhenAProjectIsBusy_BuildsItAloneWithAllTheMemory(t *test
 func parallelTestBuilder(reads logs_core.LogRepository) *Builder {
 	now := func() time.Time { return time.Now().UTC() }
 	return &Builder{repo, func() logs_core.LogRepository { return reads },
-		newCountryDB(func() string { return "" }, slog.Default()), slog.Default(), now, newSharedSplitMemory(nil)}
+		geoip.NewCountryDB(func() string { return "" }, slog.Default()), slog.Default(), now, newSharedSplitMemory(nil)}
 }

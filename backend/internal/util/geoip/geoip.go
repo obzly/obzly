@@ -1,4 +1,6 @@
-package webanalytics
+// Package geoip looks visitor addresses up in a country database, for Web
+// analytics and real user monitoring.
+package geoip
 
 import (
 	"errors"
@@ -8,31 +10,34 @@ import (
 	"sync"
 	"time"
 
+	"obzly/internal/config"
+	"obzly/internal/util/logger"
+
 	"github.com/oschwald/maxminddb-golang/v2"
 )
 
-// unknownCountry is the Countries panel's row for addresses the database
-// doesn't place (private ranges, new allocations).
-const unknownCountry = "??"
+// UnknownCountry is an address the database doesn't place (private ranges,
+// new allocations).
+const UnknownCountry = "??"
 
-// GeoInfo describes the country database in use, for the settings drawer.
-type GeoInfo struct {
+// Info describes the country database in use, for the settings drawer.
+type Info struct {
 	Available    bool      `json:"available"`
 	DatabaseType string    `json:"databaseType,omitempty"`
 	BuildTime    time.Time `json:"buildTime,omitzero"`
 	Error        string    `json:"error,omitempty"`
 }
 
-// countryDB looks visitor addresses up in a country MMDB (DB-IP Lite, CC BY
+// CountryDB looks visitor addresses up in a country MMDB (DB-IP Lite, CC BY
 // 4.0, bundled in the image; any GeoIP2-Country compatible file works). It
 // opens lazily and a missing or unreadable file only means no countries.
-type countryDB struct {
+type CountryDB struct {
 	// path is read on first use (the configuration loads lazily).
 	path   func() string
 	log    *slog.Logger
 	once   sync.Once
 	reader *maxminddb.Reader
-	info   GeoInfo
+	info   Info
 }
 
 type countryRecord struct {
@@ -41,22 +46,27 @@ type countryRecord struct {
 	} `maxminddb:"country"`
 }
 
-func newCountryDB(path func() string, log *slog.Logger) *countryDB {
-	return &countryDB{path: path, log: log}
+var countryDB = NewCountryDB(func() string { return config.GetEnv().WebAnalyticsGeoIPDB }, logger.GetLogger())
+
+// GetCountryDB is the configured database, opened once per process.
+func GetCountryDB() *CountryDB { return countryDB }
+
+func NewCountryDB(path func() string, log *slog.Logger) *CountryDB {
+	return &CountryDB{path: path, log: log}
 }
 
 // Info opens the database if it hasn't been and reports what it is.
-func (d *countryDB) Info() GeoInfo {
+func (d *CountryDB) Info() Info {
 	if d == nil {
-		return GeoInfo{Error: "country lookup is off"}
+		return Info{Error: "country lookup is off"}
 	}
 	d.open()
 	return d.info
 }
 
-// lookup is network's ISO country code, unknownCountry when the database
+// Lookup is network's ISO country code, UnknownCountry when the database
 // doesn't place it, and "" when there is no database.
-func (d *countryDB) lookup(network string) string {
+func (d *CountryDB) Lookup(network string) string {
 	if d == nil {
 		return ""
 	}
@@ -69,40 +79,40 @@ func (d *countryDB) lookup(network string) string {
 	if err == nil {
 		addr = prefix.Addr()
 	} else if addr, err = netip.ParseAddr(network); err != nil {
-		return unknownCountry
+		return UnknownCountry
 	}
 	var record countryRecord
 	if err := d.reader.Lookup(addr).Decode(&record); err != nil || record.Country.ISOCode == "" {
-		return unknownCountry
+		return UnknownCountry
 	}
 	return record.Country.ISOCode
 }
 
-func (d *countryDB) open() {
+func (d *CountryDB) open() {
 	d.once.Do(func() {
 		path := d.path()
 		if path == "" {
-			d.info = GeoInfo{Error: "no country database configured"}
+			d.info = Info{Error: "no country database configured"}
 			return
 		}
 		if _, err := os.Stat(path); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
-				d.info = GeoInfo{Error: "country database not found at " + path}
+				d.info = Info{Error: "country database not found at " + path}
 			} else {
-				d.info = GeoInfo{Error: "country database unreadable"}
+				d.info = Info{Error: "country database unreadable"}
 			}
-			d.log.Warn("Web analytics: no country database, the Countries panel stays empty", "path", path,
+			d.log.Warn("No country database: visitors' countries stay empty", "path", path,
 				"error", err)
 			return
 		}
 		reader, err := maxminddb.Open(path)
 		if err != nil {
-			d.info = GeoInfo{Error: "country database could not be opened"}
-			d.log.Warn("Web analytics: country database could not be opened", "path", path, "error", err)
+			d.info = Info{Error: "country database could not be opened"}
+			d.log.Warn("The country database could not be opened", "path", path, "error", err)
 			return
 		}
 		d.reader = reader
-		d.info = GeoInfo{Available: true, DatabaseType: reader.Metadata.DatabaseType,
+		d.info = Info{Available: true, DatabaseType: reader.Metadata.DatabaseType,
 			BuildTime: reader.Metadata.BuildTime().UTC()}
 	})
 }

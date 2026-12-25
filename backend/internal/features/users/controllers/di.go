@@ -1,6 +1,7 @@
 package users_controllers
 
 import (
+	"obzly/internal/config"
 	users_services "obzly/internal/features/users/services"
 )
 
@@ -11,6 +12,7 @@ var userController = &UserController{
 
 var settingsController = &SettingsController{
 	users_services.GetSettingsService(),
+	config.GetEnv,
 }
 
 var managementController = &ManagementController{

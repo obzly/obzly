@@ -320,6 +320,43 @@ func Test_FrontendFallback_PrecompressedCopies_AreSentForTheAcceptedEncoding(t *
 	assert.Empty(t, head.Body.String())
 }
 
+// Other people's sites load the RUM script: always the same address, readable
+// from any origin, no cookie, and never index.html when it's missing.
+func Test_FrontendFallback_RUMScript_IsServedToOtherSites(t *testing.T) {
+	staticDir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(staticDir, "rum", "v1"), 0o750))
+	for name, content := range map[string]string{
+		"index.html": "<html></html>", "logo.png": "png",
+		"rum/v1/obzly-rum.js": "(function(){})()", "rum/v1/obzly-rum.js.br": "br-rum",
+	} {
+		require.NoError(t, os.WriteFile(filepath.Join(staticDir, name), []byte(content), 0o600))
+	}
+	router := frontendRouter(staticDir)
+
+	script := frontendRequest(router, http.MethodGet, "/rum/v1/obzly-rum.js", "br")
+	assert.Equal(t, http.StatusOK, script.Code)
+	assert.Equal(t, "br-rum", script.Body.String())
+	assert.Contains(t, script.Header().Get("Content-Type"), "text/javascript")
+	assert.Equal(t, "*", script.Header().Get("Access-Control-Allow-Origin"))
+	assert.Empty(t, script.Header().Get("Access-Control-Allow-Credentials"))
+	assert.Equal(t, rumScriptCache, script.Header().Get("Cache-Control"))
+	assert.Empty(t, script.Header().Values("Set-Cookie"))
+
+	for _, path := range []string{"/rum/v1/obzly-rum-old.js", "/rum/v1/", "/rum/v1/runtime-config.js"} {
+		missing := frontendRequest(router, http.MethodGet, path, "")
+		assert.Equal(t, http.StatusNotFound, missing.Code, path)
+		assert.NotContains(t, missing.Body.String(), "<html>", path)
+		assert.Equal(t, "no-cache", missing.Header().Get("Cache-Control"), path)
+	}
+
+	// Nothing else is opened to other sites, and the UI's own pages still load.
+	for _, path := range []string{"/", "/rum", "/rum/pages", "/logo.png"} {
+		other := frontendRequest(router, http.MethodGet, path, "")
+		assert.Equal(t, http.StatusOK, other.Code, path)
+		assert.Empty(t, other.Header().Get("Access-Control-Allow-Origin"), path)
+	}
+}
+
 // A build copied over without its copies must not be answered with the old
 // build's compressed files.
 func Test_FrontendFallback_CopyOlderThanItsFile_IsIgnored(t *testing.T) {

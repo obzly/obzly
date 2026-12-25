@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"obzly/internal/telemetry"
+	"obzly/internal/util/logger"
 
 	"github.com/google/uuid"
 	"github.com/marcboeker/go-duckdb/v2"
@@ -385,11 +386,15 @@ func (c *Compactor) Unreadable(record *SegmentRecord, columns ...string) bool {
 	err := c.db.QueryRow("SELECT bit_xor(hash("+strings.Join(columns, ", ")+"))::VARCHAR FROM read_parquet(?)",
 		record.Path).Scan(&hash)
 	var duckErr *duckdb.Error
-	if errors.As(err, &duckErr) &&
-		(duckErr.Type == duckdb.ErrorTypeOutOfMemory || duckErr.Type == duckdb.ErrorTypeInterrupt) {
+	if isOutOfMemory(err) || (errors.As(err, &duckErr) && duckErr.Type == duckdb.ErrorTypeInterrupt) {
 		return false
 	}
 	return err != nil
+}
+
+func isOutOfMemory(err error) bool {
+	var duckErr *duckdb.Error
+	return errors.As(err, &duckErr) && duckErr.Type == duckdb.ErrorTypeOutOfMemory
 }
 
 // withoutRepeatedIDs is fromExpr keeping one row per CompactionUniqueColumn
@@ -425,8 +430,12 @@ func (c *Compactor) withoutRepeatedIDs(stream, fromExpr string, args []any) (str
 		column + `") = 1)`, nil
 }
 
-// execGated runs a statement that reads or writes whole segments once the
-// gate admits it (see sortingWeight).
+// execGated runs a COPY that reads or writes whole segments once the gate
+// admits it (see sortingWeight). A sorting one that runs out of memory runs
+// again on one thread: on several, DuckDB writes ordered rows in batches that
+// ignore ROW_GROUP_SIZE_BYTES, holding a few whole row groups of 262,144 rows.
+// Rows with few values in common (visitors' events, logs with an id each) took
+// that past the limit every time; one thread needs a fraction of it.
 func (c *Compactor) execGated(sorts bool, statement string, args ...any) error {
 	weight := int64(streamingWeight)
 	if sorts {
@@ -436,16 +445,24 @@ func (c *Compactor) execGated(sorts bool, statement string, args ...any) error {
 		return err
 	}
 	defer c.gate.Release(weight)
-	if sorts {
-		// Threads are database-wide in DuckDB; holding every slot, this
-		// statement is the only one they apply to.
-		if threads := compactionThreads(); threads != compactorBaseThreads {
-			if _, err := c.db.Exec(fmt.Sprintf("SET threads = %d", threads)); err != nil {
-				return fmt.Errorf("failed to set compaction threads: %w", err)
-			}
-			defer func() { _, _ = c.db.Exec(fmt.Sprintf("SET threads = %d", compactorBaseThreads)) }()
+	if threads := compactionThreads(); sorts && threads != compactorBaseThreads {
+		err := c.execOnThreads(threads, statement, args...)
+		if !isOutOfMemory(err) {
+			return err
 		}
+		logger.GetLogger().Info("compaction ran out of memory, trying again on one thread", "threads", threads)
 	}
+	_, err := c.db.Exec(statement, args...)
+	return err
+}
+
+// execOnThreads needs every slot of the gate: threads are database-wide in
+// DuckDB, so statement has to be the only one they apply to.
+func (c *Compactor) execOnThreads(threads int, statement string, args ...any) error {
+	if _, err := c.db.Exec(fmt.Sprintf("SET threads = %d", threads)); err != nil {
+		return fmt.Errorf("failed to set compaction threads: %w", err)
+	}
+	defer func() { _, _ = c.db.Exec(fmt.Sprintf("SET threads = %d", compactorBaseThreads)) }()
 	_, err := c.db.Exec(statement, args...)
 	return err
 }

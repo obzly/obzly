@@ -46,6 +46,7 @@ func Test_GetUsage_CountsSegmentsByHourAndSignal_AdminOnly(t *testing.T) {
 		{Stream: "ai_logs", RawSizeBytes: 3_000_000, SizeBytes: 300_000, RowCount: 30},
 		{Stream: "logs_1m", RawSizeBytes: 9_000_000, SizeBytes: 900_000, RowCount: 90},
 		{Stream: "spans", RawSizeBytes: 5_000_000, SizeBytes: 500_000, RowCount: 50},
+		{Stream: "rum", RawSizeBytes: 2_000_000, SizeBytes: 200_000, RowCount: 20},
 	} {
 		record.ProjectID, record.Path = projectID, "usage/"+uuid.NewString()+".parquet"
 		record.MinTime, record.MaxTime = hour.Add(time.Minute), hour.Add(10*time.Minute)
@@ -67,6 +68,7 @@ func Test_GetUsage_CountsSegmentsByHourAndSignal_AdminOnly(t *testing.T) {
 	}
 	require.GreaterOrEqual(t, at["logs"].RawBytes, int64(10_000_000), "logs and AI logs, not the rollup")
 	require.GreaterOrEqual(t, at["traces"].Rows, int64(50))
+	require.GreaterOrEqual(t, at["rum"].Rows, int64(20), "visitor data is its own signal, not logs")
 	signals := map[string]Storage{}
 	for _, item := range response.Storage {
 		signals[item.Signal] = item

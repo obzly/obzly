@@ -494,6 +494,10 @@ type EnvVariables struct {
 	// trusted for ClientIP() (IP allow-listing, stored client_ip). Unset, the TCP peer is
 	// used: trusting those headers from anyone lets callers spoof their IP.
 	TrustedProxies string `env:"TRUSTED_PROXIES"`
+	// RumPublicHosts: comma-separated host names published to website visitors. On them
+	// only the RUM script, its data paths and the health check are served, never sign-in,
+	// the API or the UI (publichosts.Middleware). Empty turns the split off.
+	RumPublicHosts string `env:"RUM_PUBLIC_HOSTS"`
 
 	// --- Multi-site (ARCHITECTURE.md "Multi-site: control plane and Sites"). All
 	// optional; unset, a deployment is a standalone install. ---
@@ -966,6 +970,10 @@ func loadMultiSiteVariables() {
 				"SITE_ALLOW_INSECURE_URLS is enabled - Sites may be registered with plain http:// URLs; only use this for local/internal deployments",
 			)
 		}
+	}
+	if _, err := ParseRumPublicHosts(env.RumPublicHosts, env.PublicURL); err != nil {
+		log.Error("RUM_PUBLIC_HOSTS is invalid", "error", err)
+		os.Exit(1)
 	}
 	if err := validateCIDRList(env.ControlPlaneEgressAllowlist); err != nil {
 		log.Error("CONTROL_PLANE_EGRESS_ALLOWLIST is invalid", "error", err)

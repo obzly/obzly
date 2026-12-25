@@ -244,7 +244,9 @@ func buildAggregationPlan(request *logs_core.AggregationRequestDTO, builder *whe
 }
 
 // buildAggregationPlanCounting is buildAggregationPlan counting a row as
-// countExpr - sum(cnt) over logs_1m's per-minute counts.
+// countExpr - sum(cnt)::BIGINT over logs_1m's per-minute counts. It must be a
+// BIGINT: a plain sum comes back as a float, which can't be scanned as a count
+// from a million up.
 func buildAggregationPlanCounting(
 	request *logs_core.AggregationRequestDTO, builder *whereBuilder, countExpr string,
 ) aggregationPlan {

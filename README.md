@@ -114,6 +114,15 @@ so an outage pages once), send each monitor's alerts to the shared notification 
 probes as groups: several instances per location share the monitors and take over from each
 other within a minute.
 
+### 🧭 **Real User Monitoring (RUM)**
+
+A small script (under 12 KB gzipped, no cookies) on your website reports what visitors experience:
+Web Vitals by page, browser, device, country and release, uncaught JavaScript errors in groups,
+slow and failing requests with an optional link to their backend trace, and sessions. A control
+plane can take the data for private Sites on a separate host name that serves nothing else.
+Addresses are masked, IP addresses aren't stored, and collection can wait for consent - see
+[docs/RUM.md](docs/RUM.md).
+
 ### 🗄️ **Infrastructure Inventory**
 
 Every cluster, node, host, namespace, workload, pod, container and service your agents report, in

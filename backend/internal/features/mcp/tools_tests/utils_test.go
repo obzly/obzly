@@ -23,6 +23,8 @@ import (
 	projects_controllers "obzly/internal/features/projects/controllers"
 	projects_models "obzly/internal/features/projects/models"
 	projects_testing "obzly/internal/features/projects/testing"
+	rum_apps "obzly/internal/features/rum/apps"
+	rum_reports "obzly/internal/features/rum/reports"
 	"obzly/internal/features/savedviews"
 	system_siteinfo "obzly/internal/features/system/siteinfo"
 	traces_querying "obzly/internal/features/traces/querying"
@@ -99,6 +101,8 @@ func createRouter() *gin.Engine {
 	aiusage.GetAIUsageController().RegisterRoutes(protected)
 	aiusage.GetBudgetController().RegisterRoutes(protected)
 	webanalytics.GetController().RegisterRoutes(protected)
+	rum_apps.GetController().RegisterRoutes(protected)
+	rum_reports.GetController().RegisterRoutes(protected)
 	savedviews.GetController().RegisterRoutes(protected)
 
 	router.Any("/mcp", gin.WrapH(mcp_server.NewHandler(router, false, "test")))

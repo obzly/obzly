@@ -2,6 +2,7 @@ package logs_cleanup
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -11,8 +12,11 @@ import (
 	"obzly/internal/config"
 	"obzly/internal/features/aicontent"
 	logs_core "obzly/internal/features/logs/core"
+	"obzly/internal/features/orgplan"
 	projects_models "obzly/internal/features/projects/models"
 	projects_services "obzly/internal/features/projects/services"
+	rum_core "obzly/internal/features/rum/core"
+	rum_reports "obzly/internal/features/rum/reports"
 	"obzly/internal/storage"
 	"obzly/internal/storage/segments"
 	"obzly/internal/util/leaderlock"
@@ -59,7 +63,8 @@ const (
 
 // compactionQueue orders passes by backlog and carries the projects a pass
 // had no time for into the next.
-var compactionQueue = segments.NewCompactionQueue(compactionPassBudget, logs_core.StreamLogs, logs_core.StreamAILogs)
+var compactionQueue = segments.NewCompactionQueue(compactionPassBudget, logs_core.StreamLogs, logs_core.StreamAILogs,
+	logs_core.StreamRUM)
 
 func (s *LogCleanupBackgroundService) StartWorkers() {
 	s.ctx, s.cancel = context.WithCancel(context.Background())
@@ -405,6 +410,11 @@ func (s *LogCleanupBackgroundService) enforceAllProjectsRetention() error {
 		s.logger.Error("Failed to enforce AI content retention", slog.String("error", err.Error()))
 	}
 
+	if err := s.enforceRUMRetention(time.Now().UTC()); err != nil {
+		cleanupFailures++
+		s.logger.Error("Failed to enforce RUM retention", slog.String("error", err.Error()))
+	}
+
 	// Routine passes log at debug; a pass that deleted data stays visible.
 	logRetention := s.logger.Debug
 	if totalCleaned > 0 {
@@ -469,8 +479,39 @@ func (s *LogCleanupBackgroundService) enforceAIContentRetention(projects []*proj
 	return nil
 }
 
+// enforceRUMRetention keeps visitors' events for rum_core.RawRetentionDays, or
+// the organization plan's days when that is shorter. A project's own log
+// retention doesn't apply: it is often longer, or unlimited.
+func (s *LogCleanupBackgroundService) enforceRUMRetention(now time.Time) error {
+	repository, ok := logs_core.LookupRUMRepository()
+	if !ok {
+		return nil
+	}
+	days := orgplan.Stricter(rum_core.RawRetentionDays, orgplan.Current().MaxLogsLifeDays)
+	cutoff := now.AddDate(0, 0, -days)
+	var expired []uuid.UUID
+	if err := storage.GetDb().Raw("SELECT DISTINCT project_id FROM stream_segments WHERE stream = ? AND max_time < ?",
+		logs_core.StreamRUM, cutoff).Scan(&expired).Error; err != nil {
+		return fmt.Errorf("failed to list projects with expired RUM events: %w", err)
+	}
+	failures := 0
+	for _, projectID := range expired {
+		if err := repository.DeleteOldLogs(projectID, cutoff); err != nil {
+			failures++
+			s.logger.Error("Failed to delete old RUM events",
+				slog.String("projectId", projectID.String()), slog.String("error", err.Error()))
+		}
+	}
+	if failures > 0 {
+		return fmt.Errorf("RUM retention failed for %d projects", failures)
+	}
+	return nil
+}
+
 // enforceProjectQuotas deletes the project's oldest log segments over its
-// row-count and size quotas, from catalog sums: no log is read.
+// row-count and size quotas, from catalog sums: no log is read. Visitors'
+// events have the same quotas as a budget of their own: anybody can send
+// them, so they must not push out logs.
 func (s *LogCleanupBackgroundService) enforceProjectQuotas(
 	projectID uuid.UUID,
 	project *projects_models.Project,
@@ -483,18 +524,30 @@ func (s *LogCleanupBackgroundService) enforceProjectQuotas(
 		return nil
 	}
 
-	deleted, err := logs_core.GetLogCoreRepository().EnforceQuotas(projectID, maxLogsAmount, maxLogsSizeMB)
-	if deleted > 0 {
-		s.logger.Info("Deleted the oldest log segments of a project over its quota",
-			slog.String("projectId", projectID.String()),
-			slog.Int("segments", deleted),
-			slog.Int64("maxLogs", maxLogsAmount),
-			slog.Int("maxSizeMB", maxLogsSizeMB))
+	enforce := func(repository logs_core.LogRepository, stream string,
+		deleting func([]logs_core.TimeSpan) error,
+	) error {
+		deleted, err := repository.EnforceQuotas(projectID, maxLogsAmount, maxLogsSizeMB, deleting)
+		if deleted > 0 {
+			s.logger.Info("Deleted the oldest log segments of a project over its quota",
+				slog.String("projectId", projectID.String()),
+				slog.String("stream", stream),
+				slog.Int("segments", deleted),
+				slog.Int64("maxLogs", maxLogsAmount),
+				slog.Int("maxSizeMB", maxLogsSizeMB))
+		}
+		if err != nil {
+			return fmt.Errorf("quota enforcement failed for %s of project %s: %w", stream, projectID, err)
+		}
+		return nil
 	}
-	if err != nil {
-		return fmt.Errorf("quota enforcement failed for project %s: %w", projectID, err)
+	err := enforce(logs_core.GetLogCoreRepository(), logs_core.StreamLogs, nil)
+	if rum, ok := logs_core.LookupRUMRepository(); ok {
+		err = errors.Join(err, enforce(rum, logs_core.StreamRUM, func(spans []logs_core.TimeSpan) error {
+			return rum_reports.NoteLost(context.Background(), projectID, spans)
+		}))
 	}
-	return nil
+	return err
 }
 
 func (s *LogCleanupBackgroundService) enforceLogRetention(projectID uuid.UUID, maxLifeDays int) error {
@@ -504,7 +557,11 @@ func (s *LogCleanupBackgroundService) enforceLogRetention(projectID uuid.UUID, m
 
 	cutoffTime := time.Now().UTC().AddDate(0, 0, -maxLifeDays)
 
+	rum, _ := logs_core.LookupRUMRepository()
 	for _, repository := range logs_core.GetAllRepositories() {
+		if repository == rum {
+			continue // enforceRUMRetention
+		}
 		if err := repository.DeleteOldLogs(projectID, cutoffTime); err != nil {
 			return fmt.Errorf("failed to delete old logs: %w", err)
 		}

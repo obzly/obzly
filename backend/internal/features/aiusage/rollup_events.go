@@ -9,6 +9,7 @@ import (
 	"time"
 
 	logs_core "obzly/internal/features/logs/core"
+	"obzly/internal/util/sketch"
 )
 
 // The Claude Code overview's rollup: per hour, one cell per user, model and
@@ -26,6 +27,9 @@ const eventSlot = 5 * time.Minute
 // maxPartialRows bounds a partial statement's rows; more fails the rollup
 // (the view then reads raw) rather than dropping rows.
 const maxPartialRows = 500_000
+
+// usageDist keeps stored percentiles exact up to 1024 values, then within 0.5%.
+var usageDist = sketch.NewDistSpec(1024, 0.005)
 
 type cellKey struct {
 	User, Model, Terminal          string
@@ -47,7 +51,7 @@ type eventCell struct {
 	ToolResults     int64               `json:"tr,omitempty"`
 	DurationSum     float64             `json:"ds,omitempty"`
 	DurationCount   int64               `json:"dc,omitempty"`
-	TTFT            *dist               `json:"ttft,omitempty"`
+	TTFT            *sketch.Dist        `json:"ttft,omitempty"`
 	Sessions        stringSet           `json:"s,omitempty"`
 	RequestSessions stringSet           `json:"rs,omitempty"`
 	Latest          int64               `json:"l,omitempty"`
@@ -64,12 +68,12 @@ type slotAgg struct {
 }
 
 type toolAgg struct {
-	Results       int64   `json:"r,omitempty"`
-	Failures      int64   `json:"f,omitempty"`
-	Rejections    int64   `json:"j,omitempty"`
-	DurationSum   float64 `json:"ds,omitempty"`
-	DurationCount int64   `json:"dc,omitempty"`
-	Duration      *dist   `json:"d,omitempty"`
+	Results       int64        `json:"r,omitempty"`
+	Failures      int64        `json:"f,omitempty"`
+	Rejections    int64        `json:"j,omitempty"`
+	DurationSum   float64      `json:"ds,omitempty"`
+	DurationCount int64        `json:"dc,omitempty"`
+	Duration      *sketch.Dist `json:"d,omitempty"`
 }
 
 type errAgg struct {
@@ -136,7 +140,7 @@ func (c *eventCell) merge(o *eventCell) {
 	c.ToolResults += o.ToolResults
 	c.DurationSum += o.DurationSum
 	c.DurationCount += o.DurationCount
-	c.TTFT = mergeDist(c.TTFT, o.TTFT)
+	c.TTFT = usageDist.Merge(c.TTFT, o.TTFT)
 	c.Sessions = c.Sessions.union(o.Sessions)
 	c.RequestSessions = c.RequestSessions.union(o.RequestSessions)
 	c.Latest = max(c.Latest, o.Latest)
@@ -185,18 +189,7 @@ func (t *toolAgg) merge(o *toolAgg) {
 	t.Rejections += o.Rejections
 	t.DurationSum += o.DurationSum
 	t.DurationCount += o.DurationCount
-	t.Duration = mergeDist(t.Duration, o.Duration)
-}
-
-func mergeDist(into, other *dist) *dist {
-	if other.empty() {
-		return into
-	}
-	if into == nil {
-		into = &dist{}
-	}
-	into.merge(other)
-	return into
+	t.Duration = usageDist.Merge(t.Duration, o.Duration)
 }
 
 // eventsPartialStatements read a range's cells: totals, chart slots, tools
@@ -228,7 +221,7 @@ c AS (SELECT ts, ev, ` + str("user_email") + ` AS u, ` + str("model") + ` AS m, 
 	list(DISTINCT s) FILTER (WHERE s IS NOT NULL AND ev = ` + req + `),
 	coalesce(epoch_ms(max(ts)::TIMESTAMP), 0),
 	coalesce(epoch_ms((max(ts) FILTER (WHERE ev = ` + req + `))::TIMESTAMP), 0),
-	` + distColumns("ttft", "ev = "+req) + `
+	` + usageDist.Columns("ttft", "ev = "+req) + `
 FROM c GROUP BY u, m, t`
 
 	slots := base + fmt.Sprintf(`SELECT u, m, t,
@@ -245,7 +238,7 @@ GROUP BY 1, 2, 3, 4`, int(eventSlot/time.Second))
 	count(*) FILTER (WHERE ev = ` + decision + ` AND decision = 'reject'),
 	coalesce(sum(duration) FILTER (WHERE ev = ` + result + `), 0),
 	count(duration) FILTER (WHERE ev = ` + result + `),
-	` + distColumns("duration", "ev = "+result) + `
+	` + usageDist.Columns("duration", "ev = "+result) + `
 FROM c WHERE ev IN (` + result + `, ` + decision + `) AND tool IS NOT NULL
 GROUP BY 1, 2, 3, 4`
 
@@ -276,7 +269,7 @@ func eventsStateOf(results []*logs_core.SQLQueryResponseDTO) (*eventsState, erro
 		cell.DurationSum, cell.DurationCount = toFloat(r[12]), toInt(r[13])
 		cell.Sessions, cell.RequestSessions = newStringSet(toStrings(r[14])), newStringSet(toStrings(r[15]))
 		cell.Latest, cell.RequestLatest = toInt(r[16]), toInt(r[17])
-		if d := distFromRow(r[18], r[19], r[20], r[21]); !d.empty() {
+		if d := sketch.DistFromRow(r[18], r[19], r[20], r[21]); !d.Empty() {
 			cell.TTFT = d
 		}
 	}
@@ -294,7 +287,7 @@ func eventsStateOf(results []*logs_core.SQLQueryResponseDTO) (*eventsState, erro
 		}
 		tool := &toolAgg{Results: toInt(r[4]), Failures: toInt(r[5]), Rejections: toInt(r[6]),
 			DurationSum: toFloat(r[7]), DurationCount: toInt(r[8])}
-		if d := distFromRow(r[9], r[10], r[11], r[12]); !d.empty() {
+		if d := sketch.DistFromRow(r[9], r[10], r[11], r[12]); !d.Empty() {
 			tool.Duration = d
 		}
 		cell.Tools[toString(r[3])] = tool
@@ -322,9 +315,9 @@ func (s *eventsState) rows() int64 {
 func (s *eventsState) encode() ([]byte, error) {
 	cells := make([]*eventCell, 0, len(s.cells))
 	for _, cell := range s.cells {
-		cell.TTFT = cell.TTFT.compact()
+		cell.TTFT = usageDist.Compact(cell.TTFT)
 		for _, tool := range cell.Tools {
-			tool.Duration = tool.Duration.compact()
+			tool.Duration = usageDist.Compact(tool.Duration)
 		}
 		cells = append(cells, cell)
 	}
@@ -402,7 +395,7 @@ func summaryRow(cells []*eventCell) []any {
 	return []any{
 		total.Requests, total.Cost / 1e6, total.Input, total.Output, total.CacheRead, total.CacheCreation,
 		int64(len(total.Sessions)), int64(len(users)), total.Prompts, total.APIErrors, total.ToolResults, avg,
-		total.TTFT.quantile(0.5), total.Latest,
+		usageDist.Quantile(total.TTFT, 0.5), total.Latest,
 	}
 }
 
@@ -507,7 +500,7 @@ func toolRows(cells []*eventCell) [][]any {
 		if t.DurationCount > 0 {
 			avg = t.DurationSum / float64(t.DurationCount)
 		}
-		rows = append(rows, []any{name, t.Results, t.Failures, t.Rejections, avg, t.Duration.quantile(0.95)})
+		rows = append(rows, []any{name, t.Results, t.Failures, t.Rejections, avg, usageDist.Quantile(t.Duration, 0.95)})
 	}
 	return rows
 }

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"obzly/internal/util/sketch"
 )
 
 // The LLM overview's rollup: per hour, the total, per model (cost, and the
@@ -21,20 +23,20 @@ var llmDims = []string{"service", "operation", "provider", "agent_name", "user_i
 const llmCorePart = "core"
 
 type llmAgg struct {
-	Calls       int64     `json:"n,omitempty"`
-	Input       float64   `json:"i,omitempty"`
-	Output      float64   `json:"o,omitempty"`
-	Cached      float64   `json:"c,omitempty"`
-	CacheWrite  float64   `json:"w,omitempty"`
-	Errors      int64     `json:"e,omitempty"`
-	WithTokens  int64     `json:"t,omitempty"`
-	RateLimited int64     `json:"r,omitempty"`
-	Latest      int64     `json:"l,omitempty"`
-	GenTokens   float64   `json:"gt,omitempty"`
-	GenSeconds  float64   `json:"gs,omitempty"`
-	Services    stringSet `json:"s,omitempty"`
-	Duration    *dist     `json:"d,omitempty"`
-	TTFT        *dist     `json:"f,omitempty"`
+	Calls       int64        `json:"n,omitempty"`
+	Input       float64      `json:"i,omitempty"`
+	Output      float64      `json:"o,omitempty"`
+	Cached      float64      `json:"c,omitempty"`
+	CacheWrite  float64      `json:"w,omitempty"`
+	Errors      int64        `json:"e,omitempty"`
+	WithTokens  int64        `json:"t,omitempty"`
+	RateLimited int64        `json:"r,omitempty"`
+	Latest      int64        `json:"l,omitempty"`
+	GenTokens   float64      `json:"gt,omitempty"`
+	GenSeconds  float64      `json:"gs,omitempty"`
+	Services    stringSet    `json:"s,omitempty"`
+	Duration    *sketch.Dist `json:"d,omitempty"`
+	TTFT        *sketch.Dist `json:"f,omitempty"`
 }
 
 func (a *llmAgg) merge(o *llmAgg) {
@@ -50,12 +52,12 @@ func (a *llmAgg) merge(o *llmAgg) {
 	a.GenTokens += o.GenTokens
 	a.GenSeconds += o.GenSeconds
 	a.Services = a.Services.union(o.Services)
-	a.Duration = mergeDist(a.Duration, o.Duration)
-	a.TTFT = mergeDist(a.TTFT, o.TTFT)
+	a.Duration = usageDist.Merge(a.Duration, o.Duration)
+	a.TTFT = usageDist.Merge(a.TTFT, o.TTFT)
 }
 
 func (a *llmAgg) compact() {
-	a.Duration, a.TTFT = a.Duration.compact(), a.TTFT.compact()
+	a.Duration, a.TTFT = usageDist.Compact(a.Duration), usageDist.Compact(a.TTFT)
 }
 
 // aggregates are llmAggregateColumns' values.
@@ -64,9 +66,23 @@ func (a *llmAgg) aggregates() []any {
 	if a.GenSeconds != 0 {
 		perSecond = a.GenTokens / a.GenSeconds
 	}
-	return []any{a.Calls, a.Input, a.Output, a.Cached, a.Errors, a.Duration.quantile(0.5), a.Duration.quantile(0.95),
-		a.Latest, int64(len(a.Services)), a.WithTokens, a.CacheWrite, a.TTFT.quantile(0.5), a.TTFT.quantile(0.95),
-		perSecond, a.RateLimited}
+	return []any{
+		a.Calls,
+		a.Input,
+		a.Output,
+		a.Cached,
+		a.Errors,
+		usageDist.Quantile(a.Duration, 0.5),
+		usageDist.Quantile(a.Duration, 0.95),
+		a.Latest,
+		int64(len(a.Services)),
+		a.WithTokens,
+		a.CacheWrite,
+		usageDist.Quantile(a.TTFT, 0.5),
+		usageDist.Quantile(a.TTFT, 0.95),
+		perSecond,
+		a.RateLimited,
+	}
 }
 
 type llmCore struct {
@@ -175,8 +191,8 @@ func llmPartialSQL() string {
 	coalesce(sum(output_tokens) FILTER (WHERE ` + generating + `), 0)::DOUBLE,
 	coalesce(sum((duration_ms - coalesce(ttft_ms, 0)) / 1000) FILTER (WHERE ` + generating + `), 0)::DOUBLE,
 	list(DISTINCT service),
-	` + distColumns("duration_ms", "true") + `,
-	` + distColumns("ttft_ms", "true") + `
+	` + usageDist.Columns("duration_ms", "true") + `,
+	` + usageDist.Columns("ttft_ms", "true") + `
 FROM (SELECT *, time_bucket(INTERVAL '` + fmt.Sprint(int(eventSlot/time.Second)) + ` seconds', ts::TIMESTAMP) AS slot,
 	` + firstFinishReasonSQL + ` AS finish FROM llm) c
 GROUP BY GROUPING SETS (` + strings.Join(sets, ", ") + `)`
@@ -195,7 +211,7 @@ func llmStateOf(rows [][]any) *llmState {
 			CacheWrite: toFloat(a[4]), Errors: toInt(a[5]), WithTokens: toInt(a[6]), RateLimited: toInt(a[7]),
 			Latest: toInt(a[8]), GenTokens: toFloat(a[9]), GenSeconds: toFloat(a[10]),
 		}
-		duration, ttft := distFromRow(a[12], a[13], a[14], a[15]), distFromRow(a[16], a[17], a[18], a[19])
+		duration, ttft := sketch.DistFromRow(a[12], a[13], a[14], a[15]), sketch.DistFromRow(a[16], a[17], a[18], a[19])
 		dimIndex := -1
 		for i := range llmDims {
 			if grouped(3 + i) {

@@ -23,6 +23,7 @@ var signals = map[string]string{
 	"metrics":        "metrics",
 	"metrics_series": "metrics",
 	"spans":          "traces",
+	"rum":            "rum",
 }
 
 type Service struct {

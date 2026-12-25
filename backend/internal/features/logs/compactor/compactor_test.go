@@ -195,7 +195,7 @@ func Test_EnforceCountQuota_DeletesOldestSegmentsUntilUnderLimit(t *testing.T) {
 	require.NoError(t, err)
 	defer compactor.Close()
 
-	deleted, err := compactor.EnforceCountQuota(projectID, 2)
+	deleted, err := compactor.EnforceCountQuota(projectID, 2, nil)
 
 	require.NoError(t, err)
 	require.Equal(t, 3, deleted, "5 rows over a 2-row quota should evict the 3 oldest segments")
@@ -211,7 +211,7 @@ func Test_EnforceCountQuota_NoOpWhenUnderLimit(t *testing.T) {
 	require.NoError(t, err)
 	defer compactor.Close()
 
-	deleted, err := compactor.EnforceCountQuota(projectID, 10)
+	deleted, err := compactor.EnforceCountQuota(projectID, 10, nil)
 
 	require.NoError(t, err)
 	require.Equal(t, 0, deleted)
@@ -226,7 +226,7 @@ func Test_EnforceCountQuota_NoOpWhenMaxAmountNotPositive(t *testing.T) {
 	require.NoError(t, err)
 	defer compactor.Close()
 
-	deleted, err := compactor.EnforceCountQuota(projectID, 0)
+	deleted, err := compactor.EnforceCountQuota(projectID, 0, nil)
 
 	require.NoError(t, err)
 	require.Equal(t, 0, deleted)
@@ -252,7 +252,7 @@ func Test_EnforceSizeQuota_DeletesOldestSegmentsUntilUnderTarget(t *testing.T) {
 	require.NoError(t, err)
 	defer compactor.Close()
 
-	deleted, err := compactor.EnforceSizeQuota(projectID, 1)
+	deleted, err := compactor.EnforceSizeQuota(projectID, 1, nil)
 
 	require.NoError(t, err)
 	require.Positive(t, deleted)
@@ -271,7 +271,7 @@ func Test_EnforceSizeQuota_NoOpWhenUnderLimit(t *testing.T) {
 	require.NoError(t, err)
 	defer compactor.Close()
 
-	deleted, err := compactor.EnforceSizeQuota(projectID, 10_000) // 10GB, way over tiny test data
+	deleted, err := compactor.EnforceSizeQuota(projectID, 10_000, nil) // 10GB, way over tiny test data
 
 	require.NoError(t, err)
 	require.Equal(t, 0, deleted)

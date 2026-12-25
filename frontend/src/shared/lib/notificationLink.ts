@@ -2,9 +2,10 @@
 // notification's "Open in Obzly" (alerting/templates.go) or an MCP result's
 // uiUrl (mcp/links.go):
 //   tab=alerts&rule=…, tab=incidents&session=…, tab=search&q=…&from=…&to=…,
-//   tab=traces&trace=…&at=…, tab=dashboards&dashboard=….
+//   tab=traces&trace=…&at=…, tab=dashboards&dashboard=…,
+//   tab=rum&view=…&app=….
 
-export type LinkTab = 'alerts' | 'incidents' | 'search' | 'traces' | 'dashboards';
+export type LinkTab = 'alerts' | 'incidents' | 'search' | 'traces' | 'dashboards' | 'rum';
 
 export interface NotificationLink {
   siteId?: string;
@@ -20,10 +21,13 @@ export interface NotificationLink {
   traceId?: string;
   at?: string;
   dashboardId?: string;
+  /** rum: the section and web app. */
+  view?: string;
+  appId?: string;
 }
 
 const ID = /^[A-Za-z0-9._-]{1,128}$/;
-const TABS: readonly LinkTab[] = ['alerts', 'incidents', 'search', 'traces', 'dashboards'];
+const TABS: readonly LinkTab[] = ['alerts', 'incidents', 'search', 'traces', 'dashboards', 'rum'];
 const MAX_QUERY_LENGTH = 4000;
 const LINK_PARAMS = [
   'site',
@@ -37,6 +41,8 @@ const LINK_PARAMS = [
   'trace',
   'at',
   'dashboard',
+  'view',
+  'app',
 ];
 
 const isLinkTab = (tab: string | null): tab is LinkTab => TABS.includes(tab as LinkTab);
@@ -68,6 +74,8 @@ export const parseNotificationLink = (search: string): NotificationLink | undefi
     traceId: tab === 'traces' ? optional('trace') : undefined,
     at: tab === 'traces' ? time('at') : undefined,
     dashboardId: tab === 'dashboards' ? optional('dashboard') : undefined,
+    view: tab === 'rum' ? optional('view') : undefined,
+    appId: tab === 'rum' ? optional('app') : undefined,
   };
 };
 

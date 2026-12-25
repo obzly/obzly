@@ -233,8 +233,10 @@ func (q *LogQuerier) executeQuery(
 		Limit:  limit,
 		Offset: offset,
 	}
-	tail, ordered := q.searchInputs(ctx, projectID, records, from, to,
+	tail, ordered, complete := q.searchInputsNoting(ctx, projectID, records, from, to,
 		!strings.EqualFold(request.SortOrder, "asc"))
+	missingNewest := !complete && reachesPending(to)
+	empty.Partial = missingNewest
 	// searchInputs skips segments it couldn't fetch: once ctx ended, that
 	// would look like an empty range.
 	if err := ctx.Err(); err != nil {
@@ -337,7 +339,7 @@ func (q *LogQuerier) executeQuery(
 		Offset:       offset,
 		ExecutedInMs: time.Since(startTime).String(),
 		CountSkipped: countSkipped,
-		Partial:      page.partial,
+		Partial:      page.partial || missingNewest,
 	}
 	if page.partial {
 		response.SearchedThrough = &page.searched
@@ -794,14 +796,35 @@ func (q *LogQuerier) searchInputs(
 	from, to time.Time,
 	newestFirst bool,
 ) ([]segments.ResolvedFile, []*segments.SegmentRecord) {
-	tail := segments.AppendTail(ctx, q.tail, projectID, q.stream, records, from, to, nil)
+	tail, ordered, _ := q.searchInputsNoting(ctx, projectID, records, from, to, newestFirst)
+	return tail, ordered
+}
+
+// searchInputsNoting is searchInputs that also reports whether the tail
+// files hold every pending row (segments.TailSource).
+func (q *LogQuerier) searchInputsNoting(
+	ctx context.Context,
+	projectID uuid.UUID,
+	records []*segments.SegmentRecord,
+	from, to time.Time,
+	newestFirst bool,
+) ([]segments.ResolvedFile, []*segments.SegmentRecord, bool) {
+	tail, complete := segments.AppendTailNoting(ctx, q.tail, projectID, q.stream, records, from, to, nil)
 	if !newestFirst {
-		return tail, records
+		return tail, records, complete
 	}
 	newest := slices.Clone(records)
 	slices.SortStableFunc(newest, func(a, b *segments.SegmentRecord) int { return b.MaxTime.Compare(a.MaxTime) })
-	return tail, newest
+	return tail, newest, complete
 }
+
+// maxPendingAge is far longer than rows wait for a segment, even with the
+// workers behind.
+const maxPendingAge = 24 * time.Hour
+
+// reachesPending: a range ending at to can have rows still waiting for a
+// segment, so one that ended earlier isn't partial for lack of them.
+func reachesPending(to time.Time) bool { return to.After(time.Now().Add(-maxPendingAge)) }
 
 // segmentVanished: compaction deleted a planned segment mid-query; replanning
 // from the catalog reads the merged file.

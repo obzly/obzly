@@ -25,6 +25,7 @@ interface Props {
   contentHeight: number;
   initialSection?: ProjectSettingsSection;
   onSectionChange?: (section: ProjectSettingsSection) => void;
+  onOpenRealUsers?: () => void;
 }
 
 /** One "Settings" page with a section list: project settings, members, API keys, data sources. */
@@ -34,6 +35,7 @@ export const ProjectSettingsGroupComponent = ({
   contentHeight,
   initialSection = 'settings',
   onSectionChange,
+  onOpenRealUsers,
 }: Props): JSX.Element => {
   const [section, setSection] = useState<ProjectSettingsSection>(initialSection);
 
@@ -89,7 +91,9 @@ export const ProjectSettingsGroupComponent = ({
                 {section === 'settings' && <ProjectSettingsComponent {...shared} user={user} />}
                 {section === 'members' && <ProjectMembershipComponent {...shared} user={user} />}
                 {section === 'api-keys' && <ProjectApiKeysComponent {...shared} user={user} />}
-                {section === 'data-sources' && <DataSourcesComponent {...shared} />}
+                {section === 'data-sources' && (
+                  <DataSourcesComponent {...shared} onOpenRealUsers={onOpenRealUsers} />
+                )}
               </div>
             </div>
           </div>

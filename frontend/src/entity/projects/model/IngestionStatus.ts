@@ -1,6 +1,7 @@
 export type IngestionHealth = 'sending' | 'quiet' | 'stopped';
 
-export type IngestionSignal = 'logs' | 'traces' | 'metrics';
+/** rum: visitors' browser events, one source per web app. */
+export type IngestionSignal = 'logs' | 'traces' | 'metrics' | 'rum';
 
 export type SourceIdentifiedBy =
   'obzly_source' | 'k8s_workload' | 'service' | 'k8s_cluster' | 'host' | 'unidentified';

@@ -2,6 +2,7 @@ package logs_querier_test
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"math/rand"
 	"os"
@@ -128,6 +129,64 @@ func Test_Histogram_WholeMinutes_ReadOnlyThePerMinuteCounts(t *testing.T) {
 	require.NoError(t, os.Remove(f.source.Path))
 
 	assert.Equal(t, want, f.histogram(t, nil, "level", time.Hour, from, to))
+}
+
+// Counts of a million and more: answered from the stored counts in one
+// fragment, a sum used to come back as a float ("1e+06"), which failed the
+// whole query.
+func Test_StoredCounts_OverAMillion_AreReadAsWholeNumbers(t *testing.T) {
+	f := seedRollupFixture(t)
+	require.NoError(t, f.compactor.RollupSegments(f.projectID))
+	const factor = 1_000_000
+	for _, stream := range logs_core.LogRollupStreams {
+		multiplyCounts(t, f.projectID, stream, factor)
+	}
+	from, to := f.base, f.base.Add(2*time.Hour-time.Nanosecond)
+	const logs = 600 * factor
+
+	for _, bucket := range []time.Duration{time.Minute, time.Hour} {
+		for _, group := range []string{"", "level", logs_core.PatternHashField} {
+			var total int64
+			for _, row := range f.histogram(t, nil, group, bucket, from, to) {
+				total += row.Count
+			}
+			assert.EqualValues(t, logs, total, "%s buckets by %q", bucket, group)
+		}
+	}
+
+	top := []logs_core.GroupSelectionDTO{{OrderBy: "w0 DESC", Limit: 1000}}
+	for name, request := range map[string]*logs_core.GroupWindowsRequestDTO{
+		"by level":            {GroupField: "level"},
+		"by level and by pod": {GroupSets: []string{"level", "k8s_pod_name"}},
+	} {
+		request.Windows, request.Selections = []logs_core.CountWindowDTO{{From: from, To: to}}, top
+		response, err := f.querier.ExecuteGroupWindows(context.Background(), f.projectID, request)
+		require.NoError(t, err, name)
+		assert.Equal(t, []int64{logs}, response.Totals, name)
+		var total int64
+		for _, row := range response.Selections[0].Rows {
+			total += row.Counts[0]
+		}
+		assert.EqualValues(t, logs*max(1, len(request.GroupSets)), total, name)
+	}
+}
+
+// multiplyCounts rewrites stream's files as if every log had come factor times.
+func multiplyCounts(t *testing.T, projectID uuid.UUID, stream string, factor int) {
+	t.Helper()
+	records, err := (&segments.SegmentRepository{}).ListByProject(projectID, stream)
+	require.NoError(t, err)
+	require.NotEmpty(t, records, stream)
+	db, err := sql.Open("duckdb", "")
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	for _, record := range records {
+		multiplied := record.Path + ".many"
+		_, err := db.Exec(fmt.Sprintf("COPY (SELECT * REPLACE ((cnt * %d)::BIGINT AS cnt) FROM read_parquet(?)) "+
+			"TO '%s' (FORMAT PARQUET)", factor, multiplied), record.Path)
+		require.NoError(t, err)
+		require.NoError(t, os.Rename(multiplied, record.Path))
+	}
 }
 
 // A source merged away or deleted leaves its counts orphaned; the next

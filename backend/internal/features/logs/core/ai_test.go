@@ -18,16 +18,18 @@ func Test_SplitStreams_ByScopeAndEventName_RoutesAIEventsAndContent(t *testing.T
 	gemini := &LogItem{Fields: map[string]any{"event_name": "gemini_cli.api_response"}}
 	evaluation := &LogItem{Fields: map[string]any{"event_name": "gen_ai.evaluation.result"}}
 	content := &LogItem{Message: "gen_ai.content", Fields: map[string]any{"scope_name": AIContentScope}}
+	visitor := &LogItem{Message: "view", Fields: map[string]any{"scope_name": RUMScope, "event_name": "rum.view"}}
 	lookalike := &LogItem{Fields: map[string]any{"event_name": "codexample.login"}}
 	plain := &LogItem{Message: "no fields"}
 
 	split := SplitStreams(map[uuid.UUID][]*LogItem{
-		projectID: {infra, claude, codex, gemini, evaluation, content, lookalike, plain},
+		projectID: {infra, claude, codex, gemini, evaluation, content, visitor, lookalike, plain},
 	})
 
 	assert.Equal(t, []*LogItem{infra, lookalike, plain}, split[StreamLogs][projectID])
 	assert.Equal(t, []*LogItem{claude, codex, gemini, evaluation}, split[StreamAILogs][projectID])
 	assert.Equal(t, []*LogItem{content}, split[StreamAIContent][projectID])
+	assert.Equal(t, []*LogItem{visitor}, split[StreamRUM][projectID])
 }
 
 func Test_SplitStreams_OnlyLogs_HasNoOtherStreams(t *testing.T) {

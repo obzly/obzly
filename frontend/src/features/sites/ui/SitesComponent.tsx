@@ -55,6 +55,7 @@ interface SiteFormValues {
   displayName: string;
   environment: SiteEnvironment;
   ingestRelay: boolean;
+  rumRelay: boolean;
 }
 
 const MAX_DISPLAY_NAME_LENGTH = 64;
@@ -151,7 +152,11 @@ export function SitesComponent({ focusSiteId }: Props) {
   };
 
   const openEdit = (site: SiteAdmin) => {
-    form.setFieldsValue({ ...site, ingestRelay: site.ingestRelay ?? false });
+    form.setFieldsValue({
+      ...site,
+      ingestRelay: site.ingestRelay ?? false,
+      rumRelay: site.rumRelay ?? false,
+    });
     setEditingSite(site);
   };
 
@@ -176,6 +181,7 @@ export function SitesComponent({ focusSiteId }: Props) {
           displayName,
           environment,
           ingestRelay: values.ingestRelay,
+          rumRelay: values.rumRelay,
         });
       }
       // The environment belongs to the Site name, so keep its other Site IDs in step.
@@ -489,6 +495,20 @@ export function SitesComponent({ focusSiteId }: Props) {
                 isRootAdmin
                   ? 'For a Site that senders such as Claude Code can\'t reach: they send OTLP to this control plane, which forwards it to the Site. Only API keys with "Send via control plane" are accepted.'
                   : 'Only the root admin can switch this: it forwards senders’ API keys to the Site’s address.'
+              }
+            >
+              <Switch disabled={!isRootAdmin} />
+            </Form.Item>
+          )}
+          {editingSite !== 'new' && (
+            <Form.Item
+              name="rumRelay"
+              label="Visitor data (RUM)"
+              valuePropName="checked"
+              extra={
+                isRootAdmin
+                  ? `For real user monitoring. Opens /ingest/${editingSite?.id}/v1/rum on this control plane to anonymous visitors, with no sign-in, and passes their data on to this Site. Only web apps set up on the Site are accepted, from their allowed sites. The Site itself stays private.`
+                  : 'Only the root admin can switch this: it opens an address on this control plane to anonymous visitors.'
               }
             >
               <Switch disabled={!isRootAdmin} />

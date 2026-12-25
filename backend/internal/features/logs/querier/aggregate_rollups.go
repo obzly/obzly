@@ -103,7 +103,7 @@ func (q *LogQuerier) computeWithRollups(
 	if querySQL != "" {
 		rollupWhere += " AND " + querySQL
 	}
-	rollupPlan := buildAggregationPlanCounting(request, builder, "sum(cnt)")
+	rollupPlan := buildAggregationPlanCounting(request, builder, "sum(cnt)::BIGINT")
 
 	totals := map[int64]map[partitionCount]int64{}
 	for _, source := range sources {

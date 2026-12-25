@@ -93,6 +93,12 @@ services:
       # every client shows up as the proxy's IP in logs, the audit log and
       # rate limiting. Never 0.0.0.0/0 - anyone could fake their IP.
       TRUSTED_PROXIES: ""
+      # Host name(s) published to website visitors for real user monitoring
+      # (RUM), comma-separated. Optional. Only the RUM script and its data
+      # paths answer there; sign-in, the API and the UI are 404. The public
+      # reverse proxy must route only these names here - see
+      # deploy/README.md "Publishing RUM to website visitors".
+      # RUM_PUBLIC_HOSTS: "rum.example.com"
       # Unset = "superadmin" on a control plane (a Site's own root admin
       # stays "admin"; the two must differ - see the README's multi-site
       # section). Set a real address if you prefer; either way onboard

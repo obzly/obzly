@@ -12,10 +12,10 @@ import (
 // yet, as Parquet files: with JetStream ingest, the batches a worker hasn't
 // written yet (ingest.Tail). covered: the batches (stream sequences) the
 // query's readable segments hold whose acks may not be confirmed yet, which
-// the tail must leave out.
+// the tail must leave out. complete: the files hold every such row.
 type TailSource interface {
 	TailFiles(ctx context.Context, projectID uuid.UUID, stream string, newestReadable time.Time,
-		covered []uint64) []TailFile
+		covered []uint64) (files []TailFile, complete bool)
 }
 
 // TailFile is one tail file and the time range of its rows.
@@ -39,8 +39,23 @@ func AppendTail(
 	from, to time.Time,
 	files []ResolvedFile,
 ) []ResolvedFile {
+	files, _ = AppendTailNoting(ctx, tail, projectID, stream, records, from, to, files)
+	return files
+}
+
+// AppendTailNoting is AppendTail that also reports whether the tail could
+// give all of the project's rows that aren't in a readable segment yet.
+func AppendTailNoting(
+	ctx context.Context,
+	tail TailSource,
+	projectID uuid.UUID,
+	stream string,
+	records []*SegmentRecord,
+	from, to time.Time,
+	files []ResolvedFile,
+) (all []ResolvedFile, complete bool) {
 	if tail == nil {
-		return files
+		return files, true
 	}
 	var newestReadable time.Time
 	var covered []uint64
@@ -54,12 +69,13 @@ func AppendTail(
 		}
 		covered = append(covered, record.IngestSeqs...)
 	}
-	for _, file := range tail.TailFiles(ctx, projectID, stream, newestReadable, covered) {
+	pending, complete := tail.TailFiles(ctx, projectID, stream, newestReadable, covered)
+	for _, file := range pending {
 		if !file.MaxTime.Before(from) && !file.MinTime.After(to) {
 			files = append(files, ResolvedFile{Path: file.Path, MinTime: file.MinTime, MaxTime: file.MaxTime})
 		}
 	}
-	return files
+	return files, complete
 }
 
 // readableSince is when record became readable on this replica: when it was

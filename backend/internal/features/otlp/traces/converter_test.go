@@ -148,3 +148,25 @@ func Test_ConvertResourceSpans_WithEmptyInput_ReturnsEmpty(t *testing.T) {
 	assert.Empty(t, ConvertResourceSpans(uuid.New(), []*tracev1.ResourceSpans{}))
 	assert.Empty(t, ConvertResourceSpans(uuid.New(), []*tracev1.ResourceSpans{{}}))
 }
+
+func Test_ConvertResourceSpans_WhenParentIsTheBrowser_StoresSpanAsRoot(t *testing.T) {
+	traceID := []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10}
+	browserParent := make([]byte, 8)
+	for i, mask := range []byte("obzlyrum") {
+		browserParent[i] = traceID[i] ^ mask
+	}
+	serverSpan := []byte{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x11, 0x22}
+
+	spans := ConvertResourceSpans(uuid.New(), []*tracev1.ResourceSpans{{
+		ScopeSpans: []*tracev1.ScopeSpans{{Spans: []*tracev1.Span{
+			{TraceId: traceID, SpanId: serverSpan, ParentSpanId: browserParent, Name: "GET /cart"},
+			{TraceId: traceID, SpanId: []byte{1, 1, 1, 1, 1, 1, 1, 1}, ParentSpanId: serverSpan, Name: "SELECT"},
+		}}},
+	}})
+
+	require.Len(t, spans, 2)
+	assert.Empty(t, spans[0].ParentSpanID)
+	assert.Equal(t, hexEncode(browserParent), spans[0].Attributes["rum_parent_span_id"])
+	assert.Equal(t, hexEncode(serverSpan), spans[1].ParentSpanID)
+	assert.NotContains(t, spans[1].Attributes, "rum_parent_span_id")
+}

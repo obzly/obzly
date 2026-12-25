@@ -52,6 +52,10 @@ export const QueryComponentComponent = lazyComponent(
   () => import('../../../features/query/ui/QueryComponent'),
   'QueryComponentComponent',
 );
+export const RumComponent = lazyComponent(
+  () => import('../../../features/rum/ui/RumComponent'),
+  'RumComponent',
+);
 export const ServiceMapComponent = lazyComponent(
   () => import('../../../features/serviceMap/ui/ServiceMapComponent'),
   'ServiceMapComponent',

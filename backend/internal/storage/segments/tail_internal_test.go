@@ -93,8 +93,8 @@ func (r *recordingTail) TailFiles(
 	_ string,
 	newestReadable time.Time,
 	covered []uint64,
-) []TailFile {
+) ([]TailFile, bool) {
 	r.newestReadable = newestReadable
 	r.covered = covered
-	return []TailFile{{Path: "tail.parquet", MinTime: newestReadable, MaxTime: newestReadable.Add(time.Minute)}}
+	return []TailFile{{Path: "tail.parquet", MinTime: newestReadable, MaxTime: newestReadable.Add(time.Minute)}}, true
 }

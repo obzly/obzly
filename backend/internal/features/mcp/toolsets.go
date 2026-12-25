@@ -33,7 +33,9 @@ var toolToolsets = map[string]string{
 	"posture_scores":       "posture", "posture_findings": "posture", "posture_coverage": "posture",
 	"ai_usage_overview": "ai_usage", "ai_budget_status": "ai_usage",
 	"web_analytics_report": "web_analytics",
-	"create_silence":       "write", "expire_silence": "write", "create_dashboard": "write",
+	"rum_apps":             "rum", "rum_overview": "rum", "rum_pages": "rum", "rum_errors": "rum", "rum_error": "rum",
+	"rum_sessions": "rum", "rum_session": "rum",
+	"create_silence": "write", "expire_silence": "write", "create_dashboard": "write",
 	"add_dashboard_panel": "write",
 }
 

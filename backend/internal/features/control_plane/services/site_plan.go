@@ -53,7 +53,7 @@ func (s *SigningKeyService) SignSitePlan(siteID string, orgID *uuid.UUID, limits
 func (s *SigningKeyService) SignSiteDocument(
 	siteID, tokenUse string, lifetime time.Duration, claims map[string]any,
 ) (string, error) {
-	kid, key, err := s.activeSigner()
+	kid, key, err := s.cachedSigner()
 	if err != nil {
 		return "", err
 	}

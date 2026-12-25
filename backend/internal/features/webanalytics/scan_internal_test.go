@@ -142,7 +142,7 @@ func Test_Scan_ForEachWebServerFormat_MapsFieldsToTheNormalizedSchema(t *testing
 	assert.Equal(t, "combined (text)", decodeFormat(ingress.format).Dialect)
 	assert.Equal(t, int64(1), ingress.bots, "curl is a crawler/script")
 	assert.Equal(t, int64(1), ingress.hist[4], "ingress-nginx's request time, 0.015 s")
-	assert.Zero(t, ingress.visitors.estimate(), "crawlers aren't visitors")
+	assert.Zero(t, ingress.visitors.Estimate(), "crawlers aren't visitors")
 	assert.Empty(t, keysFor(result, "k8s\nprd\ningress-nginx\ndaemonset\ningress-nginx-controller")[dimNotFound],
 		"crawlers are left out of top lists")
 	assert.Contains(t, keysFor(result, "k8s\nprd\ningress-nginx\ndaemonset\ningress-nginx-controller")[dimStatus],
@@ -378,7 +378,7 @@ func Test_Scan_WhenAWindowRunsOutOfMemory_SplitsItAndCountsEveryRequest(t *testi
 	splitTotals := totalsFor(t, split, "service\n\nnginx\nweb-1")
 	assert.Equal(t, wholeTotals.requests, splitTotals.requests)
 	assert.Equal(t, wholeTotals.bytes, splitTotals.bytes)
-	assert.Equal(t, wholeTotals.visitors.estimate(), splitTotals.visitors.estimate(),
+	assert.Equal(t, wholeTotals.visitors.Estimate(), splitTotals.visitors.Estimate(),
 		"the same 60 visitors in every slice merge, not add up")
 	split.finish(nil, true)
 	pages := keysFor(split, "service\n\nnginx\nweb-1")[dimPage]

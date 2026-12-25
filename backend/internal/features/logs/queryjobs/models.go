@@ -83,6 +83,9 @@ type Job struct {
 	Rows            int        `json:"rows"`
 	// Truncated: more rows matched than the job keeps (MaxRows or maxRows).
 	Truncated bool `json:"truncated"`
+	// Partial: some logs of the last minutes, not in a segment yet, couldn't
+	// be read in time and may be missing from a search.
+	Partial bool `json:"partial,omitempty"`
 	// ContinueCursor is the search cursor after the last kept row, when
 	// Truncated: a new search from it continues where this one stopped.
 	ContinueCursor string   `json:"continueCursor,omitempty"`
@@ -161,6 +164,7 @@ type JobDTO struct {
 	SearchedThrough *time.Time `json:"searchedThrough,omitempty"`
 	Rows            int        `json:"rows"`
 	Truncated       bool       `json:"truncated"`
+	Partial         bool       `json:"partial,omitempty"`
 	ContinueCursor  string     `json:"continueCursor,omitempty"`
 	Error           string     `json:"error,omitempty"`
 	ErrorStatus     int        `json:"errorStatus,omitempty"`
@@ -208,7 +212,7 @@ type ResultSQLRequestDTO struct {
 func toDTO(job *Job) *JobDTO {
 	return &JobDTO{
 		ID: job.ID, Kind: job.Kind, Status: job.Status, Phase: job.Phase,
-		SearchedThrough: job.SearchedThrough, Rows: job.Rows, Truncated: job.Truncated,
+		SearchedThrough: job.SearchedThrough, Rows: job.Rows, Truncated: job.Truncated, Partial: job.Partial,
 		ContinueCursor: job.ContinueCursor, Error: job.Error, ErrorStatus: job.ErrorStatus,
 		CreatedAt: job.CreatedAt, FinishedAt: job.FinishedAt, ExpiresAt: job.ExpiresAt,
 	}

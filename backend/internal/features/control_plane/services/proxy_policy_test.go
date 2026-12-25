@@ -60,6 +60,21 @@ func Test_IsProxyPathAllowed(t *testing.T) {
 			"/api/v1/projects/abc/synthetics/screenshots/def", true,
 		},
 		{"synthetic screenshot upload denied", http.MethodPost, "/v1/synthetics/screenshots", false},
+		{"rum web apps allowed", http.MethodGet, "/api/v1/projects/abc/rum/apps", true},
+		{"rum web app create allowed", http.MethodPost, "/api/v1/projects/abc/rum/apps", true},
+		{"rum web app update allowed", http.MethodPut, "/api/v1/projects/abc/rum/apps/def", true},
+		{"rum web app delete allowed", http.MethodDelete, "/api/v1/projects/abc/rum/apps/def", true},
+		{"rum overview allowed", http.MethodGet, "/api/v1/projects/abc/rum/overview", true},
+		{"rum pages allowed", http.MethodGet, "/api/v1/projects/abc/rum/pages", true},
+		{"rum page allowed", http.MethodGet, "/api/v1/projects/abc/rum/page", true},
+		{"rum errors allowed", http.MethodGet, "/api/v1/projects/abc/rum/errors", true},
+		{"rum error group allowed", http.MethodGet, "/api/v1/projects/abc/rum/errors/def", true},
+		{"rum sessions allowed", http.MethodGet, "/api/v1/projects/abc/rum/sessions", true},
+		{"rum session allowed", http.MethodGet, "/api/v1/projects/abc/rum/sessions/def", true},
+		{"rum receiver never proxied", http.MethodPost, "/v1/rum", false},
+		{"rum config never proxied", http.MethodGet, "/v1/rum/config", false},
+		{"rum registry never proxied", http.MethodGet, "/v1/rum/registry", false},
+		{"rum outside a project denied", http.MethodGet, "/api/v1/rum/apps", false},
 		{"project api keys allowed", http.MethodGet, "/api/v1/projects/api-keys/abc", true},
 		{"users me GET allowed", http.MethodGet, "/api/v1/users/me", true},
 		{"users me PUT denied", http.MethodPut, "/api/v1/users/me", false},
@@ -121,6 +136,13 @@ func Test_ProxyStepUpRequired(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.want, ProxyStepUpRequired(tc.method, tc.path, []byte(tc.body)))
 		})
+	}
+}
+
+// The RUM key is public and can only send, so web apps need no step-up.
+func Test_ProxyStepUpRequired_RUMWebApps_NotAsked(t *testing.T) {
+	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete} {
+		assert.False(t, ProxyStepUpRequired(method, "/api/v1/projects/abc/rum/apps/def", []byte(`{"enabled":true}`)))
 	}
 }
 

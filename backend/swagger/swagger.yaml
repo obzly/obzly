@@ -2698,6 +2698,8 @@ definitions:
         type: boolean
       name:
         type: string
+      rumRelay:
+        type: boolean
     required:
     - apiUrl
     - name
@@ -3426,7 +3428,7 @@ definitions:
           in the rate window.'
         type: integer
       signal:
-        description: 'Signal: logs, traces or metrics.'
+        description: 'Signal: logs, traces, metrics or rum.'
         type: string
     type: object
   ingestion.SourceLocationDTO:
@@ -4225,7 +4227,9 @@ definitions:
         description: |-
           Partial: the search reached its time limit before the page was full
           or the range was read; it covered the range from its newest end back
-          to SearchedThrough (from the oldest end up to it, ascending).
+          to SearchedThrough (from the oldest end up to it, ascending). Without
+          SearchedThrough: some logs of the last minutes, not in a segment yet,
+          couldn't be read in time and may be missing.
         type: boolean
       searchedThrough:
         type: string
@@ -4730,6 +4734,8 @@ definitions:
         type: string
       page:
         $ref: '#/definitions/logs_queryjobs.PageDTO'
+      partial:
+        type: boolean
       phase:
         type: string
       result:
@@ -6333,6 +6339,493 @@ definitions:
         type: integer
       updatedAt:
         type: string
+    type: object
+  rum_apps.AppRequest:
+    properties:
+      allowedOrigins:
+        description: |-
+          AllowedOrigins: sites that may send, such as https://www.example.com or
+          https://*.example.com (1 to 20).
+        items:
+          type: string
+        type: array
+      countryEnabled:
+        type: boolean
+      dailyLimit:
+        type: integer
+      enabled:
+        type: boolean
+      name:
+        type: string
+      rateLimitsEnabled:
+        description: |-
+          RateLimitsEnabled off lifts the events per second, daily and address limits;
+          a safety ceiling per Site stays.
+        type: boolean
+      rememberSession:
+        type: boolean
+      sampleRate:
+        description: 'SampleRate: percent of sessions kept, 1 to 100.'
+        type: integer
+      traceEnabled:
+        description: |-
+          TraceEnabled is off by default: a request that carries a traceparent
+          header and is redirected to another origin fails.
+        type: boolean
+      traceOrigins:
+        description: |-
+          TraceOrigins: other addresses requests to which carry a traceparent
+          header; no wildcards.
+        items:
+          type: string
+        type: array
+      waitForConsent:
+        type: boolean
+    type: object
+  rum_apps.RumApp:
+    properties:
+      allowedOrigins:
+        items:
+          type: string
+        type: array
+      bytesToday:
+        description: |-
+          BytesToday: stored size of today's events. The daily limit is also
+          reached at dailyLimit x 2,048 of them.
+        type: integer
+      countryEnabled:
+        type: boolean
+      createdAt:
+        type: string
+      dailyLimit:
+        type: integer
+      enabled:
+        type: boolean
+      eventsToday:
+        type: integer
+      id:
+        type: string
+      lastEventAt:
+        description: LastEventAt is null when nothing arrived lately.
+        type: string
+      name:
+        type: string
+      publicKey:
+        type: string
+      rateLimitsEnabled:
+        type: boolean
+      refusedToday:
+        type: integer
+      rememberSession:
+        type: boolean
+      sampleRate:
+        type: integer
+      traceEnabled:
+        type: boolean
+      traceOrigins:
+        items:
+          type: string
+        type: array
+      updatedAt:
+        type: string
+      waitForConsent:
+        type: boolean
+    type: object
+  rum_apps.RumAppsResponse:
+    properties:
+      apps:
+        items:
+          $ref: '#/definitions/rum_apps.RumApp'
+        type: array
+      canManage:
+        type: boolean
+      clientIpWarning:
+        description: 'ClientIPWarning: every visitor would look like one address (managers
+          only).'
+        type: string
+    type: object
+  rum_core.ClientConfig:
+    properties:
+      consent:
+        type: boolean
+      remember:
+        type: boolean
+      sample:
+        type: integer
+      trace:
+        type: boolean
+      traceTo:
+        items:
+          type: string
+        type: array
+      v:
+        type: integer
+    type: object
+  rum_core.Registry:
+    properties:
+      apps:
+        items:
+          $ref: '#/definitions/rum_core.RegistryApp'
+        type: array
+    type: object
+  rum_core.RegistryApp:
+    properties:
+      allowedOrigins:
+        items:
+          type: string
+        type: array
+      dailyLimit:
+        type: integer
+      enabled:
+        type: boolean
+      key:
+        type: string
+      rateLimitsEnabled:
+        type: boolean
+      rememberSession:
+        type: boolean
+      sampleRate:
+        type: integer
+      traceEnabled:
+        type: boolean
+      traceOrigins:
+        items:
+          type: string
+        type: array
+      waitForConsent:
+        type: boolean
+    type: object
+  rum_reports.Count:
+    properties:
+      count:
+        type: integer
+      key:
+        type: string
+    type: object
+  rum_reports.Dist:
+    properties:
+      count:
+        type: integer
+      good:
+        type: integer
+      needsImprovement:
+        type: integer
+      p75:
+        type: number
+      poor:
+        type: integer
+    type: object
+  rum_reports.ErrorDetail:
+    properties:
+      browsers:
+        items:
+          $ref: '#/definitions/rum_reports.Count'
+        type: array
+      devices:
+        items:
+          $ref: '#/definitions/rum_reports.Count'
+        type: array
+      error:
+        $ref: '#/definitions/rum_reports.ErrorRow'
+      releases:
+        items:
+          $ref: '#/definitions/rum_reports.Count'
+        type: array
+      sessions:
+        items:
+          $ref: '#/definitions/rum_reports.SessionRow'
+        type: array
+      stack:
+        type: string
+    type: object
+  rum_reports.ErrorRow:
+    properties:
+      count:
+        type: integer
+      firstSeen:
+        type: string
+      group:
+        type: string
+      isNew:
+        description: 'IsNew: first seen within the last 24 hours.'
+        type: boolean
+      message:
+        type: string
+      name:
+        type: string
+      page:
+        type: string
+      sessions:
+        type: integer
+    type: object
+  rum_reports.ErrorsResponse:
+    properties:
+      errors:
+        items:
+          $ref: '#/definitions/rum_reports.ErrorRow'
+        type: array
+      partial:
+        description: |-
+          Partial: as Overview's, or errors beyond the most frequent were left
+          out, so rows can be missing or too low.
+        type: boolean
+    type: object
+  rum_reports.LCPParts:
+    properties:
+      delay:
+        type: number
+      load:
+        type: number
+      render:
+        type: number
+      ttfb:
+        type: number
+    type: object
+  rum_reports.Overview:
+    properties:
+      browsers:
+        items:
+          $ref: '#/definitions/rum_reports.Share'
+        type: array
+      bucketSeconds:
+        type: integer
+      countries:
+        items:
+          $ref: '#/definitions/rum_reports.Share'
+        type: array
+      devices:
+        items:
+          $ref: '#/definitions/rum_reports.Share'
+        type: array
+      errors:
+        items:
+          $ref: '#/definitions/rum_reports.ErrorRow'
+        type: array
+      from:
+        type: string
+      pages:
+        items:
+          $ref: '#/definitions/rum_reports.PageRow'
+        type: array
+      partial:
+        description: |-
+          Partial: part of the range has no data yet, or a storage quota deleted
+          some of its events, so the totals are too low.
+        type: boolean
+      previous:
+        $ref: '#/definitions/rum_reports.Totals'
+      previousVitals:
+        $ref: '#/definitions/rum_reports.Vitals'
+      releases:
+        items:
+          $ref: '#/definitions/rum_reports.ReleaseRow'
+        type: array
+      requests:
+        items:
+          $ref: '#/definitions/rum_reports.RequestRow'
+        type: array
+      series:
+        items:
+          $ref: '#/definitions/rum_reports.SeriesPoint'
+        type: array
+      to:
+        type: string
+      totals:
+        $ref: '#/definitions/rum_reports.Totals'
+      vitals:
+        $ref: '#/definitions/rum_reports.Vitals'
+    type: object
+  rum_reports.PageDetail:
+    properties:
+      lcpElement:
+        type: string
+      lcpParts:
+        $ref: '#/definitions/rum_reports.LCPParts'
+      overview:
+        $ref: '#/definitions/rum_reports.Overview'
+      requests:
+        items:
+          $ref: '#/definitions/rum_reports.RequestRow'
+        type: array
+    type: object
+  rum_reports.PageRow:
+    properties:
+      cls:
+        type: number
+      errorSessions:
+        type: integer
+      inp:
+        type: number
+      lcp:
+        type: number
+      page:
+        type: string
+      ttfb:
+        type: number
+      views:
+        type: integer
+    type: object
+  rum_reports.PagesResponse:
+    properties:
+      other:
+        $ref: '#/definitions/rum_reports.PageRow'
+      pages:
+        items:
+          $ref: '#/definitions/rum_reports.PageRow'
+        type: array
+      partial:
+        description: |-
+          Partial: as Overview's, or pages beyond the most viewed were only counted
+          together, so rows can be missing or too low.
+        type: boolean
+    type: object
+  rum_reports.ReleaseRow:
+    properties:
+      errorSessions:
+        type: integer
+      lcp:
+        type: number
+      release:
+        type: string
+      views:
+        type: integer
+    type: object
+  rum_reports.RequestRow:
+    properties:
+      calls:
+        type: integer
+      failed:
+        type: integer
+      method:
+        type: string
+      p75:
+        type: number
+      traceAt:
+        type: string
+      traceId:
+        type: string
+      url:
+        type: string
+    type: object
+  rum_reports.SeriesPoint:
+    properties:
+      cls:
+        type: number
+      errors:
+        type: integer
+      inp:
+        type: number
+      lcp:
+        type: number
+      time:
+        type: string
+      views:
+        type: integer
+    type: object
+  rum_reports.SessionDetail:
+    properties:
+      events:
+        items:
+          $ref: '#/definitions/rum_reports.SessionEvent'
+        type: array
+      session:
+        $ref: '#/definitions/rum_reports.SessionRow'
+      truncated:
+        type: boolean
+    type: object
+  rum_reports.SessionEvent:
+    properties:
+      at:
+        type: string
+      durationMs:
+        type: integer
+      group:
+        type: string
+      lcp:
+        type: integer
+      message:
+        type: string
+      method:
+        type: string
+      name:
+        type: string
+      page:
+        type: string
+      status:
+        type: integer
+      traceId:
+        type: string
+      type:
+        type: string
+      url:
+        type: string
+    type: object
+  rum_reports.SessionRow:
+    properties:
+      browser:
+        type: string
+      country:
+        type: string
+      device:
+        type: string
+      durationMs:
+        type: integer
+      errors:
+        type: integer
+      id:
+        type: string
+      release:
+        type: string
+      startedAt:
+        type: string
+      views:
+        type: integer
+    type: object
+  rum_reports.SessionsResponse:
+    properties:
+      from:
+        description: 'From is where the list starts: a range over 24 hours lists the
+          last 24.'
+        type: string
+      nextCursor:
+        type: string
+      sessions:
+        items:
+          $ref: '#/definitions/rum_reports.SessionRow'
+        type: array
+    type: object
+  rum_reports.Share:
+    properties:
+      key:
+        type: string
+      views:
+        type: integer
+    type: object
+  rum_reports.Totals:
+    properties:
+      errorSessions:
+        type: integer
+      failedRequests:
+        type: integer
+      requests:
+        type: integer
+      sessions:
+        type: integer
+      views:
+        type: integer
+    type: object
+  rum_reports.Vitals:
+    properties:
+      cls:
+        $ref: '#/definitions/rum_reports.Dist'
+      fcp:
+        $ref: '#/definitions/rum_reports.Dist'
+      inp:
+        $ref: '#/definitions/rum_reports.Dist'
+      lcp:
+        $ref: '#/definitions/rum_reports.Dist'
+      ttfb:
+        $ref: '#/definitions/rum_reports.Dist'
     type: object
   savedviews.DefaultRequest:
     properties:
@@ -8860,7 +9353,7 @@ definitions:
       rows:
         type: integer
       signal:
-        description: Signal is logs, metrics or traces.
+        description: Signal is logs, metrics, traces or rum.
         type: string
     type: object
   system_usage.Response:
@@ -9426,6 +9919,43 @@ definitions:
         - $ref: '#/definitions/users_models.UIPreferences'
         description: UIPreferences is omitted until the user saves one (the theme
           menu does).
+    type: object
+  users_dto.UsersSettingsResponseDTO:
+    properties:
+      defaultDarkTheme:
+        type: string
+      defaultLightTheme:
+        type: string
+      defaultThemeMode:
+        description: Theme defaults for users who never picked one (light, dark or
+          system).
+        type: string
+      id:
+        type: string
+      isAllowExternalRegistrations:
+        description: means that any user can register via sign up form without invitation
+        type: boolean
+      isAllowMemberInvitations:
+        description: means that any user with role MEMBER can invite other users
+        type: boolean
+      isMemberAllowedToCreateProjects:
+        description: means that any user with role MEMBER can create their own projects
+        type: boolean
+      isMfaRequiredForEveryone:
+        description: |-
+          Always true: MFA is required for every account. Kept in responses for API
+          compatibility; the DB column is no longer read or written (a rollback to
+          v1.2.x still selects it).
+        type: boolean
+      isUserThemeChoiceAllowed:
+        description: 'Off: everyone sees the default themes; users still pick light/dark/system
+          mode.'
+        type: boolean
+      rumPublicHost:
+        description: |-
+          RumPublicHost is the first of RUM_PUBLIC_HOSTS, where websites load the
+          RUM script from; "" without one.
+        type: string
     type: object
   users_dto.UsersSummaryResponseDTO:
     properties:
@@ -17379,7 +17909,7 @@ paths:
         name: id
         required: true
         type: string
-      - description: logs, traces or metrics
+      - description: logs, traces, metrics or rum
         in: query
         name: signal
         required: true
@@ -17863,6 +18393,850 @@ paths:
       summary: Set a project's retention policies
       tags:
       - projects
+  /projects/{id}/rum/apps:
+    get:
+      description: A project's web apps with their public key, settings and today's
+        events (any member)
+      parameters:
+      - description: Project ID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/rum_apps.RumAppsResponse'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Web apps that send visitor data (RUM)
+      tags:
+      - rum
+    post:
+      consumes:
+      - application/json
+      description: 'Project owners and admins; audited. Creates its public key. Settings
+        left out get their defaults: 100 percent of sessions, rate limits on, 2,000,000
+        events a day, trace links on, session remembered, country on.'
+      parameters:
+      - description: Project ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Web app
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/rum_apps.AppRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/rum_apps.RumApp'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "409":
+          description: Conflict
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Add a web app
+      tags:
+      - rum
+  /projects/{id}/rum/apps/{appId}:
+    delete:
+      description: Project owners and admins; audited. Its key stops working and its
+        data can't be opened any more; stored events go when they expire.
+      parameters:
+      - description: Project ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Web app ID
+        in: path
+        name: appId
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "404":
+          description: Not Found
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Delete a web app
+      tags:
+      - rum
+    put:
+      consumes:
+      - application/json
+      description: Project owners and admins; audited. Settings left out keep their
+        value; the key never changes. Turning the rate limits off lifts the events
+        per second, daily and per-address limits and gets its own audit entry; a safety
+        ceiling of 10,000 events a second per Site stays.
+      parameters:
+      - description: Project ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Web app ID
+        in: path
+        name: appId
+        required: true
+        type: string
+      - description: Settings to change
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/rum_apps.AppRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/rum_apps.RumApp'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "404":
+          description: Not Found
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "409":
+          description: Conflict
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Change a web app
+      tags:
+      - rum
+  /projects/{id}/rum/errors:
+    get:
+      description: The 100 most frequent error groups. Null with a filter over more
+        than 24 hours. partial says that part of the range has no data yet, that a
+        storage quota deleted some of its events, or that errors may have been left
+        out of the list.
+      parameters:
+      - description: Project ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Web app ID
+        in: query
+        name: app
+        required: true
+        type: string
+      - description: Time range ending now, 24h by default
+        enum:
+        - 1h
+        - 24h
+        - 7d
+        - 30d
+        in: query
+        name: range
+        type: string
+      - description: What to filter on
+        enum:
+        - page
+        - browser
+        - device
+        - country
+        - release
+        in: query
+        name: filterType
+        type: string
+      - description: Its value
+        in: query
+        name: filterValue
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/rum_reports.ErrorsResponse'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "404":
+          description: Not Found
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "408":
+          description: Request Timeout
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "429":
+          description: Too Many Requests
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: A web app's errors
+      tags:
+      - rum
+  /projects/{id}/rum/errors/{group}:
+    get:
+      description: Its count in the range, with a stack trace, breakdowns and sessions
+        from the newest day it was seen on.
+      parameters:
+      - description: Project ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Web app ID
+        in: query
+        name: app
+        required: true
+        type: string
+      - description: Time range ending now, 24h by default
+        enum:
+        - 1h
+        - 24h
+        - 7d
+        - 30d
+        in: query
+        name: range
+        type: string
+      - description: What to filter on
+        enum:
+        - page
+        - browser
+        - device
+        - country
+        - release
+        in: query
+        name: filterType
+        type: string
+      - description: Its value
+        in: query
+        name: filterValue
+        type: string
+      - description: Error group
+        in: path
+        name: group
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/rum_reports.ErrorDetail'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "404":
+          description: Not Found
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "408":
+          description: Request Timeout
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "429":
+          description: Too Many Requests
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: One error group of a web app
+      tags:
+      - rum
+  /projects/{id}/rum/overview:
+    get:
+      description: Page views, sessions, Core Web Vitals (75th percentile), errors
+        and requests of one web app, compared with the time before, with the top 10
+        of each breakdown. Breakdowns are null with a filter over more than 24 hours.
+        Any project member.
+      parameters:
+      - description: Project ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Web app ID
+        in: query
+        name: app
+        required: true
+        type: string
+      - description: Time range ending now, 24h by default
+        enum:
+        - 1h
+        - 24h
+        - 7d
+        - 30d
+        in: query
+        name: range
+        type: string
+      - description: What to filter on
+        enum:
+        - page
+        - browser
+        - device
+        - country
+        - release
+        in: query
+        name: filterType
+        type: string
+      - description: Its value
+        in: query
+        name: filterValue
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/rum_reports.Overview'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "404":
+          description: Not Found
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "408":
+          description: Request Timeout
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "429":
+          description: Too Many Requests
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: How a web app does for its visitors
+      tags:
+      - rum
+  /projects/{id}/rum/page:
+    get:
+      description: The overview of one page, the parts of its largest contentful paint
+        and the element that was largest (up to 24 hours).
+      parameters:
+      - description: Project ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Web app ID
+        in: query
+        name: app
+        required: true
+        type: string
+      - description: Time range ending now, 24h by default
+        enum:
+        - 1h
+        - 24h
+        - 7d
+        - 30d
+        in: query
+        name: range
+        type: string
+      - description: What to filter on
+        enum:
+        - page
+        - browser
+        - device
+        - country
+        - release
+        in: query
+        name: filterType
+        type: string
+      - description: Its value
+        in: query
+        name: filterValue
+        type: string
+      - description: Page
+        in: query
+        name: page
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/rum_reports.PageDetail'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "404":
+          description: Not Found
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "408":
+          description: Request Timeout
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "429":
+          description: Too Many Requests
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: One page of a web app
+      tags:
+      - rum
+  /projects/{id}/rum/pages:
+    get:
+      description: The 100 most viewed pages, and all others together. Both null with
+        a filter over more than 24 hours. partial says that part of the range has
+        no data yet, that a storage quota deleted some of its events, or that pages
+        were left out of the list.
+      parameters:
+      - description: Project ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Web app ID
+        in: query
+        name: app
+        required: true
+        type: string
+      - description: Time range ending now, 24h by default
+        enum:
+        - 1h
+        - 24h
+        - 7d
+        - 30d
+        in: query
+        name: range
+        type: string
+      - description: What to filter on
+        enum:
+        - page
+        - browser
+        - device
+        - country
+        - release
+        in: query
+        name: filterType
+        type: string
+      - description: Its value
+        in: query
+        name: filterValue
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/rum_reports.PagesResponse'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "404":
+          description: Not Found
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "408":
+          description: Request Timeout
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "429":
+          description: Too Many Requests
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: A web app's pages
+      tags:
+      - rum
+  /projects/{id}/rum/sessions:
+    get:
+      description: Newest first, from the last 24 hours of the range at most. A filter
+        keeps sessions with a matching event.
+      parameters:
+      - description: Project ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Web app ID
+        in: query
+        name: app
+        required: true
+        type: string
+      - description: Time range ending now, 24h by default
+        enum:
+        - 1h
+        - 24h
+        - 7d
+        - 30d
+        in: query
+        name: range
+        type: string
+      - description: What to filter on
+        enum:
+        - page
+        - browser
+        - device
+        - country
+        - release
+        in: query
+        name: filterType
+        type: string
+      - description: Its value
+        in: query
+        name: filterValue
+        type: string
+      - description: nextCursor of the page before
+        in: query
+        name: cursor
+        type: string
+      - description: Sessions per page, 50 by default, 100 at most
+        in: query
+        name: limit
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/rum_reports.SessionsResponse'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "404":
+          description: Not Found
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "408":
+          description: Request Timeout
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "429":
+          description: Too Many Requests
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: A web app's sessions
+      tags:
+      - rum
+  /projects/{id}/rum/sessions/{sid}:
+    get:
+      description: 'The session''s events in order, 500 at most. Looks through the
+        range, newest day first, for 10 seconds at most: 408 says how far it got.'
+      parameters:
+      - description: Project ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Web app ID
+        in: query
+        name: app
+        required: true
+        type: string
+      - description: Time range ending now, 24h by default
+        enum:
+        - 1h
+        - 24h
+        - 7d
+        - 30d
+        in: query
+        name: range
+        type: string
+      - description: What to filter on
+        enum:
+        - page
+        - browser
+        - device
+        - country
+        - release
+        in: query
+        name: filterType
+        type: string
+      - description: Its value
+        in: query
+        name: filterValue
+        type: string
+      - description: Session ID
+        in: path
+        name: sid
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/rum_reports.SessionDetail'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "404":
+          description: Not Found
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "408":
+          description: Request Timeout
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "429":
+          description: Too Many Requests
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: One session of a web app
+      tags:
+      - rum
   /projects/{id}/silences:
     get:
       description: Current and upcoming silences (any member), including read-only
@@ -24220,7 +25594,7 @@ paths:
         "200":
           description: OK
           schema:
-            $ref: '#/definitions/users_models.UsersSettings'
+            $ref: '#/definitions/users_dto.UsersSettingsResponseDTO'
         "401":
           description: Unauthorized
           schema:
@@ -24519,6 +25893,85 @@ paths:
       summary: Receive a posture batch from a probe
       tags:
       - posture
+  /v1/rum:
+    post:
+      consumes:
+      - text/plain
+      description: Events of a web app's visitors, sent by obzly-rum.js as text/plain
+        JSON (at most 64 KB and 50 events, not compressed). 204 also when events were
+        dropped. Refusals carry no reason.
+      parameters:
+      - description: The web app's public key
+        in: query
+        name: key
+        required: true
+        type: string
+      - description: One of the web app's allowed sites
+        in: header
+        name: Origin
+        required: true
+        type: string
+      responses:
+        "204":
+          description: No Content
+        "400":
+          description: Site not allowed, or not a RUM request
+        "401":
+          description: Unknown or disabled key
+        "413":
+          description: Too large
+        "415":
+          description: Compressed
+        "429":
+          description: Over a limit, see Retry-After
+        "503":
+          description: Busy, see Retry-After
+      summary: Take visitor data (RUM)
+      tags:
+      - rum
+  /v1/rum/config:
+    get:
+      description: What obzly-rum.js needs to know about its web app. Public, so nothing
+        else about the app is in it.
+      parameters:
+      - description: The web app's public key
+        in: query
+        name: key
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/rum_core.ClientConfig'
+        "404":
+          description: Unknown or disabled key
+        "503":
+          description: Not ready, see Retry-After
+      summary: Settings for the RUM browser script
+      tags:
+      - rum
+  /v1/rum/registry:
+    get:
+      description: What the control plane checks before it passes visitor data on.
+        Needs its signed token (rum_registry).
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/rum_core.Registry'
+        "401":
+          description: No token
+        "503":
+          description: The token can't be verified, or the web apps aren't loaded
+            yet
+      summary: Web apps, for the control plane
+      tags:
+      - rum
   /v1/synthetics/screenshots:
     post:
       consumes:

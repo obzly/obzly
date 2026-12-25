@@ -1,28 +1,15 @@
 import type { BrowserOptions, BrowserResult, Probe, RunResult } from '../../../entity/synthetics';
+import { type VitalRating, WEB_VITALS, rateVital } from '../../../shared/lib/webVitals';
 import { formatMs } from './format';
 
 export type VitalKey = 'lcp' | 'fcp' | 'ttfb' | 'cls';
-export type VitalRating = 'good' | 'needs improvement' | 'poor';
+export { rateVital, type VitalRating };
 
-/** The Web Vitals a browser run reports, with Google's good and poor limits (ms; CLS is a score). */
-export const VITALS: {
-  key: VitalKey;
-  label: string;
-  name: string;
-  good: number;
-  poor: number;
-}[] = [
-  { key: 'lcp', label: 'LCP', name: 'Largest Contentful Paint', good: 2500, poor: 4000 },
-  { key: 'fcp', label: 'FCP', name: 'First Contentful Paint', good: 1800, poor: 3000 },
-  { key: 'ttfb', label: 'TTFB', name: 'Time to First Byte', good: 800, poor: 1800 },
-  { key: 'cls', label: 'CLS', name: 'Cumulative Layout Shift', good: 0.1, poor: 0.25 },
-];
-
-export const rateVital = (key: VitalKey, value: number): VitalRating => {
-  const vital = VITALS.find((item) => item.key === key)!;
-  if (value <= vital.good) return 'good';
-  return value <= vital.poor ? 'needs improvement' : 'poor';
-};
+/** The Web Vitals a browser run reports (no INP: nobody interacts with the page). */
+export const VITALS = (['lcp', 'fcp', 'ttfb', 'cls'] as const).map((key) => ({
+  key,
+  ...WEB_VITALS[key],
+}));
 
 export const formatVital = (key: VitalKey, value?: number): string => {
   if (value === undefined || Number.isNaN(value)) return '—';

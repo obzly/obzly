@@ -72,6 +72,7 @@ var (
 var statsColumnsByStream = map[string][]statsColumn{
 	"logs":           {servicesStat, levelsStat},
 	"ai_logs":        {servicesStat, levelsStat},
+	"rum":            {servicesStat, levelsStat},
 	"spans":          {servicesStat},
 	"metrics":        {metricsStat},
 	"metrics_series": {metricsStat},

@@ -4,12 +4,16 @@ import (
 	"net/http"
 	"testing"
 
+	"obzly/internal/config"
 	users_dto "obzly/internal/features/users/dto"
 	users_enums "obzly/internal/features/users/enums"
+	users_middleware "obzly/internal/features/users/middleware"
 	users_models "obzly/internal/features/users/models"
+	users_services "obzly/internal/features/users/services"
 	users_testing "obzly/internal/features/users/testing"
 	test_utils "obzly/internal/util/testing"
 
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -47,6 +51,26 @@ func Test_GetUserSettings_WhenUserIsMember_ReturnsSettings(t *testing.T) {
 		"Bearer "+testUser.Token,
 		http.StatusOK,
 	)
+}
+
+func Test_GetUserSettings_NamesTheFirstRumPublicHost(t *testing.T) {
+	users_testing.ResetSettingsToDefaults()
+	user := users_testing.CreateTestUser(users_enums.UserRoleMember)
+
+	for raw, want := range map[string]string{"": "", " RUM.example.com, rum2.example.com": "rum.example.com"} {
+		controller := &SettingsController{users_services.GetSettingsService(), func() config.EnvVariables {
+			return config.EnvVariables{RumPublicHosts: raw, PublicURL: "https://obzly.example.com"}
+		}}
+		router := gin.New()
+		controller.RegisterRoutes(router.Group("", users_middleware.AuthMiddleware(users_services.GetUserService())))
+
+		var response users_dto.UsersSettingsResponseDTO
+		test_utils.MakeGetRequestAndUnmarshal(t, router, "/users/settings", "Bearer "+user.Token, http.StatusOK, &response)
+
+		assert.Equal(t, want, response.RumPublicHost)
+		assert.True(t, response.IsAllowMemberInvitations, "next to the settings, not around them")
+		test_utils.MakeGetRequest(t, router, "/users/settings", "", http.StatusUnauthorized)
+	}
 }
 
 func Test_GetUserSettings_WithoutAuth_ReturnsUnauthorized(t *testing.T) {

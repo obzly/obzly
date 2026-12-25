@@ -4,15 +4,15 @@ import (
 	"time"
 
 	"obzly/internal/cache"
-	"obzly/internal/config"
 	"obzly/internal/features/audit_logs"
 	logs_core "obzly/internal/features/logs/core"
+	"obzly/internal/util/geoip"
 	"obzly/internal/util/logger"
 )
 
 var repo = &repository{}
 
-var geo = newCountryDB(func() string { return config.GetEnv().WebAnalyticsGeoIPDB }, logger.GetLogger())
+var geo = geoip.GetCountryDB()
 
 var splits = newSharedSplitMemory(cache.GetCache)
 

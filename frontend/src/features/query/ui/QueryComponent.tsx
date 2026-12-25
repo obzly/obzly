@@ -32,6 +32,7 @@ import { Card, PageHeader } from '../../../shared/ui/v2';
 import { withHiddenLevels } from '../lib/logLevels';
 import { useLogsViewSettings } from '../lib/logsViewSettings';
 import { LOGS_SEARCH_VIEW, readStoredLogsView, storeLogsView } from '../lib/logsViews';
+import { partialSummary } from '../lib/partialSummary';
 import { type PushLiveTailHandle, startPushLiveTail } from '../lib/pushLiveTail';
 import { type ValueSuggestion, clearValueSuggestions } from '../lib/queryEditor/searchLanguage';
 import { getRecentQueries, recordRecentQuery } from '../lib/recentQueriesStorage';
@@ -548,12 +549,7 @@ export const QueryComponentComponent = ({
         const executedInMs = Math.round(parseFloat(response.executedIn)) || 0;
         const total = response.total >= 0 ? response.total : histogramTotalRef.current;
         if (response.partial) {
-          const reached = response.searchedThrough
-            ? dayjs(response.searchedThrough).format('MMM D, HH:mm')
-            : 'the start';
-          setResultSummary(
-            `Found ${response.logs.length.toLocaleString()} logs ${queryType} - the search stopped at its time limit, having searched back to ${reached}. Narrow the time range or add a filter to search further.`,
-          );
+          setResultSummary(partialSummary(response, queryType));
         } else if (response.countSkipped) {
           setResultSummary(
             `Showing the newest logs ${queryType} - too much data in this range to count them (${executedInMs.toLocaleString()} ms)`,

@@ -6,6 +6,8 @@ package proxytrust
 import (
 	"log/slog"
 	"net"
+	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -13,6 +15,7 @@ import (
 
 	"obzly/internal/config"
 	"obzly/internal/telemetry"
+	"obzly/internal/util/requestlog"
 
 	"github.com/gin-gonic/gin"
 )
@@ -42,7 +45,7 @@ func Middleware(log *slog.Logger, trusted []*net.IPNet) gin.HandlerFunc {
 			if now-previous >= int64(warnEvery) && lastWarned.CompareAndSwap(previous, now) {
 				log.Warn("A request came through a proxy not in TRUSTED_PROXIES; its X-Forwarded-For is ignored, "+
 					"so clients behind it share its IP. Add the proxy to TRUSTED_PROXIES.",
-					"proxy", peerHost(ctx.Request.RemoteAddr))
+					"proxy", loggedPeer(ctx.Request))
 			}
 		}
 		ctx.Next()
@@ -70,6 +73,26 @@ func peerTrusted(remoteAddr string, trusted []*net.IPNet) bool {
 		}
 	}
 	return false
+}
+
+// loggedPeer is the peer's address, or only its network on a visitor's path: there the
+// "proxy" may be the visitor, and the network is still enough to find a missing one.
+func loggedPeer(r *http.Request) string {
+	host := peerHost(r.RemoteAddr)
+	if !requestlog.IsVisitorPath(r.URL.Path) {
+		return host
+	}
+	address, err := netip.ParseAddr(host)
+	if err != nil {
+		return ""
+	}
+	address = address.Unmap().WithZone("")
+	bits := 48
+	if address.Is4() {
+		bits = 24
+	}
+	network, _ := address.Prefix(bits)
+	return network.String()
 }
 
 func peerHost(remoteAddr string) string {

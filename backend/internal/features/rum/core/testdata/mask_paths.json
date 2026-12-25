@@ -1,0 +1,38 @@
+[
+  { "in": "/", "out": "/" },
+  { "in": "", "out": "/" },
+  { "in": "products/1", "out": "/" },
+  { "in": "/products/1842", "out": "/products/{id}" },
+  { "in": "/products/1842?ref=mail&token=abc#top", "out": "/products/{id}" },
+  {
+    "in": "/orders/3f2504e0-4f89-41d3-9a0c-0305e82c3301/items",
+    "out": "/orders/{id}/items"
+  },
+  { "in": "/c/deadbeef01", "out": "/c/{id}" },
+  { "in": "/c/feedface", "out": "/c/feedface" },
+  { "in": "/invite/AbCdEf123456GhIjKl7890", "out": "/invite/{id}" },
+  {
+    "in": "/account/alex%40example.com/settings",
+    "out": "/account/{email}/settings"
+  },
+  { "in": "/account/alex@example.com", "out": "/account/{email}" },
+  { "in": "/account/alex@10.0.0.5", "out": "/account/{email}" },
+  { "in": "/account/alex@4.2-mail.example.com", "out": "/account/{email}" },
+  { "in": "/npm/vue@3.4.0-rc1", "out": "/npm/vue@3.4.0-rc1" },
+  { "in": "/@4.17.21", "out": "/{email}" },
+  {
+    "in": "/npm/lodash@4.17.21/lodash.js",
+    "out": "/npm/lodash@4.17.21/lodash.js"
+  },
+  {
+    "in": "/npm/a-package-with-a-long-name%403.4.0-beta.1",
+    "out": "/npm/a-package-with-a-long-name%403.4.0-beta.1"
+  },
+  {
+    "in": "/blog/how-we-cut-page-load-times-in-half",
+    "out": "/blog/how-we-cut-page-load-times-in-half"
+  },
+  { "in": "/v2/api", "out": "/v2/api" },
+  { "in": "/a//b/", "out": "/a//b/" },
+  { "in": "/bad%zz/7", "out": "/bad%zz/{id}" }
+]

@@ -256,6 +256,10 @@ func (t *toolSet) awaitJob(
 	return job, nil
 }
 
+// newestMissingNote: partial without searchedThrough (logs_core.LogQueryResponseDTO).
+const newestMissingNote = "partial: some logs of the last minutes couldn't be read in time and may be missing - " +
+	"search again in a moment."
+
 // jobAnswer is a job as a tool result: progress while it runs, its error when
 // it failed, or a page of rows (nextCursor from cursorFor) once it is done.
 func (t *toolSet) jobAnswer(
@@ -324,6 +328,10 @@ func (t *toolSet) jobAnswer(
 	if job.SearchedThrough != nil && job.Truncated && job.ContinueCursor == "" {
 		result["partial"] = true
 		result["searchedThrough"] = job.SearchedThrough.UTC().Format(time.RFC3339Nano)
+	}
+	if job.Partial {
+		result["partial"] = true
+		notes = append(notes, newestMissingNote)
 	}
 	if len(notes) > 0 {
 		result["note"] = strings.Join(notes, " ")

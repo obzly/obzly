@@ -1072,6 +1072,31 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
     hold up the rest of the queue.
   - **Deletes with `?prefix=` in an `s3://` URL** use the prefix. Objects that earlier versions
     failed to delete stay in the bucket.
+- **v1.3.7** - real user monitoring (RUM), see [RUM.md](../RUM.md). Nothing is collected until a
+  project admin adds a web app. Sites and the control plane run new migrations.
+  - **Order:** in each Site the workers first, then the api, then the control plane, and only then
+    add a web app. A worker older than v1.3.7 files visitor events under logs. For the same reason,
+    turn web apps off and let the ingest buffer drain before you roll back.
+  - **After a rollback:** while a Site runs v1.3.6, stored visitor data doesn't expire, and deleting a
+    project there leaves its visitor events behind. Both are cleaned up after you upgrade again. If you
+    will stay on v1.3.6, turn the web apps off and wait 14 days before rolling back (90 for the
+    summaries, or delete the web apps to remove those at once).
+  - **Storage:** visitor events have the same quotas as the project's logs, counted beside them, so a
+    project with web apps can store up to twice as much.
+  - **What to publish**, only if you use RUM: `/rum/v1/*` and, on a control plane,
+    `/ingest/<siteId>/v1/rum` and `/ingest/<siteId>/v1/rum/config`; on a single install, `/v1/rum`
+    and `/v1/rum/config`. Use a separate host name, set it in `RUM_PUBLIC_HOSTS`, and route only
+    that host name from the public load balancer. Don't publish the rest of `/ingest/`. The Sites
+    stay private.
+  - **On a control plane**, the root admin turns on **Visitor data (RUM)** for each Site that may
+    receive it. It is off by default.
+  - **`TRUSTED_PROXIES`** must list the load balancer in front of the RUM paths, or all visitors share
+    one address's limits.
+  - **MCP:** tokens and connected apps that still have every toolset (from before v1.2.5) gain the
+    RUM tools and can read visitor sessions. Edit them to leave `rum` out. All others need it
+    turned on.
+  - **Invalid relay tokens** on a Site's OTLP endpoints now get 503 instead of 401, so the control
+    plane tries again and doesn't remember a good key as refused. Either side can be upgraded first.
 
 ## Order
 

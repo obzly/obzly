@@ -117,7 +117,7 @@ type SourceLocationDTO struct {
 }
 
 type SignalStatusDTO struct {
-	// Signal: logs, traces or metrics.
+	// Signal: logs, traces, metrics or rum.
 	Signal    string    `json:"signal"`
 	Health    string    `json:"health"`
 	FirstSeen time.Time `json:"firstSeen"`

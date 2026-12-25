@@ -1,10 +1,6 @@
 package aiusage
 
 import (
-	"encoding/json"
-	"math"
-	"math/rand/v2"
-	"sort"
 	"testing"
 	"time"
 
@@ -12,62 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
-
-func Test_DistQuantile_WhileExact_IsQuantileCont(t *testing.T) {
-	a, b := &dist{Values: []float64{20, 60}}, &dist{Values: []float64{40, 80}}
-	a.merge(b)
-
-	assert.InDelta(t, 77, a.quantile(0.95), 1e-9, "DuckDB's quantile_cont([20,40,60,80], 0.95)")
-	assert.Equal(t, []float64{20, 40, 60, 80}, a.Values)
-	assert.InDelta(t, 50, a.quantile(0.5), 1e-9)
-	assert.Zero(t, (*dist)(nil).quantile(0.5), "no values: 0, as coalesce(quantile_cont(...), 0)")
-}
-
-func Test_DistQuantile_OnceSketched_IsWithinTheRelativeError(t *testing.T) {
-	random := rand.New(rand.NewPCG(1, 2))
-	var values []float64
-	merged := &dist{}
-	for hour := range 24 {
-		part := &dist{}
-		for range 2000 {
-			v := math.Exp(random.Float64()*12) * float64(hour+1) / 10
-			values = append(values, v)
-			part.Values = append(part.Values, v)
-		}
-		sort.Float64s(part.Values)
-		merged.merge(roundTrip(t, part.compact()))
-	}
-	sort.Float64s(values)
-	exact := &dist{Values: values}
-
-	require.True(t, merged.Sketched, "more than distExactMax values are stored as a sketch")
-	for _, q := range []float64{0.5, 0.95, 0.99} {
-		want := exact.quantile(q)
-		assert.InEpsilon(t, want, merged.quantile(q), 2*distRelativeError, "q=%v", q)
-	}
-}
-
-func Test_DistMerge_IntoAnEmptySketch_StaysExact(t *testing.T) {
-	empty := distFromRow(nil, []any{}, []any{}, int64(0))
-	empty.merge(&dist{Values: []float64{3, 1, 2}})
-
-	assert.False(t, empty.Sketched)
-	assert.InDelta(t, 2, empty.quantile(0.5), 1e-9)
-}
-
-func Test_DistMerge_OfExactAndSketched_IsSketched(t *testing.T) {
-	sketched := &dist{Values: []float64{0, 5, 10}}
-	sketched.sketch()
-	exact := &dist{Values: []float64{1000}}
-
-	exact.merge(sketched)
-
-	assert.True(t, exact.Sketched)
-	assert.Equal(t, int64(1), exact.Zero)
-	assert.InEpsilon(t, 1000, exact.quantile(1), distRelativeError)
-}
 
 // time_bucket counts from 2000-01-03 UTC; these are DuckDB's answers.
 func Test_BucketStart_IsTimeBucketsBucket(t *testing.T) {
@@ -117,13 +58,4 @@ func Test_WholeHours_AreTheHoursInsideTheRange(t *testing.T) {
 	first, end = wholeHours(hour, hour.Add(time.Hour))
 	assert.Equal(t, hour, first)
 	assert.Equal(t, hour.Add(time.Hour), end)
-}
-
-func roundTrip(t *testing.T, d *dist) *dist {
-	t.Helper()
-	data, err := json.Marshal(d)
-	require.NoError(t, err)
-	var decoded dist
-	require.NoError(t, json.Unmarshal(data, &decoded))
-	return &decoded
 }

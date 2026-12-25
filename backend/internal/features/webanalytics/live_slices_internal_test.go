@@ -114,13 +114,13 @@ func Test_EncodeRollup_RoundTripsWhatAScanRead(t *testing.T) {
 	assert.Equal(t, want.requests, got.requests)
 	assert.Equal(t, want.hist, got.hist)
 	assert.Equal(t, want.with, got.with)
-	assert.Equal(t, want.visitors.estimate(), got.visitors.estimate())
+	assert.Equal(t, want.visitors.Estimate(), got.visitors.Estimate())
 	assert.Equal(t, scanned.rowsRead, decoded.rowsRead)
 	wantKeys, gotKeys := keysFor(scanned, identity), keysFor(decoded, identity)
 	require.Equal(t, len(wantKeys[dimPage]), len(gotKeys[dimPage]))
 	for key, agg := range wantKeys[dimPage] {
 		assert.Equal(t, agg.hits, gotKeys[dimPage][key].hits)
-		assert.Equal(t, agg.visitors.estimate(), gotKeys[dimPage][key].visitors.estimate())
+		assert.Equal(t, agg.visitors.Estimate(), gotKeys[dimPage][key].visitors.Estimate())
 	}
 	t.Logf("a 40-request hour is %d bytes in Valkey", len(data))
 }

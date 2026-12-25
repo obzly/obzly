@@ -61,7 +61,7 @@ func (c *Controller) GetIngestionStatus(ctx *gin.Context) {
 // @Produce json
 // @Security BearerAuth
 // @Param id path string true "Project ID (UUID format)"
-// @Param signal query string true "logs, traces or metrics"
+// @Param signal query string true "logs, traces, metrics or rum"
 // @Param reason query string true "Refusal reason, e.g. MESSAGE_EMPTY"
 // @Success 200 {object} ingestion.RefusalDetailDTO
 // @Failure 400 {object} map[string]string
@@ -81,11 +81,10 @@ func (c *Controller) GetRefusalDetail(ctx *gin.Context) {
 		return
 	}
 	signal, reason := ctx.Query("signal"), ctx.Query("reason")
-	if (signal != SignalLogs && signal != SignalTraces && signal != SignalMetrics) ||
-		!reasonPattern.MatchString(reason) {
+	if _, known := signalOrder[signal]; !known || !reasonPattern.MatchString(reason) {
 		ctx.JSON(
 			http.StatusBadRequest,
-			gin.H{"error": "signal must be logs, traces or metrics, and reason an error code"},
+			gin.H{"error": "signal must be logs, traces, metrics or rum, and reason an error code"},
 		)
 		return
 	}

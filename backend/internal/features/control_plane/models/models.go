@@ -26,6 +26,9 @@ type Site struct {
 	// IngestRelay lets senders that can't reach the Site post OTLP to the control
 	// plane's /ingest/{siteId}/v1/... relay instead (keys with the relay scope only).
 	IngestRelay bool `json:"ingestRelay" gorm:"column:ingest_relay_enabled"`
+	// RumRelay lets visitors' browsers send this Site's RUM data to the control
+	// plane's /ingest/{siteId}/v1/rum: anonymous traffic, so off by default.
+	RumRelay bool `json:"rumRelay" gorm:"column:rum_relay_enabled"`
 	// The shared-config document: the Site's pinned public key it is sealed
 	// to, and which version the Site last fetched, when.
 	SharedConfigKey       string     `json:"-" gorm:"column:shared_config_key"`

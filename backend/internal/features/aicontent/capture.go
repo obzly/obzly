@@ -142,7 +142,7 @@ func ExtractFromSpans(projectID uuid.UUID, spans []*spans_core.Span) []*logs_cor
 }
 
 // PrepareLogs applies the project's content settings to incoming logs: a
-// sender can't claim the content stream; GenAI message events and coding
+// sender can't claim the content or the RUM stream; GenAI message events and coding
 // agents' prompt fields are taken out (and kept as content items when the
 // project keeps content); Codex and Gemini CLI events get their event name
 // as message, as Claude Code's have.
@@ -158,7 +158,7 @@ func PrepareLogs(projectID uuid.UUID, items []*logs_core.LogItem) []*logs_core.L
 	out := make([]*logs_core.LogItem, 0, len(items))
 	var content []*logs_core.LogItem
 	for _, item := range items {
-		if scope, _ := item.Fields["scope_name"].(string); scope == logs_core.AIContentScope {
+		if logs_core.HasReservedScope(item) {
 			delete(item.Fields, "scope_name")
 		}
 		event := logs_core.EventName(item)

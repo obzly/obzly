@@ -38,7 +38,16 @@ const (
 	// flushRetryBackoff spaces out size-triggered retries after a failed
 	// flush, so each Append doesn't rebuild a segment that fails again.
 	flushRetryBackoff = 10 * time.Second
+	// largeFlushBytes: flushes over this many buffered bytes load the shared
+	// writer database one at a time (largeFlushes).
+	largeFlushBytes = 16 << 20
 )
+
+// largeFlushes: two or three full buffers loaded at once don't fit
+// WriterMemoryLimit. Their tables can't always spill in time, so a flush
+// failed and its whole batch had to be redelivered. Small flushes, the query
+// tail's among them, don't wait.
+var largeFlushes = make(chan struct{}, 1)
 
 // Writer buffers rows per project in memory and flushes each project's buffer to its own
 // Parquet segment once a threshold is crossed. One Writer serves one stream (schema).
@@ -467,6 +476,10 @@ func (w *Writer) writeSegment(
 	rawBytes int64,
 	minTime, maxTime time.Time,
 ) (*Segment, error) {
+	if rawBytes > largeFlushBytes {
+		largeFlushes <- struct{}{}
+		defer func() { <-largeFlushes }()
+	}
 	tempTable := "flush_" + strings.ReplaceAll(uuid.NewString(), "-", "")
 	db, err := writerHandle.acquire(w.spillRoot)
 	if err != nil {

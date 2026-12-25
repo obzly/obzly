@@ -43,6 +43,13 @@ data:
   # Don't use 0.0.0.0/0: anyone could then fake their IP with a header.
   TRUSTED_PROXIES: ""
 
+  # Host name(s) published to website visitors for real user monitoring
+  # (RUM), comma-separated. Optional. Only the RUM script and its data paths
+  # answer there; sign-in, the API and the UI are 404. The public load
+  # balancer must route only these names here - see deploy/README.md
+  # "Publishing RUM to website visitors".
+  # RUM_PUBLIC_HOSTS: "rum.example.com"
+
   # Bootstrap super-admin account email. "superadmin" is a control plane's
   # default (a Site's root admin stays "admin" - the two must differ, since
   # a Site's root admin can never be claimed by a central account); set a

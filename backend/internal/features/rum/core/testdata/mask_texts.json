@@ -1,0 +1,210 @@
+[
+  { "in": "", "out": "" },
+  { "in": "x is not a function", "out": "x is not a function" },
+  {
+    "in": "Cannot read properties of undefined (reading 'x')",
+    "out": "Cannot read properties of undefined (reading 'x')"
+  },
+  {
+    "in": "Cannot read properties of null (reading 'token')",
+    "out": "Cannot read properties of null (reading 'token')"
+  },
+  { "in": "HTTP 404 after 1500 ms", "out": "HTTP 404 after 1500 ms" },
+  { "in": "Really? Yes", "out": "Really? Yes" },
+  {
+    "in": "Unexpected token '<', \"<!doctype \"... is not valid JSON",
+    "out": "Unexpected token '<', \"<!doctype \"... is not valid JSON"
+  },
+  {
+    "in": "Unexpected token = in JSON at position 4",
+    "out": "Unexpected token = in JSON at position 4"
+  },
+  { "in": "Invalid token: expired", "out": "Invalid token: expired" },
+  {
+    "in": "Missing key 'token': expected a string",
+    "out": "Missing key 'token': expected a string"
+  },
+  { "in": "password: must be 8 long", "out": "password: must be 8 long" },
+  { "in": "Basic authentication failed", "out": "Basic authentication failed" },
+  {
+    "in": "The bearer of this card is unknown",
+    "out": "The bearer of this card is unknown"
+  },
+  {
+    "in": "'#tab[data-id=5]' is not a valid selector",
+    "out": "'#tab[data-id=5]' is not a valid selector"
+  },
+  {
+    "in": "Issue #12 & #13: a && b, 50% = half",
+    "out": "Issue #12 & #13: a && b, 50% = half"
+  },
+  {
+    "in": "Minified React error #418; visit https://react.dev/errors/418?args[]=HTML",
+    "out": "Minified React error #418; visit https://react.dev/errors/{id}"
+  },
+
+  {
+    "in": "Failed: http://localhost:8080/a?b=c",
+    "out": "Failed: http://localhost:8080/a"
+  },
+  {
+    "in": "No answer from https://api.example.com:8443",
+    "out": "No answer from https://api.example.com:8443/"
+  },
+  {
+    "in": "Failed to fetch https://api.example.com/u/42?token=abc:12&x",
+    "out": "Failed to fetch https://api.example.com/u/{id}"
+  },
+  {
+    "in": "https://user:pw@shop.example.com/p",
+    "out": "https://shop.example.com/p"
+  },
+  {
+    "in": "GET /api/orders?email=alex@example.com failed",
+    "out": "GET /api/orders failed"
+  },
+  {
+    "in": "No route /callback#access_token=SECRETabc",
+    "out": "No route /callback"
+  },
+  {
+    "in": "redirect to /callback#access_token=SECRETabc&state=1 failed",
+    "out": "redirect to /callback failed"
+  },
+  {
+    "in": "No route https://shop.example.com/callback#access_token=SECRETabc",
+    "out": "No route https://shop.example.com/callback"
+  },
+  {
+    "in": "bad https://shop.example.com/find(b)&token=SECRETdef",
+    "out": "bad https://shop.example.com/find(b)"
+  },
+  {
+    "in": "bad https://shop.example.com/find?q=a(b)&token=SECRETdef",
+    "out": "bad https://shop.example.com/find(b)"
+  },
+  {
+    "in": "bad https://shop.example.com/f(1)?token=SECRETmno",
+    "out": "bad https://shop.example.com/f(1)"
+  },
+  { "in": "from login?token=SECRETghi", "out": "from login" },
+  { "in": "search ?token=SECRETjkl&filter[a]=b", "out": "search " },
+  { "in": "hash #access_token=SECRETjkl", "out": "hash " },
+
+  {
+    "in": "Authorization: Bearer abcDEFghiJKLmnopQRSTuv",
+    "out": "Authorization: Bearer {token}"
+  },
+  {
+    "in": "authorization: basic YWxleDpodW50ZXIyMTIzNA==",
+    "out": "authorization: basic {token}"
+  },
+  {
+    "in": "Authorization: Basic dXNlcjpwYXNz",
+    "out": "Authorization: Basic {token}"
+  },
+  {
+    "in": "{\"authorization\":\"Bearer abc\",\"id\":7}",
+    "out": "{\"authorization\":\"Bearer {token}\",\"id\":7}"
+  },
+  {
+    "in": "sent {\\\"Authorization\\\": \\\"Bearer a:b\\\"}",
+    "out": "sent {\\\"Authorization\\\": \\\"Bearer {token}\\\"}"
+  },
+  {
+    "in": "Error: bad Authorization: Basic\n    at pay (https://shop.example.com/a.js:1:2)",
+    "out": "Error: bad Authorization: Basic\n    at pay (https://shop.example.com/a.js:1:2)"
+  },
+  {
+    "in": "401 with Bearer abcdefghijklmno9",
+    "out": "401 with Bearer {token}"
+  },
+  {
+    "in": "Basic internationalization failed",
+    "out": "Basic internationalization failed"
+  },
+  {
+    "in": "Bearer misconfiguration-of-client",
+    "out": "Bearer misconfiguration-of-client"
+  },
+  {
+    "in": "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGV4In0.c2lnbmF0dXJl expired",
+    "out": "jwt {token} expired"
+  },
+  { "in": "password=hunter2 user=alex", "out": "password={secret} user=alex" },
+  {
+    "in": "login failed: apiKey='a b c', retry",
+    "out": "login failed: apiKey='{secret}', retry"
+  },
+  {
+    "in": "{\"access_token\":\"abcDEFghi\"}",
+    "out": "{\"access_token\":\"{secret}\"}"
+  },
+  {
+    "in": "{\"password\": \"ab\\\"cd\", \"id\": 7}",
+    "out": "{\"password\": \"{secret}\", \"id\": 7}"
+  },
+  {
+    "in": "bad body \"{\\\"token\\\":\\\"abcDEFghi\\\"}\"",
+    "out": "bad body \"{\\\"token\\\":\\\"{secret}\""
+  },
+  {
+    "in": "token=\"open\n    at f (https://shop.example.com/a.js:1:2)",
+    "out": "token=\"{secret}\n    at f (https://shop.example.com/a.js:1:2)"
+  },
+
+  {
+    "in": "mail alex.lee+shop@mail.example.com now",
+    "out": "mail {email} now"
+  },
+  { "in": "alex@example.com,kim@example.com", "out": "{email},{email}" },
+  {
+    "in": "No page /account/alex%40example.com/settings",
+    "out": "No page /account/{email}/settings"
+  },
+  { "in": "find(alex%40example.com)", "out": "find({email})" },
+  {
+    "in": "mail alex@163.com or alex@10.0.0.5",
+    "out": "mail {email} or {email}"
+  },
+  { "in": "lodash@4.17.21 is required", "out": "lodash@4.17.21 is required" },
+  { "in": "alex@4.2-mail.example.com wrote", "out": "{email} wrote" },
+  {
+    "in": "bootstrap@5.3 and vue%403.4.0-beta.1 differ",
+    "out": "bootstrap@5.3 and vue%403.4.0-beta.1 differ"
+  },
+  {
+    "in": "    at h (https://cdn.example.com/npm/vue@3.4.0/dist/vue.js:1:2)",
+    "out": "    at h (https://cdn.example.com/npm/vue@3.4.0/dist/vue.js:1:2)"
+  },
+
+  { "in": "card 4111 1111 1111 1111 refused", "out": "card {number} refused" },
+  { "in": "call +64 21 555 0100", "out": "call +64 21 555 0100" },
+  { "in": "call 0215550100", "out": "call {number}" },
+  { "in": "id:12345678", "out": "id:{number}" },
+
+  {
+    "in": "    at pay (https://shop.example.com/checkout/1842?token=abc:10:5)",
+    "out": "    at pay (https://shop.example.com/checkout/{id}:10:5)"
+  },
+  {
+    "in": "at f (https://shop.example.com/main.3f2a9c1d.js?v=1:7:1234567)",
+    "out": "at f (https://shop.example.com/main.3f2a9c1d.js:7:1234567)"
+  },
+  {
+    "in": "load@https://shop.example.com/assets/QueryComponent-AbC123d4.js?v=2:3:14",
+    "out": "load@https://shop.example.com/assets/QueryComponent-AbC123d4.js:3:14"
+  },
+  {
+    "in": "    at pay (webpack-internal:///./src/pay.js?v=1:10:5)",
+    "out": "    at pay (webpack-internal:///./src/pay.js:10:5)"
+  },
+  {
+    "in": "    at pay (https://shop.example.com/app/(shop)/page.js?v=1:10:5)",
+    "out": "    at pay (https://shop.example.com/app/(shop)/page.js:10:5)"
+  },
+  {
+    "in": "getToken@https://shop.example.com/assets/index-BxK9s2Qd.js:1:2345",
+    "out": "getToken@https://shop.example.com/assets/index-BxK9s2Qd.js:1:2345"
+  }
+]

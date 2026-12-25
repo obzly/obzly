@@ -42,4 +42,11 @@ func SetupRepository() {
 	}
 
 	logs_core.SetAIContentRepository(contentRepository)
+
+	rumRepository, err := logs_parquetstore.New(dataDir, logs_parquetstore.WithStream(logs_core.StreamRUM))
+	if err != nil {
+		panic(fmt.Sprintf("logs_testsupport: failed to create RUM repository: %v", err))
+	}
+
+	logs_core.SetRUMRepository(rumRepository)
 }

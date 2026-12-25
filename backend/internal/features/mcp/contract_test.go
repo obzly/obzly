@@ -35,6 +35,12 @@ type siteFake struct {
 	answer   func(r *http.Request, body map[string]any) any
 }
 
+// siteError is an answer with an error status (siteFake).
+type siteError struct {
+	status  int
+	message string
+}
+
 func Test_ListMetrics_FiltersByNameAndPagesThroughEveryName(t *testing.T) {
 	metrics := make([]metrics_core.MetricNameInfo, 0, 3000)
 	for i := range 3000 {
@@ -586,7 +592,12 @@ func (f *siteFake) handler() http.Handler {
 		f.requests, f.bodies = append(f.requests, r), append(f.bodies, body)
 		f.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		require.NoError(f.t, json.NewEncoder(w).Encode(f.answer(r, body)))
+		answer := f.answer(r, body)
+		if failed, ok := answer.(siteError); ok {
+			w.WriteHeader(failed.status)
+			answer = map[string]any{"error": failed.message}
+		}
+		require.NoError(f.t, json.NewEncoder(w).Encode(answer))
 	})
 }
 

@@ -779,7 +779,10 @@ func (s *QueryJobService) runSearch(
 				j.SearchedThrough = searched
 			}
 		})
-		if response.Partial {
+		if response.Partial && response.SearchedThrough == nil {
+			// Only the newest logs are missing: the older pages still count.
+			s.progress(job, func(j *Job) { j.Partial = true })
+		} else if response.Partial {
 			// The job's own time ran out mid-search: keep what was found.
 			s.progress(job, func(j *Job) { j.Truncated = true })
 			break

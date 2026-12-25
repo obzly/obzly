@@ -40,6 +40,7 @@ const SIGNAL_OPTIONS: { value: IngestionSignal | 'all'; label: string }[] = [
   { value: 'logs', label: 'Logs' },
   { value: 'traces', label: 'Traces' },
   { value: 'metrics', label: 'Metrics' },
+  { value: 'rum', label: 'Real users' },
 ];
 
 const time = (iso: string) => new Date(iso).getTime();

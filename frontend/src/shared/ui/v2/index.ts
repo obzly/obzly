@@ -4,6 +4,7 @@ export { Donut, type DonutPart } from './Donut';
 export { Gauge } from './Gauge';
 export { KpiTile } from './KpiTile';
 export { PageHeader } from './PageHeader';
+export { PillTabs } from './PillTabs';
 export { RankedList, type RankedRow } from './RankedList';
 export { Sparkline } from './Sparkline';
 export { StatusStrip, type StripState } from './StatusStrip';

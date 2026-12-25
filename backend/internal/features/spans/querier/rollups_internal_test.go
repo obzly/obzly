@@ -3,8 +3,10 @@ package spans_querier
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -197,6 +199,70 @@ func Test_MatchingTraces_FromTraceRollups_MatchRawCount(t *testing.T) {
 		require.Equal(t, raw[i], got, "request %d", i)
 	}
 	require.Equal(t, int64(120), raw[0], "every seventh of the window's 843 traces fails")
+}
+
+// Stored counts of a million and more are read as whole numbers in every
+// stats view: a sum that isn't cast comes back as a float.
+func Test_SpanStats_StoredCountsOverAMillion_AreReadAsWholeNumbers(t *testing.T) {
+	base := time.Now().UTC().Add(-7 * time.Hour).Truncate(time.Hour)
+	projectID, dataDir := seedRollupTraces(t, base, 1)
+	rollUpAll(t, projectID, dataDir)
+	querier, err := NewSpanQuerier(WithQueryDir(filepath.Join(t.TempDir(), "query")))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = querier.Close() })
+	from, to := base, base.Add(5*time.Hour-time.Nanosecond)
+	once := collectRollupAnswers(t, querier, projectID, from, to)
+
+	const factor = 1_000_000
+	for _, stream := range spans_core.SpanRollupStreams {
+		multiplySpanCounts(t, projectID, stream, factor)
+	}
+	fresh, err := NewSpanQuerier(WithQueryDir(filepath.Join(t.TempDir(), "query")))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = fresh.Close() })
+	many := collectRollupAnswers(t, fresh, projectID, from, to)
+
+	require.Equal(t, once.summaries[0].Current.Count*factor, many.summaries[0].Current.Count)
+	require.Equal(t, once.summaries[1].Current.Errors*factor, many.summaries[1].Current.Errors)
+	require.InDelta(t, once.aggregations[0].Buckets[0].Value*factor, many.aggregations[0].Buckets[0].Value, 0)
+	require.Equal(t, once.errorRates[0].Requests*factor, many.errorRates[0].Requests)
+	require.Equal(t, sumOf(once.nodes.Services, func(s spans_core.ServiceNodeStat) int64 { return s.Requests })*factor,
+		sumOf(many.nodes.Services, func(s spans_core.ServiceNodeStat) int64 { return s.Requests }))
+	require.Equal(t, sumOf(once.nodes.Peers, func(p spans_core.PeerNodeStat) int64 { return p.Requests })*factor,
+		sumOf(many.nodes.Peers, func(p spans_core.PeerNodeStat) int64 { return p.Requests }))
+	require.Equal(t, sumOf(once.edges, func(e spans_core.ServiceCallEdge) int64 { return e.CallCount })*factor,
+		sumOf(many.edges, func(e spans_core.ServiceCallEdge) int64 { return e.CallCount }))
+}
+
+func sumOf[T any](rows []T, count func(T) int64) int64 {
+	var total int64
+	for _, row := range rows {
+		total += count(row)
+	}
+	return total
+}
+
+// multiplySpanCounts rewrites stream's files as if every span had come factor
+// times.
+func multiplySpanCounts(t *testing.T, projectID uuid.UUID, stream string, factor int) {
+	t.Helper()
+	records, err := (&segments.SegmentRepository{}).ListByProject(projectID, stream)
+	require.NoError(t, err)
+	require.NotEmpty(t, records, stream)
+	db, err := sql.Open("duckdb", "")
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	for _, record := range records {
+		counts := fmt.Sprintf("(cnt * %d)::BIGINT AS cnt", factor)
+		if stream == spans_core.StreamSpansEdgeRollup {
+			counts += fmt.Sprintf(", (err_cnt * %d)::BIGINT AS err_cnt", factor)
+		}
+		multiplied := record.Path + ".many"
+		_, err := db.Exec("COPY (SELECT * REPLACE ("+counts+") FROM read_parquet(?)) TO '"+multiplied+
+			"' (FORMAT PARQUET)", record.Path)
+		require.NoError(t, err)
+		require.NoError(t, os.Rename(multiplied, record.Path))
+	}
 }
 
 func rollUpAll(t *testing.T, projectID uuid.UUID, dataDir string) {

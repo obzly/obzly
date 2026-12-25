@@ -29,6 +29,19 @@ npm run lint && npm run format && npm test && npm run build
   and `OBZLY_PASSWORD` (a non-admin account - admins need MFA); skipped when unset. Browsers come
   from `npx playwright install`, or run it in `mcr.microsoft.com/playwright:v1.63.0-noble`.
 
+- `npm run test:rum` - builds the browser script and runs it in Chromium and Firefox against local
+  servers (`rum/test/`), in CI too. `RUM_INSTALLED_BROWSERS=1` uses the Chrome and Firefox already
+  on your machine.
+
+## Browser script (`rum/`)
+
+The script for real user monitoring that customers put on their own sites (`docs/RUM.md`). It is
+built apart from the UI (`npm run build:rum`, part of `npm run build`) into one file,
+`dist/rum/v1/obzly-rum.js`, and the build fails above 12 KB gzipped. It must never change what the
+page around it sees; `rum/test/` compares pages with and without it. Path masking, text masking and
+session sampling exist in Go too (`backend/internal/features/rum`) and must stay the same; both sides
+run the cases in `rum/core/testdata`.
+
 ## Layout (Feature-Sliced Design)
 
 - `src/entity/<name>/` - API modules (`api/*Api.ts`) and types (`model/*.ts`).

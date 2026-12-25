@@ -21,13 +21,19 @@ interface Props {
   contentHeight: number;
   projectResponse: ProjectResponse;
   embedded?: boolean;
+  onOpenRealUsers?: () => void;
 }
 
 /**
  * Catalog of ready-to-use collector configs; each card opens
  * DataSourceConfigModal, which embeds a dedicated API key in the config.
  */
-export function DataSourcesComponent({ contentHeight, projectResponse, embedded }: Props) {
+export function DataSourcesComponent({
+  contentHeight,
+  projectResponse,
+  embedded,
+  onOpenRealUsers,
+}: Props) {
   const [selectedSource, setSelectedSource] = useState<DataSourceDefinition | null>(null);
 
   const grouped = groupDataSourcesByCategory(dataSourceCatalog);
@@ -96,6 +102,7 @@ export function DataSourcesComponent({ contentHeight, projectResponse, embedded 
         <DataSourceConfigModal
           projectId={projectResponse.id}
           definition={selectedSource}
+          onOpenRealUsers={onOpenRealUsers}
           onClose={() => setSelectedSource(null)}
           onApiKeyCreated={() => {
             // Nothing to sync: the API Keys page reloads its list on mount.

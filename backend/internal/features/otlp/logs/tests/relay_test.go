@@ -53,7 +53,8 @@ func Test_OtlpHttpExport_RelayedWithoutTheRelayScope_Forbidden(t *testing.T) {
 		"the same key still sends directly")
 }
 
-func Test_OtlpHttpExport_RelayedWithABadToken_Unauthorized(t *testing.T) {
+// 503, not 401: the control plane remembers a 401 as a refused key.
+func Test_OtlpHttpExport_RelayedWithABadToken_IsRetryable(t *testing.T) {
 	cp := newRelaySigner(t)
 	fixture := SetUpFixture("OTLP Relay Bad Token")
 	key := api_keys.CreateTestApiKeyWithScopes("Claude Code", uuid.MustParse(fixture.ProjectID),
@@ -61,13 +62,18 @@ func Test_OtlpHttpExport_RelayedWithABadToken_Unauthorized(t *testing.T) {
 	stranger := &relaySigner{key: mustKey(t)}
 
 	for name, token := range map[string]string{
-		"other site":       cp.token(t, "other-site", "203.0.113.7", nil),
+		"other site": cp.token(t, "other-site", "203.0.113.7", nil),
+		"rum relay token": cp.token(t, relaySiteID, "203.0.113.7", func(c map[string]any) {
+			c["token_use"] = ingestrelay.TokenUseRUM
+		}),
 		"sign-in token":    cp.token(t, relaySiteID, "203.0.113.7", func(c map[string]any) { delete(c, "token_use") }),
 		"another signer":   stranger.signWith(t, cp.claims(relaySiteID, "203.0.113.7")),
 		"not a JWT at all": "garbage",
 	} {
 		recorder := postRelayedLogs(t, fixture.Router, key.Token, token, "")
-		assert.Equal(t, http.StatusUnauthorized, recorder.Code, name)
+		assert.Equal(t, http.StatusServiceUnavailable, recorder.Code, name)
+		assert.NotEmpty(t, recorder.Header().Get("Retry-After"), name)
+		assert.Contains(t, recorder.Body.String(), ingestrelay.TokenRefusedMessage, name)
 	}
 }
 

@@ -415,12 +415,14 @@ func (s *LogParquetStore) DeleteOldLogs(projectID uuid.UUID, olderThan time.Time
 
 // EnforceQuotas deletes a project's oldest segments over its row-count and
 // size quotas (0 is unlimited), deciding from catalog sums alone.
-func (s *LogParquetStore) EnforceQuotas(projectID uuid.UUID, maxLogs int64, maxSizeMB int) (int, error) {
-	deleted, err := s.compactor.EnforceCountQuota(projectID, maxLogs)
+func (s *LogParquetStore) EnforceQuotas(
+	projectID uuid.UUID, maxLogs int64, maxSizeMB int, deleting func([]logs_core.TimeSpan) error,
+) (int, error) {
+	deleted, err := s.compactor.EnforceCountQuota(projectID, maxLogs, deleting)
 	if err != nil {
 		return deleted, fmt.Errorf("failed to enforce the log count quota: %w", err)
 	}
-	bySize, err := s.compactor.EnforceSizeQuota(projectID, maxSizeMB)
+	bySize, err := s.compactor.EnforceSizeQuota(projectID, maxSizeMB, deleting)
 	deleted += bySize
 	if err != nil {
 		return deleted, fmt.Errorf("failed to enforce the log size quota: %w", err)

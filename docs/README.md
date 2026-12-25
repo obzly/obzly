@@ -8,6 +8,8 @@
 - [`SYNTHETICS.md`](SYNTHETICS.md) - synthetic monitoring: monitors, probes and probe groups,
   destinations, folders, dependencies, alerts per monitor, YAML import/export
   ([`examples/synthetics-checks.yaml`](examples/synthetics-checks.yaml)).
+- [`RUM.md`](RUM.md) - real user monitoring: the website script, consent, what to publish, limits,
+  how to read the numbers, sizing, trace links and privacy.
 - [`INFRASTRUCTURE.md`](INFRASTRUCTURE.md) - the Infrastructure inventory (assets, health,
   lifecycle, changes) and cloud connections (AWS and Azure, the wizard, permissions, credentials);
   templates in [`../deploy/cloud/`](../deploy/cloud/).

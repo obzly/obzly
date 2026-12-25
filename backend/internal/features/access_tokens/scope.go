@@ -49,6 +49,7 @@ var Toolsets = []ToolsetInfo{
 	{"posture", "Cloud posture", "Posture scores, findings and coverage."},
 	{"ai_usage", "AI usage", "AI usage and AI budgets."},
 	{"web_analytics", "Web analytics", "Web analytics reports from access logs."},
+	{"rum", "Real users", "Real user monitoring: page speed, errors, requests and visitor sessions."},
 	{ToolsetWrite, "Changes", "Create and end alert silences, create dashboards and add panels. Needs write " +
 		"access, which is chosen when the token is created."},
 }

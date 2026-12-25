@@ -12,7 +12,9 @@ import (
 	"obzly/internal/authz"
 	logs_core "obzly/internal/features/logs/core"
 	users_models "obzly/internal/features/users/models"
+	"obzly/internal/util/geoip"
 	"obzly/internal/util/logger"
+	"obzly/internal/util/sketch"
 
 	"github.com/google/uuid"
 )
@@ -62,7 +64,7 @@ type auditWriter interface {
 type Service struct {
 	repo  *repository
 	logs  func() logs_core.LogRepository
-	geo   *countryDB
+	geo   *geoip.CountryDB
 	audit auditWriter
 	now   func() time.Time
 	live  *liveCache
@@ -622,7 +624,7 @@ func (s *Service) panels(ctx context.Context, projectID uuid.UUID, plan *rangePl
 			agg.lastSeen = row.LastSeen.UTC()
 		}
 		if sketchDims[int(row.Dim)] {
-			agg.visitors = newSketch(keyPrecision)
+			agg.visitors = sketch.NewHLL(keyPrecision)
 			sketchDimList = append(sketchDimList, row.Dim)
 			sketchKeys = append(sketchKeys, row.Key)
 		}
@@ -634,8 +636,8 @@ func (s *Service) panels(ctx context.Context, projectID uuid.UUID, plan *rangePl
 	}
 	for _, row := range sketches {
 		if existing := merged[int(row.Dim)][row.Key]; existing != nil && existing.visitors != nil {
-			if visitors, err := decodeSketch(row.VisitorsHLL, keyPrecision); err == nil {
-				existing.visitors.merge(visitors)
+			if visitors, err := sketch.ParseHLL(row.VisitorsHLL, keyPrecision); err == nil {
+				existing.visitors.Merge(visitors)
 			}
 		}
 	}
@@ -658,7 +660,7 @@ func (s *Service) panels(ctx context.Context, projectID uuid.UUID, plan *rangePl
 			agg := list[key]
 			row := RowDTO{Key: key, Hits: agg.hits, Bytes: agg.bytes, Errors5xx: agg.e5}
 			if agg.visitors != nil && visitorsKnown {
-				visitors := agg.visitors.estimate()
+				visitors := agg.visitors.Estimate()
 				row.Visitors = &visitors
 			}
 			switch dim {
@@ -855,7 +857,7 @@ func totalsDTO(agg *totalsAgg, view *sourceView, rawSelected []string, perSource
 	dto := TotalsDTO{Requests: agg.requests, Failed: agg.s4 + agg.s5, NotFound: agg.notFound, Bytes: agg.bytes,
 		BotRequests: agg.bots, DurationSources: []string{}}
 	if agg.with[withClient] > 0 {
-		visitors := agg.visitors.estimate()
+		visitors := agg.visitors.Estimate()
 		dto.Visitors = &visitors
 	}
 	if p95, ok := percentile(agg.hist, 0.95); ok {
@@ -881,7 +883,7 @@ func seriesDTO(series map[time.Time]*totalsAgg, plan *rangePlan, now time.Time) 
 		if agg != nil {
 			bucket.Requests, bucket.Status2, bucket.Status3 = agg.requests, agg.s2, agg.s3
 			bucket.Status4, bucket.Status5, bucket.Other, bucket.Bytes = agg.s4, agg.s5, agg.sOther, agg.bytes
-			bucket.Visitors = agg.visitors.estimate()
+			bucket.Visitors = agg.visitors.Estimate()
 		}
 		result = append(result, bucket)
 	}

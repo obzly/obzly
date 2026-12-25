@@ -33,6 +33,8 @@ var retriedReasons = map[string]bool{
 	logs_core.ErrorRateLimitExceeded: true,
 	logs_core.ErrorIngestBufferFull:  true,
 	logs_core.ErrorIngestUnavailable: true,
+	RUMAddressLimitReason:            true,
+	RUMEventLimitReason:              true,
 }
 
 // reasonPattern keeps reasons to error codes, a bounded set; a free-text
@@ -110,6 +112,13 @@ func PublishRefusalReason(err error) string {
 
 // TooLargeReason is the refusal reason for a request over a receiver's limit.
 const TooLargeReason = logs_core.ErrorBatchTooLarge
+
+// A visitor's address, or a web app or Site, over its limit of RUM events. The browser
+// script waits a moment and sends them again; it gives up at a web app's daily limit.
+const (
+	RUMAddressLimitReason = "RUM_ADDRESS_LIMIT"
+	RUMEventLimitReason   = "RUM_EVENT_LIMIT"
+)
 
 // RateLimitReason: a request over the project's ingest rate (retried).
 // InvalidTimestampReason: rows dated outside what a segment can store.

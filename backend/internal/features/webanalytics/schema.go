@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+
+	"obzly/internal/util/useragent"
 )
 
 // The normalized access-log schema uses OpenTelemetry semantic convention
@@ -53,12 +55,6 @@ var accessLineGroups = []string{
 	"reqlen",
 	"reqtime",
 }
-
-// botPattern marks crawlers, monitors, scanners and scripts by User-Agent.
-const botPattern = `(?i)(bot|crawl|spider|slurp|bingpreview|facebookexternalhit|embedly|curl/|wget/|python-requests|` +
-	`python-urllib|aiohttp|go-http-client|java/|okhttp|httpclient|libwww|scrapy|headless|phantomjs|pingdom|uptime|` +
-	`monitor|probe|check_http|zgrab|masscan|nmap|nikto|sqlmap|semrush|ahrefs|mj12|petalbot|bytespider|gptbot|ccbot|` +
-	`preview|validator|lighthouse)`
 
 // durationBoundsMs are the response-time histogram's upper bounds; the last
 // bucket is everything slower. p95 is interpolated within a bucket.
@@ -408,7 +404,8 @@ func tableSQL(opts scanOptions) (string, []any) {
 		staticSQL = "path IS NOT NULL AND regexp_matches(lower(path), " +
 			sqlString(`\.(`+strings.Join(opts.staticExtensions, "|")+`)$`) + ")"
 	}
-	botSQL := "ua IS NOT NULL AND (trim(ua) IN ('', '-') OR regexp_matches(ua, " + sqlString(botPattern) + "))"
+	botSQL := "ua IS NOT NULL AND (trim(ua) IN ('', '-') OR regexp_matches(ua, " +
+		sqlString(useragent.BotPattern) + "))"
 	excludeBots := "false"
 	if opts.excludeBots {
 		excludeBots = "true"

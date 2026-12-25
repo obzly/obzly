@@ -1,6 +1,8 @@
 package logs_jetstream
 
 import (
+	"bytes"
+	"encoding/json"
 	"log/slog"
 	"math"
 
@@ -13,11 +15,30 @@ import (
 	"github.com/google/uuid"
 )
 
-// NewTail serves the logs and AI logs rows still pending in JetStream (see
-// ingest.Tail), written under dir.
+// NewTail serves the logs-schema streams' rows still pending in JetStream
+// (see ingest.Tail), written under dir. Visitors' events are a tail of their
+// own: log searches don't read them, and there can be very many.
 func NewTail(dir string, log *slog.Logger) (*ingest.Tail, error) {
 	newWriter := func() (ingest.DeltaWriter, error) { return newDeltaWriter(dir) }
-	return ingest.NewTail(broker.SignalLogs, dir, newWriter, log)
+	return ingest.NewTail(broker.SignalLogs, dir, newWriter, log,
+		ingest.WithSeparateStream(logs_core.StreamRUM, holdsOnlyRUM))
+}
+
+var rumScopeJSON = []byte(`"` + logs_core.RUMScope + `"`)
+
+// holdsOnlyRUM: the RUM receiver built this batch, and it never mixes its
+// events with other rows (every other receiver strips the reserved scope),
+// so the first row tells. Batches of logs aren't decoded for this.
+func holdsOnlyRUM(payload []byte) bool {
+	if !bytes.Contains(payload, rumScopeJSON) {
+		return false
+	}
+	decoder := json.NewDecoder(bytes.NewReader(payload))
+	if _, err := decoder.Token(); err != nil {
+		return false
+	}
+	var first logs_core.LogItem
+	return decoder.Decode(&first) == nil && logs_core.StreamOf(&first) == logs_core.StreamRUM
 }
 
 // newDeltaWriter is one of the tail's writers: its own logs and AI logs

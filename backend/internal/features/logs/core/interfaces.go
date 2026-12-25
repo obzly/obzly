@@ -7,6 +7,9 @@ import (
 	"github.com/google/uuid"
 )
 
+// TimeSpan is the times From to To, both included.
+type TimeSpan struct{ From, To time.Time }
+
 // LogRepository is the logs stream's storage abstraction. The implementation
 // lives in logs/parquetstore (importing it here would be a cycle) and is wired
 // in at startup via SetRepository.
@@ -71,8 +74,11 @@ type LogRepository interface {
 	DeleteLogsByProject(projectID uuid.UUID) error
 	DeleteOldLogs(projectID uuid.UUID, olderThan time.Time) error
 	// EnforceQuotas deletes a project's oldest segments over maxLogs rows and
-	// maxSizeMB (0 is unlimited) and returns how many it deleted.
-	EnforceQuotas(projectID uuid.UUID, maxLogs int64, maxSizeMB int) (int, error)
+	// maxSizeMB (0 is unlimited) and returns how many it deleted. deleting,
+	// unless nil, gets each segment's times before they go; its error keeps them.
+	EnforceQuotas(
+		projectID uuid.UUID, maxLogs int64, maxSizeMB int, deleting func([]TimeSpan) error,
+	) (int, error)
 	// CompactSmallSegments merges a project's small segments into larger ones.
 	// It runs before upload, so object storage only sees full-sized segments.
 	CompactSmallSegments(projectID uuid.UUID) error
