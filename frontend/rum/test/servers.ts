@@ -34,8 +34,8 @@ export const script = readFileSync(
   'utf8',
 );
 
-/** The longest ?wait= the APIs follow. */
-const MAX_WAIT_MS = 5000;
+/** The ?wait= values the APIs follow: a timer never gets a number from a request. */
+const WAITS_MS = [200, 400, 1000, 2000, 3000];
 
 const listen = async (handler: (req: IncomingMessage, res: ServerResponse) => void) => {
   const server = createServer(handler);
@@ -154,8 +154,16 @@ export class Servers {
       res.end('throw new Error("hidden")');
       return;
     }
-    const wait = Number(/[?&]wait=(\d+)/.exec(url)?.[1] ?? 0);
-    if (wait > 0 && wait <= MAX_WAIT_MS) await new Promise((resolve) => setTimeout(resolve, wait));
+    const asked = /[?&]wait=(\d+)/.exec(url)?.[1];
+    if (asked) {
+      const wait = WAITS_MS.find((ms) => String(ms) === asked);
+      if (!wait) {
+        res.writeHead(400, cors);
+        res.end('Add this wait to WAITS_MS');
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, wait));
+    }
     const status = Number(/[?&]status=(\d+)/.exec(url)?.[1] ?? 200);
     if (status === 0) {
       res.destroy();
