@@ -13,10 +13,9 @@ import {
   type SettingsChannel,
   notificationSettingsApi,
 } from '../../../entity/alerting';
-import { Card } from '../../../shared/ui/v2';
+import { Card, PillTabs } from '../../../shared/ui/v2';
 import { TEMPLATE_KINDS, isTemplateDirty, templateFor } from '../lib/messageTemplates';
 import { TemplateEditorComponent } from './TemplateEditorComponent';
-import { PillTabs } from './bits';
 import { errorMessage } from './lib';
 
 interface Props {

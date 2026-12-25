@@ -119,8 +119,9 @@ func Test_ToolList_StaysUnderItsSizeBudget(t *testing.T) {
 		require.NoError(t, err)
 		outputs += len(schema)
 	}
-	assert.Less(t, len(encoded), 110_000, "tools/list was 149 KB before v1.2.5")
-	assert.Less(t, outputs, 30_000, "output schemas were 85 KB before v1.2.5")
+	// 110 and 30 KB until the seven RUM tools (15 KB, 4 KB of it output schemas).
+	assert.Less(t, len(encoded), 125_000, "tools/list was 149 KB before v1.2.5")
+	assert.Less(t, outputs, 34_000, "output schemas were 85 KB before v1.2.5")
 }
 
 // The SDK validates structuredContent against the output schema and fails the

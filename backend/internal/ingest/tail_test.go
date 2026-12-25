@@ -214,6 +214,101 @@ func Test_TailFiles_CoveredBatchNotReadYet_IsLeftOutWhenRead(t *testing.T) {
 	require.ElementsMatch(t, []string{"one", "three"}, tailPayloads(t, tail, project, readable, inSegment))
 }
 
+// A flood of batches of the separate stream is neither decoded nor returned
+// for a query on the others, and those read once are not read again; the
+// separate stream's own tail has only them.
+func Test_TailFiles_SeparateStream_EachTailHoldsOnlyItsOwnBatches(t *testing.T) {
+	client := startTailBroker(t)
+	deltas := &fakeDeltas{alsoOther: true}
+	tail := newTestTail(t, deltas)
+	WithSeparateStream(otherStream, func(payload []byte) bool {
+		return strings.HasPrefix(string(payload), "visitor")
+	})(tail)
+	project := uuid.New()
+	for i := range 5 {
+		publish(t, client, project, fmt.Sprintf("visitor%d", i))
+	}
+	publish(t, client, project, "log1")
+	last := publish(t, client, project, "visitor5")
+
+	require.Equal(t, []string{"log1"}, tailPayloads(t, tail, project, time.Time{}))
+	require.Equal(t, len("log1"), deltas.largest, "no visitor's batch is decoded")
+	require.Equal(t, last, tail.entry(project, testStream).skipped.lastSeq, "the next refresh reads on after it")
+	require.Equal(t, []string{"visitor0", "visitor1", "visitor2", "visitor3", "visitor4", "visitor5"},
+		streamPayloads(t, tail, project, otherStream, time.Time{}))
+
+	time.Sleep(TailRefreshAfter + 100*time.Millisecond)
+	publish(t, client, project, "log2")
+	publish(t, client, project, "visitor6")
+	require.Equal(t, []string{"log1", "log2"}, tailPayloads(t, tail, project, time.Time{}))
+	require.Len(t, streamPayloads(t, tail, project, otherStream, time.Time{}), 7)
+}
+
+// Sequences start over when the stream is recreated: batches skipped before
+// must not hide the new ones.
+func Test_TailFiles_SkippedBatchesGone_ReadsFromTheStartAgain(t *testing.T) {
+	client := startTailBroker(t)
+	tail := newTestTail(t, &fakeDeltas{})
+	WithSeparateStream(otherStream, func(payload []byte) bool {
+		return strings.HasPrefix(string(payload), "visitor")
+	})(tail)
+	project := uuid.New()
+	publish(t, client, project, "log1")
+	entry := tail.entry(project, testStream)
+	entry.skipped = tailDelta{lastSeq: 1000, subjects: map[string]seqRange{"ingest.logs.0.gone": {900, 1000}}}
+
+	require.Eventually(t, func() bool {
+		return slices.Equal(tailPayloads(t, tail, project, time.Time{}), []string{"log1"})
+	}, 5*time.Second, 50*time.Millisecond)
+}
+
+// A query told that the tail is complete got every pending row.
+func Test_TailFiles_BacklogOverTheBudget_IsReportedIncompleteUntilReadThrough(t *testing.T) {
+	client := startTailBroker(t)
+	tail := newTestTail(t, &fakeDeltas{})
+	tail.maxBytes = 3 * 400_010
+	project := uuid.New()
+	for i := range 5 {
+		publish(t, client, project, fmt.Sprintf("p%02d|%s", i, strings.Repeat("x", 400_000)))
+	}
+
+	_, complete := tail.TailFiles(context.Background(), project, testStream, time.Time{}, nil)
+	require.False(t, complete)
+
+	time.Sleep(TailRefreshAfter + 100*time.Millisecond)
+	require.Equal(t, []string{"p00", "p01", "p02", "p03", "p04"}, tailPayloads(t, tail, project, time.Time{}))
+	_, complete = tail.TailFiles(context.Background(), project, testStream, time.Time{}, nil)
+	require.True(t, complete)
+}
+
+func Test_TailFiles_RefreshNotDoneInTime_IsReportedIncomplete(t *testing.T) {
+	client := startTailBroker(t)
+	deltas := &fakeDeltas{release: make(chan struct{})}
+	tail := newTestTail(t, deltas)
+	tail.wait, tail.maxWait, tail.minChunk = 50*time.Millisecond, 200*time.Millisecond, 1
+	project := uuid.New()
+	publish(t, client, project, "slow-one")
+
+	_, complete := tail.TailFiles(context.Background(), project, testStream, time.Time{}, nil)
+	require.False(t, complete)
+
+	close(deltas.release)
+	require.Eventually(t, func() bool {
+		files, complete := tail.TailFiles(context.Background(), project, testStream, time.Time{}, nil)
+		return complete && len(files) == 1
+	}, 5*time.Second, 20*time.Millisecond)
+}
+
+func Test_TailFiles_NothingPending_IsComplete(t *testing.T) {
+	startTailBroker(t)
+	tail := newTestTail(t, &fakeDeltas{})
+
+	files, complete := tail.TailFiles(context.Background(), uuid.New(), testStream, time.Time{}, nil)
+
+	require.Empty(t, files)
+	require.True(t, complete)
+}
+
 func Test_Chunks_WriterShareOverTheMax_SplitsIntoMoreChunksThanWriters(t *testing.T) {
 	tail := &Tail{minChunk: 10, maxChunk: 25}
 	var batches []broker.PendingMessage
@@ -350,7 +445,8 @@ func streamPayloads(
 ) []string {
 	t.Helper()
 	var payloads []string
-	for _, file := range tail.TailFiles(context.Background(), project, stream, newestReadable, covered) {
+	files, _ := tail.TailFiles(context.Background(), project, stream, newestReadable, covered)
+	for _, file := range files {
 		payloads = append(payloads, strings.Split(filepath.Base(file.Path), ",")...)
 	}
 	return payloads

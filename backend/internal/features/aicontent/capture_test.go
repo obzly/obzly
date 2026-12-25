@@ -149,6 +149,20 @@ func Test_PrepareLogs_SenderClaimingTheContentScope_StaysInLogs(t *testing.T) {
 	assert.Equal(t, logs_core.StreamLogs, logs_core.StreamOf(out[0]))
 }
 
+// Visitor events come only from the RUM receiver, with its limits and masking.
+func Test_PrepareLogs_SenderClaimingTheRUMScope_StaysInLogs(t *testing.T) {
+	for _, settings := range []Settings{{CaptureContent: false}, {CaptureContent: true, ContentSamplePercent: 100}} {
+		projectID := withSettings(t, settings)
+		spoofed := &logs_core.LogItem{Message: "view", Fields: map[string]any{
+			"scope_name": logs_core.RUMScope, "event_name": "rum.view"}}
+
+		out := PrepareLogs(projectID, []*logs_core.LogItem{spoofed})
+
+		require.Len(t, out, 1)
+		assert.Equal(t, logs_core.StreamLogs, logs_core.StreamOf(out[0]))
+	}
+}
+
 func Test_PrepareLogs_GeminiPromptWithCaptureOff_DropsThePromptAndNamesTheEvent(t *testing.T) {
 	projectID := withSettings(t, Settings{CaptureContent: false})
 	event := &logs_core.LogItem{

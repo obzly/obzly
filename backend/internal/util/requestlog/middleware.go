@@ -39,7 +39,8 @@ var routinePrefixes = []string{"/v1/", "/api/v1/system/live", "/api/v1/system/re
 var routinePaths = []string{"/"}
 
 // Middleware logs one structured entry per request, replacing gin.Logger(). Use it with
-// gin.New() plus gin.Recovery().
+// gin.New() plus gin.Recovery(). A visitor's request (IsVisitorPath) is logged
+// without its address and query.
 func Middleware(log *slog.Logger) gin.HandlerFunc {
 	return func(ctx *gin.Context) {
 		start := time.Now()
@@ -49,6 +50,15 @@ func Middleware(log *slog.Logger) gin.HandlerFunc {
 		ctx.Next()
 
 		took := time.Since(start)
+		if IsVisitorPath(path) {
+			log.Log(ctx.Request.Context(), visitorLevel(ctx.Writer.Status()), "request",
+				slog.String("method", ctx.Request.Method),
+				slog.String("path", path),
+				slog.Int("status", ctx.Writer.Status()),
+				slog.Duration("duration", took),
+			)
+			return
+		}
 		log.Log(ctx.Request.Context(), requestLevel(path, ctx.Writer.Status(), took), "request",
 			slog.String("method", ctx.Request.Method),
 			slog.String("path", path),
@@ -58,6 +68,20 @@ func Middleware(log *slog.Logger) gin.HandlerFunc {
 			slog.String("clientIP", ctx.ClientIP()),
 		)
 	}
+}
+
+// IsVisitorPath: real user monitoring's script (/rum/v1/) and data, on a Site
+// (/v1/rum) or through a control plane's relay (/ingest/<siteId>/v1/rum). Its
+// clients are visitors of other websites, whose addresses Obzly promises not to keep.
+func IsVisitorPath(path string) bool {
+	if path == "/rum/v1" || strings.HasPrefix(path, "/rum/v1/") {
+		return true
+	}
+	if rest, relayed := strings.CutPrefix(path, "/ingest/"); relayed {
+		_, afterSite, _ := strings.Cut(rest, "/")
+		path = "/" + afterSite
+	}
+	return path == "/v1/rum" || strings.HasPrefix(path, "/v1/rum/")
 }
 
 // AbortRecovery ends a request quietly when its handler panics with
@@ -91,6 +115,16 @@ func requestLevel(path string, status int, took time.Duration) slog.Level {
 	default:
 		return slog.LevelInfo
 	}
+}
+
+// visitorLevel: anyone can send these requests, so refusals (4xx, and 503
+// while busy) would let strangers rotate everything else out of the log; they
+// are counted instead (obzly_rum_requests_total).
+func visitorLevel(status int) slog.Level {
+	if status == http.StatusInternalServerError {
+		return slog.LevelWarn
+	}
+	return slog.LevelDebug
 }
 
 // redactedQuery re-encodes values with every sensitiveQueryParams value replaced.

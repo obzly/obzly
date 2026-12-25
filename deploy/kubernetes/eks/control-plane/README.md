@@ -38,6 +38,10 @@ Sites that may be in entirely different clusters/regions/accounts).
    endpoint. If you provision users with SCIM, the identity provider must
    reach `/scim/v2` on the same host (it authenticates with an
    organization's SCIM token, not a session).
+   For real user monitoring, publish only the RUM paths, on a host of their
+   own (`RUM_PUBLIC_HOSTS` in `configmap.yaml`), and let the public load
+   balancer route no other host name here:
+   [Publishing RUM to website visitors](../../../README.md#publishing-rum-to-website-visitors).
 4. **Images** are published for `linux/amd64` and `linux/arm64` from v0.47.0;
    `deployment.yaml` pins `kubernetes.io/arch: arm64` for the Graviton
    nodepool these manifests target - remove it on amd64 nodes.

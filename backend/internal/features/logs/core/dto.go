@@ -1,6 +1,9 @@
 package logs_core
 
-import "time"
+import (
+	"context"
+	"time"
+)
 
 // LogQueryRequestDTO is a logs search request.
 type LogQueryRequestDTO struct {
@@ -113,6 +116,8 @@ type ScopedSQLRequestDTO struct {
 	Timeout  time.Duration
 	MaxRows  int
 	Deadline time.Time
+	// Context, when set, stops the read once it is done: its reader left.
+	Context context.Context
 	// MemoryLimit (bytes) and Threads, from trusted callers, size the
 	// table's DuckDB handle instead of the querier's search caps (0: those).
 	MemoryLimit int64
@@ -137,7 +142,9 @@ type LogQueryResponseDTO struct {
 	CountSkipped bool `json:"countSkipped,omitempty"`
 	// Partial: the search reached its time limit before the page was full
 	// or the range was read; it covered the range from its newest end back
-	// to SearchedThrough (from the oldest end up to it, ascending).
+	// to SearchedThrough (from the oldest end up to it, ascending). Without
+	// SearchedThrough: some logs of the last minutes, not in a segment yet,
+	// couldn't be read in time and may be missing.
 	Partial         bool       `json:"partial,omitempty"`
 	SearchedThrough *time.Time `json:"searchedThrough,omitempty"`
 }

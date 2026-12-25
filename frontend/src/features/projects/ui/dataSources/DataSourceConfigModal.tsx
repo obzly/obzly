@@ -35,6 +35,7 @@ interface Props {
   definition: DataSourceDefinition;
   onClose: () => void;
   onApiKeyCreated: (apiKey: ApiKey) => void;
+  onOpenRealUsers?: () => void;
 }
 
 /**
@@ -47,6 +48,7 @@ export const DataSourceConfigModal = ({
   definition,
   onClose,
   onApiKeyCreated,
+  onOpenRealUsers,
 }: Props): React.JSX.Element => {
   const { withStepUp, stepUpModal } = useStepUp();
   const [keyName, setKeyName] = useState(`${definition.name} OTel Collector`);
@@ -265,6 +267,19 @@ export const DataSourceConfigModal = ({
       {!result ? (
         <div className="space-y-4 py-2">
           <p className="text-sm text-gray-600 dark:text-gray-300">{definition.description}</p>
+          {definition.suggestRealUsers && onOpenRealUsers && (
+            <Alert
+              type="info"
+              showIcon
+              message="Most sites want Real users instead"
+              description="It takes one script tag, with no collector and no API key in the page, and shows page speed, errors and visits. Continue here only to send your own OpenTelemetry traces."
+              action={
+                <Button size="small" onClick={onOpenRealUsers}>
+                  Open Real users
+                </Button>
+              }
+            />
+          )}
           <div>
             <label className="mb-1 block text-sm font-medium text-gray-700 dark:text-gray-200">
               API key

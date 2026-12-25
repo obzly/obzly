@@ -36,9 +36,11 @@ const PermissionsPolicy = "accelerometer=(), browsing-topics=(), camera=(), disp
 	"serial=(), usb=()"
 
 // crossOriginPrefixes are fetched by other sites (browser OTLP exporters,
-// browser-based OAuth and MCP clients): every other response is same-origin
-// only.
-var crossOriginPrefixes = []string{"/v1/", "/ingest/", "/.well-known/", "/oauth/token", "/oauth/register", "/mcp"}
+// browser-based OAuth and MCP clients) or run on them (the RUM browser
+// script): every other response is same-origin only.
+var crossOriginPrefixes = []string{
+	"/v1/", "/ingest/", "/rum/v1/", "/.well-known/", "/oauth/token", "/oauth/register", "/mcp",
+}
 
 // openerPrefixes get no Cross-Origin-Opener-Policy: the consent page a
 // browser-based OAuth client (an MCP client) may open in a popup, the SSO

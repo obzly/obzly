@@ -62,6 +62,15 @@ func (l uiLinks) alertRule(ruleID string) string {
 	return l.url("alerts", "rule", ruleID)
 }
 
+// rum opens a section of a web app's Real users page: overview, pages, errors
+// or sessions.
+func (l uiLinks) rum(appID, section string) string {
+	if appID == "" {
+		return ""
+	}
+	return l.url("rum", "app", appID, "view", section)
+}
+
 // url is base/?site=…&project=…&tab=…&<params> (empty values left out).
 func (l uiLinks) url(tab string, params ...string) string {
 	if l.base == "" {

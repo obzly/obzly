@@ -13,7 +13,7 @@ type Response struct {
 
 type Hour struct {
 	Hour time.Time `json:"hour"`
-	// Signal is logs, metrics or traces.
+	// Signal is logs, metrics, traces or rum.
 	Signal   string `json:"signal"`
 	RawBytes int64  `json:"rawBytes"`
 	Rows     int64  `json:"rows"`

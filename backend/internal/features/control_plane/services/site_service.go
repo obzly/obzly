@@ -195,8 +195,11 @@ func (s *SiteService) UpdateSite(
 		return nil, ErrSiteURLRootOnly
 	}
 
-	// The relay sends senders' ingest keys to the Site's address.
-	if request.IngestRelay != nil && *request.IngestRelay != site.IngestRelay && !user.IsRootAdmin {
+	// One relay sends senders' ingest keys to the Site's address, the other opens
+	// the control plane to anonymous visitors.
+	relayChanged := request.IngestRelay != nil && *request.IngestRelay != site.IngestRelay
+	rumRelayChanged := request.RumRelay != nil && *request.RumRelay != site.RumRelay
+	if (relayChanged || rumRelayChanged) && !user.IsRootAdmin {
 		return nil, ErrSiteRelayRootOnly
 	}
 
@@ -215,9 +218,11 @@ func (s *SiteService) UpdateSite(
 		site.Environment = environment
 	}
 
-	relayChanged := request.IngestRelay != nil && *request.IngestRelay != site.IngestRelay
-	if request.IngestRelay != nil {
+	if relayChanged {
 		site.IngestRelay = *request.IngestRelay
+	}
+	if rumRelayChanged {
+		site.RumRelay = *request.RumRelay
 	}
 
 	site.Name = strings.TrimSpace(request.Name)
@@ -246,6 +251,11 @@ func (s *SiteService) UpdateSite(
 			message += " (control-plane relay on)"
 		} else if relayChanged {
 			message += " (control-plane relay off)"
+		}
+		if rumRelayChanged && site.RumRelay {
+			message += " (visitor data relay on)"
+		} else if rumRelayChanged {
+			message += " (visitor data relay off)"
 		}
 		s.auditLogWriter.WriteAuditLog(message, &user.ID, nil)
 	}

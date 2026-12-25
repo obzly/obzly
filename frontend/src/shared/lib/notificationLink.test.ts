@@ -45,6 +45,14 @@ describe('parseNotificationLink', () => {
     });
   });
 
+  it('reads a real users link', () => {
+    expect(
+      parseNotificationLink('?project=p1&tab=rum&view=errors&app=a-1&site=eu-1'),
+    ).toMatchObject({ projectId: 'p1', tab: 'rum', siteId: 'eu-1', view: 'errors', appId: 'a-1' });
+    expect(parseNotificationLink('?project=p1&tab=rum&view=a/b')?.view).toBeUndefined();
+    expect(withoutNotificationLink('?project=p1&tab=rum&view=errors&app=a-1')).toBe('');
+  });
+
   it('drops values that are not ids or times', () => {
     const link = parseNotificationLink('?project=p1&tab=traces&trace=a%20b&at=yesterday');
     expect(link?.traceId).toBeUndefined();

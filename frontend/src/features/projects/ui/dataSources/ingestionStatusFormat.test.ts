@@ -7,6 +7,7 @@ import {
   formatAgo,
   formatRate,
   locationText,
+  recordNoun,
   refusalLabel,
   signalChip,
 } from './ingestionStatusFormat';
@@ -67,6 +68,8 @@ describe('ingestion status formatting', () => {
     const base = { firstSeen: '', lastSeen: '', recentCount: 300, perMinute: 2400 };
     expect(signalChip({ ...base, signal: 'logs', health: 'sending' })).toBe('Logs 2.4k/min');
     expect(signalChip({ ...base, signal: 'traces', health: 'quiet' })).toBe('Traces · quiet');
+    expect(signalChip({ ...base, signal: 'rum', health: 'sending' })).toBe('Real users 2.4k/min');
+    expect(recordNoun('rum')).toBe('visitor events');
     expect(formatRate(4.5)).toBe('4.5/min');
     expect(formatRate(52_300)).toBe('52k/min');
   });
@@ -84,6 +87,14 @@ describe('refusals', () => {
     expect(refusalLabel('RATE_LIMIT_EXCEEDED')).toBe("Over the project's logs per second limit");
     expect(refusalLabel('SOMETHING_NEW')).toBe('SOMETHING_NEW');
   });
+
+  // Every code the visitor data receiver can refuse with (internal/features/rum/receiving).
+  it.each([
+    'RUM_ADDRESS_LIMIT', 'RUM_EVENT_LIMIT', 'RUM_DAILY_LIMIT', 'RUM_INVALID',
+    'DOMAIN_NOT_ALLOWED', 'BATCH_TOO_LARGE', 'INGEST_BUFFER_FULL',
+  ])('labels %s', (code) => {
+    expect(refusalLabel(code)).not.toBe(code);
+  }); // prettier-ignore
 
   it('counts only what senders dropped', () => {
     const at = '2026-11-24T09:30:00Z';

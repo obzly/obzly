@@ -26,6 +26,7 @@ import type { PostureView } from '../../../features/posture';
 import type { ProjectSettingsSection } from '../../../features/projects';
 import { rememberSettingsTab } from '../../../features/settings/lib/tabs';
 import { useScreenHeight } from '../../../shared/hooks';
+import { useConfirmLeave } from '../../../shared/lib';
 import {
   parseNotificationLink,
   withoutNotificationLink,
@@ -57,6 +58,7 @@ import {
   ProfileComponent,
   ProjectSettingsGroupComponent,
   QueryComponentComponent,
+  RumComponent,
   ServiceMapComponent,
   SessionsListComponent,
   SettingsComponent,
@@ -78,6 +80,7 @@ type TabName =
   | 'search'
   | 'traces'
   | 'service-map'
+  | 'rum'
   | 'incidents'
   | 'dashboards'
   | 'alerts'
@@ -100,6 +103,7 @@ const TAB_NAMES: TabName[] = [
   'search',
   'traces',
   'service-map',
+  'rum',
   'incidents',
   'dashboards',
   'alerts',
@@ -122,6 +126,7 @@ const PROJECT_SCOPED_TABS: TabName[] = [
   'search',
   'traces',
   'service-map',
+  'rum',
   'incidents',
   'dashboards',
   'alerts',
@@ -175,7 +180,11 @@ export const MainScreenComponent = () => {
   // Empty/no-op in single-site mode.
   const { sites, selectedSite, selectSite, isLoading: isSiteLoading } = useSite();
 
-  const [selectedTab, setSelectedTab] = useState<TabName>(getInitialSelectedTab);
+  const confirmLeave = useConfirmLeave();
+  const [selectedTab, setTab] = useState<TabName>(getInitialSelectedTab);
+  const setSelectedTab = (tab: TabName) => {
+    if (tab !== selectedTab) confirmLeave(() => setTab(tab));
+  };
   // Service the Traces tab opens filtered to (from the service map); cleared on leaving it.
   const [tracesServiceFilter, setTracesServiceFilter] = useState<string | undefined>(undefined);
   // Trace the Traces tab opens (from a log's "Open trace"); cleared on leaving it.
@@ -223,11 +232,17 @@ export const MainScreenComponent = () => {
       : undefined,
   );
   const [linkDashboardId, setLinkDashboardId] = useState(INITIAL_LINK?.dashboardId);
+  const [linkRum, setLinkRum] = useState(
+    INITIAL_LINK?.tab === 'rum'
+      ? { section: INITIAL_LINK.view, appId: INITIAL_LINK.appId }
+      : undefined,
+  );
   const linkSiteApplied = useRef(false);
   useEffect(() => {
     if (selectedTab !== 'incidents') setLinkSessionId(undefined);
     if (selectedTab !== 'search') setLinkSearch(undefined);
     if (selectedTab !== 'dashboards') setLinkDashboardId(undefined);
+    if (selectedTab !== 'rum') setLinkRum(undefined);
   }, [selectedTab]);
 
   const [isLoading, setIsLoading] = useState(false);
@@ -437,7 +452,7 @@ export const MainScreenComponent = () => {
       const projectsResponse = await projectApi.getProjects();
       setProjects(projectsResponse.projects);
       setSelectedProject(newProject);
-      setSelectedTab('overview');
+      setTab('overview');
     } catch (e) {
       message.error((e as Error).message);
     }
@@ -493,8 +508,10 @@ export const MainScreenComponent = () => {
                     isLoadingProjects={isLoading}
                     selectedProject={selectedProject}
                     isAdmin={centralUser?.role === UserRole.ADMIN}
-                    onSelect={handleLocationSelect}
-                    onCreateProject={handleCreateOnSite}
+                    onSelect={(site, projectId) =>
+                      confirmLeave(() => handleLocationSelect(site, projectId))
+                    }
+                    onCreateProject={(site) => confirmLeave(() => handleCreateOnSite(site))}
                   />
                 </div>
               )
@@ -505,7 +522,7 @@ export const MainScreenComponent = () => {
                     projects={projects}
                     selectedProject={selectedProject}
                     onCreateProject={handleCreateProject}
-                    onProjectSelect={setSelectedProject}
+                    onProjectSelect={(project) => confirmLeave(() => setSelectedProject(project))}
                   />
                 )}
               </div>
@@ -626,6 +643,14 @@ export const MainScreenComponent = () => {
                     icon: '/icons/menu/service-map-gray.svg',
                     selectedIcon: '/icons/menu/service-map-white.svg',
                     onClick: () => setSelectedTab('service-map'),
+                    isVisible: !!selectedProject,
+                  },
+                  {
+                    text: 'Real users',
+                    name: 'rum',
+                    icon: '/icons/menu/globe-gray.svg',
+                    selectedIcon: '/icons/menu/globe-white.svg',
+                    onClick: () => setSelectedTab('rum'),
                     isVisible: !!selectedProject,
                   },
                   {
@@ -926,6 +951,7 @@ export const MainScreenComponent = () => {
                     user={user}
                     initialSection={selectedTab}
                     onSectionChange={setSelectedTab}
+                    onOpenRealUsers={() => setSelectedTab('rum')}
                   />
                 )}
                 {selectedTab === 'overview' && selectedProject && user && (
@@ -975,6 +1001,29 @@ export const MainScreenComponent = () => {
                       setTracesServiceFilter(serviceName);
                       setSelectedTab('traces');
                     }}
+                  />
+                )}
+                {selectedTab === 'rum' && selectedProject && user && (
+                  <RumComponent
+                    key={selectedProject.id}
+                    projectId={selectedProject.id}
+                    contentHeight={contentHeight}
+                    rumHost={globalSettings?.rumPublicHost}
+                    initialView={
+                      selectedProject.id === INITIAL_LINK?.projectId ? linkRum : undefined
+                    }
+                    onOpenTrace={(traceId, at) => {
+                      setTracesOpenTrace({ traceId, at });
+                      setSelectedTab('traces');
+                    }}
+                    onManageSites={
+                      centralUser?.role === UserRole.ADMIN
+                        ? () => {
+                            rememberSettingsTab('sites');
+                            setSelectedTab('obzly-settings');
+                          }
+                        : undefined
+                    }
                   />
                 )}
                 {selectedTab === 'incidents' && selectedProject && user && (

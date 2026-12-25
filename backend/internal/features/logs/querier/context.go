@@ -61,7 +61,8 @@ func (q *LogQuerier) executeContext(
 	if err != nil {
 		return nil, fmt.Errorf("failed to list segments for project: %w", err)
 	}
-	tail, ordered := q.searchInputs(ctx, projectID, records, from, to, true)
+	tail, ordered, complete := q.searchInputsNoting(ctx, projectID, records, from, to, true)
+	response.Partial = !complete && reachesPending(to)
 	if len(tail) == 0 && len(ordered) == 0 {
 		return response, nil
 	}

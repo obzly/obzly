@@ -34,7 +34,10 @@ func RelayMiddleware() gin.HandlerFunc {
 		}
 		claims, err := ingestrelay.Verify(ctx.Request.Context(), relayEnv(), raw, time.Now().UTC())
 		if err != nil {
-			ctx.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid control plane relay token"})
+			// Not 401: that is the answer to a bad key, which the control plane then
+			// refuses for minutes. A failed JWKS fetch or a clock says nothing about it.
+			ctx.Header("Retry-After", "5")
+			ctx.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": ingestrelay.TokenRefusedMessage})
 			return
 		}
 

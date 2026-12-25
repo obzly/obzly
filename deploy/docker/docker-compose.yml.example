@@ -139,6 +139,12 @@ services:
       # up as the proxy's IP in logs, the audit log, rate limiting and
       # project IP allow-lists. Never 0.0.0.0/0 - anyone could fake their IP.
       # TRUSTED_PROXIES: "172.18.0.0/16"
+      # Host name(s) published to website visitors for real user monitoring
+      # (RUM), comma-separated. Optional. Only the RUM script and its data
+      # paths answer there; sign-in, the API and the UI are 404. The public
+      # reverse proxy must route only these names here - see
+      # deploy/README.md "Publishing RUM to website visitors".
+      # RUM_PUBLIC_HOSTS: "rum.example.com"
       # Product website linked from the navbar/docs links in the UI. Leave
       # unset to keep the built-in default; set it to point those links at
       # your own site/fork instead.

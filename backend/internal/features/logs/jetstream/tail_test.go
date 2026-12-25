@@ -108,13 +108,15 @@ func Test_Tail_SegmentNewerThanTheTail_QueryStillGetsThePendingRows(t *testing.T
 	projectID := uuid.New()
 	publishLogs(t, client, projectID, 3)
 	require.Eventually(t, func() bool {
-		return len(tail.TailFiles(ctx, projectID, logs_core.StreamLogs, time.Time{}, nil)) > 0
+		files, _ := tail.TailFiles(ctx, projectID, logs_core.StreamLogs, time.Time{}, nil)
+		return len(files) > 0
 	}, 15*time.Second, 50*time.Millisecond)
 
 	uploadedJustNow := time.Now().UTC()
-	files := tail.TailFiles(ctx, projectID, logs_core.StreamLogs, uploadedJustNow, nil)
+	files, complete := tail.TailFiles(ctx, projectID, logs_core.StreamLogs, uploadedJustNow, nil)
 
 	require.NotEmpty(t, files)
+	require.True(t, complete)
 }
 
 func publishLogs(t *testing.T, client *broker.Client, projectID uuid.UUID, rows int) {
@@ -177,4 +179,69 @@ func publishLogsOn(t *testing.T, client *broker.Client, subject string, projectI
 		_, err := client.JetStream.Publish(context.Background(), subject, payload)
 		require.NoError(t, err)
 	}
+}
+
+// Visitors' events wait in the same JetStream stream as logs: pending or
+// written, only the RUM store returns them.
+func Test_Tail_PendingRUMEvents_AreReadOnlyFromTheirOwnStream(t *testing.T) {
+	test_utils.UseIsolatedSegmentWriter(t)
+	client := ingesttest.StartBroker(t, 64<<20)
+	dir := t.TempDir()
+	tail, err := NewTail(filepath.Join(dir, "tail"), discardLogger())
+	require.NoError(t, err)
+	logs, err := logs_parquetstore.New(dir, logs_parquetstore.WithTail(tail))
+	require.NoError(t, err)
+	rum, err := logs_parquetstore.New(dir, logs_parquetstore.WithTail(tail),
+		logs_parquetstore.WithStream(logs_core.StreamRUM))
+	require.NoError(t, err)
+	projectID := uuid.New()
+	var events []*logs_core.LogItem
+	for range 3 {
+		events = append(events, &logs_core.LogItem{ID: uuid.New(), ProjectID: projectID, Timestamp: time.Now().UTC(),
+			Level: "info", Message: "view",
+			Fields: map[string]any{"scope_name": logs_core.RUMScope, "event_name": "rum.view"}})
+	}
+
+	require.NoError(t, ingest.Publish(client, broker.SignalLogs, projectID, events))
+	publishLogs(t, client, projectID, 2)
+
+	requireEventuallyTotal(t, logs, projectID, 2, "pending: logs without the events")
+	requireEventuallyTotal(t, rum, projectID, 3, "pending: events without the logs")
+
+	logsWriter, err := logs.NewDurableWriter()
+	require.NoError(t, err)
+	rumWriter, err := rum.NewDurableWriter()
+	require.NoError(t, err)
+	ingesttest.StartConsumer(t, client, broker.SignalLogs, NewSink(
+		map[string]Writer{logs_core.StreamLogs: logsWriter, logs_core.StreamRUM: rumWriter},
+		64<<20, ingesttest.MaxAge, discardLogger()))
+	require.Eventually(t, func() bool { return ingesttest.StreamMessages(t, client, broker.SignalLogs) == 0 },
+		15*time.Second, 50*time.Millisecond)
+
+	requireEventuallyTotal(t, logs, projectID, 2, "written: logs without the events")
+	requireEventuallyTotal(t, rum, projectID, 3, "written: events without the logs")
+	require.EqualValues(t, 2, aggregateTotal(t, logs, projectID))
+}
+
+// Only what the RUM receiver publishes counts as visitors' events: a
+// customer's log that carries the scope anywhere else stays searchable.
+func Test_HoldsOnlyRUM_LooksOnlyAtTheScopeOfTheRow(t *testing.T) {
+	for name, tc := range map[string]struct {
+		message string
+		fields  map[string]any
+		want    bool
+	}{
+		"visitor's event": {"view", map[string]any{"scope_name": logs_core.RUMScope}, true},
+		"other scope":     {"view", map[string]any{"scope_name": "checkout"}, false},
+		"no fields":       {`"` + logs_core.RUMScope + `"`, nil, false},
+		"nested scope":    {"view", map[string]any{"a": map[string]any{"scope_name": logs_core.RUMScope}}, false},
+		"other case":      {"view", map[string]any{"Scope_Name": logs_core.RUMScope}, false},
+		"other key":       {"view", map[string]any{"scope": logs_core.RUMScope}, false},
+	} {
+		payloads, err := ingest.EncodePayloads([]*logs_core.LogItem{{ID: uuid.New(), Timestamp: time.Now().UTC(),
+			Level: "info", Message: tc.message, Fields: tc.fields}})
+		require.NoError(t, err)
+		require.Equal(t, tc.want, holdsOnlyRUM(payloads[0]), name)
+	}
+	require.False(t, holdsOnlyRUM([]byte(`"`+logs_core.RUMScope+`"`)), "not a batch")
 }

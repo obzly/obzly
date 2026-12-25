@@ -16,6 +16,7 @@ import (
 	projects_models "obzly/internal/features/projects/models"
 	projects_services "obzly/internal/features/projects/services"
 	"obzly/internal/storage/segments"
+	"obzly/internal/util/geoip"
 	"obzly/internal/util/leaderlock"
 
 	"github.com/google/uuid"
@@ -77,7 +78,7 @@ const (
 type Builder struct {
 	repo   *repository
 	logs   func() logs_core.LogRepository
-	geo    *countryDB
+	geo    *geoip.CountryDB
 	log    *slog.Logger
 	now    func() time.Time
 	splits *splitMemory
@@ -357,7 +358,7 @@ func (b *Builder) applyRetention(ctx context.Context, settings *Settings, now ti
 	return b.repo.deleteHoursCoveredBy(ctx, settings.ProjectID, now.Add(-keepHourly))
 }
 
-func (b *Builder) geoFor(settings *Settings) *countryDB {
+func (b *Builder) geoFor(settings *Settings) *geoip.CountryDB {
 	if !settings.GeoEnabled {
 		return nil
 	}

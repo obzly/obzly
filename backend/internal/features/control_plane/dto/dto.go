@@ -15,6 +15,8 @@ type SiteResponseDTO struct {
 	Environment string `json:"environment"`
 	// IngestRelay: the Site takes OTLP through the control plane's relay.
 	IngestRelay bool `json:"ingestRelay"`
+	// RumRelay: the Site takes visitors' RUM data through the control plane.
+	RumRelay bool `json:"rumRelay"`
 	// SiteRole is "ADMIN", or "" when the caller only has project-scoped grants.
 	SiteRole string `json:"siteRole,omitempty"`
 }
@@ -30,6 +32,7 @@ type SiteAdminResponseDTO struct {
 	DisplayName string    `json:"displayName"`
 	Environment string    `json:"environment"`
 	IngestRelay bool      `json:"ingestRelay"`
+	RumRelay    bool      `json:"rumRelay"`
 }
 
 type CreateSiteRequestDTO struct {
@@ -40,7 +43,7 @@ type CreateSiteRequestDTO struct {
 	Environment string `json:"environment"`
 }
 
-// DisplayName, Environment and IngestRelay are pointers so a caller that omits them
+// DisplayName, Environment and the relays are pointers so a caller that omits them
 // (e.g. the enable/disable toggle) keeps the stored values.
 type UpdateSiteRequestDTO struct {
 	Name        string  `json:"name"        binding:"required"`
@@ -49,6 +52,7 @@ type UpdateSiteRequestDTO struct {
 	DisplayName *string `json:"displayName"`
 	Environment *string `json:"environment"`
 	IngestRelay *bool   `json:"ingestRelay"`
+	RumRelay    *bool   `json:"rumRelay"`
 }
 
 // SiteCheckResponseDTO is the result of a server-side call to the Site's

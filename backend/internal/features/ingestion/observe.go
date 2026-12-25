@@ -19,6 +19,8 @@ const (
 	SignalLogs    = "logs"
 	SignalTraces  = "traces"
 	SignalMetrics = "metrics"
+	// SignalRUM: visitors' browser events, one source per web app.
+	SignalRUM = "rum"
 )
 
 // The Observe* methods are called by the receivers once a request is
@@ -115,6 +117,22 @@ func (t *Tracker) ObserveSamples(projectID uuid.UUID, samples []*metrics_core.Me
 		})
 	}
 	t.record(projectID, SignalMetrics, sources)
+}
+
+// ObserveRUM counts count accepted visitor events of a web app, by its name. It
+// says "web app", so a backend service of the same name stays its own source.
+func (t *Tracker) ObserveRUM(projectID uuid.UUID, appName string, count int64) {
+	if count <= 0 {
+		return
+	}
+	sources := batch{}
+	sources.add(func(name string) string {
+		if name == attrServiceName {
+			return appName + " (web app)"
+		}
+		return ""
+	}, count, func() kindHint { return kindHint{} })
+	t.record(projectID, SignalRUM, sources)
 }
 
 // resourceGetter reads OTLP resource attributes by normalized name.

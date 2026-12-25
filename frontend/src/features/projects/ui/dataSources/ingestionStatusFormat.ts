@@ -26,6 +26,10 @@ const REFUSAL_LABEL: Record<string, string> = {
   API_KEY_REQUIRED: 'Missing API key',
   IP_NOT_ALLOWED: 'Sender IP not allowed',
   DOMAIN_NOT_ALLOWED: 'Origin domain not allowed',
+  RUM_ADDRESS_LIMIT: 'Too much from one visitor address',
+  RUM_EVENT_LIMIT: 'Over the limit for visitor events per second',
+  RUM_DAILY_LIMIT: "Web app's daily limit reached",
+  RUM_INVALID: 'Visitor data that could not be read',
   OTHER: 'Other validation errors',
 };
 
@@ -39,6 +43,7 @@ const SIGNAL_LABEL: Record<IngestionSignalStatus['signal'], string> = {
   logs: 'Logs',
   traces: 'Traces',
   metrics: 'Metrics',
+  rum: 'Real users',
 };
 
 export const formatAgo = (iso: string, now: number): string => {
@@ -79,6 +84,7 @@ const RECORD_NOUN: Record<IngestionSignalStatus['signal'], string> = {
   logs: 'log lines',
   traces: 'spans',
   metrics: 'data points',
+  rum: 'visitor events',
 };
 
 export const recordNoun = (signal: IngestionSignalStatus['signal']): string => RECORD_NOUN[signal];

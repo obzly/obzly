@@ -74,7 +74,8 @@ export const browserJsSdkDataSource: DataSourceDefinition = {
   name: 'Browser JavaScript',
   category: 'Languages',
   description:
-    'Web app traces via the OpenTelemetry browser SDK, sent through your own collector gateway.',
+    'Page speed, errors and visits: use Real users. Your own OpenTelemetry browser traces: through a collector gateway you run.',
+  suggestRealUsers: true,
   fields: [
     ...commonFields(SERVICE, { traces: 'stable' }),
     GATEWAY_URL_FIELD,
@@ -97,8 +98,8 @@ export const browserJsSdkDataSource: DataSourceDefinition = {
     return multiFileResult(
       [...gatewayFiles(baseUrl, apiKey, origins), ...client],
       `The browser never gets the API key: tracing.js posts to the gateway, and only the ` +
-        `gateway (a collector you run) talks to Obzly with the key. Obzly's ingest doesn't answer ` +
-        `CORS, so browsers can't post to it directly anyway. ${GATEWAY_RUN_INSTRUCTIONS} If your ` +
+        `gateway (a collector you run) talks to Obzly with the key. Obzly's OTLP ingest doesn't ` +
+        `answer CORS, so browsers can't post to it directly anyway. ${GATEWAY_RUN_INSTRUCTIONS} If your ` +
         `site sets a Content-Security-Policy, add the gateway origin to connect-src. Browser ` +
         `instrumentation is still experimental upstream.`,
     );

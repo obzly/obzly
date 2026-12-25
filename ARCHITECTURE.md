@@ -1430,6 +1430,8 @@ embedded in `api` replicas in HA.
   after AckWait. The sink (`ingest.Sink`) buffers each project's rows in its own writer (outside the
   30 s force-flush) and writes an L0 segment at `INGEST_L0_TARGET_BYTES` (64 MB) of batches or
   `INGEST_L0_MAX_AGE` (10 min, floor 5 min; 1 h before 1.3.5), then uploads it and only then acks the batches it covers;
+  flushes of more than 16 MB of rows load the shared writer database one at a time per process, since
+  two or three full buffers at once ran out of its memory;
   a failed upload keeps them held (`+WPI`) and retries each tick. Uploads and acks run in the
   background, in order per project and at most 8 at once per signal, while the shard keeps fetching;
   a project with 2 flushes waiting for their upload holds its shard until one is done, and while
@@ -1640,7 +1642,7 @@ matters because segment times come from client timestamps and one backfilled bat
 Retention already deletes by `max_time`, so a month can be dropped once every project's retention has
 passed its upper bound. Layout (migration `20260930150000`): `LIST(stream)` for `logs`, `ai_logs`,
 `spans`, `metrics`, each `RANGE(max_time)` by UTC month with a DEFAULT partition for out-of-range
-times, plus `stream_segments_other` for any other stream; PK `(id, stream, max_time)`; indexes
+times, plus `stream_segments_other` for any other stream (later migrations added more, such as `rum`); PK `(id, stream, max_time)`; indexes
 `(project_id, max_time, min_time)`, `(project_id, min_time)` and the pending-upload/schema-version
 partials. `obzly_ensure_segment_partition(stream, month)` creates a month (advisory-locked, moving
 rows its default partition already holds); the `catalog-partitions` leader task keeps the current
@@ -1888,7 +1890,9 @@ the audit columns with their consumers (items 6, 10c).
   called the query invalid, when the lab's 24 h views ran out of time under a backfill. A page
   search's whole window walk also has 170 s (`searchDeadline`): past it the page comes back with
   the rows found, `partial: true` and `searchedThrough` (how far back it got) - a rare term no
-  longer walks a week window by window for many minutes. A streamed search sends a `heartbeat`
+  longer walks a week window by window for many minutes. `partial: true` without `searchedThrough`
+  means that some waiting rows (the tail) couldn't be read in time, so the newest logs may be missing;
+  only searches, log context and search jobs over the last 24 hours say it. A streamed search sends a `heartbeat`
   frame every 10 s while a window runs; the Logs page cuts off a stream silent for a minute.
 - **Cancellation.** A coordinator whose context ends before an executor answers (the browser left,
   a newer search replaced it, a deadline) publishes `obzly.query.cancel.<fragment id>`; the
@@ -2198,7 +2202,8 @@ handle kind (writer, querier per stream, compactor, token filter, tail merger, f
 beside `obzly_duckdb_memory_limit_bytes` — every handle now has an explicit `memory_limit` (DuckDB's
 default is 80% of RAM each). All writers share one database (384 MB), all compactors one (1 GB, where a
 gate lets one in-memory sort or several streaming merges run at a time) and the token and trace filter builders
-one (384 MB); a worker's four search handles get 1/16 of the pod each (256-512 MB, 2 threads). Each
+one (384 MB); a worker's four search handles get 1/16 of the pod each (256-512 MB, 2 threads), and those of the RUM
+and kept AI content streams, which it doesn't search, 64 MB each. Each
 replica logs the sum of the caps plus 25% for Go at startup (about 4.1 GB on a 4 GiB worker), warning
 when it is over the container limit; and a seed Grafana dashboard, `deploy/observability/grafana/obzly-overview.json`,
 checked by the same test. Self-tracing is part 3, below. Still to do for item 7: the JetStream/broker
@@ -2949,8 +2954,8 @@ the Data Sources "Claude Code" entry, which generates the env vars (or a `manage
   `ai_logs` stream (`logs_core.StreamAILogs`), a second logs-schema parquet store, instead of
   `logs`. Routing happens in the ingest worker (`logs_core.SplitStreams`), and live tail skips
   them, so Search, patterns, fields and live tail only show infra/app logs. Compaction, upload,
-  reconciliation, retention and project deletion cover both streams; the size/count quotas apply
-  to `logs` only.
+  reconciliation, retention and project deletion cover both streams; the size/count quotas don't apply
+  to `ai_logs`.
 - **Queries**: `features/aiusage` (`/api/v1/ai-usage/{overview,sessions}`) runs fixed,
   parameterised DuckDB statements through `LogRepository.ExecuteScopedSQL`, which materializes
   the project's segments for the range once (narrowed by message prefix) and runs several
@@ -2989,6 +2994,33 @@ the Data Sources "Claude Code" entry, which generates the env vars (or a `manage
   them. An evaluation reads the closed days from Valkey and only the open days live (all of
   them when Valkey fails). Every budget query has the `QUERY_MAX_SCAN_GB` limit; over it, the
   rule records the error instead of alerting.
+
+## Real user monitoring ([docs/RUM.md](docs/RUM.md))
+
+Visitors' browsers send page views, Web Vitals, errors and requests to `/v1/rum`, directly or through
+the control plane's `/ingest/<siteId>/v1/rum`.
+
+- **Script** (`frontend/rum`): one file at `/rum/v1/obzly-rum.js`, built apart from the UI.
+- **Receiver** (`features/rum/receiving`): outside auth and the OTLP group, with its own limits. It
+  refuses events once the logs queue is half full. What can be refused is refused from memory, before
+  the body is read where possible, and always before masking. With a web app's rate limits off, a
+  ceiling for all such web apps together and the organization's plan still apply.
+- **Own stream**: logs with scope `obzly.rum` go to `rum` (`logs_core.StreamRUM`), a logs-schema
+  stream like `ai_logs`, routed by `logs_core.SplitStreams`. A sender can't claim that scope. The
+  stream has its own tail (`ingest.WithSeparateStream`), so a log search doesn't decode waiting visitor
+  events, but they share the queue and count towards the 256 MB one refresh reads. The size and count
+  quotas apply to it as a budget beside `logs`.
+- **Reports** (`features/rum/reports`): a worker freezes each hour into Postgres summaries once late
+  events can't arrive, and merges days from hours. The newest hours and filtered ranges up to 24
+  hours are read raw through `LogRepository.ExecuteScopedSQL`, which stops when the reader leaves.
+  Before a quota deletes events, their hours are marked (`rum_summary_buckets`, granularity `lost`), so
+  that they are reported as partial. Hours that failed to build are tried after the other missing ones.
+- **Relay**: separate from the AI relay, with its own limiters, in-flight caps and connection pool. It
+  checks keys against each Site's registry, cached in memory, before anything reaches the Site. A body
+  is read in full, within bounds per Site, web app and address (`util/uploadslots`, shared with the
+  receiver), before the request takes one of the Site's forwarding places. Only the control plane
+  knows a relayed visitor's address, so the Site reports the accepted events in an internal header
+  (`X-Obzly-Rum-Events`) and the control plane charges them to that address.
 
 ## MCP server (AI assistants)
 

@@ -30,7 +30,30 @@ Toolsets group the tools:
 | `posture` | `posture_scores`, `posture_findings`, `posture_coverage` (and saved posture views) |
 | `ai_usage` | `ai_usage_overview`, `ai_budget_status` |
 | `web_analytics` | `web_analytics_report` |
+| `rum` (Real users) | `rum_apps`, `rum_overview`, `rum_pages`, `rum_errors`, `rum_error`, `rum_sessions`, `rum_session` |
 | `write` | `create_silence`, `expire_silence`, `create_dashboard`, `add_dashboard_panel` |
+
+The `rum` tools (v1.3.7) read what visitors' browsers sent ([RUM.md](RUM.md)):
+
+- `rum_apps` lists the web apps with their last event and what was refused today; `rum_overview`
+  compares a web app's traffic, Web Vitals and errors with the time before; `rum_pages` lists its
+  pages, or shows one page in detail; `rum_errors` and `rum_error` give the error groups and one
+  group's stack; `rum_sessions` and `rum_session` give the visits and what happened in one.
+- `app` takes a web app's id or name and can be left out when the project has only one. `range` is
+  `1h`, `24h` (default), `7d` or `30d`.
+- `filterType` (`page`, `browser`, `device`, `country` or `release`) with `filterValue` narrows every
+  tool but `rum_apps` and `rum_session`. With a filter over more than 24 hours, page, error and
+  overview lists say "no data", and `rum_error` asks for a shorter range. A browser is filtered by name, without its version.
+- Over `7d` or `30d`, `rum_error` takes its stack, breakdowns and sessions from the newest day the
+  error was seen on. `rum_sessions` reads at most the latest 24 hours, and events are kept for at
+  most 14 days.
+- `rum_pages` and `rum_errors` say `partial` when part of the range has no data or entries may have
+  been left out of the list.
+- `rum_session` looks for a session for at most 10 seconds and says how far back it got.
+- What wasn't measured is "no data" or "not reported", never 0. The web app's public key is left out.
+- Page names, addresses, error texts and releases come from anonymous visitors. Results are marked
+  `untrustedData`, hidden characters are removed and long texts are cut.
+- A Site older than v1.3.7 answers that it needs an upgrade.
 
 The `write` toolset still needs `MCP_WRITE_ENABLED=true` on the server and a token created with
 write access (`mcp:write`, which needs MFA); choosing write access when creating a token turns the
@@ -103,5 +126,8 @@ secrets.
 - New tokens and new connected-app grants get `core` unless more toolsets are chosen. An agent
   that used a cost, posture, inventory, synthetics, dashboard, incident, AI usage or web analytics
   tool needs a token with that toolset.
+- The `rum` toolset is new in v1.3.7: tokens and connected apps from before v1.2.5 that still have
+  every toolset get it on upgrade, so they can read visitor sessions. Edit them to leave it out.
+  All others need it turned on.
 - Write tokens need the `write` toolset on (it is on for write tokens created in the dialog, and
   for every older token).

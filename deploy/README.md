@@ -38,6 +38,64 @@ NATS JetStream ingest buffer) and `querier` (query executors). See the main READ
 [`kubernetes/eks/ha/`](kubernetes/eks/ha/) for Kubernetes. Running more than one replica needs
 object storage (`OBJECT_STORAGE_URL`).
 
+## Publishing RUM to website visitors
+
+Optional, only for [real user monitoring](../docs/RUM.md). Visitors' browsers must reach these paths,
+and nothing else of Obzly:
+
+| Path | Method | Where |
+| --- | --- | --- |
+| `/rum/v1/*` | `GET` | The script, wherever the data goes |
+| `/ingest/<siteId>/v1/rum`, `/ingest/<siteId>/v1/rum/config` | `POST`, `GET`, `OPTIONS` | A control plane, for the Sites with *Visitor data (RUM)* turned on |
+| `/v1/rum`, `/v1/rum/config` | `POST`, `GET`, `OPTIONS` | A single install, or a Site that visitors reach directly |
+
+1. Use a host name of its own, for example `rum.example.com`, and set `RUM_PUBLIC_HOSTS` to it (Helm:
+   `config.rumPublicHosts`). On that host Obzly answers these paths and `/api/v1/system/health`;
+   everything else, sign-in included, is `404`.
+2. **On a public load balancer, route only that host name to Obzly.** Obzly goes by the host name in
+   the request, which the sender chooses. If the load balancer passes on any host name (a default
+   backend, a `*` rule, a catch-all server), a stranger can ask for Obzly's own name and reach
+   sign-in. Answer every other name at the load balancer. Limiting it to the paths above as well is a
+   good second lock.
+3. Pass the `Host` header on unchanged, or send the original in `X-Forwarded-Host`.
+4. Set `TRUSTED_PROXIES` to the load balancer's CIDRs. Otherwise all visitors look like one address,
+   share its rate limit, and have no country.
+5. Use HTTPS, and exclude these paths from WAF rules that challenge browsers or block unknown sites:
+   the data comes from other websites' pages. A rule that limits how many requests arrive is fine, and
+   the way to stop a flood ([limits](../docs/RUM.md#limits)).
+
+An nginx example for a control plane:
+
+```nginx
+server {                       # any other name: no answer
+    listen 443 ssl default_server;
+    ssl_reject_handshake on;
+}
+server {
+    listen 443 ssl;
+    server_name rum.example.com;
+    ssl_certificate     /etc/nginx/tls/rum.crt;
+    ssl_certificate_key /etc/nginx/tls/rum.key;
+    client_max_body_size 64k;
+
+    location /rum/v1/ { proxy_pass http://127.0.0.1:4005; include /etc/nginx/obzly-proxy.conf; }
+    # A single install: location ~ ^/v1/rum(/config)?$
+    location ~ ^/ingest/[^/]+/v1/rum(/config)?$ {
+        proxy_pass http://127.0.0.1:4005;
+        include /etc/nginx/obzly-proxy.conf;
+    }
+    location / { return 404; }
+}
+# obzly-proxy.conf:
+#   proxy_set_header Host $host;
+#   proxy_set_header X-Forwarded-For $remote_addr;
+#   proxy_set_header X-Forwarded-Proto https;
+```
+
+To check it from outside: `https://rum.example.com/` and `https://rum.example.com/api/v1/users/me`
+must be `404`, and so must (or fail to connect) a request that asks this load balancer for Obzly's
+own name: `curl --connect-to obzly.example.com:443:rum.example.com:443 https://obzly.example.com/`.
+
 ## Multi-site (control plane + Sites)
 
 Optional (ARCHITECTURE.md "Multi-site: control plane and Sites") - one

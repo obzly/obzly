@@ -26,10 +26,9 @@ var jwksController = &JWKSController{
 	signingKeyService: control_plane_services.GetSigningKeyService(),
 }
 
-var ingestRelayController = &IngestRelayController{
-	siteService:  control_plane_services.GetSiteService(),
-	relayService: control_plane_services.GetIngestRelayService(),
-}
+var ingestRelayController = &IngestRelayController{relayService: control_plane_services.GetIngestRelayService()}
+
+var rumRelayController = &RumRelayController{relayService: control_plane_services.GetRumRelayService()}
 
 var proxyController = &ProxyController{
 	siteService:      control_plane_services.GetSiteService(),
@@ -50,3 +49,4 @@ func GetSigningKeyController() *SigningKeyController         { return signingKey
 func GetJWKSController() *JWKSController                     { return jwksController }
 func GetProxyController() *ProxyController                   { return proxyController }
 func GetIngestRelayController() *IngestRelayController       { return ingestRelayController }
+func GetRumRelayController() *RumRelayController             { return rumRelayController }

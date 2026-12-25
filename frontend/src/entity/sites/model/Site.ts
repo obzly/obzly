@@ -12,6 +12,8 @@ export interface Site {
   environment: SiteEnvironment;
   /** The Site takes OTLP through the control plane's /ingest relay. */
   ingestRelay?: boolean;
+  /** Visitors' browsers may send RUM data to this Site through the control plane. */
+  rumRelay?: boolean;
 }
 
 // Central admins only.
@@ -25,6 +27,7 @@ export interface SiteAdmin {
   displayName: string;
   environment: SiteEnvironment;
   ingestRelay?: boolean;
+  rumRelay?: boolean;
 }
 
 export interface CreateSiteRequest {
@@ -35,7 +38,7 @@ export interface CreateSiteRequest {
   environment?: SiteEnvironment;
 }
 
-/** displayName/environment/ingestRelay left out keep the stored values. */
+/** displayName/environment/ingestRelay/rumRelay left out keep the stored values. */
 export interface UpdateSiteRequest {
   name: string;
   apiUrl: string;
@@ -43,6 +46,7 @@ export interface UpdateSiteRequest {
   displayName?: string;
   environment?: SiteEnvironment;
   ingestRelay?: boolean;
+  rumRelay?: boolean;
 }
 
 export interface SiteCheckResult {

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"time"
 
+	rum_core "obzly/internal/features/rum/core"
 	spans_core "obzly/internal/features/spans/core"
 	"obzly/internal/util/attrnames"
 
@@ -73,12 +74,18 @@ func convertSpan(
 	}
 	attributes = attrnames.NormalizeMap(attributes)
 
+	parentSpanID := hexEncode(span.GetParentSpanId())
+	if rum_core.IsBrowserParent(span.GetTraceId(), span.GetParentSpanId()) {
+		attributes[rum_core.FieldParentSpanID] = parentSpanID
+		parentSpanID = ""
+	}
+
 	return &spans_core.Span{
 		ID:                 uuid.New(),
 		ProjectID:          projectID,
 		TraceID:            hexEncode(span.GetTraceId()),
 		SpanID:             hexEncode(span.GetSpanId()),
-		ParentSpanID:       hexEncode(span.GetParentSpanId()),
+		ParentSpanID:       parentSpanID,
 		Name:               span.GetName(),
 		ServiceName:        serviceName,
 		Kind:               spanKindFor(span.GetKind()),

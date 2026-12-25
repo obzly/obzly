@@ -7,13 +7,12 @@ import {
   alertingApi,
 } from '../../../entity/alerting';
 import { useVisibleInterval } from '../../../shared/lib';
-import { PageHeader } from '../../../shared/ui/v2';
+import { PageHeader, PillTabs } from '../../../shared/ui/v2';
 import { summaryLine } from '../lib/activity';
 import { ActiveAlertsComponent } from './ActiveAlertsComponent';
 import { ChannelsComponent } from './ChannelsComponent';
 import { RulesComponent } from './RulesComponent';
 import { SilencesComponent } from './SilencesComponent';
-import { PillTabs } from './bits';
 
 interface Props {
   projectId: string;

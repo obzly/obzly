@@ -66,6 +66,27 @@ func LookupAIContentRepository() (LogRepository, bool) {
 	return activeAIContentRepository, activeAIContentRepository != nil
 }
 
+// activeRUMRepository stores StreamRUM; nil until wired.
+var activeRUMRepository LogRepository
+
+func SetRUMRepository(repo LogRepository) {
+	activeRUMRepository = repo
+}
+
+// GetRUMRepository returns the repository for visitors' browser events
+// (StreamRUM).
+func GetRUMRepository() LogRepository {
+	if activeRUMRepository == nil {
+		panic("logs_core: RUM LogRepository accessed before SetRUMRepository was called")
+	}
+	return activeRUMRepository
+}
+
+// LookupRUMRepository is the StreamRUM repository, if wired.
+func LookupRUMRepository() (LogRepository, bool) {
+	return activeRUMRepository, activeRUMRepository != nil
+}
+
 // RepositoryFor is the repository of one of LogSchemaStreams.
 func RepositoryFor(stream string) LogRepository {
 	switch stream {
@@ -73,6 +94,8 @@ func RepositoryFor(stream string) LogRepository {
 		return GetAIRepository()
 	case StreamAIContent:
 		return GetAIContentRepository()
+	case StreamRUM:
+		return GetRUMRepository()
 	}
 	return GetLogCoreRepository()
 }
@@ -86,6 +109,9 @@ func GetAllRepositories() []LogRepository {
 	}
 	if activeAIContentRepository != nil {
 		repositories = append(repositories, activeAIContentRepository)
+	}
+	if activeRUMRepository != nil {
+		repositories = append(repositories, activeRUMRepository)
 	}
 	return repositories
 }
@@ -260,7 +286,9 @@ func (unavailableRepository) DeleteOldLogs(uuid.UUID, time.Time) error {
 	return errRepositoryUnavailable
 }
 
-func (unavailableRepository) EnforceQuotas(uuid.UUID, int64, int) (int, error) {
+func (unavailableRepository) EnforceQuotas(
+	uuid.UUID, int64, int, func([]TimeSpan) error,
+) (int, error) {
 	return 0, errRepositoryUnavailable
 }
 

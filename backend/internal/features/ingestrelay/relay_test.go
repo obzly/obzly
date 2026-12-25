@@ -51,6 +51,32 @@ func Test_Verify_OnlyRelayTokensForThisSite(t *testing.T) {
 	assert.Error(t, err, "signed by another key")
 }
 
+// Each token passes for its own use only: a visitor's request must never pass as an
+// OTLP export, nor read the list of web apps.
+func Test_VerifyUse_OnlyTheUseTheTokenWasSignedFor(t *testing.T) {
+	cp := newFakeSigner(t)
+	env := config.EnvVariables{SiteID: "site-a", ControlPlaneIssuer: cp.server.URL,
+		ControlPlaneJWKSURL: cp.server.URL + "/.well-known/jwks.json"}
+	now := time.Now().UTC()
+	uses := []string{TokenUse, TokenUseRUM, TokenUseRUMRegistry}
+
+	for _, signed := range append(uses, "") {
+		claims := cp.claims("site-a", now)
+		if claims["token_use"] = signed; signed == "" {
+			delete(claims, "token_use")
+		}
+		raw := cp.sign(t, claims)
+		for _, wanted := range append(uses, "") {
+			_, err := VerifyUse(context.Background(), env, raw, now, wanted)
+			if signed == wanted && wanted != "" {
+				assert.NoError(t, err, signed)
+			} else {
+				assert.Error(t, err, "signed for %q, wanted %q", signed, wanted)
+			}
+		}
+	}
+}
+
 func Test_Verify_OnASiteWithoutAControlPlane_Refuses(t *testing.T) {
 	cp := newFakeSigner(t)
 	now := time.Now().UTC()

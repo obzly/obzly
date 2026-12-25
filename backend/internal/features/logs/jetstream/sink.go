@@ -1,5 +1,6 @@
 // Package logs_jetstream wires logs into the JetStream ingest path: AI tool
-// events and kept AI content go to their own streams, everything else to logs.
+// events, kept AI content and RUM events go to their own streams, everything
+// else to logs.
 package logs_jetstream
 
 import (

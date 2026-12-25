@@ -98,7 +98,46 @@ func Test_UpdateSite_IngestRelay_SetWhenSentAndKeptWhenOmitted(t *testing.T) {
 	stored, err := siteRepository.GetByID(site.ID)
 	require.NoError(t, err)
 	assert.True(t, stored.IngestRelay)
+	assert.False(t, stored.RumRelay, "off until someone turns it on")
 	assert.False(t, stored.Enabled)
+}
+
+type recordedAudit struct{ messages []string }
+
+func (r *recordedAudit) WriteAuditLog(message string, _, _ *uuid.UUID) {
+	r.messages = append(r.messages, message)
+}
+
+func Test_UpdateSite_RumRelay_RootOnlyAuditedAndKeptWhenOmitted(t *testing.T) {
+	site := createTestSiteRow(t, "https://site-rum.example.com")
+	root := &users_models.User{ID: uuid.New(), Role: users_enums.UserRoleAdmin, IsRootAdmin: true}
+	admin := &users_models.User{ID: uuid.New(), Role: users_enums.UserRoleAdmin}
+	audit := &recordedAudit{}
+	service := &SiteService{siteRepository: siteRepository, auditLogWriter: audit}
+	on, off := true, false
+	request := func(rumRelay *bool) control_plane_dto.UpdateSiteRequestDTO {
+		return control_plane_dto.UpdateSiteRequestDTO{
+			Name: site.Name, ApiURL: site.ApiURL, Enabled: true, RumRelay: rumRelay,
+		}
+	}
+
+	_, err := service.UpdateSite(admin, site.ID, request(&on))
+	require.ErrorIs(t, err, ErrSiteRelayRootOnly)
+	_, err = service.UpdateSite(root, site.ID, request(&on))
+	require.NoError(t, err)
+	_, err = service.UpdateSite(admin, site.ID, request(nil))
+	require.NoError(t, err)
+	stored, err := siteRepository.GetByID(site.ID)
+	require.NoError(t, err)
+	assert.True(t, stored.RumRelay)
+	assert.False(t, stored.IngestRelay, "the two relays are separate switches")
+	_, err = service.UpdateSite(root, site.ID, request(&off))
+	require.NoError(t, err)
+
+	require.Len(t, audit.messages, 3)
+	assert.Contains(t, audit.messages[0], "visitor data relay on")
+	assert.NotContains(t, audit.messages[1], "relay")
+	assert.Contains(t, audit.messages[2], "visitor data relay off")
 }
 
 // Repointing a Site would hand its assertions to the new address: root only.

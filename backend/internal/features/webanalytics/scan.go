@@ -11,6 +11,7 @@ import (
 	"time"
 
 	logs_core "obzly/internal/features/logs/core"
+	"obzly/internal/util/sketch"
 
 	"github.com/google/uuid"
 )
@@ -291,9 +292,9 @@ func totalsSQL(interval string) string {
 }
 
 func visitorsSQL(interval string) string {
-	return "SELECT b, src, host, " + registersAggSQL() + " FROM (SELECT time_bucket(" + interval +
-		", ts) AS b, src, host, " + registerSQL(totalPrecision) + " FROM logs WHERE vhash IS NOT NULL GROUP BY 1, 2, 3, 4) " +
-		"GROUP BY 1, 2, 3"
+	return "SELECT b, src, host, " + sketch.RegistersAggSQL() + " FROM (SELECT time_bucket(" + interval +
+		", ts) AS b, src, host, " + sketch.RegisterSQL("vhash", totalPrecision) +
+		" FROM logs WHERE vhash IS NOT NULL GROUP BY 1, 2, 3, 4) GROUP BY 1, 2, 3"
 }
 
 func histogramSQL(interval string) string {
@@ -324,28 +325,18 @@ func (k keyStatement) sql(keysFrom time.Time) (string, []any) {
 		return "SELECT src, host, k, hits, bytes, e5, referred, last_seen, extra, NULL FROM (" + top + ") top",
 			[]any{keysFrom}
 	}
-	registers := "SELECT lk.src, lk.host, lk.k, " + registerSQLOn(
+	registers := "SELECT lk.src, lk.host, lk.k, " + sketch.RegisterSQL(
 		"lk.vhash",
 		keyPrecision,
 	) + " FROM (SELECT src, host, " +
 		k.keyExpr + " AS k, vhash FROM logs WHERE " + where + " AND vhash IS NOT NULL) lk " +
 		"JOIN top ON lk.src = top.src AND lk.host = top.host AND lk.k = top.k GROUP BY 1, 2, 3, 4"
-	return "WITH top AS (" + top + "), sk AS (SELECT src, host, k, " + registersAggSQL() + " FROM (" + registers +
+	return "WITH top AS (" + top + "), sk AS (SELECT src, host, k, " + sketch.RegistersAggSQL() + " FROM (" + registers +
 		") regs GROUP BY 1, 2, 3) SELECT top.src, top.host, top.k, hits, bytes, e5, referred, last_seen, extra, sk.s " +
-		"FROM top LEFT JOIN sk ON top.src = sk.src AND top.host = sk.host AND top.k = sk.k", []any{keysFrom, keysFrom}
-}
-
-// registerSQL is a HyperLogLog register and its smallest remainder.
-func registerSQL(p int) string {
-	return registerSQLOn("vhash", p)
-}
-
-func registerSQLOn(column string, p int) string {
-	return fmt.Sprintf("(%s & %d) AS r, min(%s >> %d) AS w", column, (1<<p)-1, column, p)
-}
-
-func registersAggSQL() string {
-	return "string_agg(CAST(r AS VARCHAR) || ':' || CAST(w AS VARCHAR), ',') AS s"
+		"FROM top LEFT JOIN sk ON top.src = sk.src AND top.host = sk.host AND top.k = sk.k", []any{
+		keysFrom,
+		keysFrom,
+	}
 }
 
 func parseTotals(result *rollup, rows [][]any) {
@@ -390,7 +381,7 @@ func parseVisitors(result *rollup, rows [][]any) {
 		}
 		totals := result.totals[bucketKey{toTime(row[0]), toString(row[1]), toString(row[2])}]
 		if totals != nil {
-			totals.visitors.addRegisters(toString(row[3]))
+			totals.visitors.AddRegisters(toString(row[3]))
 		}
 	}
 }
@@ -419,8 +410,8 @@ func parseKeys(result *rollup, statement keyStatement, rows [][]any) {
 			lastSeen: toTime(row[7]), extra: toString(row[8]),
 		}
 		if statement.sketch {
-			agg.visitors = newSketch(keyPrecision)
-			agg.visitors.addRegisters(toString(row[9]))
+			agg.visitors = sketch.NewHLL(keyPrecision)
+			agg.visitors.AddRegisters(toString(row[9]))
 		}
 		set := result.keys[sh]
 		if set == nil {

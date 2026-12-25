@@ -17,6 +17,7 @@ import (
 	users_enums "obzly/internal/features/users/enums"
 	users_testing "obzly/internal/features/users/testing"
 	"obzly/internal/storage"
+	"obzly/internal/util/geoip"
 	test_utils "obzly/internal/util/testing"
 
 	"github.com/gin-gonic/gin"
@@ -283,7 +284,7 @@ func Test_BuildDays_WhenEveryHourOfADayIsBuilt_MergesThemIntoADay(t *testing.T) 
 	require.Len(t, totals, 1)
 	assert.Equal(t, int64(3), totals[0].Requests)
 	assert.Equal(t, int64(1), totals[0].NotFound)
-	assert.Equal(t, int64(2), totals[0].aggregate().visitors.estimate(), "198.51.100.1 came back, counted once")
+	assert.Equal(t, int64(2), totals[0].aggregate().visitors.Estimate(), "198.51.100.1 came back, counted once")
 	keys, err := repo.keysOfBuckets(context.Background(), env.project.ID, granularityDay, []time.Time{day})
 	require.NoError(t, err)
 	hits := map[string]int64{}
@@ -369,7 +370,7 @@ type testEnv struct {
 func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
 	now := func() time.Time { return time.Now().UTC() }
-	geoOff := newCountryDB(func() string { return "" }, slog.Default())
+	geoOff := geoip.NewCountryDB(func() string { return "" }, slog.Default())
 	testService := &Service{repo, logs_core.GetLogCoreRepository, geoOff, audit_logs.GetAuditLogService(), now,
 		newLiveCache(now), newSharedSplitMemory(nil), nil}
 	router := projects_testing.CreateTestRouter(projects_controllers.GetProjectController(),

@@ -69,6 +69,9 @@ import (
 	projects_controllers "obzly/internal/features/projects/controllers"
 	projects_services "obzly/internal/features/projects/services"
 	prometheus_remotewrite "obzly/internal/features/prometheus/remotewrite"
+	rum_apps "obzly/internal/features/rum/apps"
+	rum_receiving "obzly/internal/features/rum/receiving"
+	rum_reports "obzly/internal/features/rum/reports"
 	"obzly/internal/features/savedviews"
 	"obzly/internal/features/screenshots"
 	"obzly/internal/features/servicemap"
@@ -109,6 +112,7 @@ import (
 	"obzly/internal/util/leaderlock"
 	"obzly/internal/util/logger"
 	"obzly/internal/util/proxytrust"
+	"obzly/internal/util/publichosts"
 	"obzly/internal/util/requestlog"
 	"obzly/internal/util/security_headers"
 	"obzly/internal/util/swaggerui"
@@ -221,6 +225,8 @@ func main() {
 
 	if mode.RunsSignalStorage() {
 		startSelfTracing(log)
+		// RUM web apps in memory: visitors' requests never query the database.
+		rum_apps.StartRefresh(context.Background())
 	}
 
 	if config.GetEnv().UsesJetStream() {
@@ -309,33 +315,11 @@ func main() {
 	go generateSwaggerDocs(log)
 
 	gin.SetMode(gin.ReleaseMode)
-	// Not gin.Default(): its gin.Logger() logs raw query strings (?api_key=...)
-	// and is open to log injection. requestlog redacts.
-	ginApp := gin.New()
-	ginApp.Use(gin.Recovery())
-	ginApp.Use(requestlog.Middleware(log))
-	ginApp.Use(requestlog.AbortRecovery(log))
-	ginApp.Use(telemetry.GinMiddleware())
-
-	// Without this Gin trusts X-Forwarded-For from anyone, so a client could spoof
-	// ClientIP() (project IP allow-lists, stored client_ip).
-	if err := ginApp.SetTrustedProxies(trustedProxyList(config.GetEnv().TrustedProxies)); err != nil {
+	ginApp, err := newRouter(log, config.GetEnv())
+	if err != nil {
 		log.Error("Invalid TRUSTED_PROXIES", "error", err)
 		os.Exit(1)
 	}
-	// Site health and the log flag a proxy that TRUSTED_PROXIES is missing.
-	proxytrust.WarnAtStartup(log, config.GetEnv().TrustedProxies)
-	ginApp.Use(proxytrust.Middleware(log, proxytrust.ParseTrusted()))
-
-	ginApp.Use(security_headers.Middleware())
-
-	// gzipResponse keeps the exclusions (/sites/, /ingest/, images) and skips UI
-	// files served from their precompressed copies.
-	ginApp.Use(gzip.Gzip(
-		gzip.DefaultCompression,
-		gzip.WithCustomShouldCompressFn(gzipResponse(frontendDir, config.GetEnv().RuntimeConfigFile)),
-	))
-
 	enableCors(ginApp)
 	setUpRoutes(ginApp)
 
@@ -354,6 +338,43 @@ func main() {
 	}
 
 	startServerWithGracefulShutdown(log, ginApp, grpcServer)
+}
+
+// newRouter is the router without its routes: every request passes these middlewares.
+func newRouter(log *slog.Logger, env config.EnvVariables) (*gin.Engine, error) {
+	// Not gin.Default(): its gin.Logger() logs raw query strings (?api_key=...)
+	// and is open to log injection. requestlog redacts.
+	ginApp := gin.New()
+	// First, so nothing else runs for a stranger on a host published to visitors.
+	// Startup has validated RUM_PUBLIC_HOSTS.
+	publicHosts, _ := config.ParseRumPublicHosts(env.RumPublicHosts, env.PublicURL)
+	if len(publicHosts) > 0 {
+		ginApp.Use(publichosts.Middleware(publicHosts))
+		log.Info("Hosts published to website visitors serve only RUM paths", "hosts", publicHosts)
+	}
+	ginApp.Use(gin.Recovery())
+	ginApp.Use(requestlog.Middleware(log))
+	ginApp.Use(requestlog.AbortRecovery(log))
+	ginApp.Use(telemetry.GinMiddleware())
+
+	// Without this Gin trusts X-Forwarded-For from anyone, so a client could spoof
+	// ClientIP() (project IP allow-lists, stored client_ip).
+	if err := ginApp.SetTrustedProxies(trustedProxyList(env.TrustedProxies)); err != nil {
+		return nil, err
+	}
+	// Site health and the log flag a proxy that TRUSTED_PROXIES is missing.
+	proxytrust.WarnAtStartup(log, env.TrustedProxies)
+	ginApp.Use(proxytrust.Middleware(log, proxytrust.ParseTrusted()))
+
+	ginApp.Use(security_headers.Middleware())
+
+	// gzipResponse keeps the exclusions (/sites/, /ingest/, images) and skips UI
+	// files served from their precompressed copies.
+	ginApp.Use(gzip.Gzip(
+		gzip.DefaultCompression,
+		gzip.WithCustomShouldCompressFn(gzipResponse(frontendDir, env.RuntimeConfigFile)),
+	))
+	return ginApp, nil
 }
 
 // trustedProxyList turns TRUSTED_PROXIES into Gin's slice; empty means nil,
@@ -729,6 +750,12 @@ const (
 // row-group buffers, which neither go_memstats nor duckdb_memory() shows.
 const workerQuerierThreads = 2
 
+// workerRareSearchMemoryLimit caps the search handles of the RUM and kept AI
+// content streams on a worker, which searches neither (the RUM summary builder
+// reads in SQL sandboxes with a cap of their own). At a full share each, the
+// caps would add up to more than a 4 GiB pod.
+const workerRareSearchMemoryLimit = "64MB"
+
 // ingestConsumers stops the JetStream shard runners and waits for them to
 // release their shards (flush, upload, ack). Nil unless they run.
 var ingestConsumers func()
@@ -740,15 +767,17 @@ func startIngestConsumers(log *slog.Logger) {
 	logsStore, okLogs := logs_core.GetLogCoreRepository().(*logs_parquetstore.LogParquetStore)
 	aiStore, okAI := logs_core.GetAIRepository().(*logs_parquetstore.LogParquetStore)
 	contentStore, okContent := logs_core.GetAIContentRepository().(*logs_parquetstore.LogParquetStore)
+	rumStore, okRUM := logs_core.GetRUMRepository().(*logs_parquetstore.LogParquetStore)
 	spansStore, okSpans := spans_core.GetSpanCoreRepository().(*spans_parquetstore.SpanParquetStore)
 	metricsStore, okMetrics := metrics_core.GetMetricCoreRepository().(*metrics_parquetstore.MetricParquetStore)
-	if !okLogs || !okAI || !okContent || !okSpans || !okMetrics {
+	if !okLogs || !okAI || !okContent || !okRUM || !okSpans || !okMetrics {
 		log.Error("JetStream ingest needs the Parquet stores")
 		os.Exit(1)
 	}
 	logsWriter := mustDurableWriter(log, "logs", logsStore.NewDurableWriter)
 	aiWriter := mustDurableWriter(log, "AI logs", aiStore.NewDurableWriter)
 	contentWriter := mustDurableWriter(log, "AI content", contentStore.NewDurableWriter)
+	rumWriter := mustDurableWriter(log, "RUM", rumStore.NewDurableWriter)
 	spansWriter := mustDurableWriter(log, "spans", spansStore.NewDurableWriter)
 	metricsWriter := mustDurableWriter(log, "metrics", metricsStore.NewDurableWriter)
 
@@ -758,6 +787,7 @@ func startIngestConsumers(log *slog.Logger) {
 			logs_core.StreamLogs:      logsWriter,
 			logs_core.StreamAILogs:    aiWriter,
 			logs_core.StreamAIContent: contentWriter,
+			logs_core.StreamRUM:       rumWriter,
 		}, target, maxAge, log),
 		broker.SignalSpans:   spans_jetstream.NewSink(spansWriter, target, maxAge, log),
 		broker.SignalMetrics: metrics_jetstream.NewSink(metricsWriter, metricsWriter.Series(), target, maxAge, log),
@@ -1047,6 +1077,7 @@ func startServerWithGracefulShutdown(log *slog.Logger, app *gin.Engine, grpcServ
 	if config.GetEnv().ServiceMode.RunsSignalStorage() {
 		// Before the flush below, so buffered self-trace spans land in segments.
 		stopSelfTracing(log)
+		rum_receiving.Stop()
 
 		// Flush buffered rows, or they are lost. Every producer is stopped by now.
 		flushAllSegmentsOnce(log)
@@ -1176,6 +1207,8 @@ func setUpControlPlaneRoutes(r *gin.Engine, protected *gin.RouterGroup) {
 
 	// OTLP for Sites the senders can't reach, relayed to the Site's api_url.
 	control_plane_controllers.GetIngestRelayController().RegisterRoutes(r)
+	// Visitors' RUM data for those Sites: anonymous, so no session or auth here.
+	control_plane_controllers.GetRumRelayController().RegisterRoutes(r)
 }
 
 // setUpIdentityRoutes mounts the identity/admin surface and returns the
@@ -1246,6 +1279,8 @@ func setUpSiteRoutes(r *gin.Engine, v1 *gin.RouterGroup, protected *gin.RouterGr
 	posture.GetController().RegisterReceiver(r)
 	// Browser monitors' screenshots from probes.
 	screenshots.GetController().RegisterReceiver(r)
+	// Visitors' browser events (RUM): anonymous, with a web app's public key.
+	rum_receiving.GetController().RegisterReceiver(r)
 
 	// Jaeger- and Prometheus-compatible query APIs: root-mounted with their own
 	// auth (readauth) for datasources that send a personal access token, not
@@ -1275,6 +1310,8 @@ func setUpSiteRoutes(r *gin.Engine, v1 *gin.RouterGroup, protected *gin.RouterGr
 	posture.GetController().RegisterRoutes(protected)
 	screenshots.GetController().RegisterRoutes(protected)
 	ingestion.GetController().RegisterRoutes(protected)
+	rum_apps.GetController().RegisterRoutes(protected)
+	rum_reports.GetController().RegisterRoutes(protected)
 	webanalytics.GetController().RegisterRoutes(protected)
 	// Organizations live where users are managed: here only on a standalone
 	// install (its own control plane); a Site enrolled in one has its
@@ -1314,6 +1351,9 @@ func runIngestPipeline(log *slog.Logger) {
 	// Writes what each source sent to this replica, for the ingestion status.
 	go ingestion.GetTracker().Run(context.Background())
 
+	// Joins visitors' small requests before they are queued.
+	rum_receiving.Start()
+
 	// all/worker replicas upload after each compaction tick; an api replica has
 	// no such tick, and nobody else can read its disk.
 	if !config.GetEnv().ServiceMode.RunsBackgroundWorkers() && config.GetEnv().ObjectStorageURL != "" {
@@ -1351,6 +1391,7 @@ func runBackgroundCleanupWorkers(log *slog.Logger) {
 	webanalytics.GetBuilder().Start(context.Background())
 	// AI usage and LLM overview hourly rollups (leader-locked).
 	aiusage.GetRollupBuilder().Start(context.Background())
+	rum_reports.GetBuilder().Start(context.Background())
 	// Drops cost batches that never completed, hourly (leader-locked).
 	cloudcost.GetService().StartMaintenance(context.Background())
 	posture.GetService().StartMaintenance(context.Background())
@@ -1631,7 +1672,7 @@ func setUpLogsStorage(log *slog.Logger) {
 	logs_core.SetAIRepository(aiRepository)
 
 	contentRepository, err := logs_parquetstore.New(
-		dataDir, append(opts, logs_parquetstore.WithStream(logs_core.StreamAIContent))...,
+		dataDir, append(opts, rareSearchOptions(logs_core.StreamAIContent, config.GetEnv().ServiceMode)...)...,
 	)
 	if err != nil {
 		log.Error("Failed to set up AI content storage", "dataDir", dataDir, "error", err)
@@ -1641,6 +1682,18 @@ func setUpLogsStorage(log *slog.Logger) {
 	cleanupStaleTempSegments(log, logs_core.StreamAIContent, contentRepository.CleanupStaleTempFiles)
 
 	logs_core.SetAIContentRepository(contentRepository)
+
+	rumRepository, err := logs_parquetstore.New(
+		dataDir, append(opts, rareSearchOptions(logs_core.StreamRUM, config.GetEnv().ServiceMode)...)...,
+	)
+	if err != nil {
+		log.Error("Failed to set up RUM storage", "dataDir", dataDir, "error", err)
+		os.Exit(1)
+	}
+
+	cleanupStaleTempSegments(log, logs_core.StreamRUM, rumRepository.CleanupStaleTempFiles)
+
+	logs_core.SetRUMRepository(rumRepository)
 }
 
 // Memory gate for SQL mode's per-query DuckDB handles (segments.MemoryGate).
@@ -1850,6 +1903,16 @@ func searchMemoryLimit() string {
 func workerSearchMemoryLimit(containerBytes int64) string {
 	return segments.ContainerShare(containerBytes, workerQuerierMemoryShare, workerQuerierMemoryFloor,
 		workerQuerierMemoryCap)
+}
+
+// rareSearchOptions store stream apart, with workerRareSearchMemoryLimit on a
+// worker.
+func rareSearchOptions(stream string, mode config.ServiceMode) []logs_parquetstore.Option {
+	opts := []logs_parquetstore.Option{logs_parquetstore.WithStream(stream)}
+	if mode == config.ServiceModeWorker {
+		opts = append(opts, logs_parquetstore.WithQuerierMemoryLimit(workerRareSearchMemoryLimit))
+	}
+	return opts
 }
 
 // searchThreads caps a search handle's threads on a worker; 0 (DuckDB's

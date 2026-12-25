@@ -133,9 +133,6 @@ func Test_Start_SameRequestAfterACancel_StartsAgain(t *testing.T) {
 // A start whose caller left during the first wait never handed out the job's
 // id: unless someone reads it, it is stopped instead of running to its limit.
 func Test_Job_NobodyReadAfterItsStart_IsStoppedAsAnOrphan(t *testing.T) {
-	previousBeat, previousFloor := heartbeatEvery, minOrphanAfter
-	heartbeatEvery, minOrphanAfter = 50*time.Millisecond, 0
-	t.Cleanup(func() { heartbeatEvery, minOrphanAfter = previousBeat, previousFloor })
 	site := newSite(t)
 	owner, projectID := site.seededProject(t, 2)
 	service := site.replicas[0].service

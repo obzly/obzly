@@ -62,7 +62,7 @@ func EnsureFederationKey() error {
 	if err != nil {
 		return fmt.Errorf("failed to encrypt the federation key: %w", err)
 	}
-	defer signingKeyService.forgetJWKS()
+	defer signingKeyService.forgetKeys()
 	return storage.GetDb().
 		Exec(`INSERT INTO cloud_federation_keys (id, kid, private_key_encrypted, public_key_pem, created_at)
 		VALUES (1, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING`,

@@ -56,6 +56,10 @@ service's `environment:` - for example `PUBLIC_URL` so MCP clients get the right
 or `TRUSTED_PROXIES` behind a reverse proxy. Email (SMTP) and notification channels are set up in
 Obzly settings.
 
+For real user monitoring, `RUM_PUBLIC_HOSTS` names the host published to website visitors; the reverse
+proxy must route only that name and its paths
+([Publishing RUM to website visitors](../README.md#publishing-rum-to-website-visitors)).
+
 ## Optional: S3-compatible cold-tier storage (MinIO)
 
 `docker-compose.yml.example` has a commented-out `minio`/`minio-init` service

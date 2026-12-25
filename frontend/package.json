@@ -5,12 +5,14 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build",
+    "build": "tsc -b && vite build && npm run build:rum",
+    "build:rum": "vite build --config rum/vite.config.ts && node rum/check-size.mjs",
     "lint": "eslint .",
     "format": "prettier --write \"**/*.{ts,tsx,js,jsx,json,css,md}\"",
     "preview": "vite preview",
     "test": "vitest run",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test",
+    "test:rum": "npm run build:rum && playwright test --config rum/playwright.config.ts"
   },
   "dependencies": {
     "@ant-design/icons": "^6.3.4",
@@ -34,7 +36,8 @@
     "react-grid-layout": "^2.4.0",
     "react-router": "^8.5.3",
     "react-syntax-highlighter": "^16.1.2",
-    "tailwindcss": "^4.1.7"
+    "tailwindcss": "^4.1.7",
+    "web-vitals": "6.2.3"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

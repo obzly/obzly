@@ -69,13 +69,16 @@ func setupRelayFixture(t *testing.T, site *relayTestSite, relayOn bool) (*gin.En
 		ID: "relay-" + uuid.NewString()[:8], Name: "Private", ApiURL: site.server.URL, Enabled: true,
 		IngestRelay: relayOn, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
 	}
-	require.NoError(t, (&control_plane_repositories.SiteRepository{}).Create(siteRow))
+	repository := &control_plane_repositories.SiteRepository{}
+	require.NoError(t, repository.Create(siteRow))
 
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
 	// No trusted proxies, as TRUSTED_PROXIES unset: X-Forwarded-For is the sender's word.
 	require.NoError(t, r.SetTrustedProxies(nil))
-	GetIngestRelayController().RegisterRoutes(r)
+	// A service of its own: the shared one may not have reread the Sites yet.
+	(&IngestRelayController{relayService: control_plane_services.NewIngestRelayService(
+		control_plane_services.GetSigningKeyService(), repository.List)}).RegisterRoutes(r)
 	return r, siteRow.ID
 }
 
@@ -164,6 +167,56 @@ func Test_IngestRelay_AKeyTheSiteRefused_IsRefusedHereAfterwards(t *testing.T) {
 	assert.Contains(t, first.Body.String(), "relay", "the Site's reason reaches the sender")
 	assert.Equal(t, http.StatusUnauthorized, second.Code)
 	assert.EqualValues(t, 1, site.hits.Load(), "the refused key isn't sent to the Site again")
+}
+
+// Sites before v1.3.7 answer 401 when they couldn't verify the relay token (a failed
+// JWKS fetch, a clock): that must not block the key for everyone who sends with it.
+func Test_IngestRelay_WhenTheSiteOnlyFailedToVerifyTheRelayToken_TheKeyIsNotRemembered(t *testing.T) {
+	site := newRelayTestSite(t)
+	answers := atomic.Int64{}
+	site.answer = func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "application/json")
+		if answers.Add(1) == 1 { // an old Site
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"invalid control plane relay token"}`))
+			return
+		}
+		if answers.Load() == 2 { // a new one
+			w.Header().Set("Retry-After", "5")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"invalid control plane relay token"}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}
+	r, siteID := setupRelayFixture(t, site, true)
+	key := "lb_" + strings.Repeat("cd", 16)
+
+	for range 2 {
+		rec := postRelay(r, siteID, "logs", key, strings.NewReader("x"), nil)
+		assert.Equal(t, http.StatusServiceUnavailable, rec.Code, "OTLP senders retry a 503 and drop a 401")
+		assert.Equal(t, "5", rec.Header().Get("Retry-After"))
+		assert.JSONEq(t, `{"error":"invalid control plane relay token"}`, rec.Body.String())
+	}
+	assert.Equal(t, http.StatusOK, postRelay(r, siteID, "logs", key, strings.NewReader("x"), nil).Code)
+}
+
+func Test_IngestRelay_A401ForTheKeyItself_IsStillRemembered(t *testing.T) {
+	site := newRelayTestSite(t)
+	site.answer = func(w http.ResponseWriter) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"invalid API key"}`))
+	}
+	r, siteID := setupRelayFixture(t, site, true)
+	key := "lb_" + strings.Repeat("ef", 16)
+
+	first := postRelay(r, siteID, "logs", key, strings.NewReader("x"), nil)
+	second := postRelay(r, siteID, "logs", key, strings.NewReader("x"), nil)
+
+	assert.Equal(t, http.StatusUnauthorized, first.Code)
+	assert.JSONEq(t, `{"error":"invalid API key"}`, first.Body.String(), "the body read for the check is passed on")
+	assert.Equal(t, http.StatusUnauthorized, second.Code)
+	assert.EqualValues(t, 1, site.hits.Load())
 }
 
 func Test_IngestRelay_BodyOverTheLimit_Returns413(t *testing.T) {

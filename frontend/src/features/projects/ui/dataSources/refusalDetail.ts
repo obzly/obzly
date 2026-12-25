@@ -25,6 +25,33 @@ export const REFUSAL_HELP: Record<string, { what: string; fix?: string }> = {
   INGEST_UNAVAILABLE: {
     what: 'Ingest was briefly unavailable (a restart). Senders retry, so the data is late, not lost.',
   },
+  RUM_ADDRESS_LIMIT: {
+    what:
+      'One visitor address sent more than its share: 20 requests or 50 events a second, 10% of ' +
+      'the web app’s daily limit, or 16 uploads at once.',
+    fix:
+      'If many visitors are affected, they may all look like one address: check TRUSTED_PROXIES. ' +
+      'Otherwise it is most likely a script or a bot, and nothing needs fixing.',
+  },
+  RUM_EVENT_LIMIT: {
+    what:
+      'Visitors sent more events a second than are taken: 100 for one web app, 10,000 for all web ' +
+      'apps without rate limits together, or the organization plan’s logs per second limit.',
+    fix:
+      'Keep fewer sessions, under Real users, Web apps. Turning off a web app’s rate limits lifts ' +
+      'only its own 100 a second.',
+  },
+  RUM_DAILY_LIMIT: {
+    what:
+      'A web app reached its daily limit, in events or in stored data (2 KB for each event of the ' +
+      'limit). Collection starts again at 00:00 UTC.',
+    fix: 'Raise its daily limit or keep fewer sessions, under Real users, Web apps.',
+  },
+  RUM_INVALID: {
+    what:
+      'Requests with a web app’s key that don’t come from Obzly’s browser script as it sends ' +
+      'them: compressed, or not readable. The key is public, so anyone can send such requests.',
+  },
   INVALID_TIMESTAMP: {
     what: 'Records dated outside what storage can hold.',
     fix: 'Check the sender’s clock and timestamp format.',

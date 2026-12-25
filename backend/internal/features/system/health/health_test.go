@@ -254,3 +254,25 @@ func Test_Reporter_FailedMinutes_KeepsEachFailingMinuteOfTheWindow(t *testing.T)
 	assert.Equal(t, []int64{minute + 4}, r.failedMinutes(start.Add(counterWindow), Counters{})[failureValkey])
 	assert.Empty(t, r.failedMinutes(start.Add(time.Hour), Counters{}))
 }
+
+func Test_ClientIPWarning_WhenAReplicaSawAnUntrustedProxy_SaysWhatToSet(t *testing.T) {
+	now := time.Now().UTC()
+	replica := Replica{Instance: "test-" + uuid.NewString()[:8], ServiceMode: "api", StartedAt: now, ReportedAt: now}
+	replica.Stats.Recent.UntrustedForwarded = 7
+	require.NoError(t, storage.GetDb().Create(&replica).Error)
+	remove := func() {
+		require.NoError(t, storage.GetDb().Where("instance = ?", replica.Instance).Delete(&Replica{}).Error)
+	}
+	t.Cleanup(remove)
+
+	warning, err := GetService().ClientIPWarning(t.Context())
+
+	require.NoError(t, err)
+	assert.Contains(t, warning, "TRUSTED_PROXIES")
+	assert.Contains(t, warning, "in the last 10 minutes")
+
+	remove()
+	warning, err = GetService().ClientIPWarning(t.Context())
+	require.NoError(t, err)
+	assert.Empty(t, warning)
+}

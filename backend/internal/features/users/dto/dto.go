@@ -124,6 +124,15 @@ type UpdateUsersSettingsRequestDTO struct {
 	IsUserThemeChoiceAllowed        *bool  `json:"isUserThemeChoiceAllowed"`
 }
 
+// UsersSettingsResponseDTO is the settings with what the UI needs to know of
+// this deployment.
+type UsersSettingsResponseDTO struct {
+	*users_models.UsersSettings
+	// RumPublicHost is the first of RUM_PUBLIC_HOSTS, where websites load the
+	// RUM script from; "" without one.
+	RumPublicHost string `json:"rumPublicHost"`
+}
+
 type ListUsersResponseDTO struct {
 	Users []UserProfileResponseDTO `json:"users"`
 	Total int64                    `json:"total"`

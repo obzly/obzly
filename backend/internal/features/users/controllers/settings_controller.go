@@ -3,6 +3,7 @@ package users_controllers
 import (
 	"net/http"
 
+	"obzly/internal/config"
 	user_dto "obzly/internal/features/users/dto"
 	user_enums "obzly/internal/features/users/enums"
 	user_middleware "obzly/internal/features/users/middleware"
@@ -13,6 +14,7 @@ import (
 
 type SettingsController struct {
 	settingsService *users_services.SettingsService
+	env             func() config.EnvVariables
 }
 
 func (c *SettingsController) RegisterRoutes(router *gin.RouterGroup) {
@@ -24,10 +26,11 @@ func (c *SettingsController) RegisterRoutes(router *gin.RouterGroup) {
 // @Summary Get users settings
 // @Description Get global users settings - readable by any authenticated
 // user, since the UI's Invite/Create Project buttons depend on them; nothing here is sensitive.
+// rumPublicHost is the first of RUM_PUBLIC_HOSTS, for the script websites add for RUM.
 // @Tags settings
 // @Produce json
 // @Security BearerAuth
-// @Success 200 {object} users_models.UsersSettings
+// @Success 200 {object} users_dto.UsersSettingsResponseDTO
 // @Failure 401 {object} map[string]string "Unauthorized"
 // @Failure 500 {object} map[string]string "Internal server error"
 // @Router /users/settings [get]
@@ -43,7 +46,13 @@ func (c *SettingsController) GetUsersSettings(ctx *gin.Context) {
 		return
 	}
 
-	ctx.JSON(http.StatusOK, settings)
+	response := user_dto.UsersSettingsResponseDTO{UsersSettings: settings}
+	env := c.env()
+	// Startup has validated RUM_PUBLIC_HOSTS.
+	if hosts, _ := config.ParseRumPublicHosts(env.RumPublicHosts, env.PublicURL); len(hosts) > 0 {
+		response.RumPublicHost = hosts[0]
+	}
+	ctx.JSON(http.StatusOK, response)
 }
 
 // UpdateUsersSettings

@@ -77,6 +77,21 @@ func (s *Service) Health() (*Response, error) {
 	return response, nil
 }
 
+// ClientIPWarning is what the Client IPs check found and what to do about it,
+// "" when it is ok. It reads the replicas' reports only, not every check.
+func (s *Service) ClientIPWarning(ctx context.Context) (string, error) {
+	f := &facts{now: time.Now().UTC()}
+	if err := storage.GetDb().WithContext(ctx).Where("reported_at >= ?", f.now.Add(-replicaForgottenAfter)).
+		Find(&f.replicas).Error; err != nil {
+		return "", err
+	}
+	check := proxiesCheck(f)
+	if check.Status == StatusOK {
+		return "", nil
+	}
+	return check.Detail + ". " + check.Hint, nil
+}
+
 // SaveAlertSettings chooses the channels the Site health alert goes to.
 func (s *Service) SaveAlertSettings(user *users_models.User, request AlertSettingsRequest) (*AlertSettings, error) {
 	if config.GetEnv().ServiceMode.IsControlPlane() {

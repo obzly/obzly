@@ -1,10 +1,11 @@
 package control_plane_services
 
 import (
+	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -22,8 +23,7 @@ import (
 	control_plane_models "obzly/internal/features/control_plane/models"
 	"obzly/internal/features/ingestrelay"
 	"obzly/internal/telemetry"
-
-	"golang.org/x/time/rate"
+	"obzly/internal/util/rate_limit"
 )
 
 const (
@@ -34,7 +34,13 @@ const (
 	relayRejectedKeyTTL = 5 * time.Minute
 	// relayMaxInFlightPerSite caps concurrent exports forwarded to one Site.
 	relayMaxInFlightPerSite = 64
-	relayLimiterIdle        = 10 * time.Minute
+	// relaySitesTTL bounds how stale the Site list is here: switching the relay on
+	// or off takes effect within about this long.
+	relaySitesTTL = 10 * time.Second
+	// relayMaxAddresses and relayMaxRejectedKeys bound what strangers can make this
+	// replica remember; past them the oldest go.
+	relayMaxAddresses    = 50_000
+	relayMaxRejectedKeys = 50_000
 )
 
 // rejectedKeySecret keys the digests of refused API keys, so they never equal
@@ -72,21 +78,53 @@ type RelayRejection struct {
 
 func (e *RelayRejection) Error() string { return e.Message }
 
-type relayLimiter struct {
-	limiter  *rate.Limiter
-	lastSeen atomic.Int64
-}
-
 // IngestRelayService forwards OTLP/HTTP exports from senders that can't reach a Site
 // to its api_url, signed so the Site knows they came through this control plane. It
 // never reads or stores the payload; the Site checks the key and its relay scope.
 type IngestRelayService struct {
 	signingKeyService *SigningKeyService
 
-	rejectedKeys sync.Map // site|HMAC(key) -> expiry time.Time
-	limiters     sync.Map // client IP -> *relayLimiter
-	inFlight     sync.Map // site -> *atomic.Int64
-	sweeps       atomic.Uint64
+	sites        *refreshedValue[map[string]*control_plane_models.Site]
+	rejectedKeys rejectedKeys
+	addresses    func() *rate_limit.KeyedLimiter[string] // by client IP
+	inFlight     sync.Map                                // site -> *atomic.Int64
+}
+
+func NewIngestRelayService(
+	signingKeyService *SigningKeyService, listSites func() ([]*control_plane_models.Site, error),
+) *IngestRelayService {
+	return &IngestRelayService{
+		signingKeyService: signingKeyService,
+		sites: &refreshedValue[map[string]*control_plane_models.Site]{
+			name: "the Sites of the ingest relay", ttl: relaySitesTTL,
+			load: func(context.Context) (map[string]*control_plane_models.Site, error) {
+				rows, err := listSites()
+				if err != nil {
+					return nil, err
+				}
+				sites := make(map[string]*control_plane_models.Site, len(rows))
+				for _, row := range rows {
+					sites[row.ID] = row
+				}
+				return sites, nil
+			},
+		},
+		// On first use: this service exists before the settings are read.
+		addresses: sync.OnceValue(func() *rate_limit.KeyedLimiter[string] {
+			perSecond := config.GetEnv().IngestRelayRequestsPerSecond
+			return rate_limit.NewKeyedLimiter[string](perSecond, 2*perSecond, relayMaxAddresses)
+		}),
+	}
+}
+
+// Site is a registered Site from memory, nil when there is none: a request with an
+// unknown id must not cost a database query.
+func (s *IngestRelayService) Site(ctx context.Context, siteID string) (*control_plane_models.Site, error) {
+	sites, ok := s.sites.get(ctx)
+	if !ok {
+		return nil, errors.New("the list of Sites is not available")
+	}
+	return sites[siteID], nil
 }
 
 // MaxBodyBytes is the largest body the relay forwards.
@@ -107,13 +145,13 @@ func (s *IngestRelayService) Admit(
 	if !relayKeyPattern.MatchString(apiKey) {
 		return &RelayRejection{Status: http.StatusUnauthorized, Message: "a project API key is required in X-API-Key"}
 	}
-	if s.recentlyRejected(site.ID, apiKey) {
+	if s.rejectedKeys.has(rejectedKeyID(site.ID, apiKey), time.Now()) {
 		return &RelayRejection{Status: http.StatusUnauthorized, Message: "the Site refused this API key"}
 	}
 	if contentLength > s.MaxBodyBytes() {
 		return &RelayRejection{Status: http.StatusRequestEntityTooLarge, Message: "request body too large"}
 	}
-	if !s.limiterFor(clientIP).Allow() {
+	if !s.addresses().Allow(clientIP) {
 		return &RelayRejection{
 			Status: http.StatusTooManyRequests, Message: "too many requests from this address", RetryAfter: 1,
 		}
@@ -176,8 +214,15 @@ func (s *IngestRelayService) Forward(
 					resp.Header.Del(name)
 				}
 			}
-			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-				s.rememberRejected(site.ID, apiKey)
+			switch {
+			case resp.StatusCode == http.StatusUnauthorized && refusedTheRelayToken(resp):
+				// A Site before v1.3.7 that couldn't check our signature: a retry
+				// may work, and the key itself was never looked at.
+				resp.StatusCode = http.StatusServiceUnavailable
+				resp.Status = ""
+				resp.Header.Set("Retry-After", "5")
+			case resp.StatusCode == http.StatusUnauthorized, resp.StatusCode == http.StatusForbidden:
+				s.rejectedKeys.add(rejectedKeyID(site.ID, apiKey), time.Now().Add(relayRejectedKeyTTL))
 			}
 			telemetry.IngestRelayRequests.WithLabelValues(site.ID, strconv.Itoa(resp.StatusCode)).Inc()
 			return nil
@@ -198,6 +243,19 @@ func (s *IngestRelayService) Forward(
 	proxy.ServeHTTP(w, r)
 	telemetry.IngestRelayBytes.WithLabelValues(site.ID).Add(float64(body.read.Load()))
 	return nil
+}
+
+// refusedTheRelayToken reads the start of a 401's body for the Site's "couldn't verify
+// the relay token" error and puts it back for the sender.
+func refusedTheRelayToken(resp *http.Response) bool {
+	start, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+	resp.Body = &replayedBody{Reader: io.MultiReader(bytes.NewReader(start), resp.Body), Closer: resp.Body}
+	return bytes.Contains(start, []byte(ingestrelay.TokenRefusedMessage))
+}
+
+type replayedBody struct {
+	io.Reader
+	io.Closer
 }
 
 // WriteRelayError answers a RelayRejection, or any other error as a retryable 503.
@@ -225,66 +283,53 @@ func writeRelayError(w http.ResponseWriter, status int, message string, retryAft
 	_, _ = fmt.Fprintf(w, `{"error":%s}`, strconv.Quote(message))
 }
 
-func (s *IngestRelayService) recentlyRejected(siteID, apiKey string) bool {
-	key := rejectedKeyID(siteID, apiKey)
-	expiry, ok := s.rejectedKeys.Load(key)
-	if !ok {
-		return false
-	}
-	if until, _ := expiry.(time.Time); time.Now().Before(until) {
-		return true
-	}
-	s.rejectedKeys.Delete(key)
-	return false
-}
-
-func (s *IngestRelayService) rememberRejected(siteID, apiKey string) {
-	s.rejectedKeys.Store(rejectedKeyID(siteID, apiKey), time.Now().Add(relayRejectedKeyTTL))
-	s.sweep()
-}
-
-func (s *IngestRelayService) limiterFor(clientIP string) *rate.Limiter {
-	perSecond := config.GetEnv().IngestRelayRequestsPerSecond
-	entry, _ := s.limiters.LoadOrStore(clientIP, &relayLimiter{
-		limiter: rate.NewLimiter(rate.Limit(perSecond), 2*perSecond),
-	})
-	limiter, _ := entry.(*relayLimiter)
-	limiter.lastSeen.Store(time.Now().Unix())
-	s.sweep()
-	return limiter.limiter
-}
-
 func (s *IngestRelayService) inFlightFor(siteID string) *atomic.Int64 {
 	entry, _ := s.inFlight.LoadOrStore(siteID, &atomic.Int64{})
 	counter, _ := entry.(*atomic.Int64)
 	return counter
 }
 
-// sweep drops idle limiters and expired refused keys now and then.
-func (s *IngestRelayService) sweep() {
-	if s.sweeps.Add(1)%1024 != 0 {
-		return
-	}
-	now := time.Now()
-	s.limiters.Range(func(key, value any) bool {
-		if entry, ok := value.(*relayLimiter); ok && now.Sub(time.Unix(entry.lastSeen.Load(), 0)) > relayLimiterIdle {
-			s.limiters.Delete(key)
-		}
-		return true
-	})
-	s.rejectedKeys.Range(func(key, value any) bool {
-		if until, ok := value.(time.Time); ok && now.After(until) {
-			s.rejectedKeys.Delete(key)
-		}
-		return true
-	})
-}
+type rejectedKey [sha256.Size]byte
 
 // rejectedKeyID never keeps the key itself.
-func rejectedKeyID(siteID, apiKey string) string {
+func rejectedKeyID(siteID, apiKey string) (id rejectedKey) {
 	mac := hmac.New(sha256.New, rejectedKeySecret)
-	mac.Write([]byte(apiKey))
-	return siteID + "|" + hex.EncodeToString(mac.Sum(nil))
+	mac.Write([]byte(siteID + "|" + apiKey))
+	mac.Sum(id[:0])
+	return id
+}
+
+// rejectedKeys remembers the last relayMaxRejectedKeys refused keys. A forgotten one is
+// only asked of the Site again.
+type rejectedKeys struct {
+	mu    sync.Mutex
+	until map[rejectedKey]time.Time
+	order []rejectedKey // a ring once full, with the oldest at next
+	next  int
+}
+
+func (k *rejectedKeys) has(id rejectedKey, now time.Time) bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return now.Before(k.until[id])
+}
+
+func (k *rejectedKeys) add(id rejectedKey, until time.Time) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.until == nil {
+		k.until = map[rejectedKey]time.Time{}
+	}
+	if _, known := k.until[id]; !known {
+		if len(k.order) < relayMaxRejectedKeys {
+			k.order = append(k.order, id)
+		} else {
+			delete(k.until, k.order[k.next])
+			k.order[k.next] = id
+			k.next = (k.next + 1) % len(k.order)
+		}
+	}
+	k.until[id] = until
 }
 
 type countingReader struct {

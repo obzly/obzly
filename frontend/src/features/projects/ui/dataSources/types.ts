@@ -76,5 +76,7 @@ export interface DataSourceDefinition {
    * apps), so on a control plane it may go through its /ingest relay instead.
    */
   relayable?: boolean;
+  /** Real users covers most of this source's use with one script tag; the setup says so first. */
+  suggestRealUsers?: boolean;
   build: (ctx: DataSourceBuildContext) => DataSourceConfigResult;
 }

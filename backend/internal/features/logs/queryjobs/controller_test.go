@@ -43,6 +43,9 @@ type replica struct {
 
 func TestMain(m *testing.M) {
 	logs_testsupport.SetupRepository()
+	// Shortened once, before any job runs: jobs outlive their test and still
+	// read these. A shorter beat could land on a job's end and undo it.
+	heartbeatEvery, minOrphanAfter = time.Second, 0
 	os.Exit(m.Run())
 }
 
@@ -108,6 +111,26 @@ func Test_SearchJob_OverMaxRows_ContinuesFromItsCursorWithoutOverlap(t *testing.
 		}
 	}
 	assert.Len(t, ids, 30)
+}
+
+// Newest logs that couldn't be read in time are no reason to stop paging: the
+// job keeps every page and says that some may be missing.
+func Test_SearchJob_WhenPendingLogsCouldNotBeRead_KeepsEveryPageAndSaysSo(t *testing.T) {
+	site := newSite(t)
+	owner, projectID := site.seededProject(t, searchPageRows+50)
+	repository := logs_core.GetLogCoreRepository()
+	logs_core.SetRepository(missingPending{repository})
+	t.Cleanup(func() { logs_core.SetRepository(repository) })
+
+	job := site.start(t, owner, projectID, StartJobRequestDTO{
+		Kind: KindSearch, MaxRows: searchPageRows + 100, WaitSeconds: 20, Limit: 100,
+		Search: &logs_core.LogQueryRequestDTO{TimeRange: lastHour()},
+	})
+
+	require.Equal(t, StatusDone, job.Status, job.Error)
+	assert.Equal(t, searchPageRows+50, job.Rows)
+	assert.True(t, job.Partial)
+	assert.False(t, job.Truncated)
 }
 
 func Test_SQLJob_ThenSQLOverItsResult_AnswersFromTheKeptRows(t *testing.T) {
@@ -371,9 +394,6 @@ func Test_Start_WhenTheReplicasResultDiskIsFull_IsRefused(t *testing.T) {
 // A job that used all its time still saves its rows; the heartbeat goes on
 // through the save, so a poll doesn't report the job stale meanwhile.
 func Test_Heartbeat_AfterTheRunsContextEnded_KeepsBeating(t *testing.T) {
-	previous := heartbeatEvery
-	heartbeatEvery = 50 * time.Millisecond
-	defer func() { heartbeatEvery = previous }()
 	site := newSite(t)
 	service := site.replicas[0].service
 	now := time.Now().UTC()
@@ -393,7 +413,7 @@ func Test_Heartbeat_AfterTheRunsContextEnded_KeepsBeating(t *testing.T) {
 	require.Eventually(t, func() bool {
 		saved, err := service.store.load(context.Background(), job.ID)
 		return err == nil && time.Since(saved.HeartbeatAt) < time.Second
-	}, 2*time.Second, 20*time.Millisecond)
+	}, 10*time.Second, 20*time.Millisecond)
 }
 
 func Test_Shutdown_StopsRunningJobsAsInterrupted(t *testing.T) {
@@ -459,6 +479,19 @@ func Test_Describe_TimeoutBeforeTheJobsDeadline_DoesNotBlameTheJobLimit(t *testi
 	message, status = describe(context.Canceled, true, false)
 	require.Equal(t, http.StatusServiceUnavailable, status)
 	require.Contains(t, message, "server restart")
+}
+
+// missingPending answers every search as if the newest rows were unreadable.
+type missingPending struct{ logs_core.LogRepository }
+
+func (r missingPending) ExecuteQueryForProjectContext(
+	ctx context.Context, projectID uuid.UUID, request *logs_core.LogQueryRequestDTO,
+) (*logs_core.LogQueryResponseDTO, error) {
+	response, err := r.LogRepository.ExecuteQueryForProjectContext(ctx, projectID, request)
+	if response != nil {
+		response.Partial = true
+	}
+	return response, err
 }
 
 func newSite(t *testing.T) *site {

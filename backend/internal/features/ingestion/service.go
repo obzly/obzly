@@ -28,7 +28,7 @@ const (
 
 var ErrForbidden = errors.New("insufficient permissions to view this project's ingestion status")
 
-var signalOrder = map[string]int{SignalLogs: 0, SignalTraces: 1, SignalMetrics: 2}
+var signalOrder = map[string]int{SignalLogs: 0, SignalTraces: 1, SignalMetrics: 2, SignalRUM: 3}
 
 var healthOrder = map[string]int{HealthSending: 0, HealthQuiet: 1, HealthStopped: 2}
 

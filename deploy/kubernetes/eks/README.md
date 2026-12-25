@@ -147,6 +147,10 @@ projects, plans, API keys and root admin exactly as it always has.
    that has the *Send via control plane* scope. The control plane's ingress must
    allow `POST /ingest/*`, and a WAF bot or AI-crawler rule in front of it must
    exclude that path.
+   Visitors' browsers (real user monitoring) have the same choice: `/v1/rum` and
+   `/v1/rum/config` here, or the control plane's relay (*Visitor data (RUM)* on
+   the Site). See
+   [Publishing RUM to website visitors](../../README.md#publishing-rum-to-website-visitors).
 4. This Site's own root admin/local accounts/local MFA keep working
    unchanged (break-glass path) - the exchange endpoint is additive, not a
    replacement for the existing sign-in flow.

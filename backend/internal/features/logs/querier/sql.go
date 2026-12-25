@@ -304,7 +304,10 @@ func (q *LogQuerier) ExecuteScopedSQL(
 ) ([]*logs_core.SQLQueryResponseDTO, error) {
 	from := clampToRepresentableRange(request.From)
 	to := clampToRepresentableRange(request.To)
-	parent := context.Background()
+	parent := request.Context
+	if parent == nil {
+		parent = context.Background()
+	}
 	if !request.Deadline.IsZero() {
 		var cancelDeadline context.CancelFunc
 		parent, cancelDeadline = context.WithDeadline(parent, request.Deadline)

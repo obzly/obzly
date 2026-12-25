@@ -30,6 +30,8 @@ RUN if [ -f .env.production.example ]; then \
     echo "Error: .env.production.example not found" && exit 1; \
     fi
 
+# Also builds the RUM browser script (dist/rum/v1/) and fails when it is over
+# its size limit.
 RUN npm run build
 
 # .br and .gz copies of the build's text files: the server sends those
@@ -210,6 +212,9 @@ COPY backend/migrations ./migrations
 
 # Copy UI files
 COPY --from=backend-build /app/ui/build ./ui/build
+
+# The licence and the notices of what the image includes.
+COPY LICENSE NOTICE ./
 
 # DB-IP Lite country database (CC BY 4.0) for Web analytics, at
 # WEB_ANALYTICS_GEOIP_DB's default path.

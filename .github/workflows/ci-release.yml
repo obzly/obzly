@@ -173,6 +173,42 @@ jobs:
           docker run --rm -v "$out:/work" ghcr.io/yannh/kubeconform:v0.7.0 -strict -summary \
             -kubernetes-version 1.31.0 /work
 
+  # The script customers put on their own sites (frontend/rum): the whole UI
+  # build with its size limit, then the built file in real browsers.
+  browser-script:
+    runs-on: ubuntu-latest
+    needs: [changes]
+    # Runs when code changed, and also if the changes job failed (fail safe).
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') }}
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "26.15.1"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: |
+          cd frontend
+          npm ci
+
+      - name: Build the UI and the browser script, check its size
+        run: |
+          cd frontend
+          npm run build
+
+      - name: Browser script in Chromium and Firefox
+        run: |
+          cd frontend
+          npx playwright install --with-deps chromium firefox
+          npm run test:rum
+
   # Browser monitors against real browsers: the tests skip without one, so
   # test-backend doesn't cover them. First Chrome started by the probe, then
   # the pinned browser container beside it, as users run it.

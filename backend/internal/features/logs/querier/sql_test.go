@@ -274,6 +274,21 @@ func Test_ExecuteScopedSQL_WithAMemoryLimit_SizesTheHandle(t *testing.T) {
 	assert.EqualValues(t, 1, results[0].Rows[0][1])
 }
 
+func Test_ExecuteScopedSQL_WhoseCallerLeft_StopsASlowStatement(t *testing.T) {
+	projectID, querier := seedProject(t, []*logs_core.LogItem{
+		{Timestamp: time.Now().UTC(), Level: logs_core.LogLevelInfo, Message: "a"},
+	})
+	ctx, leave := context.WithCancel(t.Context())
+	time.AfterFunc(time.Second, leave)
+	started := time.Now()
+	_, err := querier.ExecuteScopedSQL(projectID, &logs_core.ScopedSQLRequestDTO{
+		Context: ctx, From: started.Add(-time.Hour), To: started.Add(time.Hour), Timeout: 20 * time.Second,
+		Statements: []logs_core.ScopedSQLStatement{{SQL: slowSQL}},
+	})
+	require.Error(t, err)
+	assert.Less(t, time.Since(started), 10*time.Second)
+}
+
 // A mistake in the user's SQL is an invalid query (400), not a server error.
 func Test_ExecuteSQLQuery_UnknownColumn_IsAnInvalidQuery(t *testing.T) {
 	projectID, querier := seedProject(t, []*logs_core.LogItem{

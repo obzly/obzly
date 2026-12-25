@@ -1,46 +1,49 @@
-package webanalytics
+package sketch
 
 import (
 	"encoding/binary"
-	"errors"
+	"fmt"
 	"math"
 	"math/bits"
 	"strconv"
 	"strings"
 )
 
-// Unique visitors can't be added across hours, so every count of them is a
-// HyperLogLog sketch: rollups store the registers and a range merges them.
-// DuckDB computes the registers (min of hash >> p per register, see
-// visitorRegistersSQL), so no visitor hash ever leaves the scan.
 const (
-	// totalPrecision: 4096 registers, about 1.6% error, for a source's
-	// visitors per hour or bucket.
-	totalPrecision = 12
-	// keyPrecision: 256 registers, about 6.5% error, per row of a top list
-	// (a path's or a country's visitors), where hundreds are kept per hour.
-	keyPrecision = 8
-
-	sketchDense  = 'd'
-	sketchSparse = 's'
+	hllDense  = 'd'
+	hllSparse = 's'
 )
 
-var errBadSketch = errors.New("malformed visitor sketch")
-
-// sketch is a dense HyperLogLog: one byte per register holding the
-// largest rank (leading zeros + 1) seen.
-type sketch struct {
+// HLL is a dense HyperLogLog: one byte per register holding the largest rank
+// (leading zeros + 1) seen. Distinct counts can't be added across hours, so
+// rollups store the registers and a range merges them. DuckDB computes them
+// (min of hash >> p per register, see RegisterSQL), so no hash ever leaves the scan.
+type HLL struct {
 	p    uint8
 	regs []uint8
 }
 
-func newSketch(p uint8) *sketch {
-	return &sketch{p: p, regs: make([]uint8, 1<<p)}
+// NewHLL has 2^p registers: an error of about 1.04/sqrt(2^p).
+func NewHLL(p uint8) *HLL {
+	return &HLL{p: p, regs: make([]uint8, 1<<p)}
 }
 
-// addMinW records register idx having seen w = hash >> p as its smallest
-// remainder, the form visitorRegistersSQL returns.
-func (s *sketch) addMinW(idx int, w uint64) {
+// RegisterSQL is column's register and smallest remainder, "AS r" and "AS w",
+// for a query grouped by r.
+func RegisterSQL(column string, p int) string {
+	return fmt.Sprintf("(%s & %d) AS r, min(%s >> %d) AS w", column, (1<<p)-1, column, p)
+}
+
+// RegistersAggSQL packs RegisterSQL's rows into the text AddRegisters reads.
+func RegistersAggSQL() string {
+	return "string_agg(CAST(r AS VARCHAR) || ':' || CAST(w AS VARCHAR), ',') AS s"
+}
+
+func (s *HLL) Precision() uint8 { return s.p }
+
+// AddMinW records register idx having seen w = hash >> p as its smallest
+// remainder, the form RegisterSQL returns.
+func (s *HLL) AddMinW(idx int, w uint64) {
 	if idx < 0 || idx >= len(s.regs) {
 		return
 	}
@@ -53,8 +56,8 @@ func (s *sketch) addMinW(idx int, w uint64) {
 	}
 }
 
-// addRegisters parses DuckDB's "idx:w,idx:w" aggregate into s.
-func (s *sketch) addRegisters(text string) {
+// AddRegisters parses DuckDB's "idx:w,idx:w" aggregate into s.
+func (s *HLL) AddRegisters(text string) {
 	for pair := range strings.SplitSeq(text, ",") {
 		idxText, wText, ok := strings.Cut(pair, ":")
 		if !ok {
@@ -68,12 +71,12 @@ func (s *sketch) addRegisters(text string) {
 		if err != nil {
 			continue
 		}
-		s.addMinW(idx, w)
+		s.AddMinW(idx, w)
 	}
 }
 
-// merge folds other into s; a sketch of another precision is ignored.
-func (s *sketch) merge(other *sketch) {
+// Merge folds other into s; a sketch of another precision is ignored.
+func (s *HLL) Merge(other *HLL) {
 	if other == nil || other.p != s.p {
 		return
 	}
@@ -84,9 +87,9 @@ func (s *sketch) merge(other *sketch) {
 	}
 }
 
-// estimate is the number of distinct values added, with linear counting
+// Estimate is the number of distinct values added, with linear counting
 // for small cardinalities (no large-range correction: the hash is 64-bit).
-func (s *sketch) estimate() int64 {
+func (s *HLL) Estimate() int64 {
 	m := float64(len(s.regs))
 	sum := 0.0
 	zeros := 0
@@ -107,9 +110,9 @@ func (s *sketch) estimate() int64 {
 	return int64(math.Round(estimate))
 }
 
-// encode stores s sparse (register index + rank pairs) while that is
+// Encode stores s sparse (register index + rank pairs) while that is
 // smaller than dense, which it is for the many low-traffic rows.
-func (s *sketch) encode() []byte {
+func (s *HLL) Encode() []byte {
 	nonZero := 0
 	for _, rank := range s.regs {
 		if rank != 0 {
@@ -121,7 +124,7 @@ func (s *sketch) encode() []byte {
 	}
 	if nonZero*3 < len(s.regs) {
 		out := make([]byte, 2, 2+nonZero*3)
-		out[0], out[1] = sketchSparse, s.p
+		out[0], out[1] = hllSparse, s.p
 		for i, rank := range s.regs {
 			if rank != 0 {
 				out = binary.BigEndian.AppendUint16(out, uint16(i))
@@ -131,39 +134,39 @@ func (s *sketch) encode() []byte {
 		return out
 	}
 	out := make([]byte, 2, 2+len(s.regs))
-	out[0], out[1] = sketchDense, s.p
+	out[0], out[1] = hllDense, s.p
 	return append(out, s.regs...)
 }
 
-// decodeSketch reads encode's bytes; nil or empty is an empty sketch of p.
-func decodeSketch(data []byte, p uint8) (*sketch, error) {
-	s := newSketch(p)
+// ParseHLL reads Encode's bytes; nil or empty is an empty sketch of p.
+func ParseHLL(data []byte, p uint8) (*HLL, error) {
+	s := NewHLL(p)
 	if len(data) == 0 {
 		return s, nil
 	}
 	if len(data) < 2 || data[1] != p {
-		return nil, errBadSketch
+		return nil, ErrMalformed
 	}
 	switch data[0] {
-	case sketchDense:
+	case hllDense:
 		if len(data)-2 != len(s.regs) {
-			return nil, errBadSketch
+			return nil, ErrMalformed
 		}
 		copy(s.regs, data[2:])
-	case sketchSparse:
+	case hllSparse:
 		body := data[2:]
 		if len(body)%3 != 0 {
-			return nil, errBadSketch
+			return nil, ErrMalformed
 		}
 		for i := 0; i < len(body); i += 3 {
 			idx := int(binary.BigEndian.Uint16(body[i:]))
 			if idx >= len(s.regs) {
-				return nil, errBadSketch
+				return nil, ErrMalformed
 			}
 			s.regs[idx] = max(s.regs[idx], body[i+2])
 		}
 	default:
-		return nil, errBadSketch
+		return nil, ErrMalformed
 	}
 	return s, nil
 }

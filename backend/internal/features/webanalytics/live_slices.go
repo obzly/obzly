@@ -11,6 +11,8 @@ import (
 	"io"
 	"time"
 
+	"obzly/internal/util/sketch"
+
 	"github.com/valkey-io/valkey-go"
 )
 
@@ -155,7 +157,7 @@ func encodeRollup(result *rollup) ([]byte, error) {
 			Service: agg.service, HostName: agg.hostName, Cluster: agg.cluster, Namespace: agg.namespace,
 		}
 		if agg.visitors != nil {
-			row.Visitors = agg.visitors.encode()
+			row.Visitors = agg.visitors.Encode()
 		}
 		stored.Totals = append(stored.Totals, row)
 	}
@@ -168,7 +170,7 @@ func encodeRollup(result *rollup) ([]byte, error) {
 					LastSeen: agg.lastSeen, Extra: agg.extra, HasVisitors: agg.visitors != nil,
 				}
 				if agg.visitors != nil {
-					row.Visitors = agg.visitors.encode()
+					row.Visitors = agg.visitors.Encode()
 				}
 				stored.Keys = append(stored.Keys, row)
 			}
@@ -203,7 +205,7 @@ func decodeRollup(data []byte) (*rollup, error) {
 		agg.s5, agg.sOther, agg.notFound, agg.bots = row.Counts[5], row.Counts[6], row.Counts[7], row.Counts[8]
 		copy(agg.with[:], row.With)
 		copy(agg.hist, row.Hist)
-		visitors, err := decodeSketch(row.Visitors, totalPrecision)
+		visitors, err := sketch.ParseHLL(row.Visitors, totalPrecision)
 		if err != nil {
 			return nil, err
 		}
@@ -216,7 +218,7 @@ func decodeRollup(data []byte) (*rollup, error) {
 		agg := &keyAgg{hits: row.Counts[0], bytes: row.Counts[1], e5: row.Counts[2], referred: row.Counts[3],
 			lastSeen: row.LastSeen.UTC(), extra: row.Extra}
 		if row.HasVisitors {
-			visitors, err := decodeSketch(row.Visitors, keyPrecision)
+			visitors, err := sketch.ParseHLL(row.Visitors, keyPrecision)
 			if err != nil {
 				return nil, err
 			}

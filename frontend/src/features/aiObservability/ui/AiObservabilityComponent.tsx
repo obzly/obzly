@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 
 import type { RuleRequest } from '../../../entity/alerting';
-import { PageHeader } from '../../../shared/ui/v2';
+import { PageHeader, PillTabs } from '../../../shared/ui/v2';
 import { AgentsComponent } from './AgentsComponent';
 import { AiSettingsComponent } from './AiSettingsComponent';
 import { BudgetsComponent } from './BudgetsComponent';
@@ -10,7 +10,6 @@ import { CodingAgentsComponent } from './CodingAgentsComponent';
 import { LlmAppsComponent } from './LlmAppsComponent';
 import { McpUsageComponent } from './McpUsageComponent';
 import { ModelPricesComponent } from './ModelPricesComponent';
-import { PillTabs } from './bits';
 
 interface Props {
   projectId: string;

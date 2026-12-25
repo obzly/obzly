@@ -33,6 +33,7 @@ const smallSegmentThresholdBytes = segments.DefaultMaxBytes / 4
 var catalogStreams = []string{
 	"logs",
 	"ai_logs",
+	"rum",
 	"spans",
 	"metrics",
 	"metrics_series",

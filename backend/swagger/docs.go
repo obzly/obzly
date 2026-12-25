@@ -13268,7 +13268,7 @@ const docTemplate = `{
                     },
                     {
                         "type": "string",
-                        "description": "logs, traces or metrics",
+                        "description": "logs, traces, metrics or rum",
                         "name": "signal",
                         "in": "query",
                         "required": true
@@ -13982,6 +13982,1238 @@ const docTemplate = `{
                     },
                     "403": {
                         "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/projects/{id}/rum/apps": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "A project's web apps with their public key, settings and today's events (any member)",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "rum"
+                ],
+                "summary": "Web apps that send visitor data (RUM)",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Project ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/rum_apps.RumAppsResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            },
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Project owners and admins; audited. Creates its public key. Settings left out get their defaults: 100 percent of sessions, rate limits on, 2,000,000 events a day, trace links on, session remembered, country on.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "rum"
+                ],
+                "summary": "Add a web app",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Project ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "Web app",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/rum_apps.AppRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/rum_apps.RumApp"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "409": {
+                        "description": "Conflict",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/projects/{id}/rum/apps/{appId}": {
+            "put": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Project owners and admins; audited. Settings left out keep their value; the key never changes. Turning the rate limits off lifts the events per second, daily and per-address limits and gets its own audit entry; a safety ceiling of 10,000 events a second per Site stays.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "rum"
+                ],
+                "summary": "Change a web app",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Project ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Web app ID",
+                        "name": "appId",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "Settings to change",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/rum_apps.AppRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/rum_apps.RumApp"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "409": {
+                        "description": "Conflict",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            },
+            "delete": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Project owners and admins; audited. Its key stops working and its data can't be opened any more; stored events go when they expire.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "rum"
+                ],
+                "summary": "Delete a web app",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Project ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Web app ID",
+                        "name": "appId",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/projects/{id}/rum/errors": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "The 100 most frequent error groups. Null with a filter over more than 24 hours. partial says that part of the range has no data yet, that a storage quota deleted some of its events, or that errors may have been left out of the list.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "rum"
+                ],
+                "summary": "A web app's errors",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Project ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Web app ID",
+                        "name": "app",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "enum": [
+                            "1h",
+                            "24h",
+                            "7d",
+                            "30d"
+                        ],
+                        "type": "string",
+                        "description": "Time range ending now, 24h by default",
+                        "name": "range",
+                        "in": "query"
+                    },
+                    {
+                        "enum": [
+                            "page",
+                            "browser",
+                            "device",
+                            "country",
+                            "release"
+                        ],
+                        "type": "string",
+                        "description": "What to filter on",
+                        "name": "filterType",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Its value",
+                        "name": "filterValue",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/rum_reports.ErrorsResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "408": {
+                        "description": "Request Timeout",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "429": {
+                        "description": "Too Many Requests",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/projects/{id}/rum/errors/{group}": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Its count in the range, with a stack trace, breakdowns and sessions from the newest day it was seen on.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "rum"
+                ],
+                "summary": "One error group of a web app",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Project ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Web app ID",
+                        "name": "app",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "enum": [
+                            "1h",
+                            "24h",
+                            "7d",
+                            "30d"
+                        ],
+                        "type": "string",
+                        "description": "Time range ending now, 24h by default",
+                        "name": "range",
+                        "in": "query"
+                    },
+                    {
+                        "enum": [
+                            "page",
+                            "browser",
+                            "device",
+                            "country",
+                            "release"
+                        ],
+                        "type": "string",
+                        "description": "What to filter on",
+                        "name": "filterType",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Its value",
+                        "name": "filterValue",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Error group",
+                        "name": "group",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/rum_reports.ErrorDetail"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "408": {
+                        "description": "Request Timeout",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "429": {
+                        "description": "Too Many Requests",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/projects/{id}/rum/overview": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Page views, sessions, Core Web Vitals (75th percentile), errors and requests of one web app, compared with the time before, with the top 10 of each breakdown. Breakdowns are null with a filter over more than 24 hours. Any project member.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "rum"
+                ],
+                "summary": "How a web app does for its visitors",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Project ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Web app ID",
+                        "name": "app",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "enum": [
+                            "1h",
+                            "24h",
+                            "7d",
+                            "30d"
+                        ],
+                        "type": "string",
+                        "description": "Time range ending now, 24h by default",
+                        "name": "range",
+                        "in": "query"
+                    },
+                    {
+                        "enum": [
+                            "page",
+                            "browser",
+                            "device",
+                            "country",
+                            "release"
+                        ],
+                        "type": "string",
+                        "description": "What to filter on",
+                        "name": "filterType",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Its value",
+                        "name": "filterValue",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/rum_reports.Overview"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "408": {
+                        "description": "Request Timeout",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "429": {
+                        "description": "Too Many Requests",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/projects/{id}/rum/page": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "The overview of one page, the parts of its largest contentful paint and the element that was largest (up to 24 hours).",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "rum"
+                ],
+                "summary": "One page of a web app",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Project ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Web app ID",
+                        "name": "app",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "enum": [
+                            "1h",
+                            "24h",
+                            "7d",
+                            "30d"
+                        ],
+                        "type": "string",
+                        "description": "Time range ending now, 24h by default",
+                        "name": "range",
+                        "in": "query"
+                    },
+                    {
+                        "enum": [
+                            "page",
+                            "browser",
+                            "device",
+                            "country",
+                            "release"
+                        ],
+                        "type": "string",
+                        "description": "What to filter on",
+                        "name": "filterType",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Its value",
+                        "name": "filterValue",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Page",
+                        "name": "page",
+                        "in": "query",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/rum_reports.PageDetail"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "408": {
+                        "description": "Request Timeout",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "429": {
+                        "description": "Too Many Requests",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/projects/{id}/rum/pages": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "The 100 most viewed pages, and all others together. Both null with a filter over more than 24 hours. partial says that part of the range has no data yet, that a storage quota deleted some of its events, or that pages were left out of the list.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "rum"
+                ],
+                "summary": "A web app's pages",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Project ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Web app ID",
+                        "name": "app",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "enum": [
+                            "1h",
+                            "24h",
+                            "7d",
+                            "30d"
+                        ],
+                        "type": "string",
+                        "description": "Time range ending now, 24h by default",
+                        "name": "range",
+                        "in": "query"
+                    },
+                    {
+                        "enum": [
+                            "page",
+                            "browser",
+                            "device",
+                            "country",
+                            "release"
+                        ],
+                        "type": "string",
+                        "description": "What to filter on",
+                        "name": "filterType",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Its value",
+                        "name": "filterValue",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/rum_reports.PagesResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "408": {
+                        "description": "Request Timeout",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "429": {
+                        "description": "Too Many Requests",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/projects/{id}/rum/sessions": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Newest first, from the last 24 hours of the range at most. A filter keeps sessions with a matching event.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "rum"
+                ],
+                "summary": "A web app's sessions",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Project ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Web app ID",
+                        "name": "app",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "enum": [
+                            "1h",
+                            "24h",
+                            "7d",
+                            "30d"
+                        ],
+                        "type": "string",
+                        "description": "Time range ending now, 24h by default",
+                        "name": "range",
+                        "in": "query"
+                    },
+                    {
+                        "enum": [
+                            "page",
+                            "browser",
+                            "device",
+                            "country",
+                            "release"
+                        ],
+                        "type": "string",
+                        "description": "What to filter on",
+                        "name": "filterType",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Its value",
+                        "name": "filterValue",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "nextCursor of the page before",
+                        "name": "cursor",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "Sessions per page, 50 by default, 100 at most",
+                        "name": "limit",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/rum_reports.SessionsResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "408": {
+                        "description": "Request Timeout",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "429": {
+                        "description": "Too Many Requests",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/projects/{id}/rum/sessions/{sid}": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "The session's events in order, 500 at most. Looks through the range, newest day first, for 10 seconds at most: 408 says how far it got.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "rum"
+                ],
+                "summary": "One session of a web app",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Project ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Web app ID",
+                        "name": "app",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "enum": [
+                            "1h",
+                            "24h",
+                            "7d",
+                            "30d"
+                        ],
+                        "type": "string",
+                        "description": "Time range ending now, 24h by default",
+                        "name": "range",
+                        "in": "query"
+                    },
+                    {
+                        "enum": [
+                            "page",
+                            "browser",
+                            "device",
+                            "country",
+                            "release"
+                        ],
+                        "type": "string",
+                        "description": "What to filter on",
+                        "name": "filterType",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Its value",
+                        "name": "filterValue",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Session ID",
+                        "name": "sid",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/rum_reports.SessionDetail"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "408": {
+                        "description": "Request Timeout",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "429": {
+                        "description": "Too Many Requests",
                         "schema": {
                             "type": "object",
                             "additionalProperties": {
@@ -20992,7 +22224,7 @@ const docTemplate = `{
                     "200": {
                         "description": "OK",
                         "schema": {
-                            "$ref": "#/definitions/users_models.UsersSettings"
+                            "$ref": "#/definitions/users_dto.UsersSettingsResponseDTO"
                         }
                     },
                     "401": {
@@ -22084,6 +23316,118 @@ const docTemplate = `{
                                 "type": "string"
                             }
                         }
+                    }
+                }
+            }
+        },
+        "/v1/rum": {
+            "post": {
+                "description": "Events of a web app's visitors, sent by obzly-rum.js as text/plain JSON (at most 64 KB and 50 events, not compressed). 204 also when events were dropped. Refusals carry no reason.",
+                "consumes": [
+                    "text/plain"
+                ],
+                "tags": [
+                    "rum"
+                ],
+                "summary": "Take visitor data (RUM)",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "The web app's public key",
+                        "name": "key",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "One of the web app's allowed sites",
+                        "name": "Origin",
+                        "in": "header",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "204": {
+                        "description": "No Content"
+                    },
+                    "400": {
+                        "description": "Site not allowed, or not a RUM request"
+                    },
+                    "401": {
+                        "description": "Unknown or disabled key"
+                    },
+                    "413": {
+                        "description": "Too large"
+                    },
+                    "415": {
+                        "description": "Compressed"
+                    },
+                    "429": {
+                        "description": "Over a limit, see Retry-After"
+                    },
+                    "503": {
+                        "description": "Busy, see Retry-After"
+                    }
+                }
+            }
+        },
+        "/v1/rum/config": {
+            "get": {
+                "description": "What obzly-rum.js needs to know about its web app. Public, so nothing else about the app is in it.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "rum"
+                ],
+                "summary": "Settings for the RUM browser script",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "The web app's public key",
+                        "name": "key",
+                        "in": "query",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/rum_core.ClientConfig"
+                        }
+                    },
+                    "404": {
+                        "description": "Unknown or disabled key"
+                    },
+                    "503": {
+                        "description": "Not ready, see Retry-After"
+                    }
+                }
+            }
+        },
+        "/v1/rum/registry": {
+            "get": {
+                "description": "What the control plane checks before it passes visitor data on. Needs its signed token (rum_registry).",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "rum"
+                ],
+                "summary": "Web apps, for the control plane",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/rum_core.Registry"
+                        }
+                    },
+                    "401": {
+                        "description": "No token"
+                    },
+                    "503": {
+                        "description": "The token can't be verified, or the web apps aren't loaded yet"
                     }
                 }
             }
@@ -26106,6 +27450,9 @@ const docTemplate = `{
                 },
                 "name": {
                     "type": "string"
+                },
+                "rumRelay": {
+                    "type": "boolean"
                 }
             }
         },
@@ -27113,7 +28460,7 @@ const docTemplate = `{
                     "type": "integer"
                 },
                 "signal": {
-                    "description": "Signal: logs, traces or metrics.",
+                    "description": "Signal: logs, traces, metrics or rum.",
                     "type": "string"
                 }
             }
@@ -28215,7 +29562,7 @@ const docTemplate = `{
                     "type": "integer"
                 },
                 "partial": {
-                    "description": "Partial: the search reached its time limit before the page was full\nor the range was read; it covered the range from its newest end back\nto SearchedThrough (from the oldest end up to it, ascending).",
+                    "description": "Partial: the search reached its time limit before the page was full\nor the range was read; it covered the range from its newest end back\nto SearchedThrough (from the oldest end up to it, ascending). Without\nSearchedThrough: some logs of the last minutes, not in a segment yet,\ncouldn't be read in time and may be missing.",
                     "type": "boolean"
                 },
                 "searchedThrough": {
@@ -28903,6 +30250,9 @@ const docTemplate = `{
                 },
                 "page": {
                     "$ref": "#/definitions/logs_queryjobs.PageDTO"
+                },
+                "partial": {
+                    "type": "boolean"
                 },
                 "phase": {
                     "type": "string"
@@ -31236,6 +32586,716 @@ const docTemplate = `{
                 },
                 "updatedAt": {
                     "type": "string"
+                }
+            }
+        },
+        "rum_apps.AppRequest": {
+            "type": "object",
+            "properties": {
+                "allowedOrigins": {
+                    "description": "AllowedOrigins: sites that may send, such as https://www.example.com or\nhttps://*.example.com (1 to 20).",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "countryEnabled": {
+                    "type": "boolean"
+                },
+                "dailyLimit": {
+                    "type": "integer"
+                },
+                "enabled": {
+                    "type": "boolean"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "rateLimitsEnabled": {
+                    "description": "RateLimitsEnabled off lifts the events per second, daily and address limits;\na safety ceiling per Site stays.",
+                    "type": "boolean"
+                },
+                "rememberSession": {
+                    "type": "boolean"
+                },
+                "sampleRate": {
+                    "description": "SampleRate: percent of sessions kept, 1 to 100.",
+                    "type": "integer"
+                },
+                "traceEnabled": {
+                    "description": "TraceEnabled is off by default: a request that carries a traceparent\nheader and is redirected to another origin fails.",
+                    "type": "boolean"
+                },
+                "traceOrigins": {
+                    "description": "TraceOrigins: other addresses requests to which carry a traceparent\nheader; no wildcards.",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "waitForConsent": {
+                    "type": "boolean"
+                }
+            }
+        },
+        "rum_apps.RumApp": {
+            "type": "object",
+            "properties": {
+                "allowedOrigins": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "bytesToday": {
+                    "description": "BytesToday: stored size of today's events. The daily limit is also\nreached at dailyLimit x 2,048 of them.",
+                    "type": "integer"
+                },
+                "countryEnabled": {
+                    "type": "boolean"
+                },
+                "createdAt": {
+                    "type": "string"
+                },
+                "dailyLimit": {
+                    "type": "integer"
+                },
+                "enabled": {
+                    "type": "boolean"
+                },
+                "eventsToday": {
+                    "type": "integer"
+                },
+                "id": {
+                    "type": "string"
+                },
+                "lastEventAt": {
+                    "description": "LastEventAt is null when nothing arrived lately.",
+                    "type": "string"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "publicKey": {
+                    "type": "string"
+                },
+                "rateLimitsEnabled": {
+                    "type": "boolean"
+                },
+                "refusedToday": {
+                    "type": "integer"
+                },
+                "rememberSession": {
+                    "type": "boolean"
+                },
+                "sampleRate": {
+                    "type": "integer"
+                },
+                "traceEnabled": {
+                    "type": "boolean"
+                },
+                "traceOrigins": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "updatedAt": {
+                    "type": "string"
+                },
+                "waitForConsent": {
+                    "type": "boolean"
+                }
+            }
+        },
+        "rum_apps.RumAppsResponse": {
+            "type": "object",
+            "properties": {
+                "apps": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/rum_apps.RumApp"
+                    }
+                },
+                "canManage": {
+                    "type": "boolean"
+                },
+                "clientIpWarning": {
+                    "description": "ClientIPWarning: every visitor would look like one address (managers only).",
+                    "type": "string"
+                }
+            }
+        },
+        "rum_core.ClientConfig": {
+            "type": "object",
+            "properties": {
+                "consent": {
+                    "type": "boolean"
+                },
+                "remember": {
+                    "type": "boolean"
+                },
+                "sample": {
+                    "type": "integer"
+                },
+                "trace": {
+                    "type": "boolean"
+                },
+                "traceTo": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "v": {
+                    "type": "integer"
+                }
+            }
+        },
+        "rum_core.Registry": {
+            "type": "object",
+            "properties": {
+                "apps": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/rum_core.RegistryApp"
+                    }
+                }
+            }
+        },
+        "rum_core.RegistryApp": {
+            "type": "object",
+            "properties": {
+                "allowedOrigins": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "dailyLimit": {
+                    "type": "integer"
+                },
+                "enabled": {
+                    "type": "boolean"
+                },
+                "key": {
+                    "type": "string"
+                },
+                "rateLimitsEnabled": {
+                    "type": "boolean"
+                },
+                "rememberSession": {
+                    "type": "boolean"
+                },
+                "sampleRate": {
+                    "type": "integer"
+                },
+                "traceEnabled": {
+                    "type": "boolean"
+                },
+                "traceOrigins": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "waitForConsent": {
+                    "type": "boolean"
+                }
+            }
+        },
+        "rum_reports.Count": {
+            "type": "object",
+            "properties": {
+                "count": {
+                    "type": "integer"
+                },
+                "key": {
+                    "type": "string"
+                }
+            }
+        },
+        "rum_reports.Dist": {
+            "type": "object",
+            "properties": {
+                "count": {
+                    "type": "integer"
+                },
+                "good": {
+                    "type": "integer"
+                },
+                "needsImprovement": {
+                    "type": "integer"
+                },
+                "p75": {
+                    "type": "number"
+                },
+                "poor": {
+                    "type": "integer"
+                }
+            }
+        },
+        "rum_reports.ErrorDetail": {
+            "type": "object",
+            "properties": {
+                "browsers": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/rum_reports.Count"
+                    }
+                },
+                "devices": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/rum_reports.Count"
+                    }
+                },
+                "error": {
+                    "$ref": "#/definitions/rum_reports.ErrorRow"
+                },
+                "releases": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/rum_reports.Count"
+                    }
+                },
+                "sessions": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/rum_reports.SessionRow"
+                    }
+                },
+                "stack": {
+                    "type": "string"
+                }
+            }
+        },
+        "rum_reports.ErrorRow": {
+            "type": "object",
+            "properties": {
+                "count": {
+                    "type": "integer"
+                },
+                "firstSeen": {
+                    "type": "string"
+                },
+                "group": {
+                    "type": "string"
+                },
+                "isNew": {
+                    "description": "IsNew: first seen within the last 24 hours.",
+                    "type": "boolean"
+                },
+                "message": {
+                    "type": "string"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "page": {
+                    "type": "string"
+                },
+                "sessions": {
+                    "type": "integer"
+                }
+            }
+        },
+        "rum_reports.ErrorsResponse": {
+            "type": "object",
+            "properties": {
+                "errors": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/rum_reports.ErrorRow"
+                    }
+                },
+                "partial": {
+                    "description": "Partial: as Overview's, or errors beyond the most frequent were left\nout, so rows can be missing or too low.",
+                    "type": "boolean"
+                }
+            }
+        },
+        "rum_reports.LCPParts": {
+            "type": "object",
+            "properties": {
+                "delay": {
+                    "type": "number"
+                },
+                "load": {
+                    "type": "number"
+                },
+                "render": {
+                    "type": "number"
+                },
+                "ttfb": {
+                    "type": "number"
+                }
+            }
+        },
+        "rum_reports.Overview": {
+            "type": "object",
+            "properties": {
+                "browsers": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/rum_reports.Share"
+                    }
+                },
+                "bucketSeconds": {
+                    "type": "integer"
+                },
+                "countries": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/rum_reports.Share"
+                    }
+                },
+                "devices": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/rum_reports.Share"
+                    }
+                },
+                "errors": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/rum_reports.ErrorRow"
+                    }
+                },
+                "from": {
+                    "type": "string"
+                },
+                "pages": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/rum_reports.PageRow"
+                    }
+                },
+                "partial": {
+                    "description": "Partial: part of the range has no data yet, or a storage quota deleted\nsome of its events, so the totals are too low.",
+                    "type": "boolean"
+                },
+                "previous": {
+                    "$ref": "#/definitions/rum_reports.Totals"
+                },
+                "previousVitals": {
+                    "$ref": "#/definitions/rum_reports.Vitals"
+                },
+                "releases": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/rum_reports.ReleaseRow"
+                    }
+                },
+                "requests": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/rum_reports.RequestRow"
+                    }
+                },
+                "series": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/rum_reports.SeriesPoint"
+                    }
+                },
+                "to": {
+                    "type": "string"
+                },
+                "totals": {
+                    "$ref": "#/definitions/rum_reports.Totals"
+                },
+                "vitals": {
+                    "$ref": "#/definitions/rum_reports.Vitals"
+                }
+            }
+        },
+        "rum_reports.PageDetail": {
+            "type": "object",
+            "properties": {
+                "lcpElement": {
+                    "type": "string"
+                },
+                "lcpParts": {
+                    "$ref": "#/definitions/rum_reports.LCPParts"
+                },
+                "overview": {
+                    "$ref": "#/definitions/rum_reports.Overview"
+                },
+                "requests": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/rum_reports.RequestRow"
+                    }
+                }
+            }
+        },
+        "rum_reports.PageRow": {
+            "type": "object",
+            "properties": {
+                "cls": {
+                    "type": "number"
+                },
+                "errorSessions": {
+                    "type": "integer"
+                },
+                "inp": {
+                    "type": "number"
+                },
+                "lcp": {
+                    "type": "number"
+                },
+                "page": {
+                    "type": "string"
+                },
+                "ttfb": {
+                    "type": "number"
+                },
+                "views": {
+                    "type": "integer"
+                }
+            }
+        },
+        "rum_reports.PagesResponse": {
+            "type": "object",
+            "properties": {
+                "other": {
+                    "$ref": "#/definitions/rum_reports.PageRow"
+                },
+                "pages": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/rum_reports.PageRow"
+                    }
+                },
+                "partial": {
+                    "description": "Partial: as Overview's, or pages beyond the most viewed were only counted\ntogether, so rows can be missing or too low.",
+                    "type": "boolean"
+                }
+            }
+        },
+        "rum_reports.ReleaseRow": {
+            "type": "object",
+            "properties": {
+                "errorSessions": {
+                    "type": "integer"
+                },
+                "lcp": {
+                    "type": "number"
+                },
+                "release": {
+                    "type": "string"
+                },
+                "views": {
+                    "type": "integer"
+                }
+            }
+        },
+        "rum_reports.RequestRow": {
+            "type": "object",
+            "properties": {
+                "calls": {
+                    "type": "integer"
+                },
+                "failed": {
+                    "type": "integer"
+                },
+                "method": {
+                    "type": "string"
+                },
+                "p75": {
+                    "type": "number"
+                },
+                "traceAt": {
+                    "type": "string"
+                },
+                "traceId": {
+                    "type": "string"
+                },
+                "url": {
+                    "type": "string"
+                }
+            }
+        },
+        "rum_reports.SeriesPoint": {
+            "type": "object",
+            "properties": {
+                "cls": {
+                    "type": "number"
+                },
+                "errors": {
+                    "type": "integer"
+                },
+                "inp": {
+                    "type": "number"
+                },
+                "lcp": {
+                    "type": "number"
+                },
+                "time": {
+                    "type": "string"
+                },
+                "views": {
+                    "type": "integer"
+                }
+            }
+        },
+        "rum_reports.SessionDetail": {
+            "type": "object",
+            "properties": {
+                "events": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/rum_reports.SessionEvent"
+                    }
+                },
+                "session": {
+                    "$ref": "#/definitions/rum_reports.SessionRow"
+                },
+                "truncated": {
+                    "type": "boolean"
+                }
+            }
+        },
+        "rum_reports.SessionEvent": {
+            "type": "object",
+            "properties": {
+                "at": {
+                    "type": "string"
+                },
+                "durationMs": {
+                    "type": "integer"
+                },
+                "group": {
+                    "type": "string"
+                },
+                "lcp": {
+                    "type": "integer"
+                },
+                "message": {
+                    "type": "string"
+                },
+                "method": {
+                    "type": "string"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "page": {
+                    "type": "string"
+                },
+                "status": {
+                    "type": "integer"
+                },
+                "traceId": {
+                    "type": "string"
+                },
+                "type": {
+                    "type": "string"
+                },
+                "url": {
+                    "type": "string"
+                }
+            }
+        },
+        "rum_reports.SessionRow": {
+            "type": "object",
+            "properties": {
+                "browser": {
+                    "type": "string"
+                },
+                "country": {
+                    "type": "string"
+                },
+                "device": {
+                    "type": "string"
+                },
+                "durationMs": {
+                    "type": "integer"
+                },
+                "errors": {
+                    "type": "integer"
+                },
+                "id": {
+                    "type": "string"
+                },
+                "release": {
+                    "type": "string"
+                },
+                "startedAt": {
+                    "type": "string"
+                },
+                "views": {
+                    "type": "integer"
+                }
+            }
+        },
+        "rum_reports.SessionsResponse": {
+            "type": "object",
+            "properties": {
+                "from": {
+                    "description": "From is where the list starts: a range over 24 hours lists the last 24.",
+                    "type": "string"
+                },
+                "nextCursor": {
+                    "type": "string"
+                },
+                "sessions": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/rum_reports.SessionRow"
+                    }
+                }
+            }
+        },
+        "rum_reports.Share": {
+            "type": "object",
+            "properties": {
+                "key": {
+                    "type": "string"
+                },
+                "views": {
+                    "type": "integer"
+                }
+            }
+        },
+        "rum_reports.Totals": {
+            "type": "object",
+            "properties": {
+                "errorSessions": {
+                    "type": "integer"
+                },
+                "failedRequests": {
+                    "type": "integer"
+                },
+                "requests": {
+                    "type": "integer"
+                },
+                "sessions": {
+                    "type": "integer"
+                },
+                "views": {
+                    "type": "integer"
+                }
+            }
+        },
+        "rum_reports.Vitals": {
+            "type": "object",
+            "properties": {
+                "cls": {
+                    "$ref": "#/definitions/rum_reports.Dist"
+                },
+                "fcp": {
+                    "$ref": "#/definitions/rum_reports.Dist"
+                },
+                "inp": {
+                    "$ref": "#/definitions/rum_reports.Dist"
+                },
+                "lcp": {
+                    "$ref": "#/definitions/rum_reports.Dist"
+                },
+                "ttfb": {
+                    "$ref": "#/definitions/rum_reports.Dist"
                 }
             }
         },
@@ -34883,7 +36943,7 @@ const docTemplate = `{
                     "type": "integer"
                 },
                 "signal": {
-                    "description": "Signal is logs, metrics or traces.",
+                    "description": "Signal is logs, metrics, traces or rum.",
                     "type": "string"
                 }
             }
@@ -35697,6 +37757,48 @@ const docTemplate = `{
                             "$ref": "#/definitions/users_models.UIPreferences"
                         }
                     ]
+                }
+            }
+        },
+        "users_dto.UsersSettingsResponseDTO": {
+            "type": "object",
+            "properties": {
+                "defaultDarkTheme": {
+                    "type": "string"
+                },
+                "defaultLightTheme": {
+                    "type": "string"
+                },
+                "defaultThemeMode": {
+                    "description": "Theme defaults for users who never picked one (light, dark or system).",
+                    "type": "string"
+                },
+                "id": {
+                    "type": "string"
+                },
+                "isAllowExternalRegistrations": {
+                    "description": "means that any user can register via sign up form without invitation",
+                    "type": "boolean"
+                },
+                "isAllowMemberInvitations": {
+                    "description": "means that any user with role MEMBER can invite other users",
+                    "type": "boolean"
+                },
+                "isMemberAllowedToCreateProjects": {
+                    "description": "means that any user with role MEMBER can create their own projects",
+                    "type": "boolean"
+                },
+                "isMfaRequiredForEveryone": {
+                    "description": "Always true: MFA is required for every account. Kept in responses for API\ncompatibility; the DB column is no longer read or written (a rollback to\nv1.2.x still selects it).",
+                    "type": "boolean"
+                },
+                "isUserThemeChoiceAllowed": {
+                    "description": "Off: everyone sees the default themes; users still pick light/dark/system mode.",
+                    "type": "boolean"
+                },
+                "rumPublicHost": {
+                    "description": "RumPublicHost is the first of RUM_PUBLIC_HOSTS, where websites load the\nRUM script from; \"\" without one.",
+                    "type": "string"
                 }
             }
         },

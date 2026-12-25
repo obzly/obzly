@@ -273,6 +273,54 @@ kubectl -n obzly delete pod -l app.kubernetes.io/instance=obzly,app.kubernetes.i
 Ingest answers errors (collectors retry) for the minute or two the brokers take to come back;
 acknowledged batches stay on their volumes. Pick a quiet hour.
 
+## Visitor data (RUM)
+
+Optional. Visitors' browsers load the RUM script from Obzly and send their data to it, so a few
+paths must be reachable from the internet. Which ones, and what the load balancer must not do, is in
+[Publishing RUM to website visitors](../../README.md#publishing-rum-to-website-visitors).
+
+If Obzly itself is public, add the RUM host to the chart's Ingress; Obzly answers only the RUM paths
+on it:
+
+```yaml
+config:
+  rumPublicHosts: rum.example.com
+ingress:
+  enabled: true
+  hosts:
+    - host: obzly.example.com
+    - host: rum.example.com
+```
+
+If Obzly is private (VPN, internal load balancer), leave the chart's Ingress as it is, set
+`config.rumPublicHosts`, and apply a second Ingress on a public load balancer. `obzly` is the
+release's Service (`kubectl get svc`). The annotations are for the AWS Load Balancer Controller; with
+another one, use its own and set up TLS as it expects. Visitors need HTTPS: a page on `https` can't
+load the script over `http`.
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: obzly-rum
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip # the chart's Service is ClusterIP
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTPS":443}]'
+    alb.ingress.kubernetes.io/certificate-arn: <your certificate>
+    alb.ingress.kubernetes.io/healthcheck-path: /api/v1/system/health
+spec:
+  ingressClassName: alb
+  # No defaultBackend and no rule without a host: other names must not reach Obzly.
+  rules:
+    - host: rum.example.com
+      http:
+        paths:
+          - {path: /rum/v1, pathType: Prefix, backend: {service: {name: obzly, port: {name: http}}}}
+          # A control plane. On a single install or a Site use /v1/rum instead.
+          - {path: /ingest, pathType: Prefix, backend: {service: {name: obzly, port: {name: http}}}}
+```
+
 ## Settings and operations
 
 - Any setting from [`docs/configuration.md`](../../../docs/configuration.md) goes in

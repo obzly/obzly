@@ -132,7 +132,7 @@ var promptSpecs = []promptSpec{
 3. list_operations (service), then list_traces (service; errorsOnly, or minDurationMs for slow ones) and get_trace on a few to find the failing or slow operations.
 4. Logs: log_health_map (groupBy=service) and explain_logs (query service_name=<service> AND level=error).
 5. Metrics: list_metrics, then query_metrics for its rate, errors, duration and resource metrics (aggregate with sum by (...)).
-6. list_alerts for alerts on this service, ingestion_status for its sources, and monitor_status if a synthetic monitor targets it.
+6. list_alerts for alerts on this service, ingestion_status for its sources, monitor_status if a synthetic monitor targets it, and rum_overview if a web app in rum_apps is its website (what visitors saw).
 7. Give a verdict - healthy, degraded or down - with the evidence, and next steps.
 
 %s%s`, args["service"], args["project"], siteClause(args), windowClause(args), promptClosing,

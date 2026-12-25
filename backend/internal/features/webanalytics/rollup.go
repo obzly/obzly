@@ -7,6 +7,10 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"obzly/internal/util/geoip"
+	"obzly/internal/util/sketch"
+	"obzly/internal/util/useragent"
 )
 
 // Dimensions of the top lists. dimUA and dimPrefix exist only inside a scan:
@@ -66,6 +70,17 @@ var sketchDims = map[int]bool{
 	dimCountry: true,
 }
 
+// Unique visitors can't be added across hours, so every count of them is a
+// HyperLogLog sketch (sketch.HLL).
+const (
+	// totalPrecision: 4096 registers, about 1.6% error, for a source's
+	// visitors per hour or bucket.
+	totalPrecision = 12
+	// keyPrecision: 256 registers, about 6.5% error, per row of a top list
+	// (a path's or a country's visitors), where hundreds are kept per hour.
+	keyPrecision = 8
+)
+
 // totalsAgg is one source and host's counts for a bucket.
 type totalsAgg struct {
 	requests, bytes        int64
@@ -73,7 +88,7 @@ type totalsAgg struct {
 	notFound, bots         int64
 	with                   [withCount]int64
 	hist                   []int64
-	visitors               *sketch
+	visitors               *sketch.HLL
 	// format is the encoded fieldMap of most of the requests
 	// (formatWeight of them).
 	format                     string
@@ -87,7 +102,7 @@ type keyAgg struct {
 	hits, bytes, e5, referred int64
 	lastSeen                  time.Time
 	extra                     string
-	visitors                  *sketch
+	visitors                  *sketch.HLL
 }
 
 type srcHost struct{ src, host string }
@@ -147,7 +162,7 @@ func (r *rollup) merge(other *rollup) {
 }
 
 func newTotals() *totalsAgg {
-	return &totalsAgg{hist: make([]int64, len(durationBoundsMs)+1), visitors: newSketch(totalPrecision)}
+	return &totalsAgg{hist: make([]int64, len(durationBoundsMs)+1), visitors: sketch.NewHLL(totalPrecision)}
 }
 
 func (t *totalsAgg) merge(other *totalsAgg) {
@@ -168,7 +183,7 @@ func (t *totalsAgg) merge(other *totalsAgg) {
 			t.hist[i] += other.hist[i]
 		}
 	}
-	t.visitors.merge(other.visitors)
+	t.visitors.Merge(other.visitors)
 	// A source's format is that of most of its requests.
 	if other.formatWeight > t.formatWeight {
 		t.format = other.format
@@ -191,9 +206,9 @@ func (k *keyAgg) merge(other *keyAgg) {
 	k.extra = firstNonEmpty(k.extra, other.extra)
 	if other.visitors != nil {
 		if k.visitors == nil {
-			k.visitors = newSketch(other.visitors.p)
+			k.visitors = sketch.NewHLL(other.visitors.Precision())
 		}
-		k.visitors.merge(other.visitors)
+		k.visitors.Merge(other.visitors)
 	}
 }
 
@@ -209,8 +224,8 @@ func (s keySet) add(dim int, key string, agg *keyAgg) {
 	}
 	copied := *agg
 	if agg.visitors != nil {
-		copied.visitors = newSketch(agg.visitors.p)
-		copied.visitors.merge(agg.visitors)
+		copied.visitors = sketch.NewHLL(agg.visitors.Precision())
+		copied.visitors.Merge(agg.visitors)
 	}
 	list[key] = &copied
 }
@@ -250,7 +265,7 @@ func topKeys(list map[string]*keyAgg, n int) []string {
 // finish turns a scan's raw lists into stored ones: User-Agents into
 // browsers, systems and devices, address prefixes into countries (none
 // without a database), and hosts past maxHostsPerSource into otherHost.
-func (r *rollup) finish(geo *countryDB, excludeBots bool) {
+func (r *rollup) finish(geo *geoip.CountryDB, excludeBots bool) {
 	for sh, set := range r.keys {
 		if uas := set[dimUA]; uas != nil {
 			for ua, agg := range uas {
@@ -258,16 +273,16 @@ func (r *rollup) finish(geo *countryDB, excludeBots bool) {
 				if bot && excludeBots {
 					continue
 				}
-				parsed := parseAgent(ua, bot)
-				set.add(dimBrowser, parsed.browser, stripExtra(agg))
-				set.add(dimOS, parsed.os, stripExtra(agg))
-				set.add(dimDevice, parsed.device, stripExtra(agg))
+				parsed := useragent.Parse(ua, bot)
+				set.add(dimBrowser, parsed.Browser, stripExtra(agg))
+				set.add(dimOS, parsed.OS, stripExtra(agg))
+				set.add(dimDevice, parsed.Device, stripExtra(agg))
 			}
 			delete(set, dimUA)
 		}
 		if prefixes := set[dimPrefix]; prefixes != nil {
 			for prefix, agg := range prefixes {
-				if country := geo.lookup(prefix); country != "" {
+				if country := geo.Lookup(prefix); country != "" {
 					set.add(dimCountry, country, stripExtra(agg))
 				}
 			}
@@ -275,7 +290,7 @@ func (r *rollup) finish(geo *countryDB, excludeBots bool) {
 		}
 		if ips := set[dimIP]; ips != nil {
 			for _, agg := range ips {
-				agg.extra = geo.lookup(agg.extra)
+				agg.extra = geo.Lookup(agg.extra)
 			}
 		}
 		r.keys[sh] = set

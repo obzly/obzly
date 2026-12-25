@@ -310,7 +310,8 @@ func (t *toolSet) register(server *mcp.Server) {
 			"A search still running after 20 s returns status running with a queryId: call get_query_result "+
 			"with it after retryAfterSeconds instead of searching again. maxRows keeps up to 100,000 matches "+
 			"for paging and query_result_sql. A search that hits its time limit returns partial:true with "+
-			"searchedThrough (how far it got). Window: default 1h, at most 31 days."+untrustedNote),
+			"searchedThrough (how far it got); without searchedThrough only some of the newest logs may be missing. "+
+			"Window: default 1h, at most 31 days."+untrustedNote),
 		wrap("search_logs", untrusted(t.searchLogs)))
 	mcp.AddTool(server, add("log_context",
 		"The logs just before and after one log (by id and timestamp from search_logs), from the same source "+
@@ -389,6 +390,7 @@ func (t *toolSet) register(server *mcp.Server) {
 	t.registerInsights(server, add)
 	t.registerJobs(server, add)
 	t.registerOps(server, add)
+	t.registerRum(server, add)
 	t.registerSaved(server, add)
 	t.registerWhoami(server, add)
 }
@@ -624,7 +626,7 @@ func (t *toolSet) searchJobResult(
 		notes = append(notes, "More logs match: call search_logs again with cursor=nextCursor, the same query "+
 			"and order, and window.from/window.to as from/to.")
 	}
-	if result["partial"] == true && job.SearchedThrough != nil && len(handle.Window) == 2 {
+	if result["searchedThrough"] != nil && len(handle.Window) == 2 {
 		searched := job.SearchedThrough.UTC().Format(time.RFC3339Nano)
 		unsearched := map[string]string{"from": handle.Window[0], "to": searched}
 		if handle.Order == "asc" {
@@ -722,6 +724,9 @@ func (t *toolSet) searchLogsCounted(
 		notes = append(notes, "partial: the search reached its time limit before reading the whole window, so "+
 			"logs in unsearched were not looked at and totalMatches/returned may be low - search unsearched "+
 			"separately (as from/to) or narrow the query.")
+	} else if response.Partial {
+		result["partial"] = true
+		notes = append(notes, newestMissingNote)
 	}
 	if response.NextCursor != "" {
 		result["nextCursor"] = response.NextCursor
@@ -852,7 +857,8 @@ func (t *toolSet) logContext(ctx context.Context, user *users_models.User, args 
 	var notes []string
 	if response.Partial {
 		result["partial"] = true
-		notes = append(notes, "partial: the read reached its time limit, so fewer logs than asked may be shown.")
+		notes = append(notes, "partial: the read reached its time limit, or the newest logs couldn't be read in "+
+			"time, so logs may be missing.")
 	}
 	if keep < largest {
 		notes = append(notes, "Some logs were left out to fit the result limit - use beforeCursor/afterCursor "+

@@ -1,5 +1,5 @@
 // A Site's data per hour, and data kept.
-export type UsageSignal = 'logs' | 'metrics' | 'traces';
+export type UsageSignal = 'logs' | 'metrics' | 'traces' | 'rum';
 
 export interface UsageHour {
   hour: string;

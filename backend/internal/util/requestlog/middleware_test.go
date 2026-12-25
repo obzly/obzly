@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 
 	"obzly/internal/util/requestlog"
@@ -94,6 +95,58 @@ func Test_Middleware_LogsRoutineRequestsAtDebugUnlessTheyFail(t *testing.T) {
 		req, _ := http.NewRequest(request.method, request.path, nil)
 		router.ServeHTTP(httptest.NewRecorder(), req)
 		assert.Contains(t, logBuf.String(), request.level, request.path)
+	}
+}
+
+// Visitors of other websites send these: no address, no query, and refusals
+// can't fill the log.
+func Test_Middleware_VisitorDataPaths_LogNoAddressAndNoQuery(t *testing.T) {
+	var logBuf bytes.Buffer
+	gin.SetMode(gin.TestMode)
+	log := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	router := gin.New()
+	router.Use(requestlog.Middleware(log))
+	router.NoRoute(func(ctx *gin.Context) {
+		status, _ := strconv.Atoi(ctx.GetHeader("X-Status"))
+		ctx.Status(status)
+	})
+
+	for _, test := range []struct {
+		path, level string
+		status      int
+		visitor     bool
+	}{
+		{"/v1/rum", "level=DEBUG", http.StatusNoContent, true},
+		{"/v1/rum/config", "level=DEBUG", http.StatusNotFound, true},
+		{"/v1/rum", "level=DEBUG", http.StatusTooManyRequests, true},
+		{"/v1/rum", "level=DEBUG", http.StatusServiceUnavailable, true},
+		{"/v1/rum", "level=WARN", http.StatusInternalServerError, true},
+		{"/ingest/site-1/v1/rum", "level=DEBUG", http.StatusUnauthorized, true},
+		{"/ingest/site-1/v1/rum/config", "level=DEBUG", http.StatusOK, true},
+		{"/rum/v1/obzly-rum.js", "level=DEBUG", http.StatusOK, true},
+		{"/rum/v1/obzly-rum.js", "level=DEBUG", http.StatusNotModified, true},
+		{"/rum/v1/missing.js", "level=DEBUG", http.StatusNotFound, true},
+		{"/rum/v1", "level=DEBUG", http.StatusNotFound, true},
+		{"/rum/v10/x", "level=INFO", http.StatusNotFound, false},
+		{"/ingest/site-1/rum/v1/x", "level=INFO", http.StatusNotFound, false},
+		{"/ingest/site-1/v1/logs", "level=INFO", http.StatusOK, false},
+		{"/v1/rumba", "level=INFO", http.StatusNotFound, false},
+	} {
+		logBuf.Reset()
+		req := httptest.NewRequest(http.MethodPost, test.path+"?key=obz_rum_k&page=secret-page", nil)
+		req.RemoteAddr = "203.0.113.77:4711"
+		req.Header.Set("X-Status", strconv.Itoa(test.status))
+		router.ServeHTTP(httptest.NewRecorder(), req)
+
+		line := logBuf.String()
+		assert.Contains(t, line, test.level, "%s %d", test.path, test.status)
+		if test.visitor {
+			assert.NotContains(t, line, "203.0.113")
+			assert.NotContains(t, line, "obz_rum_k")
+			assert.NotContains(t, line, "secret-page")
+		} else {
+			assert.Contains(t, line, "203.0.113.77")
+		}
 	}
 }
 

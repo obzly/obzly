@@ -64,6 +64,13 @@ data:
   # request). Every other setting: docs/configuration.md.
   # PUBLIC_URL: "https://obzly.example.com"
 
+  # Host name(s) published to website visitors for real user monitoring
+  # (RUM), comma-separated. Optional. Only the RUM script and its data paths
+  # answer there; sign-in, the API and the UI are 404. The public load
+  # balancer must route only these names here - see deploy/README.md
+  # "Publishing RUM to website visitors".
+  # RUM_PUBLIC_HOSTS: "rum.example.com"
+
   # Webhooks reach only public addresses unless ALERT_EGRESS_ALLOWLIST
   # allows more; deny the cluster's service range. (Email is set up in
   # Obzly settings.)

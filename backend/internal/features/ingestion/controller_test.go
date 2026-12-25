@@ -31,6 +31,32 @@ import (
 const hostMetricsScope = "github.com/open-telemetry/opentelemetry-collector-contrib/receiver/" +
 	"hostmetricsreceiver/internal/scraper/cpuscraper"
 
+func Test_GetIngestionStatus_WithVisitorEvents_ShowsEachWebAppUnderItsOwnSignal(t *testing.T) {
+	now := time.Now().UTC()
+	router, project, ownerToken := newStatusRouter(t, func() time.Time { return now })
+	tracker := newTestTracker(func() time.Time { return now })
+	tracker.ObserveRUM(project.ID, "storefront", 12)
+	tracker.ObserveRUM(project.ID, "storefront", 3)
+	tracker.ObserveRUM(project.ID, "help", 0)
+	tracker.ObserveLogs(project.ID, []*logs_core.LogItem{logItem(map[string]any{"service_name": "storefront"})})
+	require.NoError(t, tracker.Flush(context.Background()))
+
+	var status IngestionStatusDTO
+	test_utils.MakeGetRequestAndUnmarshal(t, router, statusURL(project.ID), "Bearer "+ownerToken,
+		http.StatusOK, &status)
+
+	signals := map[string][]SignalStatusDTO{}
+	for _, source := range status.Sources {
+		signals[source.Name] = source.Signals
+	}
+	require.Len(t, signals, 2)
+	require.Len(t, signals["storefront (web app)"], 1)
+	assert.Equal(t, SignalRUM, signals["storefront (web app)"][0].Signal)
+	assert.Equal(t, int64(15), signals["storefront (web app)"][0].RecentCount)
+	require.Len(t, signals["storefront"], 1, "the backend service of the same name")
+	assert.Equal(t, SignalLogs, signals["storefront"][0].Signal)
+}
+
 func Test_GetIngestionStatus_WithSeededLogsSpansAndMetrics_IdentifiesEachSource(t *testing.T) {
 	now := time.Now().UTC()
 	router, project, ownerToken := newStatusRouter(t, func() time.Time { return now })

@@ -87,6 +87,12 @@ config:
   # The browser-facing origin (https://obzly.example.com): MCP clients'
   # OAuth in any mode; required in control-plane mode.
   publicUrl: ""
+  # Host names published to website visitors for real user monitoring (RUM),
+  # comma-separated, e.g. rum.example.com. Optional. Only the RUM script and
+  # its data paths answer on them; sign-in, the API and the UI are 404. The
+  # public load balancer must route only these names here (chart README
+  # "Visitor data (RUM)"). Never publicUrl's own host.
+  rumPublicHosts: ""
   # Anything else, as environment variables (e.g. QUERY_MAX_SCAN_GB,
   # METRICS_PARTIALS_1M_DAYS, SITE_ID, CONTROL_PLANE_ISSUER to enroll a Site
   # in a control plane, QUERY_SQL_STREAMING: "false" to have SQL mode copy

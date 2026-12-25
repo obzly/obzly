@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"obzly/internal/config"
 	logs_core "obzly/internal/features/logs/core"
 	logs_parquetstore "obzly/internal/features/logs/parquetstore"
 	metrics_parquetstore "obzly/internal/features/metrics/parquetstore"
@@ -18,21 +19,24 @@ import (
 
 // The worker's storage, opened as setUp*Storage and startIngestConsumers do
 // on a worker with object storage, fits a 4 GiB and a 6 GiB pod with the
-// default caps: one shared writer, compactor and token filter database,
-// and four search handles at 1/16 of the pod each.
+// default caps: one shared writer, compactor and token filter database, four
+// search handles at 1/16 of the pod each, and two small ones for the streams a
+// worker never searches.
 func Test_DuckDBBudget_WorkerStorage_FitsA4GiBAnd6GiBPod(t *testing.T) {
 	const gib = int64(1) << 30
 	handles := openWorkerStorage(t, workerSearchMemoryLimit(4*gib))
 
 	require.Equal(t, []telemetry.DuckDBHandleKind{
 		{Handle: "compactor", Count: 1, LimitBytes: 1_000_000_000},
+		{Handle: "querier_ai_content", Count: 1, LimitBytes: 64_000_000},
 		{Handle: "querier_ai_logs", Count: 1, LimitBytes: 268_000_000},
 		{Handle: "querier_logs", Count: 1, LimitBytes: 268_000_000},
 		{Handle: "querier_metrics", Count: 1, LimitBytes: 268_000_000},
+		{Handle: "querier_rum", Count: 1, LimitBytes: 64_000_000},
 		{Handle: "querier_spans", Count: 1, LimitBytes: 268_000_000},
 		{Handle: "token_bloom", Count: 1, LimitBytes: 384_000_000},
 		{Handle: "writer", Count: 1, LimitBytes: 384_000_000},
-	}, handles, "ten writers, four compactors and two filter builders share one database per kind")
+	}, handles, "fourteen writers, six compactors and two filter builders share one database per kind")
 
 	cases := []struct {
 		container        int64
@@ -40,9 +44,9 @@ func Test_DuckDBBudget_WorkerStorage_FitsA4GiBAnd6GiBPod(t *testing.T) {
 		duckDB, total    int64
 		containerLimitGB string
 	}{
-		// 1000 + 384 + 384 + 5 x 268 (four queriers, one sandbox) + 192 on demand.
-		{4 * gib, "268MB", 3_300_000_000, 4_125_000_000, "4.3 GB"},
-		{6 * gib, "402MB", 3_970_000_000, 4_962_500_000, "6.4 GB"},
+		// 1000 + 384 + 384 + 5 x 268 (four queriers, one sandbox) + 2 x 64 + 192 on demand.
+		{4 * gib, "268MB", 3_428_000_000, 4_285_000_000, "4.3 GB"},
+		{6 * gib, "402MB", 4_098_000_000, 5_122_500_000, "6.4 GB"},
 	}
 	for _, tc := range cases {
 		limit := workerSearchMemoryLimit(tc.container)
@@ -65,10 +69,9 @@ func Test_WorkerSearchMemoryLimit_IsASixteenthOfThePodWithinFloorAndCap(t *testi
 	require.Equal(t, "512MB", workerSearchMemoryLimit(0), "no container limit: the cap")
 }
 
-// openWorkerStorage opens the logs, AI logs, spans and metrics stores and
-// their JetStream writers with a worker's search caps, and returns the
-// registered DuckDB handles. The stores live for the test process, like a
-// worker's.
+// openWorkerStorage opens the logs-schema, spans and metrics stores and their
+// JetStream writers with a worker's search caps, and returns the registered
+// DuckDB handles. The stores live for the test process, like a worker's.
 func openWorkerStorage(t *testing.T, searchLimit string) []telemetry.DuckDBHandleKind {
 	t.Helper()
 	dataDir := t.TempDir()
@@ -86,6 +89,12 @@ func openWorkerStorage(t *testing.T, searchLimit string) []telemetry.DuckDBHandl
 	aiStore, err := logs_parquetstore.New(dataDir,
 		append(logsOpts, logs_parquetstore.WithStream(logs_core.StreamAILogs))...)
 	require.NoError(t, err)
+	contentStore, err := logs_parquetstore.New(dataDir,
+		append(logsOpts, rareSearchOptions(logs_core.StreamAIContent, config.ServiceModeWorker)...)...)
+	require.NoError(t, err)
+	rumStore, err := logs_parquetstore.New(dataDir,
+		append(logsOpts, rareSearchOptions(logs_core.StreamRUM, config.ServiceModeWorker)...)...)
+	require.NoError(t, err)
 	spansStore, err := spans_parquetstore.New(dataDir,
 		spans_parquetstore.WithObjectStore(store, cacheDir),
 		spans_parquetstore.WithQuerierMemoryLimit(searchLimit),
@@ -101,6 +110,10 @@ func openWorkerStorage(t *testing.T, searchLimit string) []telemetry.DuckDBHandl
 	require.NoError(t, err)
 	_, err = aiStore.NewDurableWriter()
 	require.NoError(t, err)
+	_, err = contentStore.NewDurableWriter()
+	require.NoError(t, err)
+	_, err = rumStore.NewDurableWriter()
+	require.NoError(t, err)
 	_, err = spansStore.NewDurableWriter()
 	require.NoError(t, err)
 	_, err = metricsStore.NewDurableWriter()
@@ -109,11 +122,13 @@ func openWorkerStorage(t *testing.T, searchLimit string) []telemetry.DuckDBHandl
 	return telemetry.DuckDBHandles()
 }
 
-// withSearchLimit is handles with every querier capped at limit instead.
+// withSearchLimit is handles with every querier that gets a share of the pod
+// capped at limit instead.
 func withSearchLimit(handles []telemetry.DuckDBHandleKind, limit string) []telemetry.DuckDBHandleKind {
 	result := make([]telemetry.DuckDBHandleKind, len(handles))
 	for i, kind := range handles {
-		if strings.HasPrefix(kind.Handle, "querier_") {
+		if strings.HasPrefix(kind.Handle, "querier_") &&
+			kind.LimitBytes != segments.MemoryLimitBytes(workerRareSearchMemoryLimit) {
 			kind.LimitBytes = segments.MemoryLimitBytes(limit)
 		}
 		result[i] = kind

@@ -125,7 +125,8 @@ next to the row results, with the same quota, expiry and cleanup.
 - A Site without the kind (404, or 400 naming the kind) gets the route called directly, as before.
 
 Not jobs: `monitor_status` (one PromQL call per destination Site), `query_dashboard_panel`,
-`get_trace` and the list tools. They stay one request.
+`get_trace`, the `rum_*` tools (summaries, or raw events of one web app read for at most 30 s) and
+the list tools. They stay one request.
 
 ## The same query twice
 

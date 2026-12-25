@@ -43,6 +43,10 @@ var (
 	})
 	logList = arrayOf("Logs", logEntryField)
 	uiURL   = typed("string", "Opens this in the Obzly UI (absent when the server has no PUBLIC_URL)")
+	// rumFields are on every result about one web app.
+	rumFields = jsonSchema{
+		"app": anyValue("Counts cover sampleRate percent of its sessions"), "uiUrl": uiURL,
+	}
 	// compactLogFields are a log page in format compact (see logPage).
 	compactLogFields = jsonSchema{
 		"columns": listField("format compact: column names, then each row's values in that order"),
@@ -66,7 +70,7 @@ var toolMetas = map[string]toolMeta{
 	"search_logs": {"Search logs", output(withJobFields(merged(jsonSchema{
 		"window": windowField, "returned": integer(""), "logs": logList,
 		"totalMatches":    integer("Matching logs in the window; null when not counted (see note)"),
-		"partial":         boolean("The search hit its time limit before reading the whole window"),
+		"partial":         boolean("Logs may be missing: past searchedThrough, or without it some of the newest"),
 		"searchedThrough": text("How far a partial search got (RFC3339)"),
 		"unsearched":      objectOf("The part of the window a partial search did not read", nil),
 		"nextCursor":      typed("string", cursorFieldNote+" Also pass window.from/window.to as from/to."),
@@ -81,7 +85,7 @@ var toolMetas = map[string]toolMeta{
 		"moreAfter":    boolean("More logs after exist in the window"),
 		"beforeCursor": text("Pass as cursor (same other arguments) to load the logs before these"),
 		"afterCursor":  text("Pass as cursor (same other arguments) to load the logs after these"),
-		"partial":      boolean("The read hit its time limit"),
+		"partial":      boolean("The read hit its time limit, or some of the newest logs may be missing"),
 		"columns":      listField("format compact: column names; log, before and after are rows"),
 		"common":       anyValue("format compact: fields every log has with the same value"),
 		"uiUrl":        uiURL,
@@ -95,7 +99,7 @@ var toolMetas = map[string]toolMeta{
 		"window": windowField, "logs": logList, "columns": listField("A SQL query's column names"),
 		"rows":            listField("A SQL query's rows, each a list of values in column order"),
 		"returned":        integer("Rows in this page"),
-		"partial":         boolean("The search hit its time limit before reading the whole window"),
+		"partial":         boolean("Logs may be missing: past searchedThrough, or without it some of the newest"),
 		"searchedThrough": text("How far a partial search got (RFC3339)"),
 	}))},
 	"query_result_sql": {"Query a result with SQL", output(jsonSchema{
@@ -332,6 +336,37 @@ var toolMetas = map[string]toolMeta{
 		"top": anyValue("Top lists by name"), "ipMode": text(""), "excludeBots": boolean(""),
 		"geoAvailable": anyValue(""),
 	})},
+	"rum_apps": {"Web apps (RUM)", listOutput(jsonSchema{
+		"apps":            listField("Allowed sites, sampleRate, limits, lastEventAt, events, bytes and refused today"),
+		"clientIpWarning": text("Every visitor looks like one address: a proxy setting to fix"),
+	})},
+	"rum_overview": {"Real users overview", output(merged(rumFields, jsonSchema{
+		"window": windowField, "totals": anyValue("sessions are approximate for 7d and 30d"),
+		"previous": anyValue("The window before, or \"no data\""),
+		"vitals":   anyValue("Per vital: p75, count, and counts of good, needsImprovement and poor"),
+		"requests": listField("fetch and XHR calls; traceId and traceAt open one with get_trace"),
+		"series":   anyValue("includeSeries: columns and rows"),
+	}))},
+	"rum_pages": {"Real users: pages", pagedOutput(merged(rumFields, jsonSchema{
+		"pages": listField("Pages, most viewed first"), "otherPages": anyValue("Pages past the first 100, together"),
+		"lcpParts":   anyValue("With page: ms of its LCP spent on ttfb, delay, load and render"),
+		"lcpElement": text("With page: the usual LCP element"),
+	}))},
+	"rum_errors": {"Real users: errors", pagedOutput(merged(rumFields, jsonSchema{
+		"errors": listField("Groups, most frequent first; group is for rum_error"),
+	}))},
+	"rum_error": {"Real users: one error", output(merged(rumFields, jsonSchema{
+		"error": anyValue(""), "stack": text("A sample stack"), "sessions": listField("Recent sessions with it"),
+	}))},
+	"rum_sessions": {"Real users: sessions", output(merged(rumFields, jsonSchema{
+		"sessions": listField("Newest first; id is for rum_session"),
+		"readFrom": text("Start of what was read (at most the latest 24 h)"), "returned": typed("integer", ""),
+		"nextCursor": typed("string", cursorFieldNote),
+	}))},
+	"rum_session": {"Real users: one session", pagedOutput(merged(rumFields, jsonSchema{
+		"session": anyValue(""), "events": listField("In order; a field left out was not reported"),
+		"moreEventsNotReturned": boolean("The session has more events than the site returns"),
+	}))},
 	// Write tools (tools_write.go, mcp:write only) share one result shape.
 	"create_silence":      {"Create a silence", writeOutput},
 	"expire_silence":      {"End a silence", writeOutput},

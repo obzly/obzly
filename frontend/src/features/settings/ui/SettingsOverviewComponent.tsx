@@ -67,7 +67,8 @@ const REFRESH_MS = 60_000;
 const USERS_LIMIT = 1000;
 // A Site fetches shared settings every 5 minutes; three missed fetches is stale.
 const SYNC_STALE_MS = 15 * 60_000;
-const SIGNALS: UsageSignal[] = ['logs', 'metrics', 'traces'];
+const SIGNALS: UsageSignal[] = ['logs', 'metrics', 'traces', 'rum'];
+const signalName = (signal: UsageSignal) => (signal === 'rum' ? 'real users' : signal);
 const HEALTH_COLOR: Record<Health, string> = {
   up: '#10b981',
   degraded: '#f59e0b',
@@ -238,6 +239,16 @@ export const SettingsOverviewComponent = ({ onNavigate }: Props) => {
       0,
     );
   const ingestedTotal = ingested();
+  // Most deployments have no web apps: a "real users 0%" would only be noise.
+  const signals = SIGNALS.filter(
+    (signal) =>
+      signal !== 'rum' ||
+      sites.some((item) =>
+        [...(item.usage?.hours ?? []), ...(item.usage?.storage ?? [])].some(
+          (row) => row.signal === signal,
+        ),
+      ),
+  );
   const stored = sites.reduce(
     (sum, item) => sum + (item.usage?.storage ?? []).reduce((total, s) => total + s.bytes, 0),
     0,
@@ -396,8 +407,8 @@ export const SettingsOverviewComponent = ({ onNavigate }: Props) => {
           axisLine: { show: false },
           axisTick: { show: false },
         },
-        series: SIGNALS.map((signal, index) => ({
-          name: signal,
+        series: signals.map((signal, index) => ({
+          name: signalName(signal),
           type: 'bar',
           stack: 'stored',
           barMaxWidth: 16,
@@ -452,9 +463,12 @@ export const SettingsOverviewComponent = ({ onNavigate }: Props) => {
       value: formatBytes(ingestedTotal),
       note:
         ingestedTotal > 0
-          ? SIGNALS.map(
-              (signal) => `${signal} ${Math.round((ingested(signal) / ingestedTotal) * 100)}%`,
-            ).join(' · ')
+          ? signals
+              .map(
+                (signal) =>
+                  `${signalName(signal)} ${Math.round((ingested(signal) / ingestedTotal) * 100)}%`,
+              )
+              .join(' · ')
           : 'nothing yet',
     },
     { label: 'Stored', value: formatBytes(stored), note: 'compressed' },

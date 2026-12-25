@@ -12,9 +12,9 @@ volume):
 | Handle | Where | Cap |
 | --- | --- | --- |
 | Search handles, one per signal (`querier_logs`, `querier_spans`, ...) | `api`, `all` | 40% of the container each |
-| Search handles | `worker` | 1/16 of the container each (with a floor and a ceiling) |
+| Search handles | `worker` | 1/16 of the container each, 256 to 512 MB; 64 MB for visitor data (`querier_rum`) and kept AI content (`querier_ai_content`), which a worker doesn't search |
 | Executor | `querier` | 60% of the container |
-| SQL mode, one per running query (`logs_sql_sandbox`); also the AI usage pages and web analytics | `api`, `all`; `worker` for web analytics | the search cap (web analytics: its own budget), or less from the memory gate |
+| SQL mode, one per running query (`logs_sql_sandbox`); also the AI usage pages, web analytics and [RUM](RUM.md) reports | `api`, `all`; `worker` for web analytics and RUM summaries | the search cap (web analytics and RUM summaries: their own budgets), or less from the memory gate |
 | Writer, tail mergers, token and trace filters, compactor | every storage replica | fixed: 1 GB (compactor), 384 MB, 256 MB |
 
 The caps add up to more than the container, deliberately: handles rarely fill their caps at the same

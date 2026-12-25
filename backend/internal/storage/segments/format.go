@@ -29,6 +29,7 @@ const compactionCopyOptions = parquetCopyOptions + ", ROW_GROUP_SIZE_BYTES '64MB
 var CompactionSortColumns = map[string][]string{
 	"logs":    {"service_name", "timestamp"},
 	"ai_logs": {"service_name", "timestamp"},
+	"rum":     {"service_name", "timestamp"},
 	"spans":   {"service_name", "start_time"},
 	// Name plus canonical label JSON keeps each series together.
 	"metrics": {"metric_name", "series_id", "timestamp"},
@@ -50,6 +51,7 @@ var DeduplicatingMerges = map[string]string{
 var CompactionUniqueColumn = map[string]string{
 	"logs":    "id",
 	"ai_logs": "id",
+	"rum":     "id",
 	"spans":   "id",
 	"metrics": "id",
 }
@@ -59,6 +61,7 @@ var CompactionUniqueColumn = map[string]string{
 var CompactionTimeColumn = map[string]string{
 	"logs":    "timestamp",
 	"ai_logs": "timestamp",
+	"rum":     "timestamp",
 	"spans":   "start_time",
 	"metrics": "timestamp",
 }
@@ -72,6 +75,7 @@ var CompactionTimeColumn = map[string]string{
 var CompactionTimeBucket = map[string]time.Duration{
 	"logs":    10 * time.Minute,
 	"ai_logs": 10 * time.Minute,
+	"rum":     10 * time.Minute,
 	"spans":   10 * time.Minute,
 	"metrics": time.Hour,
 }
