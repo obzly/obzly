@@ -85,6 +85,11 @@ spec:
               value: "$(POD_IP):4319"
             - name: COLD_CACHE_MAX_SIZE_MB
               value: {{ .Values.querier.cacheSizeMB | quote }}
+            {{- if and (not $persistent) .Values.querier.dataSizeLimit }}
+            # The pod can't see its emptyDir's limit; past it, it is evicted.
+            - name: SCRATCH_DISK_LIMIT
+              value: {{ .Values.querier.dataSizeLimit | quote }}
+            {{- end }}
             - name: QUERIER_WARM_HOURS
               value: {{ .Values.querier.warmHours | quote }}
             - name: QUERIER_WARM_WAIT_SECONDS

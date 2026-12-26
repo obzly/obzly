@@ -38,6 +38,7 @@ func Test_MemoryLimitBytes_ReadsSizesTheWayDuckDBDoes(t *testing.T) {
 	cases := map[string]int64{
 		"1GB": 1_000_000_000, "512MB": 512_000_000, "819MB": 819_000_000, "1.5GB": 1_500_000_000,
 		"256MiB": 256 << 20, "2 GiB": 2 << 30, "64mb": 64_000_000, "": 0, "lots": 0, "12XB": 0,
+		"20G": 20_000_000_000, "50 g": 50_000_000_000, "20 gigabytes": 20_000_000_000, "1T": 1_000_000_000_000,
 	}
 	for limit, want := range cases {
 		require.Equal(t, want, MemoryLimitBytes(limit), limit)
@@ -225,7 +226,9 @@ func Test_ConfigureMemory_CapsTheHandle(t *testing.T) {
 
 	noLimitDir, err := ConfigureMemory(db, "", t.TempDir())
 	require.NoError(t, err)
-	require.Empty(t, noLimitDir, "no limit: no spill directory")
+	var tempDir string
+	require.NoError(t, db.QueryRow("SELECT current_setting('temp_directory')").Scan(&tempDir))
+	require.Equal(t, noLimitDir, tempDir, "no limit: still not .tmp in the working directory")
 }
 
 func Test_ConfigureMemory_EachHandleSpillsToItsOwnDirectory(t *testing.T) {

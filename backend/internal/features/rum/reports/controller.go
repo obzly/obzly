@@ -264,7 +264,7 @@ func respondError(ctx *gin.Context, err error) {
 	case errors.Is(err, ErrFilterRange):
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": "Remove the filter or choose 24 hours or less"})
 	case overBudget:
-		ctx.JSON(http.StatusBadRequest, gin.H{"error": budgetMessage})
+		ctx.JSON(http.StatusUnprocessableEntity, gin.H{"error": budgetMessage, "code": "QUERY_TOO_LARGE"})
 	case errors.Is(err, rum_apps.ErrNotFound):
 		ctx.JSON(http.StatusNotFound, gin.H{"error": "Web app not found"})
 	case errors.Is(err, ErrNotFound):

@@ -79,6 +79,9 @@ var ErrPromQLTimeout = errors.New("the PromQL query timed out")
 // fragment failed: ...", with executor ids and segment paths.
 var ErrPromQLFailed = errors.New("failed to execute the PromQL query")
 
+// ErrPromQLTooLarge: a valid query over the scan budget or the scratch disk.
+var ErrPromQLTooLarge = errors.New("the PromQL query is too large")
+
 func (s *MetricQueryService) PromQLQuery(
 	ctx context.Context,
 	projectID uuid.UUID,
@@ -255,6 +258,9 @@ func promQLError(ctx context.Context, projectID uuid.UUID, err error) error {
 		return fmt.Errorf("%w after %s: narrow the time range or the series it selects",
 			ErrPromQLTimeout, promQLQueryTimeout)
 	}
+	if message, refused := obzly_query.BudgetRefusal(err); refused {
+		return fmt.Errorf("%w: %s", ErrPromQLTooLarge, message)
+	}
 	message, ok := metrics_promql.ClientMessage(err)
 	if !ok {
 		logger.GetLogger().Error("PromQL query failed in storage",
@@ -265,12 +271,14 @@ func promQLError(ctx context.Context, projectID uuid.UUID, err error) error {
 }
 
 // promQLErrorStatus is the HTTP status for a PromQL query's error: 400 for
-// a mistake in it, 408 when it ran out of time, 500 when storage failed, 0
+// a mistake in it, 408 when it ran out of time, 422 when it is too large, 500 when storage failed, 0
 // for anything else.
 func promQLErrorStatus(err error) int {
 	switch {
 	case errors.Is(err, ErrPromQLTimeout):
 		return http.StatusRequestTimeout
+	case errors.Is(err, ErrPromQLTooLarge):
+		return http.StatusUnprocessableEntity
 	case errors.Is(err, ErrInvalidPromQL):
 		return http.StatusBadRequest
 	case errors.Is(err, ErrPromQLFailed):

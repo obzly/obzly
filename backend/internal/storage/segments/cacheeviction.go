@@ -14,6 +14,12 @@ import (
 // maxBytes, so a cache sitting at the limit doesn't run a pass on every call.
 const coldCacheLowWaterMarkRatio = 0.9
 
+const (
+	downloadSuffix = ".parquet.tmp"
+	// downloadGrace is longer than any pause of a running download.
+	downloadGrace = 2 * detachedFetchTimeout
+)
+
 // cachedSegmentFile is one entry EvictColdCache considers for eviction.
 type cachedSegmentFile struct {
 	path    string
@@ -79,6 +85,12 @@ func listColdCache(cacheDir string) ([]cachedSegmentFile, int64, error) {
 			return err
 		}
 
+		// A download being written: makeRoom counts it, and evicting it would
+		// fail the query waiting for it. One left by a crash ages into view.
+		if strings.HasSuffix(path, downloadSuffix) && time.Since(info.ModTime()) < downloadGrace {
+			return nil
+		}
+
 		// A column-only (sparse) file takes only the disk its fetched
 		// columns do (partial.go).
 		size := allocatedSize(info)
@@ -110,13 +122,11 @@ func evictOldest(files []cachedSegmentFile, totalSize, targetSize int64, removed
 		if totalSize <= targetSize {
 			break
 		}
-		if isHeld(f.path) {
+		held, err := removeUnheld(f.path)
+		if held {
 			continue
 		}
-		if strings.HasSuffix(f.path, partialSuffix) {
-			_ = os.Remove(f.path + partialMeta) // its column list goes with it
-		}
-		if err := os.Remove(f.path); err != nil {
+		if err != nil {
 			if os.IsNotExist(err) {
 				removed(f.path)
 				totalSize -= f.size // already gone (a concurrent evictor, or a fresh redownload's Rename raced this one) - still counts as freed

@@ -33,6 +33,11 @@ spec:
               value: "api"
             - name: INGEST_BUFFER
               value: "jetstream"
+            {{- with .Values.api.dataSizeLimit }}
+            # The pod can't see its emptyDir's limit; past it, it is evicted.
+            - name: SCRATCH_DISK_LIMIT
+              value: {{ . | quote }}
+            {{- end }}
             - name: SHUTDOWN_DRAIN_SECONDS
               value: {{ .Values.api.drainSeconds | quote }}
             - name: SHUTDOWN_REQUEST_GRACE_SECONDS

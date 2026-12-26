@@ -3,11 +3,8 @@ package segments
 import (
 	"database/sql"
 	"errors"
-	"os"
 	"sync"
 	"time"
-
-	"obzly/internal/telemetry"
 )
 
 // sharedHandle is one DuckDB database every user of a kind in this process
@@ -20,18 +17,17 @@ type sharedHandle struct {
 	kind    string
 	limit   string
 	threads int
-	// setup runs once on a newly opened database.
+	// setup runs on every newly opened database.
 	setup func(db *sql.DB) error
 	// idleAfter: the database closes this long after its last release
 	// (0: at once). A quiet worker kept its writer and token filter
 	// databases, and the memory DuckDB had cached, open for good.
 	idleAfter time.Duration
 
-	mu       sync.Mutex
-	db       *sql.DB
-	spillDir string
-	refs     int
-	idle     *time.Timer
+	mu   sync.Mutex
+	open *Handle
+	refs int
+	idle *time.Timer
 }
 
 // Allocator settings of the shared handles: hand freed memory back to the
@@ -61,34 +57,24 @@ func (h *sharedHandle) acquire(spillRoot string) (*sql.DB, error) {
 		h.idle.Stop()
 		h.idle = nil
 	}
-	if h.db != nil {
+	if h.open != nil {
 		h.refs++
-		return h.db, nil
+		return h.open.DB, nil
 	}
-	db, err := sql.Open("duckdb", "")
+	open, err := OpenHandle(HandleOptions{
+		Kind: h.kind, MemoryLimit: h.limit, SpillRoot: spillRoot, Threads: h.threads,
+		Setup: func(db *sql.DB) error {
+			if err := setAllocator(db); err != nil || h.setup == nil {
+				return err
+			}
+			return h.setup(db)
+		},
+	})
 	if err != nil {
 		return nil, err
 	}
-	spillDir, err := ConfigureMemory(db, h.limit, spillRoot)
-	if err == nil {
-		err = SetHandleLimits(db, "", h.threads)
-	}
-	if err == nil {
-		err = setAllocator(db)
-	}
-	if err == nil && h.setup != nil {
-		err = h.setup(db)
-	}
-	if err != nil {
-		_ = db.Close()
-		if spillDir != "" {
-			_ = os.RemoveAll(spillDir)
-		}
-		return nil, err
-	}
-	telemetry.RegisterDuckDB(h.kind, db, MemoryLimitBytes(h.limit))
-	h.db, h.spillDir, h.refs = db, spillDir, 1
-	return db, nil
+	h.open, h.refs = open, 1
+	return open.DB, nil
 }
 
 // release drops one reference and closes the database with the last, or
@@ -104,11 +90,11 @@ func (h *sharedHandle) release() error {
 		return nil
 	}
 	if h.idleAfter > 0 {
-		db := h.db
+		open := h.open
 		h.idle = time.AfterFunc(h.idleAfter, func() {
 			h.mu.Lock()
 			defer h.mu.Unlock()
-			if h.refs == 0 && h.db == db {
+			if h.refs == 0 && h.open == open {
 				_ = h.closeLocked()
 			}
 		})
@@ -119,11 +105,8 @@ func (h *sharedHandle) release() error {
 
 func (h *sharedHandle) closeLocked() error {
 	h.idle = nil
-	telemetry.UnregisterDuckDB(h.db)
-	err := h.db.Close()
-	// After Close: DuckDB deletes its spill files only on a clean Close.
-	_ = os.RemoveAll(h.spillDir)
-	h.db, h.spillDir = nil, ""
+	err := h.open.Close()
+	h.open = nil
 	return err
 }
 
@@ -131,5 +114,8 @@ func (h *sharedHandle) closeLocked() error {
 func (h *sharedHandle) spillDirectory() string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.spillDir
+	if h.open == nil {
+		return ""
+	}
+	return h.open.SpillDirectory()
 }

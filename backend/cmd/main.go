@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"crypto/tls"
-	"database/sql"
 	"errors"
 	"flag"
 	"fmt"
@@ -173,6 +172,7 @@ func main() {
 	// Before any DuckDB handle opens.
 	segments.SetMaxSpillSize(config.GetEnv().QuerierSpillMaxSize)
 	segments.SetSpillBudget(config.GetEnv().SpillDiskBudget)
+	limitScratchDisk(log)
 	segments.SetMetricPartials1mDays(config.GetEnv().MetricsPartials1mDays)
 	segments.SetCompactionThreads(config.GetEnv().CompactionThreads)
 
@@ -489,13 +489,11 @@ func runQuerier(log *slog.Logger) {
 	}
 	resultsDir := filepath.Join(env.LogsDataDir, "query-results")
 	executorLimit := segments.HandleMemoryLimit(queryExecutorMemoryFraction)
-	db, err := openQueryExecutorDB(executorLimit, filepath.Join(resultsDir, "spill"), env.QuerierSpillMaxSize,
-		env.QuerierThreads)
+	duckHandle, err := openQueryExecutorDB(executorLimit, filepath.Join(resultsDir, "spill"), env.QuerierThreads)
 	if err != nil {
 		log.Error("Failed to open the query executor's DuckDB", "error", err)
 		os.Exit(1)
 	}
-	telemetry.RegisterDuckDB("query_executor", db, segments.MemoryLimitBytes(executorLimit))
 	followDuckDBWithGoMemoryLimit(log)
 	go runPeriodicColdCacheEviction(log)
 	// The id file follows the disk: with a persistent cache volume this
@@ -511,7 +509,7 @@ func runQuerier(log *slog.Logger) {
 	if env.QuerierWarmHours > 0 {
 		// Lists executors only, never fetches results: no client TLS needed.
 		registry := query.NewRegistry(client.Conn, env.QuerierToken, nil, log)
-		cacheDir := filepath.Join(env.LogsDataDir, "cache")
+		cacheDir := segments.CacheDir(env.LogsDataDir)
 		// The first call discovers synchronously; this executor isn't one yet.
 		joining := slices.ContainsFunc(registry.Executors(), func(executor query.Executor) bool {
 			withAffinity, ok := executor.(interface{ Affinity() string })
@@ -542,7 +540,9 @@ func runQuerier(log *slog.Logger) {
 	} else {
 		log.Warn("DATABASE_DSN is not set: fragments planned on replaced segments answer without them")
 	}
-	executor := query.NewLocalExecutor(env.NatsServerName, db, store, filepath.Join(env.LogsDataDir, "cache"), catalog)
+	executor := query.NewLocalExecutor(
+		env.NatsServerName, duckHandle.DB, store, segments.CacheDir(env.LogsDataDir), catalog,
+	)
 	err = query.Serve(ctx, query.ServeConfig{
 		Conn:          client.Conn,
 		Executor:      executor,
@@ -557,7 +557,7 @@ func runQuerier(log *slog.Logger) {
 	})
 	client.Close()
 	// A clean Close is what deletes DuckDB's spill files.
-	if closeErr := db.Close(); closeErr != nil {
+	if closeErr := duckHandle.Close(); closeErr != nil {
 		log.Warn("Failed to close the query executor's DuckDB", "error", closeErr)
 	}
 	if err != nil {
@@ -575,39 +575,57 @@ const queryExecutorMemoryFraction = 0.6
 // obzly_broker_raft_log_bytes.
 const brokerRaftLogInterval = time.Minute
 
+// limitScratchDisk keeps what this replica writes to its data volume under
+// SCRATCH_DISK_LIMIT.
+func limitScratchDisk(log *slog.Logger) {
+	env := config.GetEnv()
+	options, ok := scratchOptions(env)
+	if !ok {
+		return
+	}
+	shares, err := segments.SetScratchLimit(options)
+	if err != nil {
+		// Not worth stopping for: the chart sets it, and it worked without.
+		log.Error("SCRATCH_DISK_LIMIT is invalid; the scratch disk isn't limited", "error", err)
+		return
+	}
+	log.Info("Scratch disk limited", "limitMB", shares.Limit>>20, "spillMB", shares.Spill>>20,
+		"cacheMB", shares.Cache>>20, "queryResultsMB", shares.Results>>20, "segmentsMB", shares.Segments>>20)
+	go segments.WatchScratch(context.Background())
+}
+
+// scratchOptions is what a replica of this role keeps on its data volume;
+// false when it has no limit to keep to.
+func scratchOptions(env config.EnvVariables) (segments.ScratchOptions, bool) {
+	mode := env.ServiceMode
+	if env.ScratchDiskLimit == "" || !mode.RunsSignalStorage() && !mode.IsQuerier() {
+		return segments.ScratchOptions{}, false
+	}
+	options := segments.ScratchOptions{
+		Size: env.ScratchDiskLimit, DataDir: env.LogsDataDir, CacheMax: env.ColdCacheMaxSizeMB << 20,
+		// Without object storage a worker's segments are the only copy.
+		WritesSegments:    mode.RunsBackgroundWorkers() && env.ObjectStorageURL != "",
+		OneSpillingHandle: mode.IsQuerier(),
+	}
+	if mode.ServesHTTP() {
+		options.Results = int64(env.QueryJobResultsTotalMB) << 20
+	}
+	return options, true
+}
+
 // openQueryExecutorDB opens the executor's DuckDB capped at limit ("" keeps
 // DuckDB's default) and threads (0 keeps DuckDB's: every core of the node),
-// spilling to spillDir up to maxSpill.
-func openQueryExecutorDB(limit, spillDir, maxSpill string, threads int) (*sql.DB, error) {
+// spilling to spillDir.
+func openQueryExecutorDB(limit, spillDir string, threads int) (*segments.Handle, error) {
 	// DuckDB deletes its spill files only on a clean Close, so an executor
 	// that was OOM-killed left them on the persistent volume.
 	if err := os.RemoveAll(spillDir); err != nil {
 		return nil, fmt.Errorf("failed to clear the duckdb spill directory: %w", err)
 	}
-	db, err := sql.Open("duckdb", "")
-	if err != nil {
-		return nil, err
-	}
-	if _, err := segments.ConfigureMemory(db, limit, spillDir); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	if limit != "" && maxSpill != "" {
-		setting := fmt.Sprintf("SET max_temp_directory_size = '%s'", strings.ReplaceAll(maxSpill, "'", "''"))
-		if _, err := db.Exec(setting); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("failed to cap the duckdb spill size: %w", err)
-		}
-	}
-	if err := segments.SetHandleLimits(db, "", threads); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	if err := segments.RegisterNormalizationFunctions(db); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	return db, nil
+	return segments.OpenHandle(segments.HandleOptions{
+		Kind: "query_executor", MemoryLimit: limit, SpillRoot: spillDir, Threads: threads,
+		Setup: segments.RegisterNormalizationFunctions,
+	})
 }
 
 // querierWarmPeerWait: after this executor is discoverable, how long it
@@ -652,7 +670,7 @@ func warmQuerierCache(
 		return
 	}
 	owned := query.Owned(records, registry.Executors(), affinity)
-	cacheDir := filepath.Join(env.LogsDataDir, "cache")
+	cacheDir := segments.CacheDir(env.LogsDataDir)
 	limit := segments.ColdCacheLimit(cacheDir, env.ColdCacheMaxSizeMB<<20)
 	// Trimmed first: the cache a restart kept plus the warm-up outgrew the
 	// volume before the periodic eviction's next pass.
@@ -1525,7 +1543,7 @@ func runPeriodicColdCacheEviction(log *slog.Logger) {
 		return
 	}
 
-	cacheDir := filepath.Join(config.GetEnv().LogsDataDir, "cache")
+	cacheDir := segments.CacheDir(config.GetEnv().LogsDataDir)
 	maxBytes := segments.ColdCacheLimit(cacheDir, config.GetEnv().ColdCacheMaxSizeMB*1024*1024)
 	if configured := config.GetEnv().ColdCacheMaxSizeMB * 1024 * 1024; maxBytes < configured {
 		log.Info("Cold cache capped by its volume", "configuredMB", configured>>20, "capMB", maxBytes>>20)
@@ -1612,7 +1630,7 @@ func setUpLogsStorage(log *slog.Logger) {
 			os.Exit(1)
 		}
 
-		cacheDir := filepath.Join(dataDir, "cache")
+		cacheDir := segments.CacheDir(dataDir)
 		opts = append(opts, logs_parquetstore.WithObjectStore(store, cacheDir))
 		if config.GetEnv().ServiceMode.ServesHTTP() {
 			logs_queryjobs.SetUp(dataDir, store)
@@ -1951,7 +1969,7 @@ func setUpSpansStorage(log *slog.Logger) {
 			os.Exit(1)
 		}
 
-		cacheDir := filepath.Join(dataDir, "cache")
+		cacheDir := segments.CacheDir(dataDir)
 		opts = append(opts, spans_parquetstore.WithObjectStore(store, cacheDir))
 	}
 
@@ -2006,7 +2024,7 @@ func setUpMetricsStorage(log *slog.Logger) {
 			os.Exit(1)
 		}
 
-		cacheDir := filepath.Join(dataDir, "cache")
+		cacheDir := segments.CacheDir(dataDir)
 		opts = append(opts, metrics_parquetstore.WithObjectStore(store, cacheDir))
 	}
 

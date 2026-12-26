@@ -196,6 +196,7 @@ func (c *MetricCompactor) buildPeriod(
 	projectID uuid.UUID, sources []*segments.SegmentRecord, end time.Time, tiers []segments.MetricPartialTier,
 	downloaded map[string]string,
 ) (bool, error) {
+	defer segments.HoldLocalFiles(sources...)()
 	var remote []*segments.SegmentRecord
 	for _, source := range sources {
 		if _, err := os.Stat(source.Path); err == nil {

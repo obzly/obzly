@@ -4,12 +4,15 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"obzly/internal/query"
+	"obzly/internal/storage/segments"
 
 	"github.com/stretchr/testify/require"
 )
@@ -112,6 +115,86 @@ func Test_Coordinator_SingleFragmentRunsOutOfMemory_IsNotSplit(t *testing.T) {
 
 	require.True(t, query.IsOutOfMemory(err))
 	require.Equal(t, []int{6}, local.sizes)
+}
+
+type fullDiskExecutor struct {
+	failingExecutor
+	calls atomic.Int64
+}
+
+func (f *fullDiskExecutor) Execute(context.Context, query.Fragment, string) error {
+	f.calls.Add(1)
+	return errors.New("500: fragment f: " + segments.ErrResultsFull.Error())
+}
+
+// Split or retried, it would only fill the next disk as well.
+func Test_Coordinator_ResultsFillAnExecutorsDisk_FailsAtOnce(t *testing.T) {
+	dir := t.TempDir()
+	records := writeSegments(t, dir, 6, 400)
+	executor := &fullDiskExecutor{failingExecutor: failingExecutor{id: "e1"}}
+	coordinator, err := query.NewCoordinator(filepath.Join(dir, "results"), duckDB(t),
+		failingExecutor{id: "local"}, func() []query.Executor { return []query.Executor{executor} }, discard())
+	require.NoError(t, err)
+
+	err = coordinator.Query(context.Background(), query.Request{
+		Stream: "logs", Segments: records, FragmentSQL: countSQL,
+		FragmentArgs: []any{"error", records[0].MinTime}, FinalSQL: countFinalSQL,
+	}, func(*sql.Rows) error { return nil })
+
+	require.ErrorIs(t, err, segments.ErrScratchFull)
+	require.Equal(t, int64(1), executor.calls.Load())
+	_, refused := query.BudgetRefusal(err)
+	require.True(t, refused)
+}
+
+type waitingExecutor struct{ failingExecutor }
+
+func (waitingExecutor) Execute(ctx context.Context, _ query.Fragment, _ string) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// The other fragments went on filling disks for a query that had to fail.
+func Test_Coordinator_ResultsFillOneExecutorsDisk_StopsTheOtherFragments(t *testing.T) {
+	dir := t.TempDir()
+	records := writeSegments(t, dir, 12, 50)
+	executors := []query.Executor{
+		&fullDiskExecutor{failingExecutor: failingExecutor{id: "e1"}},
+		waitingExecutor{failingExecutor{id: "e2"}},
+	}
+	require.Len(t, query.Assign(records, executors), 2, "both have a share")
+	coordinator, err := query.NewCoordinator(filepath.Join(dir, "results"), duckDB(t),
+		failingExecutor{id: "local"}, func() []query.Executor { return executors }, discard())
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	err = coordinator.Query(ctx, query.Request{
+		Stream: "logs", Segments: records, FragmentSQL: countSQL,
+		FragmentArgs: []any{"error", records[0].MinTime}, FinalSQL: countFinalSQL,
+	}, func(*sql.Rows) error { return nil })
+
+	require.ErrorIs(t, err, segments.ErrResultsFull)
+	require.NoError(t, ctx.Err())
+}
+
+// A statement stopped part-way left its file on the full disk.
+func Test_LocalExecutor_StatementFails_LeavesNoFile(t *testing.T) {
+	dir := t.TempDir()
+	records := writeSegments(t, dir, 1, 400)
+	results := filepath.Join(dir, "results")
+	require.NoError(t, os.MkdirAll(results, 0o755))
+	path := filepath.Join(results, "a.parquet")
+	require.NoError(t, os.WriteFile(filepath.Join(results, "tmp_a.parquet"), []byte("part"), 0o644))
+
+	err := query.NewLocalExecutor("e1", duckDB(t), nil, "", nil).Execute(context.Background(), query.Fragment{
+		ID: "f", Stream: "logs", Segments: records, SQL: "SELECT error('stop') FROM " + query.SourcePlaceholder,
+	}, path)
+
+	require.ErrorContains(t, err, "stop")
+	entries, err := os.ReadDir(results)
+	require.NoError(t, err)
+	require.Empty(t, entries)
 }
 
 // Merge replaces the final SQL and gets every fragment's result.

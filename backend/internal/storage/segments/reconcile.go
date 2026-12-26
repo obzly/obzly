@@ -365,7 +365,7 @@ func describeOrphan(
 		return nil, err
 	}
 	spillRoot := filepath.Join(opts.DataDir, "spill", "reconcile")
-	spillDir, err := ConfigureBudgetedMemory(db, ShortLivedMemoryLimit, spillRoot)
+	spillDir, err := ConfigureBudgetedMemory(db, ShortLivedMemoryLimit, spillRoot, 0)
 	if err == nil {
 		err = SetHandleLimits(db, "", shortLivedThreads)
 	}
@@ -416,10 +416,10 @@ func markLost(row *SegmentRecord, reason string) error {
 			return deleted.Error
 		}
 		return tx.Exec(`INSERT INTO lost_segments
-			(id, project_id, stream, object_key, row_count, size_bytes, min_time, max_time, reason)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING`,
+			(id, project_id, stream, object_key, row_count, size_bytes, min_time, max_time, reason, path)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING`,
 			row.ID, row.ProjectID, row.Stream, row.ObjectKey, row.RowCount, row.SizeBytes,
-			row.MinTime, row.MaxTime, reason).Error
+			row.MinTime, row.MaxTime, reason, row.Path).Error
 	})
 }
 

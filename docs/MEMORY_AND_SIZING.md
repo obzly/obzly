@@ -6,8 +6,8 @@ pod sizes, and what to do when users often run large queries.
 ## How a replica uses memory
 
 A replica's memory is Go's heap plus a set of DuckDB databases ("handles"). Each handle has its own
-`memory_limit` and spills to disk past it (up to `QUERIER_SPILL_MAX_SIZE` per handle, on the data
-volume):
+`memory_limit` and spills to disk past it (up to `QUERIER_SPILL_MAX_SIZE` per handle and
+`SPILL_DISK_BUDGET` over all of them, on the data volume):
 
 | Handle | Where | Cap |
 | --- | --- | --- |
@@ -79,8 +79,9 @@ stream straight into the cache file.
   fill their caps at once beside Go; it is much less likely, and the startup budget warning tells you
   how far over the container the caps are.
 - **Reduced SQL queries are slower.** Under memory pressure a SQL query runs with less memory and
-  spills to the data volume. The volume needs room for it: `QUERIER_SPILL_MAX_SIZE` (default
-  `8GB`) per running SQL query, beside segments and the cache.
+  spills to the data volume. All handles of a replica spill at most `SPILL_DISK_BUDGET` (default
+  `12GB`) together, and a query that needs more fails: watch `obzly_spill_disk_used_bytes` against
+  `obzly_spill_disk_budget_bytes`.
 - **The window is copied, then queried.** Filtering in the `WHERE` clause doesn't shrink what is
   copied: only the time range does. Copying may take up to 120 s and the statement itself 15 s;
   past that the query answers `408`.
@@ -117,8 +118,19 @@ about 350 bytes per line in the window before it spills. A one-hour window of a 
 8 GiB, or expect that query to spill and take longer. Streamed queries need far less for counts and
 groups, but still read every file of the window, so long windows stay slower.
 
-Give the data volume (`emptyDir.sizeLimit` or the PVC) room for the cache plus
-`QUERIER_SPILL_MAX_SIZE` for each SQL query you expect at once, and prefer local NVMe for it.
+Give the data volume (`emptyDir.sizeLimit` or the PVC) room for the cache plus `SPILL_DISK_BUDGET`,
+and prefer local NVMe for it. A pod can't see its `emptyDir`'s `sizeLimit` and is evicted for passing
+it, so the chart sets `SCRATCH_DISK_LIMIT` to each pod's `dataSizeLimit` and the pod keeps to it. With
+your own manifests, set it to the `sizeLimit` yourself. What the limit is split into:
+
+| Tier | Chart default | Split |
+| --- | --- | --- |
+| `api` | `20Gi` | 7 GiB each of cache and spill files, 4 GiB of query results; `40Gi` fits the defaults of all three |
+| `querier` | `28Gi` | the 16 GiB cache (`querier.cacheSizeMB`) and 8 GB of spill files; with less, the cache shrinks first |
+| `worker` | `20Gi` | 10 GiB for segments being written, uploaded and merged, 5 GiB each of cache and spill files |
+
+A `worker` merges files of up to 1 GB, and needs about twice that free for each of the three signals.
+If its log says "A merge waits" again and again, raise `worker.dataSizeLimit`.
 
 ## When users often run large queries
 
@@ -132,7 +144,10 @@ Give the data volume (`emptyDir.sizeLimit` or the PVC) room for the cache plus
 - **Mark busy dashboards Keep fast.** Their finished hours are computed every 10 minutes, so opening
   them over the last day reads only the current hour. Each kept panel holds about a day of hourly
   results in Valkey: a top N over a high-cardinality field (client IPs, URIs) up to 20,000 groups an
-  hour, so watch Valkey memory when many dashboards are kept fast.
+  hour, so watch Valkey memory when many dashboards are kept fast. SQL, span and metric panels are
+  computed every 5 minutes for at most 2.5 minutes, the quickest first; one that takes longer runs
+  when someone opens it (`obzly_dashboard_warm_panels_total{result="skipped"}`). A filter
+  on a slow SQL panel can make it fit.
 - **Give `api` replicas the memory, with requests equal to limits,** on nodes with headroom, and
   scale out with `api.autoscaling`: each replica has its own gate, so more replicas run more SQL
   queries at once.
@@ -144,6 +159,9 @@ Give the data volume (`emptyDir.sizeLimit` or the PVC) room for the cache plus
   - `obzly_query_memory_sandbox_bytes` and `obzly_duckdb_memory_bytes{handle="logs_sql_sandbox"}`:
     what SQL mode holds now.
   - `obzly_duckdb_memory_bytes` by handle and `go_memstats_heap_inuse_bytes`: where the rest goes.
+- **Watch for DuckDB crashes:** `obzly_duckdb_reopened_total{handle}` counts databases replaced after
+  an internal DuckDB error. Obzly recovers by itself; if it keeps rising, one query keeps breaking
+  DuckDB. The log line "DuckDB invalidated a database" has the original error.
 - **Tune `QUERY_MEMORY_FRACTION`** only with those numbers. DuckDB overshoots its memory limits by
   about 10% and Go needs about 0.5 GB on a busy `api` replica, so the default leaves room for both.
   Raise it towards `0.7` on large pods (8 GiB and up) whose Go heap stays small when SQL queries

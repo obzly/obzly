@@ -51,8 +51,8 @@ type LogQuerier struct {
 	queryDir    string
 	memoryLimit string
 	// threads caps the querier's DuckDB threads (0: DuckDB's default).
-	threads  int
-	spillDir string
+	threads int
+	handle  *segments.Handle
 	// tail adds rows still pending in JetStream (nil without the broker).
 	tail segments.TailSource
 	// partitionCache keeps time-bucketed aggregations per partition (nil: off).
@@ -112,56 +112,39 @@ func WithQueryDir(dir string) QuerierOption {
 }
 
 func NewLogQuerier(opts ...QuerierOption) (*LogQuerier, error) {
-	db, err := sql.Open("duckdb", "")
-	if err != nil {
-		return nil, fmt.Errorf("failed to open duckdb handle: %w", err)
-	}
-	if err := segments.RegisterNormalizationFunctions(db); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-
 	querier := &LogQuerier{
-		db: db, segmentRepo: &segments.SegmentRepository{}, stream: logs_core.StreamLogs,
+		segmentRepo: &segments.SegmentRepository{}, stream: logs_core.StreamLogs,
 		queryDir: filepath.Join(os.TempDir(), "obzly-query"),
 	}
 	for _, opt := range opts {
 		opt(querier)
 	}
-	querier.spillDir, err = segments.ConfigureMemory(db, querier.memoryLimit, filepath.Join(querier.queryDir, "spill"))
-	if err == nil {
-		err = segments.SetHandleLimits(db, "", querier.threads)
-	}
+	handle, err := segments.OpenHandle(segments.HandleOptions{
+		Kind: "querier_" + querier.stream, MemoryLimit: querier.memoryLimit, Threads: querier.threads,
+		SpillRoot: filepath.Join(querier.queryDir, "spill"), Setup: segments.RegisterNormalizationFunctions,
+	})
 	if err != nil {
-		_ = db.Close()
-		if querier.spillDir != "" {
-			_ = os.RemoveAll(querier.spillDir)
-		}
 		return nil, err
 	}
-	local := query.NewLocalExecutor("local", db, querier.objectStore, querier.cacheDir, querier.segmentRepo)
+	querier.db, querier.handle = handle.DB, handle
+	local := query.NewLocalExecutor("local", querier.db, querier.objectStore, querier.cacheDir, querier.segmentRepo)
 	querier.coordinator, err = query.NewCoordinator(
 		querier.queryDir,
-		db,
+		querier.db,
 		local,
 		query.RemoteExecutors,
 		logger.GetLogger(),
 	)
 	if err != nil {
-		_ = db.Close()
-		_ = os.RemoveAll(querier.spillDir)
+		_ = handle.Close()
 		return nil, err
 	}
-	telemetry.RegisterDuckDB("querier_"+querier.stream, db, segments.MemoryLimitBytes(querier.memoryLimit))
 
 	return querier, nil
 }
 
 func (q *LogQuerier) Close() error {
-	telemetry.UnregisterDuckDB(q.db)
-	err := q.db.Close()
-	_ = os.RemoveAll(q.spillDir)
-	return err
+	return q.handle.Close()
 }
 
 // ExecuteQuery mirrors LogCoreRepository.ExecuteQueryForProject: same

@@ -22,6 +22,10 @@ func Test_ErrorResponse_MemoryErrors_AnswerRetryOrNarrowNotServerError(t *testin
 	require.Equal(t, http.StatusUnprocessableEntity, outOfMemory)
 	require.Equal(t, "QUERY_NEEDS_MORE_MEMORY", body["code"])
 
+	full, body := controller.errorResponse(fmt.Errorf("failed to search logs: %w", segments.ErrResultsFull))
+	require.Equal(t, http.StatusUnprocessableEntity, full)
+	require.Equal(t, "QUERY_TOO_LARGE", body["code"])
+
 	invalid, _ := controller.errorResponse(fmt.Errorf("invalid query: Binder Error: no such column"))
 	require.Equal(t, http.StatusBadRequest, invalid)
 }

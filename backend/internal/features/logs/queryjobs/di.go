@@ -2,7 +2,6 @@ package logs_queryjobs
 
 import (
 	"context"
-	"path/filepath"
 	"time"
 
 	"obzly/internal/cache"
@@ -44,7 +43,7 @@ func GetQueryJobController() *QueryJobController {
 func SetUp(dataDir string, store *segments.ObjectStore) {
 	env := config.GetEnv()
 	queryJobService.results = &resultStore{
-		dir:     filepath.Join(dataDir, "query-jobs"),
+		dir:     segments.QueryJobsDir(dataDir),
 		store:   store,
 		ttl:     time.Duration(env.QueryJobResultTTLMinutes) * time.Minute,
 		uploads: queryJobService.store,
@@ -54,7 +53,7 @@ func SetUp(dataDir string, store *segments.ObjectStore) {
 		perUser:     env.QueryJobsPerUser,
 		resultBytes: int64(env.QueryJobResultMaxMB) << 20,
 		userBytes:   int64(env.QueryJobResultsPerUserMB) << 20,
-		totalBytes:  int64(env.QueryJobResultsTotalMB) << 20,
+		totalBytes:  segments.ScratchResultsLimit(int64(env.QueryJobResultsTotalMB) << 20),
 		orphanAfter: time.Duration(env.QueryJobOrphanSeconds) * time.Second,
 	}
 }

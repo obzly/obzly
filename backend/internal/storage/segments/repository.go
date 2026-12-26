@@ -281,6 +281,52 @@ func (r *SegmentRepository) Listed(records []*SegmentRecord) (map[uuid.UUID]bool
 	return listed, nil
 }
 
+// uploadedByPath is whether each of files the catalog lists is uploaded. One
+// in lost_segments counts as listed and not uploaded.
+func (r *SegmentRepository) uploadedByPath(files []localSegment) (map[string]bool, error) {
+	uploaded := make(map[string]bool, len(files))
+	db, err := storage.OpenDb()
+	if err != nil {
+		return nil, err
+	}
+	type owner struct {
+		projectID uuid.UUID
+		stream    string
+	}
+	paths := map[owner][]string{}
+	for _, file := range files {
+		key := owner{file.projectID, file.stream}
+		paths[key] = append(paths[key], file.path)
+	}
+	for key, own := range paths {
+		var rows []struct {
+			Path     string
+			Uploaded bool
+		}
+		err := db.Model(&SegmentRecord{}).
+			Select("path, uploaded_at IS NOT NULL AND coalesce(object_key, '') <> '' AS uploaded").
+			Where("project_id = ? AND stream = ? AND path IN ?", key.projectID, key.stream, own).
+			Scan(&rows).Error
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			uploaded[row.Path] = row.Uploaded
+		}
+		var lost []string
+		err = db.Table("lost_segments").
+			Where("project_id = ? AND stream = ? AND path IN ?", key.projectID, key.stream, own).
+			Pluck("path", &lost).Error
+		if err != nil {
+			return nil, err
+		}
+		for _, path := range lost {
+			uploaded[path] = false
+		}
+	}
+	return uploaded, nil
+}
+
 // DeleteRecords removes segment catalog rows only; callers delete the Parquet
 // files and uploaded objects themselves.
 func (r *SegmentRepository) DeleteRecords(records []*SegmentRecord) error {
