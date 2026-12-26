@@ -21,7 +21,7 @@ from values.
   integrity audit. Its memory limit is 3 GiB: DuckDB is capped at
   1 GB for compaction and 1 GB for its own searches (quota cutoffs, correlation).
 - `obzly-querier` (`deployment-querier.yaml`): `SERVICE_MODE=querier`, `replicas: 2`, query
-  executors with a 20 Gi `emptyDir` segment cache. Stateless, so they suit Spot nodes.
+  executors with a 16 GiB segment cache on a 28 Gi `emptyDir`. Stateless, so they suit Spot nodes.
 - `networkpolicy-querier.yaml`: only `obzly-api` pods may reach the executors' result port
   (`4319`); metrics (`9464`) stay open to scrapers. Needs a CNI that enforces NetworkPolicy.
 - `service.yaml`: points only at `obzly-api`'s pods.

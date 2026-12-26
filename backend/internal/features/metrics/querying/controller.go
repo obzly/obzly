@@ -234,6 +234,10 @@ func (c *MetricQueryController) handleError(ctx *gin.Context, err error) {
 		ctx.JSON(http.StatusRequestTimeout, gin.H{"error": "the query timed out: narrow the time range"})
 		return
 	}
+	if message, refused := query.BudgetRefusal(err); refused {
+		ctx.JSON(http.StatusUnprocessableEntity, gin.H{"error": message, "code": "QUERY_TOO_LARGE"})
+		return
+	}
 	switch err.Error() {
 	case "insufficient permissions to access project metrics":
 		ctx.JSON(http.StatusForbidden, gin.H{"error": err.Error()})

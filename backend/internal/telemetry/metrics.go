@@ -81,6 +81,48 @@ var (
 		Buckets:   latencyBuckets,
 	}, []string{"method", "code"})
 
+	DuckDBReopened = factory.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "duckdb_reopened_total",
+		Help: "DuckDB databases replaced after an internal error invalidated them, by handle. " +
+			"Queries recover by themselves; a count that keeps rising means a query keeps breaking DuckDB.",
+	}, []string{"handle"})
+
+	DashboardWarmPanels = factory.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "dashboard_warm_panels_total",
+		Help: "SQL, span and metric panels of dashboards marked Keep fast, by result: ok, error (failed or cut " +
+			"off), skipped (takes longer than a pass has left).",
+	}, []string{"result"})
+
+	SpillDiskUsed = factory.NewGauge(prometheus.GaugeOpts{
+		Namespace: namespace,
+		Name:      "spill_disk_used_bytes",
+		Help:      "Disk DuckDB's spill files take on this replica, over all handles.",
+	})
+	ScratchDiskUsed = factory.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: namespace,
+		Name:      "scratch_disk_used_bytes",
+		Help: "Disk this replica's data volume takes under SCRATCH_DISK_LIMIT: the segment cache, spill files " +
+			"(or what is reserved for them), query job results and everything else (on a worker, segment files).",
+	}, []string{"kind"})
+	ScratchDiskLimit = factory.NewGauge(prometheus.GaugeOpts{
+		Namespace: namespace,
+		Name:      "scratch_disk_limit_bytes",
+		Help:      "SCRATCH_DISK_LIMIT; a pod whose data volume passes it is evicted.",
+	})
+	LocalSegmentsFreed = factory.NewCounter(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "local_segments_freed_bytes_total",
+		Help:      "Local copies of uploaded segments deleted to stay under SCRATCH_DISK_LIMIT.",
+	})
+	SpillDiskBudget = factory.NewGauge(prometheus.GaugeOpts{
+		Namespace: namespace,
+		Name:      "spill_disk_budget_bytes",
+		Help: "Most disk DuckDB's spill files may take together (SPILL_DISK_BUDGET, " +
+			"or less under SCRATCH_DISK_LIMIT).",
+	})
+
 	IngestRelayRequests = factory.NewCounterVec(prometheus.CounterOpts{
 		Namespace: namespace,
 		Name:      "ingest_relay_requests_total",

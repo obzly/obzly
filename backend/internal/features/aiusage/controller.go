@@ -7,6 +7,7 @@ import (
 	"time"
 
 	users_middleware "obzly/internal/features/users/middleware"
+	"obzly/internal/query"
 	"obzly/internal/util/logger"
 	"obzly/internal/util/querylimit"
 
@@ -420,6 +421,10 @@ func (c *AIUsageController) GetSessionEvents(ctx *gin.Context) {
 }
 
 func (c *AIUsageController) handleError(ctx *gin.Context, err error) {
+	if message, refused := query.BudgetRefusal(err); refused {
+		ctx.JSON(http.StatusUnprocessableEntity, gin.H{"error": message, "code": "QUERY_TOO_LARGE"})
+		return
+	}
 	switch {
 	case errors.Is(err, ErrForbidden):
 		ctx.JSON(http.StatusForbidden, gin.H{"error": err.Error()})

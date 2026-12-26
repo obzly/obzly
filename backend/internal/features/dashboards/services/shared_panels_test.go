@@ -48,7 +48,7 @@ func Test_SharedPanelQuery_SQLPanelWhenTheProjectsSQLSlotsAreTaken_IsRefused(t *
 		Panel: dashboards_models.Panel{Type: dashboards_models.PanelTypeTable,
 			Source: dashboards_models.PanelSourceLogsSQL, SQL: "SELECT 1"},
 		TimeRange: &logs_core.TimeRangeDTO{From: &from, To: &to},
-	}, &userID)
+	}, userID)
 	require.ErrorIs(t, err, querylimit.ErrTooManyQueries)
 }
 
@@ -75,6 +75,32 @@ func Test_SharedPanelEntry_RequestsWithinOneStep_ShareAKey(t *testing.T) {
 	assert.Equal(t, base.Truncate(resultcache.MaxStep).Add(resultcache.MaxStep), *shaped.TimeRange.To)
 }
 
+// A metric panel with a wide step gets a new key every MaxStep, though its
+// range stays the same: under one key a warm found the last result about to
+// expire, ran nothing, and left every other step cold.
+func Test_SharedPanelEntry_WideStepMetricPanel_ChangesKeyEveryCacheStep(t *testing.T) {
+	projectID := uuid.New()
+	entry := func(to time.Time) (string, time.Duration) {
+		from := to.Add(-24 * time.Hour)
+		_, key, ttl := sharedPanelEntry(projectID, &dashboards_dto.PanelQueryRequestDTO{
+			Panel: dashboards_models.Panel{Type: dashboards_models.PanelTypeLine, BucketMs: 30 * 60 * 1000,
+				Source: dashboards_models.PanelSourceMetrics, PromQuery: "up"},
+			TimeRange: &logs_core.TimeRangeDTO{From: &from, To: &to}})
+		return key, ttl
+	}
+	base := time.Now().UTC().Truncate(30 * time.Minute).Add(2 * time.Second)
+	first, ttl := entry(base)
+	same, _ := entry(base.Add(4 * time.Minute))
+	next, _ := entry(base.Add(resultcache.MaxStep))
+	assert.Equal(t, first, same)
+	assert.NotEqual(t, first, next)
+	assert.LessOrEqual(t, ttl, resultcache.MaxStep)
+
+	_, _, unset := sharedPanelEntry(projectID, &dashboards_dto.PanelQueryRequestDTO{Panel: dashboards_models.Panel{
+		Source: dashboards_models.PanelSourceMetrics, PromQuery: "up", BucketMs: 30 * 60 * 1000}})
+	assert.Positive(t, unset, "without a time range")
+}
+
 // Warming asks for kept-warm SQL, span and metric panels over the last day as
 // the browser does, skipping log panels (their own warmer) and variables.
 func Test_WarmSharedOnce_RunsSQLSpanAndMetricPanels(t *testing.T) {
@@ -93,16 +119,37 @@ func Test_WarmSharedOnce_RunsSQLSpanAndMetricPanels(t *testing.T) {
 	w := &Warmer{
 		dashboards: keptWarm{{ProjectID: projectID, Tabs: dashboards_models.Tabs{{Panels: panels}}}},
 		now:        func() time.Time { return now },
-		shared: func(_ context.Context, project uuid.UUID, request *dashboards_dto.PanelQueryRequestDTO) error {
+		shared: func(_ context.Context, project uuid.UUID, request *dashboards_dto.PanelQueryRequestDTO) (time.Duration, error) {
 			require.Equal(t, projectID, project)
 			require.Equal(t, 24*time.Hour, request.TimeRange.To.Sub(*request.TimeRange.From))
 			ran = append(ran, request.Panel.ID)
 			buckets = append(buckets, request.Panel.BucketMs)
-			return nil
+			return time.Second, nil
 		},
+		costs:        memoryWarmCosts{},
+		sharedBudget: sharedWarmBudget,
 	}
 
 	require.NoError(t, w.WarmSharedOnce(context.Background()))
 	assert.Equal(t, []string{"sql", "spans", "metrics"}, ran)
 	assert.Equal(t, []int64{0, 30 * 60 * 1000, 30 * 60 * 1000}, buckets)
+}
+
+// The warmer learns how long a panel ran, and that a kept result ran nothing.
+func Test_WarmSharedPanel_ReportsHowLongItRanHere(t *testing.T) {
+	s := &DashboardService{results: resultcache.New(cache.GetCache())}
+	to := time.Now().UTC()
+	from := to.Add(-time.Hour)
+	request := &dashboards_dto.PanelQueryRequestDTO{
+		Panel:     dashboards_models.Panel{Type: dashboards_models.PanelTypeLine, Source: dashboards_models.PanelSourceSpans},
+		TimeRange: &logs_core.TimeRangeDTO{From: &from, To: &to},
+	}
+	projectID := uuid.New()
+	_, key, _ := sharedPanelEntry(projectID, request)
+	require.NoError(t, cache.GetCache().Do(context.Background(),
+		cache.GetCache().B().Set().Key(key).Value(`{"buckets":[]}`).Px(time.Minute).Build()).Error())
+
+	took, err := s.warmSharedPanel(context.Background(), projectID, request)
+	require.NoError(t, err)
+	assert.Zero(t, took)
 }

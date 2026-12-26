@@ -217,6 +217,20 @@ func Test_TailFiles_CoveredBatchNotReadYet_IsLeftOutWhenRead(t *testing.T) {
 // A flood of batches of the separate stream is neither decoded nor returned
 // for a query on the others, and those read once are not read again; the
 // separate stream's own tail has only them.
+// A refresh still running when the replica closed its broker connection
+// crashed the process, with the requests it was finishing.
+func Test_TailRead_AfterTheBrokerConnectionClosed_ReturnsAnError(t *testing.T) {
+	client := startTailBroker(t)
+	project := uuid.New()
+	publish(t, client, project, "a")
+	tail := newTestTail(t, &fakeDeltas{})
+	broker.ShutdownDefault()
+
+	_, _, err := tail.read(context.Background(), project, 1, 0, 1<<20)
+
+	require.ErrorIs(t, err, errBrokerClosed)
+}
+
 func Test_TailFiles_SeparateStream_EachTailHoldsOnlyItsOwnBatches(t *testing.T) {
 	client := startTailBroker(t)
 	deltas := &fakeDeltas{alsoOther: true}

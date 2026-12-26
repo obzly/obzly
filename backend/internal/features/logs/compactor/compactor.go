@@ -110,9 +110,13 @@ func (c *LogCompactor) CompactSmallSegments(projectID uuid.UUID) (*CompactionRes
 
 	var mergeErrs []error
 	var sourceRollups []*segments.SegmentRecord // listed at the pass's first cold merge
+	release := func() {}
+	defer func() { release() }()
 	for _, planned := range plan.Merges {
 		group := planned.Records
-		ready, err := segments.EnsureMergeFiles(context.Background(), c.segmentRepo, c.objectStore, group)
+		release() // the previous merge's files
+		var ready bool
+		release, ready, err = segments.EnsureMergeFiles(context.Background(), c.segmentRepo, c.objectStore, group)
 		if err != nil {
 			mergeErrs = append(mergeErrs, err)
 			continue

@@ -203,6 +203,7 @@ func (c *SpanCompactor) RollupSegments(projectID uuid.UUID) error {
 func (c *SpanCompactor) rollUp(
 	record *segments.SegmentRecord, tiers []rawTier,
 ) (map[string]*segments.SegmentRecord, error) {
+	defer segments.HoldLocalFiles(record)()
 	_, statErr := os.Stat(record.Path)
 	ready, err := segments.EnsureLocalFiles(context.Background(), c.objectStore, []*segments.SegmentRecord{record})
 	if err != nil {
@@ -238,6 +239,7 @@ func (c *SpanCompactor) rollUp(
 // deriveHours builds and records tier from one per-minute rollup,
 // downloading it (and removing the download afterwards) when it isn't local.
 func (c *SpanCompactor) deriveHours(minute *segments.SegmentRecord, tier derivedTier) error {
+	defer segments.HoldLocalFiles(minute)()
 	_, statErr := os.Stat(minute.Path)
 	ready, err := segments.EnsureLocalFiles(context.Background(), c.objectStore, []*segments.SegmentRecord{minute})
 	if err != nil {

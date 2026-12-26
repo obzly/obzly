@@ -44,6 +44,10 @@ func Test_MarkOrphansLost_MovesOldPendingSegmentsOfGoneWritersOnly(t *testing.T)
 	require.NoError(t, storage.GetDb().Raw("SELECT reason FROM lost_segments WHERE id IN ?",
 		[]uuid.UUID{orphan, unownedOrphan}).Scan(&reasons).Error)
 	require.Equal(t, []string{orphanReason, orphanReason}, reasons)
+	var withoutPath int64
+	require.NoError(t, storage.GetDb().Raw("SELECT count(*) FROM lost_segments WHERE id IN ? AND path = ''",
+		[]uuid.UUID{orphan, unownedOrphan}).Scan(&withoutPath).Error)
+	require.Zero(t, withoutPath)
 }
 
 func Test_HeartbeatWriter_AgainUpdatesLastSeen(t *testing.T) {

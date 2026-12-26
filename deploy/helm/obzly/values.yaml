@@ -335,6 +335,8 @@ api:
   # flushed): above the 170 s Logs query deadline, so a rollout or scale-down
   # doesn't cut queries off. The pod's termination grace covers it.
   requestGraceSeconds: 180
+  # The scratch volume (emptyDir). The pod splits it between the segment
+  # cache, DuckDB's spill files and query results (SCRATCH_DISK_LIMIT).
   dataSizeLimit: 20Gi
   # Postgres pool overrides for these pods (see database above).
   database: {}
@@ -360,7 +362,11 @@ api:
 worker:
   # More replicas share the 64 ingest/compaction shards per signal.
   replicas: 1
-  dataSizeLimit: 10Gi
+  # The data volume (emptyDir). Half of it is for segments being written and
+  # merged (up to 2 GB per merge), the rest for DuckDB's spill files and the
+  # segment cache; local copies of uploaded segments go when it fills
+  # (SCRATCH_DISK_LIMIT). 10Gi before 1.3.8.
+  dataSizeLimit: 20Gi
   # DuckDB threads a sorting compaction merge runs on (COMPACTION_THREADS);
   # other merges use one. Empty: the CPU limit in resources (rounded up), at
   # most 4.
@@ -385,7 +391,10 @@ querier:
   # Segment cache; most of dataSizeLimit (or persistence.size), leaving
   # room for downloads in flight and DuckDB's spill files.
   cacheSizeMB: 16384
-  dataSizeLimit: 20Gi
+  # The cache volume (emptyDir) without persistence: cacheSizeMB, 8 GB of
+  # spill files and a tenth kept free; the pod cuts the cache when they don't
+  # fit (SCRATCH_DISK_LIMIT). Raise it with cacheSizeMB. 20Gi before 1.3.8.
+  dataSizeLimit: 28Gi
   # On start each querier downloads its share of this many hours of data
   # (up to half the cache); 0 turns it off. Match your usual widest search.
   warmHours: 24

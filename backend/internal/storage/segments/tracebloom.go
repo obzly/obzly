@@ -102,8 +102,8 @@ func BackfillTraceBlooms(
 		}
 		present, err := backfillTraceBloom(ctx, blooms, store, record, workDir, timeout)
 		if err != nil {
-			if ctx.Err() != nil {
-				break // out of time: the next pass retries it
+			if ctx.Err() != nil || errors.Is(err, ErrScratchFull) {
+				break // out of time or room: the next pass retries it
 			}
 			logger.GetLogger().Warn("Failed to backfill a segment's trace filter - trace lookups will read it",
 				"segmentId", record.ID, "error", err)
@@ -122,6 +122,7 @@ func backfillTraceBloom(
 	ctx context.Context, blooms *TokenBlooms, store *ObjectStore, record *SegmentRecord, workDir string,
 	timeout time.Duration,
 ) (bool, error) {
+	defer HoldLocalFiles(record)()
 	path := record.Path
 	if !fileExists(path) {
 		path = filepath.Join(workDir, record.ID.String()+".parquet")

@@ -67,7 +67,12 @@ func Test_RemoteExecutor_CertWithoutIPAndServerNameSet_FetchesOverTLS(t *testing
 	serveExecutorTLS(t, client, filepath.Join(dir, "executor"), "secret", nil, serverTLS)
 
 	withoutName := query.NewRegistry(client.Conn, "secret", resultsClientTLS(t, caFile, ""), discard())
-	require.Eventually(t, func() bool { return len(withoutName.Executors()) == 1 }, 10*time.Second, 100*time.Millisecond)
+	require.Eventually(
+		t,
+		func() bool { return len(withoutName.Executors()) == 1 },
+		10*time.Second,
+		100*time.Millisecond,
+	)
 	require.ErrorContains(t, executeCount(withoutName, records, filepath.Join(dir, "a.parquet")), "certificate")
 
 	withName := query.NewRegistry(client.Conn, "secret", resultsClientTLS(t, caFile, serverName), discard())

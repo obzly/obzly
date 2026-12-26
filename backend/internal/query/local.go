@@ -47,6 +47,10 @@ func (e *LocalExecutor) ShipsLocalFiles() bool {
 // out; any other unreadable one fails it).
 func (e *LocalExecutor) Execute(ctx context.Context, fragment Fragment, resultPath string) error {
 	started := time.Now()
+	// The files stay in the cache until ctx ends: with the query's own, a
+	// fragment split for lack of room found its first half still in the way.
+	ctx, done := segments.StopWhenFull(ctx, fragment.QueryID, resultPath)
+	defer done()
 	files := append([]segments.ResolvedFile{}, fragment.LocalFiles...)
 	candidates := segments.SkipByTokens(ctx, e.store, e.cacheDir, fragment.Segments, fragment.Tokens)
 	telemetry.TokenFilterSkips.Add(float64(len(fragment.Segments) - len(candidates)))
@@ -85,7 +89,8 @@ func (e *LocalExecutor) Execute(ctx context.Context, fragment Fragment, resultPa
 	}()
 	copySQL := fmt.Sprintf("COPY (%s) TO '%s' (FORMAT PARQUET)", sqlText, strings.ReplaceAll(resultPath, "'", "''"))
 	if _, err := e.db.ExecContext(ctx, copySQL, args...); err != nil {
-		return fmt.Errorf("fragment %s: %w", fragment.ID, err)
+		segments.RemoveQueryFile(resultPath)
+		return fmt.Errorf("fragment %s: %w", fragment.ID, segments.StoppedForRoom(ctx, err))
 	}
 	return nil
 }

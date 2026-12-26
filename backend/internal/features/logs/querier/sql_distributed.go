@@ -749,7 +749,7 @@ func (q *LogQuerier) executeDecomposedSQL(
 	}, nil)
 	var budget *query.ScanBudgetError
 	switch {
-	case errors.As(err, &budget):
+	case errors.As(err, &budget), errors.Is(err, segments.ErrScratchFull):
 		return nil, err
 	case errors.Is(err, query.ErrNoData):
 		// No file: the sandbox answers an empty window (one row for a
@@ -785,7 +785,7 @@ func (q *LogQuerier) mergeDecomposed(
 	defer func() { _ = db.Close() }()
 	db.SetMaxOpenConns(1)
 	spillDir, err := segments.ConfigureBudgetedMemory(db, fmt.Sprintf("%dMB", admitted/1_000_000),
-		filepath.Join(q.queryDir, "spill"))
+		filepath.Join(q.queryDir, "spill"), 0)
 	if spillDir != "" {
 		defer func() { _ = os.RemoveAll(spillDir) }()
 	}

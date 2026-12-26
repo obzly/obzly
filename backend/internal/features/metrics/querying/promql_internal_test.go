@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	metrics_promql "obzly/internal/features/metrics/promql"
+	"obzly/internal/storage/segments"
 
 	"github.com/google/uuid"
 	"github.com/prometheus/prometheus/model/labels"
@@ -75,4 +76,12 @@ func Test_PromQLError_StorageFailure_IsA500WithoutItsCause(t *testing.T) {
 	require.ErrorIs(t, err, ErrPromQLFailed)
 	require.Equal(t, http.StatusInternalServerError, promQLErrorStatus(err))
 	require.Equal(t, ErrPromQLFailed.Error(), err.Error())
+}
+
+func Test_PromQLError_QueryFillsTheScratchDisk_SaysToNarrowIt(t *testing.T) {
+	err := promQLError(context.Background(), uuid.New(), fmt.Errorf("expanding series: %w", segments.ErrResultsFull))
+
+	require.ErrorIs(t, err, ErrPromQLTooLarge)
+	require.Contains(t, err.Error(), "narrow the time range")
+	require.Equal(t, http.StatusUnprocessableEntity, promQLErrorStatus(err))
 }

@@ -30,6 +30,7 @@ func MigrateLegacySegment(
 	dataDir string,
 	record *SegmentRecord,
 ) error {
+	defer HoldLocalFiles(record)()
 	source := record.Path
 	if _, err := os.Stat(source); err != nil {
 		if store == nil || record.ObjectKey == "" {

@@ -32,6 +32,11 @@ spec:
               value: "worker"
             - name: INGEST_BUFFER
               value: "jetstream"
+            {{- with .Values.worker.dataSizeLimit }}
+            # The pod can't see its emptyDir's limit; past it, it is evicted.
+            - name: SCRATCH_DISK_LIMIT
+              value: {{ . | quote }}
+            {{- end }}
             {{- with .Values.worker.compactionThreads }}
             - name: COMPACTION_THREADS
               value: {{ . | quote }}
