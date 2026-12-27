@@ -36466,6 +36466,10 @@ const docTemplate = `{
                 },
                 "messages": {
                     "type": "number"
+                },
+                "oldestSeconds": {
+                    "description": "OldestSeconds: how long the oldest batch has waited.",
+                    "type": "number"
                 }
             }
         },
@@ -36609,6 +36613,10 @@ const docTemplate = `{
                 "memoryUsedBytes": {
                     "description": "Resident memory against the container's limit (0: none).",
                     "type": "integer"
+                },
+                "readsCompressed": {
+                    "description": "ReadsCompressed: it reads compressed ingest batches (v1.3.9).",
+                    "type": "boolean"
                 },
                 "recent": {
                     "description": "Recent counts events over the last counterWindow.",
