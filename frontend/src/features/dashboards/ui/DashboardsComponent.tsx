@@ -558,7 +558,7 @@ export const DashboardsComponent = ({
             title={
               selected.keepWarm
                 ? 'Kept fast: the Site computes the logs panels for each hour as it ends, so the last day opens from the cache. Click to stop.'
-                : 'Keep fast: have the Site compute the logs panels for each hour as it ends, so the last day opens from the cache. Uses some background work every 10 minutes.'
+                : "Keep fast: have the Site compute the logs panels for each hour as it ends, so the last day opens from the cache. Other panels are refreshed every 5 minutes, quickest first, within 2.5 minutes shared by all of the Site's kept-fast dashboards; the rest run when opened. Uses some background work."
             }
           >
             <Button

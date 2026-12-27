@@ -1,9 +1,12 @@
 package dashboards_services
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -13,8 +16,10 @@ import (
 	dashboards_models "obzly/internal/features/dashboards/models"
 	logs_core "obzly/internal/features/logs/core"
 	"obzly/internal/query/resultcache"
+	"obzly/internal/telemetry"
 	"obzly/internal/util/leaderlock"
 	"obzly/internal/util/logger"
+	"obzly/internal/util/querylimit"
 
 	"github.com/google/uuid"
 )
@@ -33,6 +38,15 @@ const (
 	// sharedWarmDelay: shared panels warm this long after a step boundary,
 	// once the browser's aligned window is the next one.
 	sharedWarmDelay = 2 * time.Second
+	// sharedWarmBudget is how long a pass over the shared panels may run: half
+	// of what their results last. A pass that took longer than that kept a
+	// replica busy all day for results that had expired by the time they came.
+	sharedWarmBudget = resultcache.MaxStep / 2
+	// A panel that failed or didn't finish in a pass is tried again after
+	// sharedWarmRetryFirst, then after twice as long each time up to
+	// sharedWarmRetry: one bad run may be a blip, a slow panel stays slow.
+	sharedWarmRetryFirst = 2 * resultcache.MaxStep
+	sharedWarmRetry      = 6 * time.Hour
 )
 
 // niceBucketsMs mirrors the browser's NICE_INTERVALS_MS (bucketInterval.ts).
@@ -60,9 +74,20 @@ type Warmer struct {
 	aggregate func(context.Context, uuid.UUID, *logs_core.AggregationRequestDTO) error
 	now       func() time.Time
 	log       *slog.Logger
-	// shared runs a SQL, span or metric panel through the shared result
-	// cache (DashboardService.sharedPanelQuery, no user slot).
-	shared func(context.Context, uuid.UUID, *dashboards_dto.PanelQueryRequestDTO) error
+	// shared is DashboardService.warmSharedPanel.
+	shared func(context.Context, uuid.UUID, *dashboards_dto.PanelQueryRequestDTO) (time.Duration, error)
+	costs  warmCosts
+	// sharedBudget is sharedWarmBudget, less in tests.
+	sharedBudget time.Duration
+}
+
+// sharedWarmPanel is one panel of a shared pass.
+type sharedWarmPanel struct {
+	id          string
+	projectID   uuid.UUID
+	dashboardID uuid.UUID
+	request     *dashboards_dto.PanelQueryRequestDTO
+	cost        warmCost
 }
 
 var warmer = &Warmer{
@@ -73,10 +98,9 @@ var warmer = &Warmer{
 	},
 	func() time.Time { return time.Now().UTC() },
 	logger.GetLogger(),
-	func(ctx context.Context, projectID uuid.UUID, request *dashboards_dto.PanelQueryRequestDTO) error {
-		_, err := dashboardService.sharedPanelQuery(ctx, projectID, request, nil)
-		return err
-	},
+	dashboardService.warmSharedPanel,
+	valkeyWarmCosts{cache.GetCache()},
+	sharedWarmBudget,
 }
 
 func GetWarmer() *Warmer {
@@ -112,7 +136,8 @@ func (w *Warmer) Start(ctx context.Context) {
 }
 
 // WarmOnce runs every kept-warm dashboard's warmable panels once, one at a
-// time. A panel that fails is logged and skipped.
+// time, and one query once however many panels ask for it. A panel that
+// fails is logged and skipped.
 func (w *Warmer) WarmOnce(ctx context.Context) error {
 	dashboards, err := w.dashboards.ListKeptWarm()
 	if err != nil {
@@ -120,6 +145,7 @@ func (w *Warmer) WarmOnce(ctx context.Context) error {
 	}
 	// Ends on the last hour the cache takes, so every hour warmed is whole.
 	to := w.now().Add(-config.GetEnv().QueryCacheDelay).Truncate(time.Hour)
+	ran := map[string]bool{}
 	for _, dashboard := range dashboards {
 		for _, tab := range dashboard.Tabs {
 			for _, panel := range tab.Panels {
@@ -127,6 +153,11 @@ func (w *Warmer) WarmOnce(ctx context.Context) error {
 					if err := ctx.Err(); err != nil {
 						return err
 					}
+					id := resultcache.Key("warm-logs", dashboard.ProjectID, request)
+					if ran[id] {
+						continue
+					}
+					ran[id] = true
 					if err := w.aggregate(ctx, dashboard.ProjectID, request); err != nil {
 						w.log.Debug("Warming a dashboard panel failed", "dashboard", dashboard.ID,
 							"panel", panel.ID, "error", err)
@@ -158,15 +189,43 @@ func (w *Warmer) keepSharedWarm(ctx context.Context) {
 	}
 }
 
-// WarmSharedOnce runs every kept-warm dashboard's SQL, span and metric panels
-// over the last day once, as the browser asks for them, one at a time. A
-// panel that fails is logged and skipped.
+// WarmSharedOnce runs kept-warm dashboards' SQL, span and metric panels over
+// the last day once, as the browser asks for them, one at a time, for at most
+// sharedBudget, in warmCost.turn's order. A panel that doesn't fit in what is
+// left, or failed lately, is skipped, and runs when someone opens it.
 func (w *Warmer) WarmSharedOnce(ctx context.Context) error {
 	dashboards, err := w.dashboards.ListKeptWarm()
 	if err != nil {
 		return err
 	}
+	panels := w.sharedPanels(ctx, dashboards)
+	passCtx, cancel := context.WithTimeout(ctx, w.sharedBudget)
+	defer cancel()
+	deadline, _ := passCtx.Deadline()
+	for _, panel := range panels {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if left := time.Until(deadline); left <= 0 || panel.cost.Took > left || panel.cost.RetryAt.After(w.now()) {
+			telemetry.DashboardWarmPanels.WithLabelValues(telemetry.ResultSkipped).Inc()
+			continue
+		}
+		took, err := w.shared(passCtx, panel.projectID, panel.request)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		w.recordShared(ctx, panel, took, passCtx.Err() != nil, err)
+	}
+	return nil
+}
+
+// sharedPanels are the panels of a shared pass in the order they run, each
+// query once: two copies of a dashboard cost as much as one.
+func (w *Warmer) sharedPanels(ctx context.Context, dashboards []*dashboards_models.Dashboard) []sharedWarmPanel {
 	to := w.now()
+	var panels []sharedWarmPanel
+	var ids []string
+	seen := map[string]bool{}
 	for _, dashboard := range dashboards {
 		for _, tab := range dashboard.Tabs {
 			for _, panel := range tab.Panels {
@@ -174,17 +233,74 @@ func (w *Warmer) WarmSharedOnce(ctx context.Context) error {
 				if request == nil {
 					continue
 				}
-				if err := ctx.Err(); err != nil {
-					return err
+				// Its cache key over a fixed window: the same in every pass.
+				_, id, _ := sharedPanelEntry(dashboard.ProjectID, sharedWarmRequest(panel, time.Unix(0, 0).UTC()))
+				if seen[id] {
+					continue
 				}
-				if err := w.shared(ctx, dashboard.ProjectID, request); err != nil {
-					w.log.Debug("Warming a dashboard panel failed", "dashboard", dashboard.ID,
-						"panel", panel.ID, "error", err)
-				}
+				seen[id] = true
+				ids = append(ids, id)
+				panels = append(panels, sharedWarmPanel{
+					id: id, projectID: dashboard.ProjectID, dashboardID: dashboard.ID, request: request,
+				})
 			}
 		}
 	}
-	return nil
+	costs := w.costs.Get(ctx, ids)
+	for i := range panels {
+		panels[i].cost = costs[panels[i].id]
+	}
+	slices.SortStableFunc(panels, func(a, b sharedWarmPanel) int {
+		return cmp.Or(cmp.Compare(a.cost.turn(), b.cost.turn()), cmp.Compare(a.cost.Took, b.cost.Took))
+	})
+	return panels
+}
+
+// recordShared keeps what running panel showed for the next passes; cutOff:
+// the pass ended meanwhile.
+func (w *Warmer) recordShared(
+	ctx context.Context, panel sharedWarmPanel, took time.Duration, cutOff bool, err error,
+) {
+	if err == nil {
+		telemetry.DashboardWarmPanels.WithLabelValues(telemetry.ResultOK).Inc()
+		if took > 0 { // else its result was kept already
+			w.costs.Keep(ctx, panel.id, warmCost{Took: took})
+		}
+		return
+	}
+	telemetry.DashboardWarmPanels.WithLabelValues(telemetry.ResultError).Inc()
+	if took <= 0 || errors.Is(err, querylimit.ErrTooManyQueries) {
+		// Being run for someone who opened it, or this replica is busy.
+		w.log.Debug("Warming a dashboard panel failed", "dashboard", panel.dashboardID,
+			"panel", panel.request.Panel.ID, "error", err)
+		return
+	}
+	if cutOff && panel.cost == (warmCost{}) && took < w.sharedBudget/2 {
+		// New, and last in a full pass: it goes by how far it got next time,
+		// or a quick panel would only ever get the few seconds left over.
+		w.costs.Keep(ctx, panel.id, warmCost{Took: took, AtLeast: true})
+		return
+	}
+	now := w.now()
+	cost := panel.cost.failed(now)
+	w.costs.Keep(ctx, panel.id, cost)
+	w.log.Info("Keep fast leaves out a dashboard panel that failed or takes too long to refresh",
+		"dashboard", panel.dashboardID, "panel", panel.request.Panel.ID, "ranFor", took.Round(time.Millisecond),
+		"failures", cost.Failures, "retryIn", cost.RetryAt.Sub(now), "reason", warmFailureReason(cutOff, err))
+}
+
+// warmFailureReason is err for the log. The text of an error in the panel's
+// own query can quote a log's values (a failed cast), so it stays out.
+func warmFailureReason(cutOff bool, err error) string {
+	switch {
+	case cutOff:
+		return "not done when the pass ended"
+	case errors.Is(err, ErrPanelQueryFailed), errors.Is(err, logs_core.ErrSQLOutOfMemory),
+		errors.Is(err, context.DeadlineExceeded):
+		return err.Error()
+	default:
+		return "the panel's query is invalid"
+	}
 }
 
 // sharedWarmRequest is the request the browser sends for a SQL, span or

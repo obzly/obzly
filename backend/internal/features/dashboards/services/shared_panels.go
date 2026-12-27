@@ -22,41 +22,59 @@ var sharedSources = map[dashboards_models.PanelSource]bool{
 
 // sharedPanelQuery runs a SQL, span or metric panel once per aligned window
 // across replicas and keeps its result for one step (resultcache). The caller
-// has checked access. userID takes the user's panel slot while it runs here
-// (nil: a background warm, which takes none); a SQL panel also takes one of
-// its project's SQL slots.
+// has checked access. It takes the user's panel slot while it runs here; a
+// SQL panel also takes one of its project's SQL slots.
 func (s *DashboardService) sharedPanelQuery(
 	ctx context.Context,
 	projectID uuid.UUID,
 	request *dashboards_dto.PanelQueryRequestDTO,
-	userID *uuid.UUID,
+	userID uuid.UUID,
 ) (*dashboards_dto.PanelQueryResponseDTO, error) {
 	shaped, key, ttl := sharedPanelEntry(projectID, request)
 	return resultcache.DoJSON(ctx, s.results, key, ttl,
 		func(ctx context.Context) (*dashboards_dto.PanelQueryResponseDTO, error) {
-			if userID != nil {
-				release, err := s.panelQueryLimiter.Acquire(ctx, *userID)
+			release, err := s.panelQueryLimiter.Acquire(ctx, userID)
+			if err != nil {
+				return nil, err
+			}
+			defer release()
+			if shaped.Panel.EffectiveSource() == dashboards_models.PanelSourceLogsSQL {
+				release, err := s.sqlLimiter.AcquireFor(ctx, userID, projectID)
 				if err != nil {
 					return nil, err
 				}
 				defer release()
 			}
-			switch shaped.Panel.EffectiveSource() {
-			case dashboards_models.PanelSourceLogsSQL:
-				if userID != nil {
-					release, err := s.sqlLimiter.AcquireFor(ctx, *userID, projectID)
-					if err != nil {
-						return nil, err
-					}
-					defer release()
-				}
-				return s.executeSQLPanelQuery(ctx, projectID, shaped)
-			case dashboards_models.PanelSourceSpans:
-				return s.executeSpanPanelQuery(ctx, projectID, shaped)
-			default:
-				return s.executeMetricPanelQuery(ctx, projectID, shaped)
-			}
+			return s.executeSharedPanel(ctx, projectID, shaped)
 		})
+}
+
+// warmSharedPanel is sharedPanelQuery in the background: it takes no slots.
+// took is how long the panel ran here (0: its result was kept already).
+func (s *DashboardService) warmSharedPanel(
+	ctx context.Context, projectID uuid.UUID, request *dashboards_dto.PanelQueryRequestDTO,
+) (took time.Duration, err error) {
+	shaped, key, ttl := sharedPanelEntry(projectID, request)
+	_, err = resultcache.DoJSON(ctx, s.results, key, ttl,
+		func(ctx context.Context) (*dashboards_dto.PanelQueryResponseDTO, error) {
+			started := time.Now().UTC()
+			defer func() { took = time.Since(started) }()
+			return s.executeSharedPanel(ctx, projectID, shaped)
+		})
+	return took, err
+}
+
+func (s *DashboardService) executeSharedPanel(
+	ctx context.Context, projectID uuid.UUID, shaped *dashboards_dto.PanelQueryRequestDTO,
+) (*dashboards_dto.PanelQueryResponseDTO, error) {
+	switch shaped.Panel.EffectiveSource() {
+	case dashboards_models.PanelSourceLogsSQL:
+		return s.executeSQLPanelQuery(ctx, projectID, shaped)
+	case dashboards_models.PanelSourceSpans:
+		return s.executeSpanPanelQuery(ctx, projectID, shaped)
+	default:
+		return s.executeMetricPanelQuery(ctx, projectID, shaped)
+	}
 }
 
 // sharedPanelEntry is request as run for the cache (a SQL or span panel's
@@ -69,8 +87,17 @@ func sharedPanelEntry(
 	source := panel.EffectiveSource()
 	if source == dashboards_models.PanelSourceMetrics {
 		query, start, end, step := metricPanelRange(request)
-		return request, resultcache.Key("panel-metrics", projectID, query, start, end, step),
-			resultcache.TTL(end, max(step, resultcache.MinStep))
+		if step <= resultcache.MaxStep {
+			return request, resultcache.Key("panel-metrics", projectID, query, start, end, step),
+				resultcache.TTL(end, max(step, resultcache.MinStep))
+		}
+		// With a wider step the same range would keep its key for longer than
+		// its result: a warm found the last one about to expire, ran nothing,
+		// and left the panel cold until the next.
+		_, to := resolveMetricPanelTimeRange(request.TimeRange)
+		_, until := resultcache.Align(to, to, resultcache.MaxStep)
+		return request, resultcache.Key("panel-metrics", projectID, query, start, end, step, until),
+			resultcache.TTL(until, resultcache.MaxStep)
 	}
 	from, to := *request.TimeRange.From, *request.TimeRange.To
 	step := resultcache.Step(to.Sub(from))

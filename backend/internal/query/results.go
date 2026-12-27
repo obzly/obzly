@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"obzly/internal/storage/segments"
 	"obzly/internal/telemetry"
 
 	"github.com/google/uuid"
@@ -37,9 +38,11 @@ const (
 	// under gRPC's 4 MiB default message limit.
 	resultsShipMethod = "/obzly.query.v1.Results/Ship"
 	resultChunkBytes  = 1 << 20
-	// resultTTL: an unfetched result (its coordinator died) is removed
-	// after this.
-	resultTTL = 5 * time.Minute
+	// resultTTL: an unfetched result (its coordinator died or its query was
+	// cancelled) is removed after this. It is fetched as soon as it is done.
+	resultTTL = time.Minute
+	// shippedTTL is the same for a shipped file, whose fragment may queue.
+	shippedTTL = 5 * time.Minute
 )
 
 var resultsServiceDesc = grpc.ServiceDesc{
@@ -117,8 +120,8 @@ func startResultsServer(ctx context.Context, addr, dir, token string, tlsConfig 
 				server.GracefulStop()
 				return
 			case <-ticker.C:
-				removeExpiredResults(dir)
-				removeExpiredResults(shippedDir(dir))
+				removeExpiredResults(dir, resultTTL)
+				removeExpiredResults(shippedDir(dir), shippedTTL)
 			}
 		}
 	}()
@@ -329,18 +332,24 @@ func shippedDir(dir string) string {
 	return filepath.Join(dir, "shipped")
 }
 
-func removeExpiredResults(dir string) {
+func removeExpiredResults(dir string, ttl time.Duration) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
 	}
-	cutoff := time.Now().Add(-resultTTL)
+	cutoff := time.Now().Add(-ttl)
 	for _, entry := range entries {
 		if !strings.HasSuffix(entry.Name(), ".parquet") {
 			continue
 		}
+		path := filepath.Join(dir, entry.Name())
+		// DuckDB writes nothing until rows come out, so the file of a slow
+		// fragment looks as old as its start.
+		if segments.WritingQueryFile(path) {
+			continue
+		}
 		if info, err := entry.Info(); err == nil && info.ModTime().Before(cutoff) {
-			_ = os.Remove(filepath.Join(dir, entry.Name()))
+			_ = os.Remove(path)
 		}
 	}
 }

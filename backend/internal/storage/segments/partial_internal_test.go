@@ -79,11 +79,23 @@ func testResolvePartial(t *testing.T, bucketURL string) {
 	require.NoError(t, err)
 	assert.Equal(t, query(source, services), query(path, services))
 	assert.Equal(t, query(source, levels), query(path, levels), "earlier columns still there")
+	requireIndexMatchesDisk(t, cacheDir)
 
 	// Most of the bytes: whole download, and the partial copy goes.
 	_, err = resolvePartial(ctx, store, cacheDir, record, []string{"message"})
 	require.ErrorIs(t, err, errWholeFile)
 	assert.NoFileExists(t, path)
+	assert.Zero(t, cacheIndexFor(cacheDir).total(), "the dropped copy no longer counts")
+}
+
+// requireIndexMatchesDisk: the cache index knows what the files on disk take.
+func requireIndexMatchesDisk(t *testing.T, cacheDir string) {
+	t.Helper()
+	_, onDisk, err := listColdCache(cacheDir)
+	require.NoError(t, err)
+	require.Positive(t, onDisk)
+	// The walk also counts each file's short column list.
+	require.InDelta(t, onDisk, cacheIndexFor(cacheDir).total(), 1024)
 }
 
 func Test_ReferencedColumns_ColumnsTheSQLNames(t *testing.T) {

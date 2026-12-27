@@ -227,6 +227,15 @@ func Test_CompactSmallSegments_ASampledDaysOtherFileIsUnreadable_MergesTheDayWit
 			require.NoError(t, os.WriteFile(record.Path, data, 0o644))
 		}
 	}
+	remotely := func(
+		overwrite func(*testing.T, *segments.ObjectStore, *segments.SegmentRecord),
+	) func(*testing.T, *segments.ObjectStore, *segments.SegmentRecord) {
+		return func(t *testing.T, store *segments.ObjectStore, record *segments.SegmentRecord) {
+			overwrite(t, store, record)
+			require.NoError(t, store.Upload(context.Background(), record.ObjectKey, record.Path))
+			require.NoError(t, os.Remove(record.Path))
+		}
+	}
 	for _, tt := range []struct {
 		name     string
 		uploaded bool
@@ -234,6 +243,8 @@ func Test_CompactSmallSegments_ASampledDaysOtherFileIsUnreadable_MergesTheDayWit
 	}{
 		{"damaged file", false, overwrite(func(size int) int { return size })},
 		{"damaged data, intact footer", false, overwrite(func(size int) int { return size / 3 })},
+		{"damaged object", true, remotely(overwrite(func(size int) int { return size }))},
+		{"damaged object, intact footer", true, remotely(overwrite(func(size int) int { return size / 3 }))},
 		{"gone without object storage", false,
 			func(t *testing.T, _ *segments.ObjectStore, record *segments.SegmentRecord) {
 				require.NoError(t, os.Remove(record.Path))
@@ -299,6 +310,94 @@ func Test_CompactSmallSegments_ASampledDaysOtherFileIsUnreadable_MergesTheDayWit
 				"the trace running in the broken file's time stays whole, the others are sampled")
 		})
 	}
+}
+
+// A sampled day downloaded whole filled a worker's volume.
+func Test_CompactSmallSegments_ASampledDaysOtherFileIsRemote_ListsItsTracesOnly(t *testing.T) {
+	test_utils.UseIsolatedSegmentWriter(t)
+	dataDir := t.TempDir()
+	projectID := uuid.New()
+	day := time.Now().UTC().AddDate(0, 0, -3).Truncate(24 * time.Hour)
+	failed := plainSpan(projectID, "failed", day.Add(time.Hour))
+	failed.StatusCode = spans_core.StatusCodeError
+	flushSpans(t, dataDir, projectID, failed)
+	repo := &segments.SegmentRepository{}
+	other, err := repo.ListByProject(projectID, "spans")
+	require.NoError(t, err)
+	require.Len(t, other, 1)
+	require.NoError(t, repo.SetLevel(other, segments.LevelCold))
+	flushSpans(t, dataDir, projectID,
+		plainSpan(projectID, "failed", day.Add(5*time.Hour)), plainSpan(projectID, "plain", day.Add(6*time.Hour)))
+	store, err := segments.NewObjectStore(context.Background(), "mem://")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	_, err = spans_uploader.NewSpanUploader(store).UploadPending(context.Background(), 10)
+	require.NoError(t, err)
+	records, err := repo.ListByProject(projectID, "spans")
+	require.NoError(t, err)
+	require.Len(t, records, 2)
+	for _, record := range records {
+		if record.ID != other[0].ID {
+			require.NoError(t, repo.SetLevel([]*segments.SegmentRecord{record}, segments.LevelCompacted))
+		}
+	}
+	require.NoError(t, os.Remove(other[0].Path))
+	compactor, err := spans_compactor.NewSpanCompactor(dataDir, spans_compactor.WithObjectStore(store))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = compactor.Close() })
+
+	result, err := compactor.CompactSmallSegments(projectID, spans_core.SpanSampling{Rate: 1e-6})
+
+	require.NoError(t, err)
+	require.Equal(t, 1, result.MergedGroups)
+	require.NoFileExists(t, other[0].Path)
+	left, err := filepath.Glob(filepath.Join(dataDir, "kept_traces", projectID.String(), "*"))
+	require.NoError(t, err)
+	require.Len(t, left, 1, "only the list of its traces stays, for the day's next merge")
+	require.NoError(t, repo.DeleteRecords(other))
+	require.Equal(t, map[string]int{"failed": 1}, spansPerTrace(t, projectID), "its error keeps the trace")
+}
+
+// A crash of the node can leave a list empty, which failed every retry.
+func Test_CompactSmallSegments_ATraceListIsDamaged_MakesItAgain(t *testing.T) {
+	dataDir := t.TempDir()
+	projectID := uuid.New()
+	day := time.Now().UTC().AddDate(0, 0, -3).Truncate(24 * time.Hour)
+	failed := plainSpan(projectID, "failed", day.Add(time.Hour))
+	failed.StatusCode = spans_core.StatusCodeError
+	flushSpans(t, dataDir, projectID, failed)
+	repo := &segments.SegmentRepository{}
+	other, err := repo.ListByProject(projectID, "spans")
+	require.NoError(t, err)
+	require.NoError(t, repo.SetLevel(other, segments.LevelCold))
+	compactor, err := spans_compactor.NewSpanCompactor(dataDir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = compactor.Close() })
+	merge := func(at time.Duration) (*spans_compactor.CompactionResult, error) {
+		flushSpans(t, dataDir, projectID, plainSpan(projectID, "failed", day.Add(at)))
+		records, err := repo.ListByProject(projectID, "spans")
+		require.NoError(t, err)
+		for _, record := range records {
+			if record.Level != segments.LevelCold {
+				require.NoError(t, repo.SetLevel([]*segments.SegmentRecord{record}, segments.LevelCompacted))
+			}
+		}
+		return compactor.CompactSmallSegments(projectID, spans_core.SpanSampling{Rate: 1e-6})
+	}
+	_, err = merge(5 * time.Hour)
+	require.NoError(t, err)
+	lists, err := filepath.Glob(filepath.Join(dataDir, "kept_traces", projectID.String(), "*.parquet"))
+	require.NoError(t, err)
+	require.Len(t, lists, 1)
+	require.NoError(t, os.Truncate(lists[0], 0))
+
+	_, err = merge(6 * time.Hour)
+	require.Error(t, err)
+	result, err := compactor.CompactSmallSegments(projectID, spans_core.SpanSampling{Rate: 1e-6})
+
+	require.NoError(t, err)
+	require.Equal(t, 1, result.MergedGroups)
+	require.Equal(t, map[string]int{"failed": 3}, spansPerTrace(t, projectID))
 }
 
 // restoringPublisher restores a file once a merge is uploaded.
@@ -372,6 +471,8 @@ func Test_CompactSmallSegments_ASampledDaysOtherFileCannotBeFetched_IsAnOutageFo
 	}
 	require.NoError(t, storage.GetDb().Exec(
 		"UPDATE stream_segments SET compaction_retry_at = NULL WHERE project_id = ?", projectID).Error)
+	require.NoError(t, os.WriteFile(lost.Path, []byte("not parquet"), 0o644))
+	require.NoError(t, store.Upload(context.Background(), lost.ObjectKey, lost.Path))
 	require.NoError(t, os.Remove(lost.Path))
 	require.NoError(t, os.MkdirAll(filepath.Join(lost.Path+".tmp", "in the way"), 0o755))
 	compactor, err := spans_compactor.NewSpanCompactor(dataDir, spans_compactor.WithObjectStore(store))

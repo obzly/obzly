@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	_ "gocloud.dev/blob/memblob"
 )
@@ -84,6 +85,46 @@ func Test_ResolvePartial_WhenTheDiskIsShortOfRoom_KeepsTheFileItExtends(t *testi
 
 	require.NoError(t, err)
 	require.Equal(t, query(source), query(path))
+}
+
+// Fetching a small column of a large segment into a full cache evicts about
+// what it takes, not the segment's size.
+func Test_ResolvePartial_WhenTheCacheIsFull_EvictsOnlyWhatItNeeds(t *testing.T) {
+	partialMinSize = 0
+	t.Cleanup(func() { partialMinSize = defaultPartialMinSize })
+	ctx := context.Background()
+	store, err := NewObjectStore(ctx, "mem://")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	db, err := sql.Open("duckdb", "")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	source := filepath.Join(t.TempDir(), "segment.parquet")
+	_, err = db.Exec(`COPY (SELECT ['info', 'warn', 'error'][1 + i % 3] AS level,
+		(SELECT string_agg(md5((i * 31 + x)::VARCHAR), '') FROM range(30) r(x)) AS message
+		FROM range(20000) t(i)) TO '` + source + `' (FORMAT PARQUET, ROW_GROUP_SIZE 4096)`)
+	require.NoError(t, err)
+	info, err := os.Stat(source)
+	require.NoError(t, err)
+	record := &SegmentRecord{ID: uuid.New(), ProjectID: uuid.New(), Stream: "logs", Path: "/nowhere/x.parquet",
+		ObjectKey: "logs/full.parquet", SizeBytes: info.Size(), SchemaVersion: CurrentSchemaVersion}
+	require.NoError(t, store.Upload(ctx, record.ObjectKey, source))
+	cacheDir := t.TempDir()
+	const files, each = 16, 256 << 10
+	for i := range files {
+		path := filepath.Join(cacheDir, fmt.Sprintf("old-%d.parquet", i))
+		require.NoError(t, os.WriteFile(path, make([]byte, each), 0o644))
+	}
+	require.Greater(t, info.Size(), int64(files*each), "the whole segment would take the whole cache")
+	scratch.Store(&ScratchShares{Limit: 1 << 30, Cache: files * each})
+	t.Cleanup(func() { scratch.Store(nil) })
+
+	_, err = resolvePartial(ctx, store, cacheDir, record, []string{"level"})
+	require.NoError(t, err)
+	left, err := filepath.Glob(filepath.Join(cacheDir, "old-*.parquet"))
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, len(left), files-2)
+	assert.Less(t, len(left), files)
 }
 
 // fakeFullDisk reports a disk with no free space, so every download tries

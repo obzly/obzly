@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sync"
+	"time"
 
 	"github.com/cespare/xxhash/v2"
 )
@@ -424,6 +425,14 @@ func localFilter(
 	}
 	if err := store.Download(ctx, record.ObjectKey+suffix, cached); err != nil {
 		return "", fmt.Errorf("failed to download segment filter: %w", err)
+	}
+	noteCacheWrite(cacheDir, cached, time.Now())
+	// A search over many segments fetches GBs of filters. An evicted one only
+	// means its segment is read.
+	if scratch.Load() != nil {
+		if done, err := makeRoom(cacheDir, 0); err == nil {
+			done()
+		}
 	}
 	return cached, nil
 }

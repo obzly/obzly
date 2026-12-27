@@ -70,6 +70,9 @@ const (
 	// resultMemoryLimit caps the DuckDB handles that write and read results.
 	resultMemoryLimit = "512MB"
 	resultThreads     = 2
+	// resultMaxSpill: writing a result streams, and reading one sorts at
+	// most QUERY_JOB_RESULT_MAX_MB; more would hold spill room SQL needs.
+	resultMaxSpill = 2_000_000_000
 	// usageCacheFor: how long a measured disk usage stands for new starts.
 	usageCacheFor = 10 * time.Second
 	// uploadTimeout bounds one result's upload.
@@ -376,7 +379,7 @@ func (r *resultStore) query(ctx context.Context, job *Job, statement string) (*P
 	}
 	defer func() { _ = db.Close() }()
 	db.SetMaxOpenConns(1)
-	spillDir, err := segments.ConfigureBudgetedMemory(db, limit, filepath.Join(r.dir, "spill"))
+	spillDir, err := segments.ConfigureBudgetedMemory(db, limit, filepath.Join(r.dir, "spill"), 0)
 	if spillDir != "" {
 		defer func() { _ = os.RemoveAll(spillDir) }()
 	}
@@ -498,7 +501,7 @@ func openResultDB(spillRoot string) (*sql.DB, func(), error) {
 		return nil, nil, fmt.Errorf("failed to open duckdb: %w", err)
 	}
 	db.SetMaxOpenConns(1)
-	spillDir, err := segments.ConfigureMemory(db, resultMemoryLimit, spillRoot)
+	spillDir, err := segments.ConfigureBudgetedMemory(db, resultMemoryLimit, spillRoot, resultMaxSpill)
 	closeDB := func() {
 		_ = db.Close()
 		if spillDir != "" {

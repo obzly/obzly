@@ -77,30 +77,35 @@ var selectsAll = regexp.MustCompile(`(?i)select\s+(distinct\s+)?\*|,\s*\*\s*(,|f
 // partialLocks serializes work on one partial file within this process.
 var partialLocks sync.Map // path -> *sync.Mutex
 
-// metadataDB reads Parquet footers (parquet_metadata); footerOpened tells
+// footerHandle reads Parquet footers (parquet_metadata); footerOpened tells
 // the memory budget it is registered already.
 var (
-	metadataOnce sync.Once
-	metadataDB   *sql.DB
-	errMetadata  error
+	footerMu     sync.Mutex
+	footerHandle *Handle
 	footerOpened atomic.Bool
 )
 
+// footerDB opens the footer handle on first use. It spills under the OS temp
+// directory: a wide segment's footer can outgrow metadataMemoryLimit, and
+// DuckDB's own default, .tmp in the working directory, is read-only in a pod.
 func footerDB() (*sql.DB, error) {
-	metadataOnce.Do(func() {
-		metadataDB, errMetadata = sql.Open("duckdb", "")
-		if errMetadata != nil {
-			return
+	footerMu.Lock()
+	defer footerMu.Unlock()
+	if footerHandle == nil {
+		handle, err := OpenHandle(HandleOptions{
+			Kind: "parquet_footer", MemoryLimit: metadataMemoryLimit, Threads: metadataThreads,
+			MaxSpill: metadataMaxSpill,
+			// Per process: NewSpillDir clears what an earlier run left.
+			SpillRoot: filepath.Join(os.TempDir(), fmt.Sprintf("obzly-footer-spill-%d", os.Getpid())),
+		})
+		if err != nil {
+			return nil, err
 		}
-		metadataDB.SetMaxOpenConns(2)
-		if errMetadata = SetHandleLimits(metadataDB, metadataMemoryLimit, metadataThreads); errMetadata != nil {
-			_ = metadataDB.Close()
-			return
-		}
-		telemetry.RegisterDuckDB("parquet_footer", metadataDB, MemoryLimitBytes(metadataMemoryLimit))
+		handle.DB.SetMaxOpenConns(2)
+		footerHandle = handle
 		footerOpened.Store(true)
-	})
-	return metadataDB, errMetadata
+	}
+	return footerHandle.DB, nil
 }
 
 // errWholeFile: this read is better served by downloading the file whole.
@@ -135,7 +140,8 @@ func resolvePartial(
 		telemetry.QueryPartialReads.WithLabelValues(record.Stream, "cached").Inc()
 		return path, nil
 	}
-	makeRoom(cacheDir, record.SizeBytes)
+	// However this ends, the index learns what the file takes now.
+	defer func() { noteCacheWrite(cacheDir, path, time.Now()) }()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return "", err
 	}
@@ -144,7 +150,6 @@ func resolvePartial(
 		return "", err
 	}
 	defer func() { _ = file.Close() }()
-	noteCacheUse(cacheDir, path, time.Now())
 
 	if !have[footerKey] {
 		have = map[string]bool{}
@@ -170,6 +175,13 @@ func resolvePartial(
 		_ = os.Remove(path + partialMeta)
 		return "", errWholeFile
 	}
+	// Only what is fetched, not the segment's size: a cache at its limit
+	// would lose hundreds of MB of other files for one small column.
+	done, err := makeRoom(cacheDir, needed)
+	if err != nil {
+		return "", err
+	}
+	defer done()
 	group, groupCtx := errgroup.WithContext(ctx)
 	group.SetLimit(partialFetchers)
 	for _, r := range ranges {
@@ -195,7 +207,8 @@ func resolvePartial(
 // FetchColumns writes record's object to path as a sparse file holding only
 // its footer and columns' chunks, which DuckDB reads those columns from:
 // for work outside the query cache reading a column or two of a cold
-// segment (a filter backfill), at a fraction of the download.
+// segment (a filter backfill), at a fraction of the download. ErrScratchFull
+// when a worker's volume has no room for them.
 func FetchColumns(ctx context.Context, store *ObjectStore, record *SegmentRecord, columns []string, path string) error {
 	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644)
 	if err != nil {
@@ -208,9 +221,14 @@ func FetchColumns(ctx context.Context, store *ObjectStore, record *SegmentRecord
 	if err := fetchFooter(ctx, store, record, file); err != nil {
 		return err
 	}
-	ranges, _, err := columnRanges(path, columns)
+	ranges, bytes, err := columnRanges(path, columns)
 	if err != nil {
 		return err
+	}
+	release, fits := makeRoomForSegments(ctx, bytes)
+	defer release()
+	if !fits {
+		return ErrScratchFull
 	}
 	group, groupCtx := errgroup.WithContext(ctx)
 	group.SetLimit(partialFetchers)

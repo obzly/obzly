@@ -526,7 +526,7 @@ func (q *LogQuerier) openLogsSandbox(
 	sandboxDB.SetMaxOpenConns(1)
 	// Before prepareLogsTable turns off external access (temp_directory
 	// can't be set after that). Each sandbox spills to its own directory.
-	spillDir, err := segments.ConfigureBudgetedMemory(sandboxDB, limit, filepath.Join(q.queryDir, "spill"))
+	spillDir, err := segments.ConfigureBudgetedMemory(sandboxDB, limit, filepath.Join(q.queryDir, "spill"), 0)
 	if err == nil {
 		err = segments.SetHandleLimits(sandboxDB, "", threads)
 	}
@@ -542,7 +542,7 @@ func (q *LogQuerier) openLogsSandbox(
 	sandbox := &logsSandbox{db: sandboxDB, spillDir: spillDir, release: release, planned: planned}
 	// Room for a table: its memory and its spill grant (none without a limit).
 	var room int64
-	if spillDir != "" {
+	if limit != "" {
 		room = segments.MemoryLimitBytes(limit) + segments.SpillGrant(spillDir)
 	}
 	sandbox.streamed, err = q.prepareLogsTable(ctx, sandboxDB, records, projectID, from, to, shape, room)
@@ -594,8 +594,11 @@ func (q *LogQuerier) prepareLogsTable(
 	}
 
 	// A large cold segment is fetched only for the columns the scan reads.
-	files := segments.ResolveFilesReading(ctx, q.objectStore, q.cacheDir, records,
+	files, err := segments.ResolveFilesReading(ctx, q.objectStore, q.cacheDir, records,
 		segments.ReferencedColumns(q.stream, scan))
+	if err != nil {
+		return false, err
+	}
 	paths := segments.AppendTail(ctx, q.tail, projectID, q.stream, records, from, to, files)
 	// ResolveFiles skips a segment it couldn't fetch: past the deadline
 	// that would silently be most of the range.
@@ -875,10 +878,12 @@ func userSQLError(err error) error {
 }
 
 // outOfMemoryError marks err as logs_core.ErrSQLOutOfMemory when DuckDB ran
-// out of the sandbox's memory, spilling included.
+// out of the sandbox's memory, spilling included, or the window's segments
+// don't fit on the scratch disk: a narrower query helps with both.
 func outOfMemoryError(err error) error {
 	var duckErr *duckdb.Error
-	if errors.As(err, &duckErr) && duckErr.Type == duckdb.ErrorTypeOutOfMemory {
+	if errors.Is(err, segments.ErrScratchFull) ||
+		errors.As(err, &duckErr) && duckErr.Type == duckdb.ErrorTypeOutOfMemory {
 		return fmt.Errorf("%w: %w", logs_core.ErrSQLOutOfMemory, err)
 	}
 	return err

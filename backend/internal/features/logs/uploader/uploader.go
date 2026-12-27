@@ -180,8 +180,8 @@ func (u *LogUploader) BackfillTokenBlooms(ctx context.Context, limit int, workDi
 			break
 		}
 		if err := u.backfillOne(ctx, record, workDir); err != nil {
-			if ctx.Err() != nil {
-				break // out of time: the next pass retries it
+			if ctx.Err() != nil || errors.Is(err, segments.ErrScratchFull) {
+				break // out of time or room: the next pass retries it
 			}
 			logger.GetLogger().Warn("Failed to backfill a segment's token filter - searches will scan it",
 				"segmentId", record.ID, "error", err)
@@ -194,8 +194,14 @@ func (u *LogUploader) BackfillTokenBlooms(ctx context.Context, limit int, workDi
 }
 
 func (u *LogUploader) backfillOne(ctx context.Context, record *segments.SegmentRecord, workDir string) error {
+	defer segments.HoldLocalFiles(record)()
 	path := record.Path
 	if _, err := os.Stat(path); err != nil {
+		release, err := segments.ReserveRoom(ctx, record.SizeBytes)
+		if err != nil {
+			return err
+		}
+		defer release()
 		path = filepath.Join(workDir, record.ID.String()+".parquet")
 		defer func() { _ = os.Remove(path) }()
 		downloadCtx, cancel := context.WithTimeout(ctx, segments.TransferTimeout(record.SizeBytes))

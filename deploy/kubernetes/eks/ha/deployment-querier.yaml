@@ -94,6 +94,9 @@ spec:
             # Most of the emptyDir below; least recently used segments go first.
             - name: COLD_CACHE_MAX_SIZE_MB
               value: "16384"
+            # The sizeLimit below, which the pod can't see; past it, it is evicted.
+            - name: SCRATCH_DISK_LIMIT
+              value: "28Gi"
           envFrom:
             - configMapRef:
                 name: obzly-config
@@ -129,6 +132,6 @@ spec:
       volumes:
         - name: data
           emptyDir:
-            sizeLimit: 20Gi
+            sizeLimit: 28Gi
         - name: tmp
           emptyDir: {}

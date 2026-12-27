@@ -1001,6 +1001,9 @@ func describe(err error, stopping, expired bool) (string, int) {
 		return err.Error(), 422
 	case errors.As(err, &budget):
 		return budget.Error() + "; narrow the time range or add filters", 422
+	case errors.Is(err, segments.ErrScratchFull):
+		message, _ := query.BudgetRefusal(err)
+		return message, 422
 	case errors.Is(err, logs_core.ErrSQLOutOfMemory):
 		return "the query needs more memory than this server has free; narrow the time range or select fewer rows", 422
 	case expired:

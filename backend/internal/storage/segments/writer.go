@@ -488,8 +488,10 @@ func (w *Writer) writeSegment(
 	defer func() { _ = writerHandle.release() }()
 	// The query tail empties its directory after opening its writers, and the
 	// shared spill directory may be in it; DuckDB creates only the last level.
-	if err := os.MkdirAll(writerHandle.spillDirectory(), 0o755); err != nil {
-		return nil, fmt.Errorf("failed to create the writer's spill directory: %w", err)
+	if spillDir := writerHandle.spillDirectory(); spillDir != "" {
+		if err := os.MkdirAll(spillDir, 0o755); err != nil {
+			return nil, fmt.Errorf("failed to create the writer's spill directory: %w", err)
+		}
 	}
 
 	ddl := w.createTableDDL(tempTable)
@@ -573,9 +575,9 @@ func (w *Writer) appendRows(db *sql.DB, tableName string, rows [][]any) (int, er
 
 	appended := 0
 	err = conn.Raw(func(driverConn any) error {
-		dconn, ok := driverConn.(driver.Conn)
-		if !ok {
-			return fmt.Errorf("unexpected driver connection type %T", driverConn)
+		dconn, err := duckConn(driverConn)
+		if err != nil {
+			return err
 		}
 
 		appender, err := duckdb.NewAppenderFromConn(dconn, "", tableName)

@@ -116,11 +116,29 @@ func IsOutOfMemory(err error) bool {
 	return strings.Contains(text, "Out of Memory") || strings.Contains(text, "max_temp_directory_size")
 }
 
+// needsSplit: halves of the query each need less memory or segments.
+func needsSplit(err error) bool {
+	return IsOutOfMemory(err) && !isResultsFull(err)
+}
+
+// isResultsFull: err is segments.ErrResultsFull, here or as text from an
+// executor.
+func isResultsFull(err error) bool {
+	return err != nil && strings.Contains(err.Error(), segments.ErrResultsFull.Error())
+}
+
+// isScratchFull is the same for segments.ErrScratchFull.
+func isScratchFull(err error) bool {
+	return err != nil && strings.Contains(err.Error(), segments.ErrScratchFull.Error())
+}
+
 // Fragment is one executor's share of a query. Args hold only plain values
 // (strings, numbers, bools, times) so a fragment can travel to a remote
 // executor; LocalFiles (the query-time tail) only ever run in-process.
 type Fragment struct {
-	ID         string
+	ID string
+	// QueryID is the same for all of a query's fragments on executors.
+	QueryID    string
 	Stream     string
 	Segments   []*segments.SegmentRecord
 	LocalFiles []segments.ResolvedFile
@@ -260,7 +278,7 @@ func NewCoordinator(
 
 // Query runs request and passes the final rows to scan, or returns
 // ErrNoData. Fragment results are removed afterwards.
-func (c *Coordinator) Query(ctx context.Context, request Request, scan func(*sql.Rows) error) error {
+func (c *Coordinator) Query(ctx context.Context, request Request, scan func(*sql.Rows) error) (err error) {
 	started := time.Now()
 	var planned int64
 	for _, record := range request.Segments {
@@ -304,7 +322,12 @@ func (c *Coordinator) Query(ctx context.Context, request Request, scan func(*sql
 	if err != nil {
 		return fmt.Errorf("failed to create query results directory: %w", err)
 	}
-	defer func() { _ = os.RemoveAll(queryDir) }()
+	ctx, done := segments.StopWhenFull(ctx, "", queryDir)
+	defer func() {
+		err = segments.StoppedForRoom(ctx, err)
+		_ = os.RemoveAll(queryDir)
+		done()
+	}()
 
 	// One fragment runs the final SQL itself, so its result is the answer:
 	// no merge, and a deep page isn't written out whole. A retry can split
@@ -323,24 +346,27 @@ func (c *Coordinator) Query(ctx context.Context, request Request, scan func(*sql
 		finalSQL, finalArgs = "SELECT * FROM "+ResultsPlaceholder, nil
 	}
 
+	queryID := uuid.NewString()
 	run := &fragmentRun{
-		coordinator: c, dir: queryDir, stream: request.Stream, sql: fragmentSQL, args: fragmentArgs,
+		coordinator: c, queryID: queryID, dir: queryDir, stream: request.Stream, sql: fragmentSQL, args: fragmentArgs,
 		tokens: request.Tokens, traceIDs: request.TraceIDs, timeout: fragmentTimeoutFor(ctx), folded: folded,
 	}
 	fragmentCtx, cancel := context.WithTimeout(ctx, run.timeout)
 	defer cancel()
+	run.stop = cancel
 	fragmentsStarted := time.Now()
 	slowest, slowestPart := run.executeAll(fragmentCtx, parts)
 	// A folded fragment that ran out of memory can't be bisected (its result
 	// is the answer): run its halves unfolded, merged by the final SQL.
-	if folded && IsOutOfMemory(errors.Join(run.errs...)) && splittable(parts[0]) && len(parts[0].segments) > 1 {
+	if folded && needsSplit(errors.Join(run.errs...)) && splittable(parts[0]) && len(parts[0].segments) > 1 {
 		telemetry.QueryFragmentRetries.Inc()
 		c.log.Warn("query ran out of memory in one fragment, splitting it", "stream", request.Stream,
 			"segments", len(parts[0].segments))
 		finalSQL, finalArgs = request.FinalSQL, request.FinalArgs
 		run = &fragmentRun{
-			coordinator: c, dir: queryDir, stream: request.Stream, sql: request.FragmentSQL,
+			coordinator: c, queryID: queryID, dir: queryDir, stream: request.Stream, sql: request.FragmentSQL,
 			args: request.FragmentArgs, tokens: request.Tokens, traceIDs: request.TraceIDs, timeout: run.timeout,
+			stop: cancel,
 		}
 		halves := bisect(parts[0])
 		parts = halves
@@ -365,6 +391,12 @@ func (c *Coordinator) Query(ctx context.Context, request Request, scan func(*sql
 		}
 	}()
 	if err := errors.Join(run.errs...); err != nil {
+		if isResultsFull(err) {
+			return segments.ErrResultsFull
+		}
+		if isScratchFull(err) { // from an executor it is only text
+			err = segments.ErrScratchFull
+		}
 		return fmt.Errorf("query fragment failed: %w", err)
 	}
 	if len(run.results) == 0 {
@@ -451,6 +483,7 @@ type part struct {
 // fragmentRun collects one query's fragment results.
 type fragmentRun struct {
 	coordinator *Coordinator
+	queryID     string
 	dir         string
 	stream      string
 	sql         string
@@ -460,6 +493,8 @@ type fragmentRun struct {
 	timeout     time.Duration
 	// folded: the one fragment runs the final SQL too (never split).
 	folded bool
+	// stop ends the fragments still running once the query can only fail.
+	stop context.CancelFunc
 
 	mu      sync.Mutex
 	results []string
@@ -606,6 +641,9 @@ func (r *fragmentRun) execute(ctx context.Context, p part, failed map[string]boo
 		ID: uuid.NewString(), Stream: r.stream, Segments: p.segments, LocalFiles: p.localFiles,
 		SQL: r.sql, Args: r.args, Tokens: r.tokens, TraceIDs: r.traceIDs,
 	}
+	if p.executor != nil { // in-process, its file is in the query's directory
+		fragment.QueryID = r.queryID
+	}
 	if r.timeout != fragmentTimeout {
 		fragment.Timeout = r.timeout
 	}
@@ -639,7 +677,7 @@ func (r *fragmentRun) execute(ctx context.Context, p part, failed map[string]boo
 		return
 	}
 	// Retried unchanged it would run out again: its halves each need less.
-	if IsOutOfMemory(err) && ctx.Err() == nil && !r.folded && splittable(p) && len(p.segments) > 1 {
+	if needsSplit(err) && ctx.Err() == nil && !r.folded && splittable(p) && len(p.segments) > 1 {
 		telemetry.QueryFragmentRetries.Inc()
 		executorID := "in-process"
 		if p.executor != nil {
@@ -655,10 +693,14 @@ func (r *fragmentRun) execute(ctx context.Context, p part, failed map[string]boo
 		telemetry.QueryStaleFragments.Inc()
 	}
 	// Stale segments are gone for every executor: only planning again helps.
-	if p.executor == nil || ctx.Err() != nil || stale {
+	// Results too large for one executor's disk are too large for this one's.
+	if p.executor == nil || ctx.Err() != nil || stale || isResultsFull(err) {
 		r.mu.Lock()
 		r.errs = append(r.errs, err)
 		r.mu.Unlock()
+		if isResultsFull(err) {
+			r.stop()
+		}
 		return
 	}
 	if p.fallback != nil {
@@ -931,12 +973,16 @@ func IsTimeout(err error) bool {
 	return errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "context deadline exceeded")
 }
 
-// BudgetRefusal is the user-facing message of a scan-budget refusal
-// anywhere in err's chain.
+// BudgetRefusal is the user-facing message of a scan-budget refusal, or of a
+// query too large for the scratch disk, anywhere in err's chain.
 func BudgetRefusal(err error) (string, bool) {
 	var refused *ScanBudgetError
 	if errors.As(err, &refused) {
 		return refused.Error(), true
+	}
+	if isScratchFull(err) || isResultsFull(err) {
+		return "the query reads or collects more data than this server has disk space for: " +
+			"narrow the time range or add filters", true
 	}
 	return "", false
 }

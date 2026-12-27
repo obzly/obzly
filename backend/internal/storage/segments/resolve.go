@@ -59,19 +59,26 @@ var downloadLocks sync.Map // path -> *sync.Mutex
 // catalog can still reference a segment that is gone (an interrupted delete,
 // a restored data directory), and losing its rows beats failing every query.
 func ResolveFiles(ctx context.Context, store *ObjectStore, cacheDir string, records []*SegmentRecord) []ResolvedFile {
-	return ResolveFilesReading(ctx, store, cacheDir, records, nil)
+	files, _ := ResolveFilesReading(ctx, store, cacheDir, records, nil)
+	return files
 }
 
 // ResolveFilesReading is ResolveFiles for a query reading only columns (nil:
 // all); a large cold segment is fetched column by column (partial.go).
+// ErrScratchFull fails it: those rows are there, for a narrower query.
 func ResolveFilesReading(
 	ctx context.Context, store *ObjectStore, cacheDir string, records []*SegmentRecord, columns []string,
-) []ResolvedFile {
+) ([]ResolvedFile, error) {
 	files, failed := resolveFiles(ctx, store, cacheDir, records, columns)
+	for _, failure := range failed {
+		if errors.Is(failure.err, ErrScratchFull) {
+			return nil, ErrScratchFull
+		}
+	}
 	for _, failure := range failed {
 		logSkipped(failure)
 	}
-	return files
+	return files, nil
 }
 
 // ResolveFilesChecked is ResolveFilesReading for a query fragment, which
@@ -155,7 +162,9 @@ func resolveFiles(
 			slots <- struct{}{}
 			defer func() { <-slots }()
 			// Held before fetching: a file downloaded for this query must not
-			// be evicted by a sibling download before the query holds it.
+			// be evicted by a sibling download before the query holds it, nor
+			// a local copy between finding it and reading it.
+			hold(record.Path)
 			hold(wholeCachePath(cacheDir, record))
 			hold(partialCachePath(cacheDir, record))
 			path, source, err := resolveDetached(ctx, func(fetchCtx context.Context) (string, string, error) {
@@ -206,27 +215,61 @@ func logSkipped(failure resolveFailure) {
 // EnsureLocalFiles puts every record's file at its catalog path (the same on
 // every replica), downloading ones another replica uploaded. False when one
 // is neither local nor uploaded yet, so the caller skips it this pass.
+//
+// Under a scratch limit it is also false when they don't fit: past the limit
+// the pod is evicted, with every other merge. The caller holds the files while
+// it reads them (HoldLocalFiles).
 func EnsureLocalFiles(ctx context.Context, store *ObjectStore, records []*SegmentRecord) (bool, error) {
+	release, ready, err := ensureLocalFiles(ctx, store, records, 0)
+	release()
+	return ready, err
+}
+
+// ensureLocalFiles is EnsureLocalFiles with room for output more bytes, kept
+// until release is called.
+func ensureLocalFiles(
+	ctx context.Context, store *ObjectStore, records []*SegmentRecord, output int64,
+) (release func(), ready bool, err error) {
+	defer HoldLocalFiles(records...)()
+	var missing []*SegmentRecord
+	var bytes int64
 	for _, record := range records {
-		if _, err := os.Stat(record.Path); err == nil {
+		if fileExists(record.Path) {
 			continue
 		}
 		if store == nil || record.ObjectKey == "" {
-			return false, nil
+			return func() {}, false, nil
 		}
+		missing = append(missing, record)
+		bytes += record.SizeBytes
+	}
+	releaseOutput, fits := makeRoomForSegments(ctx, output)
+	if !fits {
+		return releaseOutput, false, nil
+	}
+	downloaded, fits := makeRoomForSegments(ctx, bytes)
+	defer downloaded()
+	if !fits {
+		releaseOutput()
+		return releaseOutput, false, nil
+	}
+	for _, record := range missing {
 		// Download is not atomic; the rename keeps a partial file from
 		// passing for the segment. CleanupStaleTempFiles sweeps leftovers.
 		tempPath := record.Path + ".tmp"
 		if err := store.DownloadSized(ctx, record.ObjectKey, tempPath, record.SizeBytes); err != nil {
 			_ = os.Remove(tempPath)
-			return false, fmt.Errorf("failed to download segment %s: %w", record.ID, err)
+			releaseOutput()
+			return releaseOutput, false, fmt.Errorf("failed to download segment %s: %w", record.ID, err)
 		}
 		if err := os.Rename(tempPath, record.Path); err != nil {
 			_ = os.Remove(tempPath)
-			return false, fmt.Errorf("failed to place downloaded segment %s: %w", record.ID, err)
+			releaseOutput()
+			return releaseOutput, false, fmt.Errorf("failed to place downloaded segment %s: %w", record.ID, err)
 		}
 	}
-	return true, nil
+	useLocalSegments(records)
+	return releaseOutput, true, nil
 }
 
 // resolveFileReading is resolveFile, fetching a large cold segment column
@@ -241,6 +284,9 @@ func resolveFileReading(
 				path, err := resolvePartial(ctx, store, cacheDir, record, columns)
 				if err == nil {
 					return path, telemetry.SourcePartial, nil
+				}
+				if errors.Is(err, ErrScratchFull) {
+					return "", telemetry.SourceMissing, err
 				}
 				if !errors.Is(err, errWholeFile) {
 					logger.GetLogger().Warn("column-only read failed - downloading the segment whole",
@@ -293,7 +339,11 @@ func resolveFile(
 		_ = os.Remove(cachePath)
 	}
 
-	makeRoom(cacheDir, record.SizeBytes)
+	done, err := makeRoom(cacheDir, record.SizeBytes)
+	if err != nil {
+		return "", telemetry.SourceMissing, err
+	}
+	defer done()
 	if err := store.DownloadSized(ctx, record.ObjectKey, cachePath, record.SizeBytes); err != nil {
 		if IsNotFound(err) {
 			err = fmt.Errorf("%w: %w", errFileMissing, err)
@@ -302,7 +352,7 @@ func resolveFile(
 			"failed to download segment %s from object storage: %w", record.ID, err,
 		)
 	}
-	noteCacheUse(cacheDir, cachePath, time.Now())
+	noteCacheWrite(cacheDir, cachePath, time.Now())
 
 	return cachePath, telemetry.SourceObjectStore, nil
 }

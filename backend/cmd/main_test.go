@@ -13,6 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"obzly/internal/config"
+	"obzly/internal/storage/segments"
+
 	ginzip "github.com/gin-contrib/gzip"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -171,15 +174,17 @@ func Test_FrontendFallback_PathOutsideStaticDir_ServesIndexInstead(t *testing.T)
 }
 
 func Test_OpenQueryExecutorDB_CapsMemoryAndThreadsAndSpillsUnderTheGivenDir(t *testing.T) {
+	segments.SetMaxSpillSize("2GB")
+	t.Cleanup(func() { segments.SetMaxSpillSize(segments.DefaultMaxSpillSize) })
 	spillDir := filepath.Join(t.TempDir(), "query-results", "spill")
 
-	db, err := openQueryExecutorDB("819MB", spillDir, "2GB", 2)
+	handle, err := openQueryExecutorDB("819MB", spillDir, 2)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
+	t.Cleanup(func() { _ = handle.Close() })
 
 	var limit, tempDir, maxTemp string
 	var threads int
-	require.NoError(t, db.QueryRow(
+	require.NoError(t, handle.DB.QueryRow(
 		"SELECT current_setting('memory_limit'), current_setting('temp_directory'), "+
 			"current_setting('max_temp_directory_size'), current_setting('threads')",
 	).Scan(&limit, &tempDir, &maxTemp, &threads))
@@ -196,9 +201,9 @@ func Test_OpenQueryExecutorDB_RemovesSpillFilesLeftByAKilledExecutor(t *testing.
 	leftover := filepath.Join(spillDir, "duckdb_temp_storage_S32K-0.tmp")
 	require.NoError(t, os.WriteFile(leftover, []byte("spilled"), 0o644))
 
-	db, err := openQueryExecutorDB("819MB", spillDir, "2GB", 2)
+	handle, err := openQueryExecutorDB("819MB", spillDir, 2)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
+	t.Cleanup(func() { _ = handle.Close() })
 
 	require.NoFileExists(t, leftover)
 	require.DirExists(t, spillDir)
@@ -325,11 +330,12 @@ func Test_FrontendFallback_PrecompressedCopies_AreSentForTheAcceptedEncoding(t *
 func Test_FrontendFallback_RUMScript_IsServedToOtherSites(t *testing.T) {
 	staticDir := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(staticDir, "rum", "v1"), 0o750))
-	for name, content := range map[string]string{
-		"index.html": "<html></html>", "logo.png": "png",
-		"rum/v1/obzly-rum.js": "(function(){})()", "rum/v1/obzly-rum.js.br": "br-rum",
+	// In order: a compressed copy older than its file is ignored.
+	for _, file := range [][2]string{
+		{"index.html", "<html></html>"}, {"logo.png", "png"},
+		{"rum/v1/obzly-rum.js", "(function(){})()"}, {"rum/v1/obzly-rum.js.br", "br-rum"},
 	} {
-		require.NoError(t, os.WriteFile(filepath.Join(staticDir, name), []byte(content), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(staticDir, file[0]), []byte(file[1]), 0o600))
 	}
 	router := frontendRouter(staticDir)
 
@@ -410,4 +416,36 @@ func frontendRequest(router http.Handler, method, path, acceptEncoding string) *
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, request)
 	return recorder
+}
+
+func Test_ScratchOptions_FollowTheRole(t *testing.T) {
+	options := func(mode config.ServiceMode, limit, objectStorage string) (segments.ScratchOptions, bool) {
+		return scratchOptions(config.EnvVariables{
+			ServiceMode: mode, ScratchDiskLimit: limit, ObjectStorageURL: objectStorage,
+			ColdCacheMaxSizeMB: 100, QueryJobResultsTotalMB: 10, LogsDataDir: "/data",
+		})
+	}
+
+	api, ok := options(config.ServiceModeAPI, "20Gi", "s3://bucket")
+	require.True(t, ok)
+	assert.Equal(t, segments.ScratchOptions{
+		Size: "20Gi", DataDir: "/data", CacheMax: 100 << 20, Results: 10 << 20,
+	}, api)
+
+	worker, _ := options(config.ServiceModeWorker, "20Gi", "s3://bucket")
+	assert.True(t, worker.WritesSegments)
+	assert.Zero(t, worker.Results)
+	worker, _ = options(config.ServiceModeWorker, "20Gi", "")
+	assert.False(t, worker.WritesSegments, "without object storage its files are the only copy")
+
+	querier, _ := options(config.ServiceModeQuerier, "20Gi", "s3://bucket")
+	assert.True(t, querier.OneSpillingHandle)
+	assert.Zero(t, querier.Results)
+
+	for _, mode := range []config.ServiceMode{config.ServiceModeBroker, config.ServiceModeControlPlane} {
+		_, ok = options(mode, "20Gi", "s3://bucket")
+		assert.False(t, ok, mode)
+	}
+	_, ok = options(config.ServiceModeAPI, "", "s3://bucket")
+	assert.False(t, ok)
 }

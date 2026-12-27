@@ -294,7 +294,8 @@ func missingRollups(built map[string]map[string]*segments.SegmentRecord, record 
 // merge does (RecordCompactionAttempt).
 func (c *MetricCompactor) rollUp(record *segments.SegmentRecord, missing []string) error {
 	counted := []*segments.SegmentRecord{record}
-	ready, err := segments.EnsureMergeFiles(context.Background(), c.segmentRepo, c.objectStore, counted)
+	release, ready, err := segments.EnsureMergeFiles(context.Background(), c.segmentRepo, c.objectStore, counted)
+	defer release()
 	if err != nil {
 		return err
 	}
@@ -341,9 +342,13 @@ func (c *MetricCompactor) compactStream(projectID uuid.UUID, stream string, resu
 	}
 
 	var mergeErrs []error
+	release := func() {}
+	defer func() { release() }()
 	for _, planned := range plan.Merges {
 		group := planned.Records
-		ready, err := segments.EnsureMergeFiles(context.Background(), c.segmentRepo, c.objectStore, group)
+		release() // the previous merge's files
+		var ready bool
+		release, ready, err = segments.EnsureMergeFiles(context.Background(), c.segmentRepo, c.objectStore, group)
 		if err != nil {
 			mergeErrs = append(mergeErrs, err)
 			continue

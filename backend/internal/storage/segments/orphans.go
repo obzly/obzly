@@ -53,10 +53,11 @@ func markOrphansLost(stream string, projectID uuid.UUID, now time.Time) (int64, 
 				(s.writer_id IS NULL AND s.created_at < ?) OR
 				(s.writer_id IS NOT NULL AND s.created_at < ? AND NOT EXISTS (
 					SELECT 1 FROM segment_writers w WHERE w.id = s.writer_id AND w.last_seen_at > ?)))
-			RETURNING s.id, s.project_id, s.stream, s.object_key, s.row_count, s.size_bytes, s.min_time, s.max_time
+			RETURNING s.id, s.project_id, s.stream, s.object_key, s.row_count, s.size_bytes, s.min_time, s.max_time, s.path
 		)
-		INSERT INTO lost_segments (id, project_id, stream, object_key, row_count, size_bytes, min_time, max_time, reason)
-		SELECT id, project_id, stream, object_key, row_count, size_bytes, min_time, max_time, ? FROM orphans
+		INSERT INTO lost_segments
+			(id, project_id, stream, object_key, row_count, size_bytes, min_time, max_time, reason, path)
+		SELECT id, project_id, stream, object_key, row_count, size_bytes, min_time, max_time, ?, path FROM orphans
 		ON CONFLICT (id) DO NOTHING`,
 		stream, projectScope(projectID), projectScope(projectID),
 		now.Add(-unownedOrphanAge), now.Add(-orphanAge), now.Add(-writerGoneAfter), orphanReason)

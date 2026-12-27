@@ -27,8 +27,11 @@ var diskSpaceOf = diskSpace
 var makeRoomMu sync.Mutex
 
 // ColdCacheLimit is maxBytes, or coldCacheVolumeShare of the volume holding
-// cacheDir when that is less.
+// cacheDir or its part of the scratch limit when that is less.
 func ColdCacheLimit(cacheDir string, maxBytes int64) int64 {
+	if shares := scratch.Load(); shares != nil {
+		maxBytes = min(maxBytes, shares.Cache)
+	}
 	if total, _, ok := diskSpaceOf(existingDir(cacheDir)); ok && total > 0 {
 		return min(maxBytes, int64(float64(total)*coldCacheVolumeShare))
 	}
@@ -36,33 +39,62 @@ func ColdCacheLimit(cacheDir string, maxBytes int64) int64 {
 }
 
 // makeRoom evicts the least recently used cached files when downloading
-// need bytes would leave less than the reserve free. The periodic eviction
-// runs every 10 minutes; a querier's warm-up downloads gigabytes in seconds.
-func makeRoom(cacheDir string, need int64) {
-	short := shortOfRoom(cacheDir, need)
-	if short <= 0 {
-		return
+// need bytes would leave less than the reserve free, or take the cache past
+// its part of the scratch limit. The periodic eviction runs every 10
+// minutes; a querier's warm-up downloads gigabytes in seconds. The download
+// counts as in the cache until the caller calls done. ErrScratchFull: what
+// running queries hold can't be evicted, and leaves no room for it.
+func makeRoom(cacheDir string, need int64) (done func(), err error) {
+	index := cacheIndexFor(cacheDir)
+	index.expect(need)
+	admitted := func() (func(), error) {
+		index.admit(need)
+		return func() {
+			index.admit(-need)
+			index.expect(-need)
+		}, nil
+	}
+	if shortOfRoom(cacheDir, need) <= 0 {
+		return admitted()
 	}
 	makeRoomMu.Lock()
 	defer makeRoomMu.Unlock()
 	// Another download may have made room while this one waited.
-	if short = shortOfRoom(cacheDir, need); short <= 0 {
-		return
+	short := shortOfRoom(cacheDir, need)
+	if short <= 0 {
+		return admitted()
 	}
 	if err := freeColdCache(cacheDir, short); err != nil {
 		logger.GetLogger().Warn("Failed to make room in the cold cache", "error", err)
 	}
+	if shares := scratch.Load(); shares != nil && shares.overflow(index.total()) > 0 {
+		index.expect(-need)
+		return nil, ErrScratchFull
+	}
+	return admitted()
 }
 
 // shortOfRoom is how many bytes must go for need to fit and leave the
-// reserve free (0 or less: it fits, or the disk can't be read).
+// reserve free (0 or less: it fits, or the disk can't be read). Under a
+// scratch limit the cache with its downloads must fit its part too.
 func shortOfRoom(cacheDir string, need int64) int64 {
+	var short int64
+	if shares := scratch.Load(); shares != nil {
+		index := cacheIndexFor(cacheDir)
+		if err := index.seed(cacheDir); err != nil {
+			logger.GetLogger().Warn("Failed to list the cold cache", "error", err)
+		}
+		// Spill files can pass their part too (every handle gets a minimum):
+		// the cache then gives way below its own.
+		total := index.total()
+		short = max(total-shares.Cache, shares.overflow(total))
+	}
 	total, free, ok := diskSpaceOf(existingDir(cacheDir))
 	if !ok {
-		return 0
+		return short
 	}
 	reserve := max(minDownloadReserve, int64(float64(total)*downloadReserveShare))
-	return need + reserve - free
+	return max(short, need+reserve-free)
 }
 
 // existingDir is dir or its nearest ancestor that exists.

@@ -25,9 +25,8 @@ import (
 // (e.g. logs/compactor.LogCompactor).
 type Compactor struct {
 	db *sql.DB
-	// spillDir: a private handle's spill directory ("" when shared).
-	spillDir string
-	shared   bool
+	// handle is this compactor's own (nil on the shared one).
+	handle *Handle
 	// gate admits one sorting statement, or several streaming ones, at a
 	// time on db (shared by every compactor on the shared handle).
 	gate *semaphore.Weighted
@@ -93,12 +92,7 @@ const (
 var (
 	compactorHandle = &sharedHandle{
 		kind: "compactor", limit: compactorMemoryLimit, threads: compactorBaseThreads,
-		setup: func(db *sql.DB) error {
-			if _, err := db.Exec("SET preserve_insertion_order = false"); err != nil {
-				return err
-			}
-			return RegisterNormalizationFunctions(db)
-		},
+		setup: setUpCompactor,
 	}
 	compactorGate = semaphore.NewWeighted(compactorGateSlots)
 )
@@ -130,49 +124,31 @@ func NewCompactor(opts ...CompactorOption) (*Compactor, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to open the shared compaction duckdb handle: %w", err)
 		}
-		return &Compactor{db: db, shared: true, gate: compactorGate}, nil
+		return &Compactor{db: db, gate: compactorGate}, nil
 	}
 	// Each stream's compactor spills to its own directory (NewSpillDir).
-	spillDir, err := NewSpillDir(cfg.spillDir)
+	handle, err := OpenHandle(HandleOptions{
+		Kind: "compactor", MemoryLimit: compactorMemoryLimit, SpillRoot: cfg.spillDir, Threads: compactorBaseThreads,
+		Setup: setUpCompactor,
+	})
 	if err != nil {
-		return nil, fmt.Errorf("failed to create compaction spill directory: %w", err)
+		return nil, fmt.Errorf("failed to open the compaction duckdb handle: %w", err)
 	}
+	return &Compactor{db: handle.DB, handle: handle, gate: semaphore.NewWeighted(compactorGateSlots)}, nil
+}
 
-	db, err := sql.Open("duckdb", "")
-	if err != nil {
-		_ = os.RemoveAll(spillDir)
-		return nil, fmt.Errorf("failed to open duckdb handle: %w", err)
+func setUpCompactor(db *sql.DB) error {
+	if _, err := db.Exec("SET preserve_insertion_order = false"); err != nil {
+		return err
 	}
-	// Database-wide settings in DuckDB, so every connection gets them.
-	for _, setting := range []string{
-		fmt.Sprintf("SET memory_limit = '%s'", compactorMemoryLimit),
-		fmt.Sprintf("SET threads = %d", compactorBaseThreads),
-		fmt.Sprintf("SET temp_directory = '%s'", strings.ReplaceAll(spillDir, "'", "''")),
-		"SET preserve_insertion_order = false",
-	} {
-		if _, err := db.Exec(setting); err != nil {
-			_ = db.Close()
-			_ = os.RemoveAll(spillDir)
-			return nil, fmt.Errorf("failed to configure compaction duckdb handle (%s): %w", setting, err)
-		}
-	}
-	if err := RegisterNormalizationFunctions(db); err != nil {
-		_ = db.Close()
-		_ = os.RemoveAll(spillDir)
-		return nil, err
-	}
-	telemetry.RegisterDuckDB("compactor", db, MemoryLimitBytes(compactorMemoryLimit))
-	return &Compactor{db: db, spillDir: spillDir, gate: semaphore.NewWeighted(compactorGateSlots)}, nil
+	return RegisterNormalizationFunctions(db)
 }
 
 func (c *Compactor) Close() error {
-	if c.shared {
+	if c.handle == nil {
 		return compactorHandle.release()
 	}
-	telemetry.UnregisterDuckDB(c.db)
-	err := c.db.Close()
-	_ = os.RemoveAll(c.spillDir)
-	return err
+	return c.handle.Close()
 }
 
 // MergeSegments concatenates records' files into one new file under
@@ -272,7 +248,7 @@ func (c *Compactor) MergeSegmentsWhere(
 		args = append(append([]any{}, args...), whereArgs...)
 	}
 	if err := c.copyToSegment(query, args, outputPath, sorts); err != nil {
-		return nil, fmt.Errorf("failed to merge segments: %w", err)
+		return nil, fmt.Errorf("failed to merge %d segments from %s: %w", len(records), records[0].ID, err)
 	}
 
 	fileInfo, err := os.Stat(outputPath)
@@ -370,6 +346,23 @@ func (c *Compactor) copyToSegment(query string, args []any, outputPath string, s
 	if err := placeSegmentFile(tempPath, outputPath); err != nil {
 		_ = os.Remove(tempPath)
 		return fmt.Errorf("failed to finalize segment file: %w", err)
+	}
+	return nil
+}
+
+// CopyQuery writes query's rows to a Parquet file at path, whole or not at
+// all, also when another pass writes the same one.
+func (c *Compactor) CopyQuery(query string, args []any, path string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	own := strings.TrimSuffix(path, ".parquet") + "_" + uuid.NewString()[:8] + ".parquet"
+	if err := c.copyToSegment(query, args, own, false); err != nil {
+		return err
+	}
+	if err := os.Rename(own, path); err != nil {
+		_ = os.Remove(own)
+		return err
 	}
 	return nil
 }

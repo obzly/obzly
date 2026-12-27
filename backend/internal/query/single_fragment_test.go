@@ -201,7 +201,9 @@ func singleFragmentInputs(t *testing.T, dir string) ([]*segments.SegmentRecord, 
 
 func oldExecutors(db *sql.DB, calls *atomic.Int64) func() []query.Executor {
 	return func() []query.Executor {
-		return []query.Executor{oldExecutor{LocalExecutor: query.NewLocalExecutor("old", db, nil, "", nil), calls: calls}}
+		return []query.Executor{
+			oldExecutor{LocalExecutor: query.NewLocalExecutor("old", db, nil, "", nil), calls: calls},
+		}
 	}
 }
 

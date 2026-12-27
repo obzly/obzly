@@ -17,34 +17,28 @@ var (
 // GetLogger returns a singleton slog.Logger that logs to the console
 func GetLogger() *slog.Logger {
 	once.Do(func() {
-		handler := slog.NewTextHandler(output(), &slog.HandlerOptions{
-			Level: slog.LevelInfo,
-			ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
-				if a.Key == slog.TimeKey {
-					a.Value = slog.StringValue(time.Now().Format("2006/01/02 15:04:05"))
-				}
-
-				if a.Key == slog.MessageKey {
-					return slog.Attr{
-						Key:   slog.MessageKey,
-						Value: slog.StringValue(a.Value.String()),
-					}
-				}
-
-				if a.Key == slog.LevelKey {
-					return slog.Attr{}
-				}
-
-				return a
-			},
-		})
-
-		loggerInstance = slog.New(handler)
+		loggerInstance = newLogger(output())
 
 		loggerInstance.Info("Text structured logger initialized")
 	})
 
 	return loggerInstance
+}
+
+func newLogger(out io.Writer) *slog.Logger {
+	return slog.New(slog.NewTextHandler(out, &slog.HandlerOptions{
+		Level: slog.LevelInfo,
+		ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
+			switch a.Key {
+			case slog.TimeKey:
+				a.Value = slog.StringValue(time.Now().Format("2006/01/02 15:04:05"))
+				return a
+			case slog.LevelKey:
+				return slog.Attr{}
+			}
+			return cleanAttr(a)
+		},
+	}))
 }
 
 // output is stdout, except for a subcommand (`main reconcile --json`),

@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"obzly/internal/util/tlsutil"
@@ -71,18 +72,18 @@ type Client struct {
 }
 
 // defaultClient is this process's broker connection, set at startup when
-// JetStream is in use.
-var defaultClient *Client
+// JetStream is in use. Atomic: at shutdown it goes while requests still run.
+var defaultClient atomic.Pointer[Client]
 
 // SetDefault installs the process's broker connection (cmd/main.go).
 func SetDefault(client *Client) {
-	defaultClient = client
+	defaultClient.Store(client)
 }
 
 // Default returns the process's broker connection, or nil when JetStream
 // is not in use.
 func Default() *Client {
-	return defaultClient
+	return defaultClient.Load()
 }
 
 // Connect dials a broker at url with the shared token, over TLS when

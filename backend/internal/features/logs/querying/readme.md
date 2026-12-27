@@ -83,7 +83,8 @@ All queries are **automatically sorted by timestamp**. Sorting behavior:
   skip counting. When counting would read more than the Site's scan budget (`QUERY_MAX_SCAN_GB`),
   the page is returned with `countSkipped: true` and `total: -1`.
 - A query that would itself read more than the scan budget is refused before reading anything:
-  HTTP 422 with `"code": "QUERY_TOO_LARGE"`. Narrow the time range or the filters.
+  HTTP 422 with `"code": "QUERY_TOO_LARGE"`. Narrow the time range or the filters. One whose data or
+  results don't fit on the server's scratch disk gets the same answer.
 
 ## Simple Query Examples
 

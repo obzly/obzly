@@ -18,7 +18,6 @@ import (
 
 	"obzly/internal/broker"
 	"obzly/internal/storage/segments"
-	"obzly/internal/telemetry"
 
 	"github.com/google/uuid"
 	_ "github.com/marcboeker/go-duckdb/v2"
@@ -37,6 +36,9 @@ import (
 // chunks by several writers at once and served chunk by chunk as they are
 // written. Keeping tails warm in the background instead cost every API
 // replica 1.3-1.9 cores in the homelab.
+// errBrokerClosed: the replica is shutting down.
+var errBrokerClosed = errors.New("the broker connection is closed")
+
 const (
 	// TailRefreshAfter: a tail older than this is refreshed before a query
 	// uses it.
@@ -202,22 +204,14 @@ func NewTail(signal, dir string, newWriter func() (DeltaWriter, error), log *slo
 		}
 		writers <- write
 	}
-	merger, err := sql.Open("duckdb", "")
+	merger, err := segments.OpenHandle(segments.HandleOptions{
+		Kind: "tail_merger_" + signal, MemoryLimit: segments.TailMergerMemoryLimit(),
+		SpillRoot: filepath.Join(dir, "spill"), Threads: segments.TailMergerThreads,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to open tail merge handle: %w", err)
 	}
-	mergerLimit := segments.TailMergerMemoryLimit()
-	if _, err := segments.ConfigureMemory(merger, mergerLimit,
-		filepath.Join(dir, "spill")); err != nil {
-		_ = merger.Close()
-		return nil, err
-	}
-	if err := segments.SetHandleLimits(merger, "", segments.TailMergerThreads); err != nil {
-		_ = merger.Close()
-		return nil, err
-	}
-	telemetry.RegisterDuckDB("tail_merger_"+signal, merger, segments.MemoryLimitBytes(mergerLimit))
-	tail := &Tail{signal: signal, dir: dir, log: log.With("signal", signal), writers: writers, merger: merger,
+	tail := &Tail{signal: signal, dir: dir, log: log.With("signal", signal), writers: writers, merger: merger.DB,
 		wait: TailWaitForRefresh, maxWait: TailMaxWaitForRefresh, minChunk: tailMinChunkBytes,
 		maxChunk: tailMaxChunkBytes, page: tailPageBytes, maxBytes: tailMaxBytes,
 		entries: map[tailKey]*tailEntry{}}
@@ -665,8 +659,11 @@ func (t *Tail) chunks(batches []broker.PendingMessage) [][]broker.PendingMessage
 func (t *Tail) read(ctx context.Context, projectID uuid.UUID, fromSeq, upToSeq uint64, maxBytes int) (
 	[]broker.PendingMessage, bool, error,
 ) {
-	pending, err := broker.Default().
-		PendingIngestRange(ctx, t.signal, projectID, fromSeq, upToSeq, maxBytes)
+	client := broker.Default()
+	if client == nil {
+		return nil, false, errBrokerClosed
+	}
+	pending, err := client.PendingIngestRange(ctx, t.signal, projectID, fromSeq, upToSeq, maxBytes)
 	if errors.Is(err, broker.ErrPendingTooLarge) {
 		return pending, true, nil
 	}

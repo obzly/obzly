@@ -735,6 +735,37 @@ New subsystem, not tied to one signal:
   fill its disk. Short-lived DuckDB handles (SQL sandboxes, query results, reconcile) draw their
   `max_temp_directory_size` from one per-process budget (`ConfigureBudgetedMemory`,
   `SPILL_DISK_BUDGET`); a grant is freed when its spill directory is removed on close.
+- **One spill budget and one scratch limit per replica (v1.3.8).** The long-lived handles (searches,
+  tail mergers, writer, compactor, executor) could each still spill 8 GB beside that budget, and an
+  API pod's cache is capped by the node's disk, not by its `emptyDir`'s limit, so pods were evicted.
+  Now every handle is in the budget. A sandbox's settings are locked, so it keeps a fixed grant; a
+  long-lived handle's cap is moved every 250 ms to what it spills plus its part of what is left
+  (`balanceSpill`), so one alone may use it all. `SCRATCH_DISK_LIMIT` (`SetScratchLimit`) splits the
+  volume between the budget, the cold cache and query results, and `makeRoom` then holds the cache to
+  its part at each download, counting the ones in flight. Files that running queries hold can't be
+  evicted: the cache may pass its part into room spill files don't use, and past that the download
+  fails with `ErrScratchFull`, which splits a fragment like running out of memory. SQL sandboxes'
+  grants stop at about three quarters of the budget, so ones that spill nothing leave searches room.
+- **The limit on workers and queriers (v1.3.8).** A worker kept every segment it wrote or merged until
+  compaction or retention deleted it (`DeleteLocalAfterUpload` is off, so merges find their inputs), which
+  filled its `emptyDir` in days. Under a scratch limit half the volume is the segments' share.
+  `WatchScratch` measures what isn't cache, results or tracked spill every 10 s (every second without
+  segments, as query results grow fast); past the share, `freeLocalSegments` deletes files the catalog lists
+  as uploaded, or no longer lists after 2 hours (another worker merged them), the longest unused first. A
+  file used in the last 15 minutes stays (the last minute, when the volume itself is short), and so does one
+  being read: queries hold theirs, and merges, rollups and filter builds call `HoldLocalFiles`. A file in
+  `lost_segments` (its `path`) was never uploaded and stays too. `EnsureMergeFiles` makes room for the
+  inputs to download and the merged file, beside the whole spill share, and keeps it until the merge is
+  done; when they don't fit, the merge waits for a later pass. Sampling a day of traces depends on all its
+  files, so each merge reads a small list of the traces every other file keeps (`kept_traces/`,
+  `samplingFilter`), made once from four of its columns, one file at a time. Every second the cache gives
+  way to spill files and segments that grew. When the volume is still full, the query whose result files (an
+  executor's fragment, an API pod's collected fragments: `StopWhenFull`) take the most ends with
+  `ErrResultsFull`, which is neither split nor retried. A querier has one DuckDB handle, so its spill share
+  is one handle's cap.
+- **Query errors in the log (v1.3.8).** DuckDB quotes the value a cast failed on, or the statement. The
+  logger cuts both (`util/logger/queryerrors.go`), wherever an error is logged and also when it arrives as
+  text from an executor; whoever ran the query still gets the whole message.
 - **Every mergeable panel reads by hour (v1.3.3).** Before, only time-bucketed counts read finished
   hours from the partition cache. Stats, top Ns and donuts (no buckets) now read hourly partitions and
   merge them by group (`aggregateWholeByPartition`), and sum, min, max and avg are partitioned too (a
@@ -745,7 +776,12 @@ New subsystem, not tied to one signal:
   minutes over the last day, ending on the last hour the cache takes, with the buckets the browser
   picks for 24 hours (`Warmer`, leader-locked, on replicas serving the API, which hold the cache).
   Each pass computes only the hours not yet cached. Panels with variables, a distinct count or a
-  percentile are skipped. The AWS WAF preset turns it on.
+  percentile are skipped. The AWS WAF preset turns it on. SQL, span and metric panels run after each
+  5-minute result-cache step (`WarmSharedOnce`). Since v1.3.8 a pass stops after half a step, runs a
+  query once however many panels ask for it, and starts with the quickest: how long each takes is kept
+  in Valkey (`warmCosts`), and one that doesn't fit in what is left is skipped. One that fails or is
+  cut off waits 10 minutes, twice as long after each further failure, up to 6 hours. Before, two
+  copies of a WAF dashboard kept one API pod busy all day, with results that had expired when they came.
 - **Grafana and OpenObserve import is best-effort, by design, not by omission.** Both importers
   (`import_grafana.go`, `import_openobserve.go`) translate title, panel titles/types, and grid position
   — never queries. Grafana
@@ -1729,8 +1765,8 @@ the audit columns with their consumers (items 6, 10c).
   the cold cache) little room before an OOM kill. Every DuckDB handle (queriers, SQL-mode sandboxes,
   compactors, token filters) spills to a directory of its own (`h-*` under the spill root, removed
   on close, leftovers removed at start): handles sharing one directory wrote spill files with the
-  same names and crashed the process. Query handles cap their spill files at
-  `QUERIER_SPILL_MAX_SIZE`.
+  same names and crashed the process. Handles cap their spill files at
+  `QUERIER_SPILL_MAX_SIZE`, and together at `SPILL_DISK_BUDGET`.
 - **What runs where (4d).** Through fragments: logs search, count, histogram/aggregations,
   patterns, field discovery; trace search (per-trace partials, filters applied to the merged
   trace), get-trace, services/operations, k8s metadata (latest value per fragment, then latest

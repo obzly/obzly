@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -48,6 +49,8 @@ const (
 	// an empty file (footer lookups, audit row counts, schema anchors).
 	metadataMemoryLimit = "32MB"
 	metadataThreads     = 1
+	// metadataMaxSpill is far above any footer.
+	metadataMaxSpill int64 = 1_000_000_000
 )
 
 // TailMergerMemoryLimit caps the tail merger, which copies a project's
@@ -77,14 +80,17 @@ const spillDirPrefix = "h-"
 var (
 	sizePattern = regexp.MustCompile(`^([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]*)$`)
 	sizeUnits   = map[string]int64{
-		"": 1, "b": 1, "bytes": 1,
+		"": 1, "b": 1, "byte": 1, "bytes": 1,
 		"kb": 1e3, "mb": 1e6, "gb": 1e9, "tb": 1e12,
+		"k": 1e3, "m": 1e6, "g": 1e9, "t": 1e12,
+		"kilobyte": 1e3, "megabyte": 1e6, "gigabyte": 1e9, "terabyte": 1e12,
+		"kilobytes": 1e3, "megabytes": 1e6, "gigabytes": 1e9, "terabytes": 1e12,
 		"kib": 1 << 10, "mib": 1 << 20, "gib": 1 << 30, "tib": 1 << 40,
 	}
 )
 
 var (
-	maxSpillSize = DefaultMaxSpillSize
+	maxSpillSize atomic.Value // string; unset: DefaultMaxSpillSize
 	// cleanedSpillRoots: roots this process already swept of a previous run's
 	// handle directories. The lock keeps a sweep from removing a directory
 	// another handle just created.
@@ -96,36 +102,51 @@ var (
 // default). Call it at startup, before any handle is opened.
 func SetMaxSpillSize(size string) {
 	if strings.TrimSpace(size) != "" {
-		maxSpillSize = size
+		maxSpillSize.Store(size)
 	}
 }
 
 // ConfigureMemory caps db at limit ("" leaves DuckDB's default) and its
 // spill files at the max spill size, spilling to a directory of its own
-// under spillRoot (NewSpillDir). It returns that directory ("" without a
-// limit) for the caller to remove once db is closed.
+// under spillRoot (NewSpillDir). It returns that directory for the caller to
+// remove once db is closed. Without a limit too: DuckDB's default directory,
+// .tmp in the working directory, can't be created on a read-only root.
 func ConfigureMemory(db *sql.DB, limit, spillRoot string) (string, error) {
-	setting := fmt.Sprintf("SET max_temp_directory_size = '%s'", strings.ReplaceAll(maxSpillSize, "'", "''"))
+	setting := fmt.Sprintf("SET max_temp_directory_size = '%s'", strings.ReplaceAll(maxSpill(), "'", "''"))
 	if _, err := db.Exec(setting); err != nil {
 		return "", fmt.Errorf("failed to cap the duckdb spill size: %w", err)
-	}
-	if limit == "" {
-		return "", nil
 	}
 	spillDir, err := NewSpillDir(spillRoot)
 	if err != nil {
 		return "", err
 	}
-	for _, setting := range []string{
-		fmt.Sprintf("SET memory_limit = '%s'", strings.ReplaceAll(limit, "'", "''")),
-		fmt.Sprintf("SET temp_directory = '%s'", strings.ReplaceAll(spillDir, "'", "''")),
-	} {
+	settings := []string{fmt.Sprintf("SET temp_directory = '%s'", strings.ReplaceAll(spillDir, "'", "''"))}
+	if limit != "" {
+		settings = append(settings, fmt.Sprintf("SET memory_limit = '%s'", strings.ReplaceAll(limit, "'", "''")))
+	}
+	for _, setting := range settings {
 		if _, err := db.Exec(setting); err != nil {
 			_ = os.RemoveAll(spillDir)
 			return "", fmt.Errorf("failed to configure duckdb memory (%s): %w", setting, err)
 		}
 	}
 	return spillDir, nil
+}
+
+func maxSpill() string {
+	if size, ok := maxSpillSize.Load().(string); ok {
+		return size
+	}
+	return DefaultMaxSpillSize
+}
+
+// maxSpillBytes is the most one handle may spill (the default for a size
+// only DuckDB can read).
+func maxSpillBytes() int64 {
+	if bytes := MemoryLimitBytes(maxSpill()); bytes > 0 {
+		return bytes
+	}
+	return MemoryLimitBytes(DefaultMaxSpillSize)
 }
 
 // ContainerShare is fraction of containerBytes (ContainerMemoryLimit) as a

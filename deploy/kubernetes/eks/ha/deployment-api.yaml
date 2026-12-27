@@ -83,6 +83,9 @@ spec:
               value: "15"
             - name: SHUTDOWN_REQUEST_GRACE_SECONDS
               value: "180"
+            # The sizeLimit below, which the pod can't see; past it, it is evicted.
+            - name: SCRATCH_DISK_LIMIT
+              value: "20Gi"
           ports:
             - name: http
               containerPort: 4005

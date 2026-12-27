@@ -7,12 +7,13 @@ import (
 
 	logs_core "obzly/internal/features/logs/core"
 	metrics_promql "obzly/internal/features/metrics/promql"
+	"obzly/internal/storage/segments"
 )
 
 // ErrPanelQueryFailed marks a panel query that failed in storage (a segment
 // that can't be read, an executor gone). What it wraps can name segment
 // files, fragments and executors, so the controller logs it and answers
-// with this text alone. A scan budget refusal, a full limiter and a timeout
+// with this text alone. A query too large to run, a full limiter and a timeout
 // stay in the chain: the controller looks for them first.
 var ErrPanelQueryFailed = errors.New("failed to execute panel query")
 
@@ -21,6 +22,9 @@ var ErrPanelQueryFailed = errors.New("failed to execute panel query")
 // query that needs more memory, a logs validation error); the rest is
 // ErrPanelQueryFailed.
 func panelQueryError(err error) error {
+	if errors.Is(err, segments.ErrScratchFull) { // before the memory error, which wraps it in SQL mode
+		return fmt.Errorf("%w: %w", ErrPanelQueryFailed, segments.ErrScratchFull)
+	}
 	if errors.Is(err, logs_core.ErrSQLOutOfMemory) {
 		// Without DuckDB's own text, which can name the spill directory.
 		return fmt.Errorf("%s: %w", ErrPanelQueryFailed.Error(), logs_core.ErrSQLOutOfMemory)

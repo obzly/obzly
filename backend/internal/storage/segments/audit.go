@@ -116,9 +116,19 @@ func auditSegment(ctx context.Context, store *ObjectStore, tempDir string, recor
 	if err != nil {
 		return fail("unreadable", err.Error())
 	}
-	defer func() { _ = db.Close() }()
-	// count(*) reads the footer only.
-	if err := SetHandleLimits(db, metadataMemoryLimit, metadataThreads); err != nil {
+	// count(*) reads the footer only, but a wide one can outgrow the limit.
+	spillDir, err := ConfigureBudgetedMemory(db, metadataMemoryLimit, filepath.Join(tempDir, "obzly-audit-spill"),
+		metadataMaxSpill)
+	defer func() {
+		_ = db.Close()
+		if spillDir != "" {
+			_ = os.RemoveAll(spillDir)
+		}
+	}()
+	if err == nil {
+		err = SetHandleLimits(db, "", metadataThreads)
+	}
+	if err != nil {
 		return fail("unreadable", err.Error())
 	}
 	var rows int64

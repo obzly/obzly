@@ -16,7 +16,7 @@ import (
 func Test_Fragment_RoundTripsThroughTheWire(t *testing.T) {
 	at := time.Date(2026, 10, 2, 8, 30, 0, 123456789, time.UTC)
 	fragment := Fragment{
-		ID: "f1", Stream: "logs", SQL: "SELECT 1",
+		ID: "f1", QueryID: "q1", Stream: "logs", SQL: "SELECT 1",
 		Segments: []*segments.SegmentRecord{{ID: uuid.New(), ObjectKey: "k", Stats: &segments.SegmentStats{}}},
 		Args:     []any{"text", int64(7), 3, 1.5, true, at, nil},
 	}
@@ -29,6 +29,7 @@ func Test_Fragment_RoundTripsThroughTheWire(t *testing.T) {
 
 	require.Equal(t, []any{"text", int64(7), int64(3), 1.5, true, at, nil}, decoded.Args)
 	require.Equal(t, fragment.Segments[0].ID, decoded.Segments[0].ID)
+	require.Equal(t, "q1", decoded.QueryID)
 	require.Nil(t, decoded.Segments[0].Stats, "stats stay behind")
 }
 

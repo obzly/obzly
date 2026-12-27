@@ -341,7 +341,7 @@ func (s *DashboardService) ExecutePanelQuery(
 		return nil, err
 	}
 	if sharedSources[request.Panel.EffectiveSource()] {
-		return s.sharedPanelQuery(ctx, projectID, request, &user.ID)
+		return s.sharedPanelQuery(ctx, projectID, request, user.ID)
 	}
 	release, err := s.panelQueryLimiter.Acquire(ctx, user.ID)
 	if err != nil {
@@ -383,7 +383,7 @@ func (s *DashboardService) StreamPanelQuery(
 		// longer than a proxy waits for a silent response, and heartbeats
 		// cover it (and a wait for another replica's run of it).
 		start()
-		response, err := s.sharedPanelQuery(ctx, projectID, request, &user.ID)
+		response, err := s.sharedPanelQuery(ctx, projectID, request, user.ID)
 		if err != nil {
 			return err
 		}

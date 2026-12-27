@@ -466,7 +466,10 @@ func Test_Coordinator_Sources_MergeWithTheMainFragments(t *testing.T) {
 	inProcess, err := query.NewCoordinator(filepath.Join(dir, "results"), db,
 		query.NewLocalExecutor("local", db, nil, "", nil), nil, discard())
 	require.NoError(t, err)
-	remote := []query.Executor{query.NewLocalExecutor("e1", db, nil, "", nil), query.NewLocalExecutor("e2", db, nil, "", nil)}
+	remote := []query.Executor{
+		query.NewLocalExecutor("e1", db, nil, "", nil),
+		query.NewLocalExecutor("e2", db, nil, "", nil),
+	}
 	spread, err := query.NewCoordinator(filepath.Join(dir, "spread"), db,
 		failingExecutor{id: "local"}, func() []query.Executor { return remote }, discard())
 	require.NoError(t, err)

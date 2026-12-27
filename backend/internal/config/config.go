@@ -309,9 +309,13 @@ type EnvVariables struct {
 	// which merges one sorted segment at a time (0: the pod's CPU limit, at
 	// most 4).
 	CompactionThreads int `env:"COMPACTION_THREADS"`
-	// SpillDiskBudget caps what one process's short-lived DuckDB handles
-	// (SQL sandboxes, query results) spill together (DuckDB size syntax).
+	// SpillDiskBudget caps what one process's DuckDB handles spill together
+	// (DuckDB size syntax; empty: segments.DefaultSpillBudget).
 	SpillDiskBudget string `env:"SPILL_DISK_BUDGET"`
+	// ScratchDiskLimit is the size of the data volume when the process can't
+	// see it (a pod's emptyDir sizeLimit, "20Gi"): spill files, the cold cache
+	// and query results are kept under it together. Empty: no such limit.
+	ScratchDiskLimit string `env:"SCRATCH_DISK_LIMIT"`
 	// QuerierWarmHoursRaw is QUERIER_WARM_HOURS as given: on start an executor caches its
 	// share of this many recent hours of segments, so the first wide search after a
 	// restart doesn't read them all from object storage. Unset means

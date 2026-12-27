@@ -21,3 +21,13 @@ func Test_HandleError_MemoryBusy_AnswersTooManyRequests(t *testing.T) {
 
 	require.Equal(t, http.StatusTooManyRequests, recorder.Code)
 }
+
+func Test_HandleError_ScratchDiskFull_SaysToNarrowTheRange(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+
+	(&AIUsageController{}).handleError(ctx, segments.ErrScratchFull)
+
+	require.Equal(t, http.StatusUnprocessableEntity, recorder.Code)
+	require.Contains(t, recorder.Body.String(), "narrow the time range")
+}

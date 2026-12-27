@@ -2,6 +2,7 @@ package segments
 
 import (
 	"context"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -82,6 +83,21 @@ func holdWhile(paths ...string) func() {
 			}
 		})
 	}
+}
+
+// removeUnheld deletes a cached file, and a partial file's column list,
+// unless a running query reads it. Checked and deleted under one lock: a
+// query that holds the file after it finds it gone, and downloads it.
+func removeUnheld(path string) (held bool, err error) {
+	heldFiles.Lock()
+	defer heldFiles.Unlock()
+	if heldFiles.counts[strings.TrimSuffix(path, partialMeta)] > 0 {
+		return true, nil
+	}
+	if strings.HasSuffix(path, partialSuffix) {
+		_ = os.Remove(path + partialMeta)
+	}
+	return false, os.Remove(path)
 }
 
 // isHeld: a running query reads path (a partial file's column list goes with it).

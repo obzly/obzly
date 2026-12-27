@@ -140,6 +140,8 @@ func clientError(err error) error {
 		return &kindError{http.StatusForbidden, err.Error()}
 	case errors.Is(err, metrics_querying.ErrPromQLTimeout):
 		return &kindError{http.StatusRequestTimeout, err.Error()}
+	case errors.Is(err, metrics_querying.ErrPromQLTooLarge):
+		return &kindError{http.StatusUnprocessableEntity, err.Error()}
 	}
 	return err
 }

@@ -406,6 +406,10 @@ func writeQueryError(ctx *gin.Context, err error) {
 		writeError(ctx, http.StatusServiceUnavailable, "timeout", "the query timed out: narrow the time range")
 		return
 	}
+	if message, refused := query.BudgetRefusal(err); refused {
+		writeError(ctx, http.StatusUnprocessableEntity, "execution", message)
+		return
+	}
 	message, ok := metrics_promql.ClientMessage(err)
 	if !ok {
 		// A storage failure can name segment files and executors: it goes to

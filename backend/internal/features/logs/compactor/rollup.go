@@ -176,6 +176,7 @@ func (c *LogCompactor) rollupFromSources(
 		}
 		inputs = append(inputs, rollup)
 	}
+	defer segments.HoldLocalFiles(inputs...)()
 	for _, input := range inputs {
 		if _, err := os.Stat(input.Path); err != nil {
 			defer func() { _ = os.Remove(input.Path) }() // only what this downloads
@@ -206,6 +207,7 @@ func (c *LogCompactor) rollupFromSources(
 // or isn't downloadable yet). A file downloaded for it is removed
 // afterwards: workers keep only what they wrote or merged.
 func (c *LogCompactor) rollUp(record *segments.SegmentRecord) (*segments.SegmentRecord, error) {
+	defer segments.HoldLocalFiles(record)()
 	_, statErr := os.Stat(record.Path)
 	ready, err := segments.EnsureLocalFiles(context.Background(), c.objectStore, []*segments.SegmentRecord{record})
 	if err != nil {
@@ -234,6 +236,7 @@ func (c *LogCompactor) rollUp(record *segments.SegmentRecord) (*segments.Segment
 // derive builds and records tiers from one logs_1m rollup, downloading it
 // (and removing the download afterwards) when it isn't local.
 func (c *LogCompactor) derive(rollup *segments.SegmentRecord, tiers []derivedTier) error {
+	defer segments.HoldLocalFiles(rollup)()
 	_, statErr := os.Stat(rollup.Path)
 	ready, err := segments.EnsureLocalFiles(context.Background(), c.objectStore, []*segments.SegmentRecord{rollup})
 	if err != nil {

@@ -66,9 +66,8 @@ func (c *Client) EnsureIngestStreamsWithRetry(settings StreamSettings, log *slog
 // in-process server, if any. Call after everything that publishes or
 // consumes has stopped.
 func ShutdownDefault() {
-	if defaultClient != nil {
-		defaultClient.Close()
-		defaultClient = nil
+	if client := defaultClient.Swap(nil); client != nil {
+		client.Close()
 	}
 	if inProcessServer != nil {
 		inProcessServer.Shutdown()

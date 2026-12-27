@@ -77,6 +77,9 @@ spec:
             # Durable ingest through the broker (broker.yaml).
             - name: INGEST_BUFFER
               value: "jetstream"
+            # The sizeLimit below, which the pod can't see; past it, it is evicted.
+            - name: SCRATCH_DISK_LIMIT
+              value: "20Gi"
             - name: NATS_URL
               value: "nats://obzly-broker.obzly.svc:4222"
           ports:
@@ -107,6 +110,6 @@ spec:
       volumes:
         - name: data
           emptyDir:
-            sizeLimit: 10Gi
+            sizeLimit: 20Gi
         - name: tmp
           emptyDir: {}
