@@ -3,10 +3,12 @@ import {
   MEMORY_LIMITER_PROCESSOR_YAML,
   OTLP_REMOTE_FIELD,
   RESOURCEDETECTION_PROCESSOR_YAML,
+  WINDOWS_DISK_QUEUE_NOTE,
   WINDOWS_FILE_STORAGE_DIR,
   extensionsYaml,
   otlpHttpExporterYaml,
   otlpReceiverYaml,
+  readerRetryYaml,
   serviceExtensionsYaml,
 } from './otelCollectorCommon';
 import type { DataSourceDefinition } from './types';
@@ -35,7 +37,8 @@ export const windowsDataSource: DataSourceDefinition = {
         (channel, i) => `  windows_event_log/${i}:
     channel: ${channel}
     start_at: end
-    storage: file_storage`,
+    storage: file_storage
+${readerRetryYaml('    ')}`,
       )
       .join('\n\n');
     const receiverNames = channelList.map((_, i) => `windows_event_log/${i}`).join(', ');
@@ -70,7 +73,7 @@ ${RESOURCEDETECTION_PROCESSOR_YAML}
 ${extensionsYaml({ fileStorageDir: WINDOWS_FILE_STORAGE_DIR })}
 
 exporters:
-${otlpHttpExporterYaml(baseUrl)}
+${otlpHttpExporterYaml(baseUrl, { diskQueue: true })}
 
 service:
 ${serviceExtensionsYaml(true)}
@@ -96,7 +99,7 @@ ${serviceExtensionsYaml(true)}
       instructions:
         `Install the collector as a Windows service (see the official ` +
         `"otelcol-contrib" .msi/zip release), set OBZLY_API_KEY=${apiKey} in its environment, ` +
-        `and point it at this config file.`,
+        `and point it at this config file. ${WINDOWS_DISK_QUEUE_NOTE}`,
     };
   },
 };

@@ -89,6 +89,15 @@ func StartServer(cfg ServerConfig, log *slog.Logger) (*server.Server, error) {
 		return nil, err
 	}
 
+	if len(cfg.Routes) > 0 {
+		cleared, err := clearReplicatedConsumerStates(cfg.StoreDir)
+		if err != nil {
+			log.Warn("Could not clear every consumer state file; unacked batches may be dropped after this restart",
+				"error", err)
+		}
+		log.Info("Consumer states will be rebuilt from the broker's Raft logs", "consumers", cleared)
+	}
+
 	srv, err := server.NewServer(opts)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create NATS server: %w", err)

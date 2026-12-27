@@ -9,6 +9,7 @@ import {
   extensionsYaml,
   otlpHttpExporterYaml,
   otlpReceiverYaml,
+  readerRetryYaml,
   serviceExtensionsYaml,
   sourceNameAttributeYaml,
 } from './otelCollectorCommon';
@@ -46,6 +47,7 @@ export const haproxyDataSource: DataSourceDefinition = {
     include: [${logPath}]
     start_at: end
     storage: file_storage
+${readerRetryYaml('    ')}
     operators:
       - type: regex_parser
         regex: '^(?P<time>\\w+\\s+\\d+ \\d{2}:\\d{2}:\\d{2}) \\S+ haproxy\\[\\d+\\]: .* (?P<status>\\d{3}) '
@@ -91,7 +93,7 @@ ${RESOURCEDETECTION_PROCESSOR_YAML}
 ${extensionsYaml({ fileStorageDir: logPath ? FILE_STORAGE_DIR : undefined })}
 
 exporters:
-${otlpHttpExporterYaml(baseUrl)}
+${otlpHttpExporterYaml(baseUrl, { diskQueue: !!logPath })}
 
 service:
 ${serviceExtensionsYaml(!!logPath)}

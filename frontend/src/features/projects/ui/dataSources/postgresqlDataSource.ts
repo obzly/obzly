@@ -8,6 +8,7 @@ import {
   extensionsYaml,
   otlpHttpExporterYaml,
   otlpReceiverYaml,
+  readerRetryYaml,
   serviceExtensionsYaml,
 } from './otelCollectorCommon';
 import type { DataSourceDefinition } from './types';
@@ -47,6 +48,7 @@ export const postgresqlDataSource: DataSourceDefinition = {
     include: [${logPath}]
     start_at: end
     storage: file_storage
+${readerRetryYaml('    ')}
     operators:
       - type: regex_parser
         regex: '^(?P<time>\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}\\.\\d+ \\w+)  \\[\\d+\\] (?P<level>\\w+):'
@@ -96,7 +98,7 @@ ${RESOURCEDETECTION_PROCESSOR_YAML}
 ${extensionsYaml({ fileStorageDir: logPath ? FILE_STORAGE_DIR : undefined })}
 
 exporters:
-${otlpHttpExporterYaml(baseUrl)}
+${otlpHttpExporterYaml(baseUrl, { diskQueue: !!logPath })}
 
 service:
 ${serviceExtensionsYaml(!!logPath)}

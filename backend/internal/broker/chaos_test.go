@@ -65,7 +65,8 @@ func Test_ChaosBrokerChild(t *testing.T) {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGTERM, syscall.SIGINT)
 	<-stop
-	srv.Shutdown()
+	// As a broker pod stops (runBroker).
+	srv.LameDuckShutdown()
 	srv.WaitForShutdown()
 }
 

@@ -778,6 +778,10 @@ const workerRareSearchMemoryLimit = "64MB"
 // release their shards (flush, upload, ack). Nil unless they run.
 var ingestConsumers func()
 
+// ackConfirmTimeout: how long a stopping worker waits for JetStream to confirm
+// its last acks, within the 180 s grace period of the shipped manifests.
+const ackConfirmTimeout = 20 * time.Second
+
 // startIngestConsumers makes this all/worker replica a segment writer for its
 // share of each signal's ingest shards.
 func startIngestConsumers(log *slog.Logger) {
@@ -857,6 +861,13 @@ func startIngestConsumers(log *slog.Logger) {
 	ingestConsumers = func() {
 		cancel()
 		wg.Wait()
+		confirmCtx, stop := context.WithTimeout(context.Background(), ackConfirmTimeout)
+		defer stop()
+		var confirming sync.WaitGroup
+		for _, sink := range sinks {
+			confirming.Go(func() { sink.ConfirmAcks(confirmCtx) })
+		}
+		confirming.Wait()
 	}
 	log.Info("JetStream ingest consumers started", "l0TargetBytes", target, "l0MaxAge", maxAge,
 		"bufferBudget", budgetBytes, "maxAckPending", env.IngestMaxAckPending,

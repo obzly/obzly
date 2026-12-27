@@ -42,6 +42,9 @@ const (
 	queuedFlushes = 2
 	// concurrentUploads: segment uploads one sink runs at once.
 	concurrentUploads = 8
+	// ackRetryEvery: every owned shard ticks, but while a consumer has no
+	// leader the broker refuses its acks at once.
+	ackRetryEvery = time.Second
 )
 
 // ErrUndecodable marks a payload that redelivery can never fix.
@@ -79,6 +82,7 @@ type Sink struct {
 	ackMu      sync.Mutex
 	unacked    []unconfirmedAck
 	ackFailing bool
+	ackRetried time.Time
 
 	uploads chan struct{}
 
@@ -295,7 +299,7 @@ func (s *Sink) buffer(shard int, projectID uuid.UUID, data []byte, ack broker.Ac
 // Tick flushes shard's projects past maxAge (or left by their lane),
 // retries failed uploads, and keeps held batches from being redelivered.
 func (s *Sink) Tick(_ context.Context, shard int) {
-	s.retryAcks()
+	s.retryAcksIfDue()
 	now := time.Now().UTC()
 	cutoff := now.Add(-s.maxAge)
 	for projectID, buf := range s.buffers() {
@@ -340,7 +344,7 @@ func laneLeft(projectID uuid.UUID, buf *projectBuffer, now time.Time) bool {
 // A project buffer another of this worker's shards still carries (lanes) is
 // flushed too, acking that shard's batches as well, and kept for it.
 func (s *Sink) Release(_ context.Context, shard int) {
-	s.retryAcks()
+	s.retryAcksIfDue()
 	for projectID, buf := range s.buffers() {
 		buf.mu.Lock()
 		if buf.gone || !buf.shards[shard] {
@@ -497,6 +501,29 @@ func (s *Sink) uploadFlushed(projectID uuid.UUID, buf *projectBuffer) {
 	}
 }
 
+// ConfirmAcks retries acks JetStream hasn't confirmed until none are left or
+// ctx ends. For a worker that stops: no tick follows, and an upgrade restarts
+// the brokers too, so its last acks can find a consumer without a leader. Their
+// rows are already written and would be written again after AckWait.
+func (s *Sink) ConfirmAcks(ctx context.Context) {
+	for {
+		s.retryAcks()
+		s.ackMu.Lock()
+		left := len(s.unacked)
+		s.ackMu.Unlock()
+		if left == 0 {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			s.log.Warn("Stopping with unconfirmed acks; these batches are redelivered and written twice",
+				"messages", left)
+			return
+		case <-time.After(ackRetryEvery / 2):
+		}
+	}
+}
+
 // upload makes one segment durable, at most concurrentUploads at once.
 func (s *Sink) upload(projectID uuid.UUID, record *segments.SegmentRecord) error {
 	s.uploads <- struct{}{}
@@ -529,11 +556,21 @@ func (s *Sink) ackAll(acks []broker.Ack, written []*segments.SegmentRecord) {
 	s.confirm(pending)
 }
 
+func (s *Sink) retryAcksIfDue() {
+	s.ackMu.Lock()
+	due := time.Since(s.ackRetried) >= ackRetryEvery
+	s.ackMu.Unlock()
+	if due {
+		s.retryAcks()
+	}
+}
+
 // retryAcks acks again the batches whose ack wasn't confirmed.
 func (s *Sink) retryAcks() {
 	s.ackMu.Lock()
 	pending := s.unacked
 	s.unacked = nil
+	s.ackRetried = time.Now()
 	s.ackMu.Unlock()
 	if len(pending) > 0 {
 		s.confirm(pending)

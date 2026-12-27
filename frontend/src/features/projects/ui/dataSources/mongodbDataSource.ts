@@ -8,6 +8,7 @@ import {
   extensionsYaml,
   otlpHttpExporterYaml,
   otlpReceiverYaml,
+  readerRetryYaml,
   serviceExtensionsYaml,
 } from './otelCollectorCommon';
 import type { DataSourceDefinition } from './types';
@@ -46,6 +47,7 @@ export const mongodbDataSource: DataSourceDefinition = {
     include: [${logPath}]
     start_at: end
     storage: file_storage
+${readerRetryYaml('    ')}
     operators:
       # mongod's default log is one JSON object per line since MongoDB 4.4+.
       - type: json_parser
@@ -94,7 +96,7 @@ ${RESOURCEDETECTION_PROCESSOR_YAML}
 ${extensionsYaml({ fileStorageDir: logPath ? FILE_STORAGE_DIR : undefined })}
 
 exporters:
-${otlpHttpExporterYaml(baseUrl)}
+${otlpHttpExporterYaml(baseUrl, { diskQueue: !!logPath })}
 
 service:
 ${serviceExtensionsYaml(!!logPath)}

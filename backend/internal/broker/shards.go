@@ -175,7 +175,8 @@ func (a Ack) Ack() error {
 // AckAll acks every message and waits up to ackConfirmWait for JetStream to
 // confirm each, returning those it didn't. A plain ack is a publish that a
 // broker restarting drops silently: the batch, already written, came back
-// after AckWait and was written twice (the lab's duplicate rows).
+// after AckWait and was written twice (the lab's duplicate rows). While the
+// consumer has no leader the broker answers for it, with a 503.
 func AckAll(acks []Ack) []Ack {
 	var conn *nats.Conn
 	for _, ack := range acks {
@@ -213,6 +214,9 @@ func AckAll(acks []Ack) []Ack {
 	for len(pending) > 0 {
 		select {
 		case msg := <-confirmed:
+			if isNoResponders(msg) {
+				unconfirmed = append(unconfirmed, pending[msg.Subject])
+			}
 			delete(pending, msg.Subject)
 		case <-timer.C:
 			for _, ack := range pending {
@@ -740,4 +744,8 @@ func (r *ShardRunner) isOwned(shard int) bool {
 	defer r.mu.Unlock()
 	_, ok := r.owned[shard]
 	return ok
+}
+
+func isNoResponders(msg *nats.Msg) bool {
+	return len(msg.Data) == 0 && msg.Header.Get("Status") == "503"
 }

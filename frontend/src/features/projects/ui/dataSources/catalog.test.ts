@@ -173,6 +173,17 @@ describe('data source catalog', () => {
     }
   });
 
+  it('Test_DataSourceCatalog_Kubernetes_ChecksTheDiskBufferSize', () => {
+    const kubernetes = dataSourceCatalog.find((s) => s.id === 'kubernetes')!;
+    const { validate } = kubernetes.fields.find((f) => f.key === 'diskQueueGiB')!;
+    for (const ok of ['1', '0.5', ' 5 ', '']) expect(validate!(ok), ok).toBeUndefined();
+    for (const bad of ['0', '-1', '2Gi', '6', 'NaN']) expect(validate!(bad), bad).toBeTruthy();
+    const content = (diskQueueGiB: string) =>
+      render(kubernetes, { ...defaults(kubernetes), diskQueueGiB }).files[0].content;
+    expect(content('2')).toContain('queue_size: 2147483648\n');
+    expect(content('2Gi')).toContain('queue_size: 1073741824\n');
+  });
+
   it('Test_DataSourceCatalog_Docker_ReadsHostMetricsThroughHostfs', () => {
     const docker = rendered.find((r) => r.source.id === 'docker')!;
     const [config, compose] = docker.files.map((f) => f.content);
@@ -198,9 +209,31 @@ describe('data source catalog', () => {
         expect(file.content, where).toContain('health_check');
         // Tailed files keep their read offsets across restarts.
         if (/^\s+(file_log|journald|windows_event_log)[/:]/m.test(file.content)) {
-          expect(file.content, where).toContain('storage: file_storage');
+          // ...and lose nothing while the collector is short of memory.
+          const readers = file.content.match(/^\s+(file_log|journald|windows_event_log)[/:].*$/gm);
+          const retries = file.content.match(/retry_on_failure:\n\s+enabled: true/g);
+          expect(retries, where).toHaveLength(readers!.length);
+          const offsets = file.content.match(/^\s+storage: file_storage$/gm);
+          expect(offsets, where).toHaveLength(readers!.length);
         }
+        // Whoever keeps read offsets on disk also queues there what Obzly can't take yet.
+        const stores = /^\s+file_storage:$/m.test(file.content);
+        expect(/^\s+file_storage\/queue:$/m.test(file.content), where).toBe(stores);
+        expect(file.content.includes('storage: file_storage/queue'), where).toBe(stores);
+        expect(file.content.includes('file_storage, file_storage/queue]'), where).toBe(stores);
       }
+    }
+  });
+
+  it('Test_DataSourceCatalog_DiskQueue_InstructionsSayHowMuchDiskItNeeds', () => {
+    const queued = rendered.filter(({ files }) =>
+      files.some((f) => f.content.includes('storage: file_storage/queue')),
+    );
+    expect(queued.length).toBeGreaterThan(10);
+    for (const { source, result } of queued) {
+      if (source.id === 'kubernetes') continue; // the field's help says it
+      const size = ['windows', 'iis'].includes(source.id) ? '2 GiB' : '1 GiB';
+      expect(result.instructions, source.id).toContain(`up to ${size} each for logs`);
     }
   });
 
@@ -215,7 +248,11 @@ describe('data source catalog', () => {
     for (const { source, index, files } of rendered) {
       const dir = `${out}/${source.id}--${index}`;
       fs.mkdirSync(dir, { recursive: true });
-      for (const file of files) fs.writeFileSync(`${dir}/${file.filename}`, file.content);
+      for (const file of files) {
+        const path = `${dir}/${file.filename}`;
+        fs.mkdirSync(path.slice(0, path.lastIndexOf('/')), { recursive: true });
+        fs.writeFileSync(path, file.content);
+      }
     }
   });
 });

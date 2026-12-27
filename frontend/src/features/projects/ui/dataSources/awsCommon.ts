@@ -9,6 +9,7 @@ import {
   MEMORY_LIMITER_PROCESSOR_YAML,
   SOURCE_NAME_FIELD,
   blankLinesFilterYaml,
+  diskQueueNote,
   extensionsYaml,
   otlpHttpExporterYaml,
   serviceExtensionsYaml,
@@ -560,7 +561,7 @@ ${filtersBlankLines ? `${blankLinesFilterYaml()}\n` : ''}${config.processorsYaml
 ${extensions}${format ? `\n${format.extensionYaml}` : ''}
 
 exporters:
-${otlpHttpExporterYaml(ctx.baseUrl)}
+${otlpHttpExporterYaml(ctx.baseUrl, { diskQueue: storesPosition })}
 
 service:
 ${format ? `  extensions: [health_check, ${format.extension}]` : serviceExtensionsYaml(storesPosition)}
@@ -635,9 +636,12 @@ volumes:
         ? ' If a log group is encrypted with your own KMS key, go back and enter its ARN first: ' +
           'the policy then lets the collector decrypt it.'
         : ''),
-    'Save the first two files next to each other and run: docker compose up -d. On EC2 with a ' +
+    'Save the first two files next to each other and run: docker compose up -d --force-recreate ' +
+      '(so it also picks up a changed config). On EC2 with a ' +
       'role, set the instance metadata hop limit to 2 so the container can use it.' +
-      (storesPosition ? ' The first start also reads the last 24 hours of logs.' : ''),
+      (storesPosition
+        ? ` The first start also reads the last 24 hours of logs. ${diskQueueNote()}`
+        : ''),
     config.notes,
   );
 

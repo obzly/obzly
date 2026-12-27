@@ -1068,7 +1068,14 @@ covering many sources, per `frontend/src/features/projects/ui/dataSources/`.
   first and `batch` (capped under the ingest `MaxBatchSize`) last in every pipeline,
   `resource_detection` for the cloud/host attributes Infrastructure reads, a `health_check`
   extension, and `file_storage` offsets for every receiver that tails files, the journal or the
-  Windows Event Log, so a restart neither skips nor re-sends lines. The collector's own OTLP
+  Windows Event Log, so a restart neither skips nor re-sends lines. Those configs also queue on disk
+  (`file_storage/queue`, 1 GiB per signal, a field for Kubernetes) and retry until Obzly takes the
+  data: with the exporter's own queue, in memory, a burst that Obzly answered with 429/503 lost lines
+  or got the collector OOM-killed. A full queue pauses reading (`block_on_overflow`), and the readers'
+  `retry_on_failure` covers what `memory_limiter` refuses. A collector stopped while its queue is full
+  reads the last lines again, so some arrive twice; one killed then can lose the few thousand records its
+  batch processor holds. The Kubernetes pods carry a hash of the generated manifest, so a regenerated
+  one restarts them. The collector's own OTLP
   receiver has no authentication, so host templates bind it to 127.0.0.1 unless "Accept OTLP from
   other machines" is ticked (Docker publishes its ports on 127.0.0.1 the same way; Kubernetes
   serves it in-cluster). `catalog.test.ts` renders every
@@ -1415,6 +1422,16 @@ embedded in `api` replicas in HA.
   NATS `/healthz` probes) ships as a preview outside the kustomization. Verified locally: three
   brokers + `api` + `worker` formed R3 streams; stopping one broker showed one lagging replica per
   stream with `api` still ready, and it caught up on restart.
+- **Consumer states are rebuilt when a clustered broker starts (v1.3.9).** Before it starts NATS, a
+  broker with routes deletes the state file (`obs/<consumer>/o.dat`) of every replicated consumer
+  (`clearReplicatedConsumerStates`), so its Raft snapshot and log supply the state. With nats-server
+  2.15.3 and 2.15.4 a broker that came back during a rolling restart could settle its saved pending
+  entries before it rejoined, refuse the leader's older-looking snapshot, and once it led delete batches
+  a worker still held unacked; a worker restart then lost them. Without the file the worst case is a
+  second delivery. Consumers without a Raft group keep the file, their only copy. Acks refused with a
+  503 (a consumer between leaders) count as unconfirmed, and a stopping worker retries them for up to
+  20 s (`Sink.ConfirmAcks`). Drill:
+  `Test_Chaos_RollingRestart_KeepsUnackedBatches`. Drop this once NATS fixes it upstream.
 - **Built (14-B, item 1 step 1b): logs through JetStream.** With `INGEST_BUFFER=jetstream` the logs
   receivers (REST, OTLP/HTTP, OTLP/gRPC) publish each accepted batch to
   `ingest.logs.<shard>.<project>` (64 shards, FNV of the project id; JSON arrays of at most 1 MB per

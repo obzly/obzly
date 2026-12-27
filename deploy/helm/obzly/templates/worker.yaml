@@ -21,8 +21,9 @@ spec:
     spec:
       {{- include "obzly.podSpec" (dict "root" . "tier" .Values.worker "component" "worker") | nindent 6 }}
       # A stopping worker flushes its buffers, uploads them and releases its
-      # shards: up to about 90 s (a 15 s upload cap, then a minute per shard
-      # release, in parallel). Kubernetes' default 30 s cut that off.
+      # shards: up to about 2 minutes (a 15 s upload cap, a minute per shard
+      # release, in parallel, then up to 25 s for the last acks).
+      # Kubernetes' default 30 s cut that off.
       terminationGracePeriodSeconds: 180
       containers:
         - name: obzly

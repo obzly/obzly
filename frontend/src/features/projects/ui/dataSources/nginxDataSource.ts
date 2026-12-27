@@ -9,6 +9,7 @@ import {
   extensionsYaml,
   otlpHttpExporterYaml,
   otlpReceiverYaml,
+  readerRetryYaml,
   serviceExtensionsYaml,
   sourceNameAttributeYaml,
 } from './otelCollectorCommon';
@@ -63,6 +64,7 @@ receivers:
     include: [${accessLogPath}]
     start_at: end
     storage: file_storage
+${readerRetryYaml('    ')}
     operators:
       # Nginx's default "combined" log_format. If you've customized
       # log_format, adjust this regex to match.
@@ -83,6 +85,7 @@ receivers:
     include: [${errorLogPath}]
     start_at: end
     storage: file_storage
+${readerRetryYaml('    ')}
     operators:
       - type: regex_parser
         regex: '^(?P<time>\\d{4}/\\d{2}/\\d{2} \\d{2}:\\d{2}:\\d{2}) \\[(?P<level>\\w+)\\]'
@@ -115,7 +118,7 @@ ${RESOURCEDETECTION_PROCESSOR_YAML}
 ${extensionsYaml({ fileStorageDir: FILE_STORAGE_DIR })}
 
 exporters:
-${otlpHttpExporterYaml(baseUrl)}
+${otlpHttpExporterYaml(baseUrl, { diskQueue: true })}
 
 service:
 ${serviceExtensionsYaml(true)}

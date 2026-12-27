@@ -18,7 +18,14 @@
 // exposed/TLS-terminated depending on how this instance is deployed - see
 // ARCHITECTURE.md's Phase 3/5 notes on the two receivers sharing the same
 // x-api-key auth convention either way.
-import { COLLECTOR_IMAGE, blankLinesFilterYaml } from './dataSources/otelCollectorCommon';
+import {
+  COLLECTOR_IMAGE,
+  DEFAULT_DISK_QUEUE_GIB,
+  blankLinesFilterYaml,
+  diskQueueYaml,
+  queueStorageYaml,
+  readerRetryYaml,
+} from './dataSources/otelCollectorCommon';
 
 export interface KubernetesOtelConfigOptions {
   baseUrl: string;
@@ -44,6 +51,9 @@ export interface KubernetesOtelConfigOptions {
   // the pod's/container's limit). They need nodes/proxy, which also reaches
   // the kubelet's exec/attach API, so they are opt-in. Default off.
   limitUtilization?: boolean;
+  // Most node disk each signal (logs, traces, metrics) may use while Obzly
+  // can't take data.
+  diskQueueGiB?: number;
 }
 
 // Both workloads: memory_limiter first in every pipeline, sized from the
@@ -55,7 +65,14 @@ const MEMORY_LIMITER_YAML = `      memory_limiter:
 `;
 
 // Restarts a hung collector and keeps a starting one out of the Service.
-const HEALTH_PROBES = `          livenessProbe:
+// Opening a long disk queue takes a while, hence the startup probe's 5 minutes.
+const HEALTH_PROBES = `          startupProbe:
+            httpGet:
+              path: /
+              port: 13133
+            periodSeconds: 5
+            failureThreshold: 60
+          livenessProbe:
             httpGet:
               path: /
               port: 13133
@@ -97,6 +114,9 @@ function globAlternation(patterns: string[]): string {
 
 const INIT_IMAGE = 'busybox:1.37.0';
 
+// Stands in for the hash of the manifest it is part of.
+const CONFIG_HASH = '__CONFIG_HASH__';
+
 // Level names Obzly accepts (logs_receiving normalizeLogLevel), for the
 // severity guesses: any other value is the app's data, not a level.
 const LEVEL_NAMES =
@@ -114,6 +134,7 @@ export function buildKubernetesOtelConfig({
   hostNetwork,
   clusterAgent = true,
   limitUtilization = false,
+  diskQueueGiB = DEFAULT_DISK_QUEUE_GIB,
 }: KubernetesOtelConfigOptions): string {
   const trimmedClusterName = clusterName?.trim() ?? '';
   // A YAML double-quoted scalar needs its backslashes and quotes escaped.
@@ -227,7 +248,7 @@ ${conditionLines('            ')}
 `
     : '';
 
-  return `# Obzly OpenTelemetry Collector agent for Kubernetes
+  const manifest = `# Obzly OpenTelemetry Collector agent for Kubernetes
 #
 # Deploys the OTel Collector as a DaemonSet (one pod per node) that:
 #   - tails every pod's container logs on that node and forwards them
@@ -244,8 +265,10 @@ ${conditionLines('            ')}
 # Apply with: kubectl apply -f obzly-otel-collector.yaml
 #
 # The API key below was generated just for this collector and is shown here
-# only once - save this file somewhere safe (or rotate it later by deleting
-# this key in Obzly's API Keys page and generating a new config).
+# only once - save this file somewhere safe. To rotate it, generate a new
+# config, apply it, wait for the rollout to finish, and only then delete the
+# old key in Obzly: data sent with a deleted key is dropped, including what
+# waits on the nodes' disks.
 #
 # Image tag pinned to a version known to work at generation time - check
 # https://github.com/open-telemetry/opentelemetry-collector-releases/releases
@@ -279,6 +302,10 @@ data:
       # or rollout neither skips nor re-sends lines.
       file_storage:
         directory: /var/lib/otelcol/file_storage
+      # Data waiting for Obzly, on the node as well (exporters below). Its own
+      # directory, or a collector installed on the node would lock its files. Don't
+      # run both for long: the init container below takes over that one's storage.
+${queueStorageYaml('      ', '/var/lib/otelcol/file_storage/queue-kubernetes')}
 
     receivers:
       # Tails every container's log files on this node; start_at applies only
@@ -288,6 +315,7 @@ data:
         exclude: [${logExclude}]
         start_at: end
         storage: file_storage
+${readerRetryYaml('        ')}
         include_file_path: true
         include_file_name: false
         operators:
@@ -427,12 +455,13 @@ ${clusterNameProcessorYAML}${filterProcessorYAML}      # Enriches every record w
         endpoint: "${baseUrl}"
         headers:
           X-API-Key: "\${env:OBZLY_API_KEY}"
+${diskQueueYaml('        ', diskQueueGiB)}
         # Uncomment if this endpoint uses a self-signed/internal CA cert:
         # tls:
         #   insecure_skip_verify: true
 
     service:
-      extensions: [health_check, file_storage]
+      extensions: [health_check, file_storage, file_storage/queue]
       pipelines:
         logs:
           receivers: [file_log, otlp]
@@ -539,6 +568,12 @@ spec:
     metadata:
       labels:
         app: obzly-otel-collector
+      annotations:
+        # A newly generated file has a new value, which restarts the pods. After an
+        # edit by hand: kubectl -n ${namespace} rollout restart daemonset/obzly-otel-collector${
+          clusterAgent ? ' deployment/obzly-otel-cluster-agent' : ''
+        }
+        obzly.com/config-hash: "${CONFIG_HASH}"
     spec:
       serviceAccountName: obzly-otel-collector
 ${hostNetworkSpec}      initContainers:
@@ -620,6 +655,16 @@ ${HEALTH_PROBES}${RESTRICTED_SECURITY_CONTEXT}          volumeMounts:
             path: /var/lib/otelcol
             type: DirectoryOrCreate
 ${clusterAgent ? clusterAgentManifest(namespace, baseUrl, clusterNameProcessorYAML, clusterNameProcessorRef, filterProcessorYAML, filterProcessorRef) : ''}`;
+  return manifest.split(CONFIG_HASH).join(shortHash(manifest));
+}
+
+// FNV-1a: only has to differ when the manifest does.
+function shortHash(text: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    hash = Math.imul(hash ^ text.charCodeAt(i), 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
 }
 
 // The cluster agent reads the Kubernetes API for what no node can see. Only
@@ -734,6 +779,8 @@ spec:
     metadata:
       labels:
         app: obzly-otel-cluster-agent
+      annotations:
+        obzly.com/config-hash: "${CONFIG_HASH}"
     spec:
       serviceAccountName: obzly-otel-cluster-agent
       containers:
