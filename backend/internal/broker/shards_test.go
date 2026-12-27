@@ -193,6 +193,83 @@ func Test_ShardRunner_LargeBatches_FetchesAndAcksThemAll(t *testing.T) {
 		"40 MB of 400 KB batches arrive in byte-capped fetches")
 }
 
+// Each ask costs the brokers a round trip between them, for 192 shards.
+func Test_ShardRunner_IdleShards_AskLessOftenAndStillGetBatchesAtOnce(t *testing.T) {
+	client := startTestClient(t, 64<<20)
+	handler := newRecordingHandler()
+	runner, err := NewShardRunner(client, cache.GetCache(), SignalLogs, time.Minute, handler,
+		slog.New(slog.NewTextHandler(io.Discard, nil)), WithLeaseScope(uuid.NewString()))
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runner.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	require.Eventually(t, func() bool { return runner.OwnedShards() == IngestShards }, 10*time.Second, 20*time.Millisecond)
+	time.Sleep(2 * time.Second) // the first fetches, of a second
+
+	before := client.Conn.Stats().OutMsgs
+	time.Sleep(3 * time.Second)
+	asked := client.Conn.Stats().OutMsgs - before
+	require.Less(t, asked, uint64(2*IngestShards), "a second apart it would be three asks a shard")
+
+	project := uuid.New()
+	published := time.Now()
+	require.NoError(t, client.PublishIngest(ctx, SignalLogs, project, [][]byte{[]byte("[]")}))
+	require.Eventually(t, func() bool { return handler.count(project) == 1 }, time.Second, 5*time.Millisecond)
+	require.Less(t, time.Since(published), time.Second)
+}
+
+// slowHandler takes until released to handle a batch, as a full fetch of a
+// backlog or a slow upload does.
+type slowHandler struct {
+	*recordingHandler
+	started, released chan struct{}
+}
+
+func (h *slowHandler) Handle(shard int, project uuid.UUID, data []byte, ack Ack) error {
+	h.started <- struct{}{}
+	<-h.released
+	return h.recordingHandler.Handle(shard, project, data, ack)
+}
+
+func Test_ShardRunner_SlowHandling_DoesNotHoldUpAMove(t *testing.T) {
+	client := startTestClient(t, 64<<20)
+	handler := &slowHandler{newRecordingHandler(), make(chan struct{}, 1), make(chan struct{})}
+	runner, err := NewShardRunner(client, cache.GetCache(), SignalLogs, time.Minute, handler,
+		slog.New(slog.NewTextHandler(io.Discard, nil)), WithLeaseScope(uuid.NewString()))
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runner.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	release := sync.OnceFunc(func() { close(handler.released) })
+	defer release()
+	project := uuid.New()
+	require.NoError(t, client.PublishIngest(ctx, SignalLogs, project, [][]byte{[]byte("[]")}))
+	select {
+	case <-handler.started:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the batch never came")
+	}
+
+	require.True(t, client.fetches.shut(moveFetchWait), "only deliveries are waited for")
+	client.fetches.open()
+	release()
+	require.Eventually(t, func() bool { return handler.count(project) == 1 }, 5*time.Second, 5*time.Millisecond)
+}
+
 func Test_NextFetchBatch_BringsAboutTheByteCap(t *testing.T) {
 	require.Equal(t, 30, nextFetchBatch(16, 16, 16*(400<<10)), "400 KB batches: ~12 MB per fetch")
 	require.Equal(t, maxFetchBatch, nextFetchBatch(16, 16, 16*1024), "small batches: the count cap")

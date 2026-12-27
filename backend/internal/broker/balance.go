@@ -180,18 +180,23 @@ func (b *Balancer) balance(ctx context.Context) error {
 	out := plan(input, b.params)
 	telemetry.IngestWorkerLoadRatio.Set(out.LoadRatio)
 	telemetry.IngestUnsplittableShards.Set(float64(out.Unsplittable))
+	// Together: each waits for its shard's fetch, and an idle shard's takes
+	// idleFetchWait. One after another they would outlast this worker's
+	// registration.
+	var handoffs sync.WaitGroup
 	for reason, moved := range map[string]*planHandoff{"shed": out.Shed, "lanes": out.Spread} {
 		if moved == nil {
 			continue
 		}
-		b.handOff(ctx, *moved, reason)
+		handoffs.Go(func() { b.handOff(ctx, *moved, reason) })
 		b.mu.Lock()
 		b.lastShed = now
 		b.mu.Unlock()
 	}
 	for _, release := range out.Releases {
-		b.handOff(ctx, release, "release")
+		handoffs.Go(func() { b.handOff(ctx, release, "release") })
 	}
+	handoffs.Wait()
 	for _, ref := range out.Claims {
 		b.claim(ctx, ref, input)
 	}

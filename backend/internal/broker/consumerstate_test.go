@@ -231,7 +231,7 @@ func (c *testCluster) publishAndHold(t *testing.T, round string, count int) []Ac
 				return false
 			}
 			for msg := range batch.Messages() {
-				acks = append(acks, NewAck(c.client.Conn, msg.Reply(), 0))
+				acks = append(acks, NewAck(c.client, msg.Reply(), 0))
 				held++
 			}
 			return held == count

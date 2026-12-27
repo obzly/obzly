@@ -721,7 +721,8 @@ func setUpBroker(log *slog.Logger) {
 	if env.EmbedsBroker() {
 		client, err = broker.StartInProcess(env.NatsServerName, env.JetStreamDir, log)
 	} else {
-		client, err = broker.Connect(env.NatsURL, env.NatsToken, name, natsClientTLS(log))
+		client, err = broker.Connect(env.NatsURL, env.NatsToken, name, natsClientTLS(log),
+			broker.WithZoneFollowing(env.NatsFollowZone))
 	}
 	if err != nil {
 		log.Error("Failed to connect to the NATS broker", "error", err)
@@ -734,6 +735,7 @@ func setUpBroker(log *slog.Logger) {
 		os.Exit(1)
 	}
 	broker.SetDefault(client)
+	go client.FollowZone(context.Background(), log, query.RemoteRunning)
 	segments.SetUploadNotifier(func(record *segments.SegmentRecord) { query.PublishUploaded(client.Conn, record) })
 	// Receivers spread a busy project's batches over its lanes; workers place
 	// lane shards by the same counts.

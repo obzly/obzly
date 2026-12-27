@@ -217,6 +217,8 @@ func plainSpan(projectID uuid.UUID, traceID string, start time.Time) *spans_core
 // The day now merges without it, keeping whole the traces it may have held an
 // error of.
 func Test_CompactSmallSegments_ASampledDaysOtherFileIsUnreadable_MergesTheDayWithoutIt(t *testing.T) {
+	// The uploader tests delete every uploaded row of the shared catalog.
+	test_utils.AcquireExclusiveGlobalQueue(t, "spans-uploaded-queue")
 	overwrite := func(at func(size int) int) func(*testing.T, *segments.ObjectStore, *segments.SegmentRecord) {
 		return func(t *testing.T, _ *segments.ObjectStore, record *segments.SegmentRecord) {
 			data, err := os.ReadFile(record.Path)
@@ -314,6 +316,8 @@ func Test_CompactSmallSegments_ASampledDaysOtherFileIsUnreadable_MergesTheDayWit
 
 // A sampled day downloaded whole filled a worker's volume.
 func Test_CompactSmallSegments_ASampledDaysOtherFileIsRemote_ListsItsTracesOnly(t *testing.T) {
+	// The uploader tests delete every uploaded row of the shared catalog.
+	test_utils.AcquireExclusiveGlobalQueue(t, "spans-uploaded-queue")
 	test_utils.UseIsolatedSegmentWriter(t)
 	dataDir := t.TempDir()
 	projectID := uuid.New()
@@ -448,6 +452,8 @@ func Test_CompactSmallSegments_AFileIsUnreadableForAnotherMergeOnly_KeepsItsOwnE
 // A file that can't be fetched right now may be back soon: its day waits, and
 // that says nothing about the group being merged.
 func Test_CompactSmallSegments_ASampledDaysOtherFileCannotBeFetched_IsAnOutageForTheGroup(t *testing.T) {
+	// The uploader tests delete every uploaded row of the shared catalog.
+	test_utils.AcquireExclusiveGlobalQueue(t, "spans-uploaded-queue")
 	test_utils.UseIsolatedSegmentWriter(t)
 	dataDir := t.TempDir()
 	projectID := uuid.New()

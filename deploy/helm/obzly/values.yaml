@@ -319,6 +319,10 @@ broker:
   # (RemoveDuplicates) evicting one of them churns stream leaders.
   zoneSpread: true
   hostSpread: true
+  # api and worker pods use the broker in their own zone when there is one, and
+  # go back to it after a broker restart: less paid cross-zone traffic. Pods in
+  # a zone without a broker use any. Needs Kubernetes 1.31; older ones ignore it.
+  followZone: true
   # A full CPU each: brokers on a busy node at 250m were starved, missed
   # heartbeats and changed stream leaders while ingest stalled. 4Gi: a broker
   # replays its streams' Raft logs into memory when it starts, and one that runs

@@ -289,6 +289,7 @@ func bufferStats() map[string]BufferStats {
 	read(telemetry.JetStreamStreamBytes, func(stats *BufferStats, v float64) { stats.Bytes = v })
 	read(telemetry.JetStreamStreamMaxBytes, func(stats *BufferStats, v float64) { stats.MaxBytes = v })
 	read(telemetry.JetStreamStreamMessages, func(stats *BufferStats, v float64) { stats.Messages = v })
+	read(telemetry.JetStreamOldestBatchAge, func(stats *BufferStats, v float64) { stats.OldestSeconds = v })
 	read(telemetry.JetStreamReplicasLagging, func(stats *BufferStats, v float64) { stats.LaggingReplicas = v })
 	return buffer
 }

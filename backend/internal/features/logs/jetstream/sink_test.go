@@ -306,7 +306,7 @@ func handleNext(
 	msg, err := consumer.Next(jetstream.FetchMaxWait(5 * time.Second))
 	require.NoError(t, err)
 	require.NoError(t, sink.Handle(broker.ShardFor(projectID), projectID, msg.Data(),
-		broker.NewAck(client.Conn, msg.Reply(), 0)))
+		broker.NewAck(client, msg.Reply(), 0)))
 	require.NoError(t, client.Conn.Flush())
 }
 
@@ -321,7 +321,7 @@ func handleNextOn(
 	t.Helper()
 	msg, err := consumer.Next(jetstream.FetchMaxWait(5 * time.Second))
 	require.NoError(t, err)
-	require.NoError(t, sink.Handle(shard, projectID, msg.Data(), broker.NewAck(client.Conn, msg.Reply(), 0)))
+	require.NoError(t, sink.Handle(shard, projectID, msg.Data(), broker.NewAck(client, msg.Reply(), 0)))
 	require.NoError(t, client.Conn.Flush())
 }
 

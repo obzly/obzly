@@ -175,7 +175,7 @@ func Test_SinkConfirmAcks_ConsumerGetsItsLeaderLater_ConfirmsTheAcks(t *testing.
 	sink := newTestSink(writer)
 	projectID := uuid.New()
 	shard := broker.ShardFor(projectID)
-	require.NoError(t, sink.Handle(shard, projectID, []byte("rows"), broker.NewAck(client.Conn, "acks.1", 7)))
+	require.NoError(t, sink.Handle(shard, projectID, []byte("rows"), broker.NewAck(client, "acks.1", 7)))
 	sink.Release(context.Background(), shard)
 	require.Len(t, sink.unacked, 1, "nobody answered the ack")
 

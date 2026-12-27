@@ -81,6 +81,17 @@ groups:
           summary: The {{ $labels.stream }} ingest buffer is over 80% full
           description: At 100% new batches are rejected until segment writers catch up; add workers or check them.
 
+      # INGEST_L0_MAX_AGE (10 minutes by default) is a normal wait; raise this
+      # with it.
+      - alert: ObzlyIngestBufferBehind
+        expr: max by (stream) (obzly_jetstream_stream_oldest_batch_age_seconds) > 2700
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: The oldest batch in the {{ $labels.stream }} ingest buffer has waited over 45 minutes
+          description: Workers are behind or can't write. Compressed batches fill the buffer slowly, so it can still look nearly empty.
+
       - alert: ObzlyIngestBufferReplicaLagging
         expr: max by (stream) (obzly_jetstream_stream_replicas_lagging) > 0
         for: 10m

@@ -29,6 +29,11 @@ const (
 	ackConfirmWait = 5 * time.Second
 	leaseTicks     = 6
 	fetchMaxWait   = time.Second
+	// idleFetchWait: a shard whose last fetch brought nothing asks less often. Its
+	// batches still arrive at once, a fetch only ends later. Every ask goes
+	// through three brokers, and 192 shards asking each second was most of a
+	// quiet Site's broker traffic.
+	idleFetchWait = 5 * time.Second
 	// readMaxBytes caps one fetch or direct get, above maxServerPayload so the
 	// largest batch still fits, and well under the 64 MB a NATS client may have
 	// pending: past it the broker cuts the connection mid-fetch and acks are lost.
@@ -66,9 +71,9 @@ type ShardHandler interface {
 
 // Ack acknowledges one message later without holding its payload.
 type Ack struct {
-	conn  *nats.Conn
-	reply string
-	seq   uint64
+	client *Client
+	reply  string
+	seq    uint64
 }
 
 // ShardRunner consumes one signal's ingest stream on this worker: it keeps
@@ -155,8 +160,8 @@ func WithConsumerLimits(maxAckPending, replicas int) ShardRunnerOption {
 
 // NewAck builds an Ack for a message's reply subject and stream sequence
 // (0: unknown).
-func NewAck(conn *nats.Conn, reply string, seq uint64) Ack {
-	return Ack{conn: conn, reply: reply, seq: seq}
+func NewAck(client *Client, reply string, seq uint64) Ack {
+	return Ack{client: client, reply: reply, seq: seq}
 }
 
 // Seq is the message's stream sequence, 0 if unknown.
@@ -166,10 +171,10 @@ func (a Ack) Seq() uint64 {
 
 // Ack removes the message from the work-queue stream.
 func (a Ack) Ack() error {
-	if a.conn == nil {
+	if a.client == nil {
 		return nil
 	}
-	return a.conn.Publish(a.reply, []byte("+ACK"))
+	return a.client.Conn.Publish(a.reply, []byte("+ACK"))
 }
 
 // AckAll acks every message and waits up to ackConfirmWait for JetStream to
@@ -178,16 +183,22 @@ func (a Ack) Ack() error {
 // after AckWait and was written twice (the lab's duplicate rows). While the
 // consumer has no leader the broker answers for it, with a 503.
 func AckAll(acks []Ack) []Ack {
-	var conn *nats.Conn
+	var client *Client
 	for _, ack := range acks {
-		if ack.conn != nil {
-			conn = ack.conn
+		if ack.client != nil {
+			client = ack.client
 			break
 		}
 	}
-	if conn == nil {
+	if client == nil {
 		return nil
 	}
+	// Else a move to another broker (FollowZone) would lose the confirmations.
+	if err := client.requests.enter(context.Background()); err != nil {
+		return acks
+	}
+	defer client.requests.leave()
+	conn := client.Conn
 	prefix := nats.NewInbox()
 	confirmed := make(chan *nats.Msg, len(acks))
 	sub, err := conn.ChanSubscribe(prefix+".*", confirmed)
@@ -199,7 +210,7 @@ func AckAll(acks []Ack) []Ack {
 	var unconfirmed []Ack
 	pending := make(map[string]Ack, len(acks))
 	for i, ack := range acks {
-		if ack.conn == nil {
+		if ack.client == nil {
 			continue
 		}
 		reply := prefix + "." + strconv.Itoa(i)
@@ -230,18 +241,18 @@ func AckAll(acks []Ack) []Ack {
 
 // Term removes a message that can never be written, without redelivery.
 func (a Ack) Term() error {
-	if a.conn == nil {
+	if a.client == nil {
 		return nil
 	}
-	return a.conn.Publish(a.reply, []byte("+TERM"))
+	return a.client.Conn.Publish(a.reply, []byte("+TERM"))
 }
 
 // InProgress restarts the message's AckWait timer.
 func (a Ack) InProgress() error {
-	if a.conn == nil {
+	if a.client == nil {
 		return nil
 	}
-	return a.conn.Publish(a.reply, []byte("+WPI"))
+	return a.client.Conn.Publish(a.reply, []byte("+WPI"))
 }
 
 // NewShardRunner consumes signal's stream. ackWait must exceed the longest
@@ -573,6 +584,7 @@ func (r *ShardRunner) consumeShard(ctx context.Context, shard int, owned *ownedS
 
 	lastTick := time.Now()
 	size := firstFetchBatch
+	wait := fetchMaxWait
 	largest := 0
 	// failing: a fetch failed and none has succeeded since. Logged when it
 	// starts and when it ends, not per attempt: a broker restart is seconds
@@ -585,11 +597,12 @@ func (r *ShardRunner) consumeShard(ctx context.Context, shard int, owned *ownedS
 		failing = true
 	}
 	fetchStep := telemetry.IngestStepDuration.WithLabelValues(r.signal, "fetch")
-	for ctx.Err() == nil {
+	for r.client.fetches.enter(ctx) == nil {
 		started := time.Now()
 		var handling time.Duration
-		batch, err := consumer.Fetch(size, jetstream.FetchMaxWait(fetchMaxWait))
+		batch, err := consumer.Fetch(size, jetstream.FetchMaxWait(wait))
 		if err != nil {
+			r.client.fetches.leave()
 			fetchFailed("Failed to fetch from ingest shard", err)
 			select {
 			case <-ctx.Done():
@@ -600,7 +613,7 @@ func (r *ShardRunner) consumeShard(ctx context.Context, shard int, owned *ownedS
 			// wire: nothing is ticked during a fetch, so one that takes longer
 			// to handle than AckWait gets its batches a second time.
 			count, bytes, fetchLargest := 0, 0, 0
-			for msg := range batch.Messages() {
+			for msg := range r.received(batch, size) {
 				count++
 				if meta, err := msg.Metadata(); err == nil {
 					owned.pending.Store(int64(meta.NumPending))
@@ -613,8 +626,11 @@ func (r *ShardRunner) consumeShard(ctx context.Context, shard int, owned *ownedS
 			}
 			owned.bytes.Add(int64(bytes))
 			owned.messages.Add(int64(count))
+			wait = fetchMaxWait
 			if count == 0 && (batch.Error() == nil || errors.Is(batch.Error(), nats.ErrTimeout)) {
 				owned.pending.Store(0)
+				// No longer than a tick, which waits for the fetch.
+				wait = max(fetchMaxWait, min(idleFetchWait, r.tick))
 			}
 			if count > 0 {
 				fetchStep.Observe((time.Since(started) - handling).Seconds())
@@ -641,6 +657,21 @@ func (r *ShardRunner) consumeShard(ctx context.Context, shard int, owned *ownedS
 			lastTick = time.Now()
 		}
 	}
+}
+
+// received is the batch's messages. The fetch counts as under way only until
+// the broker has delivered them: handling a full one takes seconds, for which
+// a move to another broker would hold every other shard back.
+func (r *ShardRunner) received(batch jetstream.MessageBatch, size int) <-chan jetstream.Msg {
+	messages := make(chan jetstream.Msg, size)
+	go func() {
+		defer r.client.fetches.leave()
+		defer close(messages)
+		for msg := range batch.Messages() {
+			messages <- msg
+		}
+	}()
+	return messages
 }
 
 // fetchFailedEmpty reports a fetch that ended with an error before bringing
@@ -699,7 +730,7 @@ func (r *ShardRunner) handle(shard int, msg jetstream.Msg) int {
 		_ = msg.Term()
 		return len(data)
 	}
-	if err := r.handler.Handle(shard, projectID, data, NewAck(r.client.Conn, msg.Reply(), seq)); err != nil {
+	if err := r.handler.Handle(shard, projectID, data, NewAck(r.client, msg.Reply(), seq)); err != nil {
 		r.log.Error("Failed to buffer ingest message", "shard", shard, "project", projectID, "error", err)
 		_ = msg.NakWithDelay(r.tick)
 	}

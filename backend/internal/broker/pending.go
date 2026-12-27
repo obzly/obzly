@@ -172,7 +172,13 @@ func (c *Client) directGetBatch(
 	if err != nil {
 		return nil, false, err
 	}
-	inbox := c.Conn.NewRespInbox()
+	if err := c.requests.enter(ctx); err != nil {
+		return nil, false, fmt.Errorf("direct get on %s: %w", stream, err)
+	}
+	defer c.requests.leave()
+	// Not NewRespInbox: the connection's own subscription for request replies
+	// matches those too, and the broker then sends every batch twice.
+	inbox := c.Conn.NewInbox()
 	sub, err := c.Conn.SubscribeSync(inbox)
 	if err != nil {
 		return nil, false, err
@@ -218,6 +224,10 @@ func (c *Client) oldestOnLeader(ctx context.Context, stream, subject string) (ti
 	if err != nil {
 		return time.Time{}, false, err
 	}
+	if err := c.requests.enter(ctx); err != nil {
+		return time.Time{}, false, fmt.Errorf("message get on %s: %w", stream, err)
+	}
+	defer c.requests.leave()
 	reply, err := c.Conn.RequestWithContext(ctx, "$JS.API.STREAM.MSG.GET."+stream, request)
 	if err != nil {
 		return time.Time{}, false, fmt.Errorf("message get on %s: %w", stream, err)

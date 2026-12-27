@@ -31,7 +31,16 @@ type facts struct {
 	failedNotifications        int64
 	auditFinished              *time.Time
 	auditSampled, auditMissing int
+	// bufferMaxAge: a batch normally waits this long to be written (INGEST_L0_MAX_AGE).
+	bufferMaxAge time.Duration
 }
+
+// How much longer than usual a batch may wait in the ingest buffer. A worker lost
+// with its node adds about 15 minutes: AckWait, then the time to fill a file again.
+const (
+	bufferLateWarning  = 30 * time.Minute
+	bufferLateCritical = 2 * time.Hour
+)
 
 type checkFunc func(f *facts) Check
 
@@ -220,11 +229,15 @@ func bufferCheck(f *facts) Check {
 		}
 	}
 	fullest, share := "", 0.0
+	oldest, waited := "", time.Duration(0)
 	var found []string
 	for _, name := range sortedKeys(streams) {
 		stats := streams[name]
 		if stats.MaxBytes > 0 && stats.Bytes/stats.MaxBytes >= share {
 			fullest, share = name, stats.Bytes/stats.MaxBytes
+		}
+		if age := time.Duration(stats.OldestSeconds * float64(time.Second)); age > waited {
+			oldest, waited = name, age
 		}
 		if stats.LaggingReplicas > 0 {
 			check.escalate(StatusWarning)
@@ -238,6 +251,15 @@ func bufferCheck(f *facts) Check {
 			check.escalate(StatusCritical)
 		}
 		found = append(found, fmt.Sprintf("%s is %s full", fullest, percent(share)))
+	}
+	// Time, not only bytes: compressed batches (v1.3.9) fill the buffer several
+	// times slower, so workers can be hours behind before it looks full.
+	if late := waited - f.bufferMaxAge; late >= bufferLateWarning {
+		check.escalate(StatusWarning)
+		if late >= bufferLateCritical {
+			check.escalate(StatusCritical)
+		}
+		found = append(found, fmt.Sprintf("the oldest batch in %s has waited %s", oldest, duration(waited)))
 	}
 	if len(streams) == 0 {
 		return check.finish(nil, "Not measured yet")

@@ -96,6 +96,14 @@ secrets.existingSecret nor (ha mode) an existingSecretPerTier entry is set. */}}
 {{- printf "nats://%s-broker.%s.svc:4222" (include "obzly.fullname" .) .Release.Namespace -}}
 {{- end -}}
 
+{{/* "true" when api and worker pods should use the broker in their zone: several
+brokers, and a Kubernetes whose Services have trafficDistribution. */}}
+{{- define "obzly.followZone" -}}
+{{- if and .Values.broker.followZone (ge (int .Values.broker.replicas) 3) (semverCompare ">=1.31-0" .Capabilities.KubeVersion.Version) -}}
+true
+{{- end -}}
+{{- end -}}
+
 {{- define "obzly.jetstreamReplicas" -}}
 {{- if ge (int .Values.broker.replicas) 3 }}3{{ else }}1{{ end -}}
 {{- end -}}

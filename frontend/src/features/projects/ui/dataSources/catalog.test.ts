@@ -195,6 +195,11 @@ describe('data source catalog', () => {
     expect(compose).toContain('- /:/hostfs:ro\n');
   });
 
+  it('Test_DataSourceCatalog_FluentBit_SendsGzip', () => {
+    const files = rendered.find(({ source }) => source.id === 'fluent-bit')!.files;
+    expect(files[0].content).toMatch(/^ {4}Compress +gzip$/m);
+  });
+
   it('Test_DataSourceCatalog_Collectors_ShareConventions', () => {
     for (const { source, files } of rendered) {
       for (const file of files) {
@@ -203,6 +208,7 @@ describe('data source catalog', () => {
         const where = `${source.id} ${file.filename}`;
         expect(file.content, where).toContain('X-API-Key: "${env:OBZLY_API_KEY}"');
         expect(file.content, where).toContain('send_batch_max_size: 2500');
+        expect(file.content, where).toMatch(/batch:\n\s+timeout: 1s\n/);
         expect(file.content, where).toMatch(/processors: \[memory_limiter, /);
         expect(file.content, where).not.toMatch(/processors: \[(?!memory_limiter)/);
         expect(file.content, where).toMatch(/batch\]\n/);

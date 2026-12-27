@@ -374,10 +374,12 @@ ${MEMORY_LIMITER_YAML}      # send_batch_max_size caps every export at 2500 reco
       # acceptance) any single request over that limit; leaving this
       # unset uses the batch processor's own default (send_batch_size:
       # 8192, no hard max), which a busy multi-node cluster can genuinely
-      # exceed within one 200ms flush window - a real, observed failure
+      # exceed within one flush window - a real, observed failure
       # mode (mixed 200/400 responses from the same collector), not a
-      # schema problem.
+      # schema problem. timeout: a second (200ms by default) makes fewer,
+      # larger batches, which compress better.
       batch:
+        timeout: 1s
         send_batch_size: 2500
         send_batch_max_size: 2500
 ${blankLinesFilterYaml('      ')}
@@ -699,6 +701,7 @@ data:
 
     processors:
 ${MEMORY_LIMITER_YAML}      batch:
+        timeout: 1s
         send_batch_size: 2500
         send_batch_max_size: 2500
       resource_detection:

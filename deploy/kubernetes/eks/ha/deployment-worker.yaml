@@ -83,6 +83,9 @@ spec:
               value: "20Gi"
             - name: NATS_URL
               value: "nats://obzly-broker.obzly.svc:4222"
+            # Back to the broker in this pod's zone after a broker restart.
+            - name: NATS_FOLLOW_ZONE
+              value: "true"
           ports:
             - name: metrics
               containerPort: 9464

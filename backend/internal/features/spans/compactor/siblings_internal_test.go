@@ -50,6 +50,8 @@ func Test_Siblings_OneWasReplacedSinceTheDayWasListed_IsNotTakenForLost(t *testi
 // Two passes shared a temp file, and one took the file the other was still
 // writing for a damaged segment.
 func Test_SamplingFilter_TwoPassesAtOnce_ReadEveryFile(t *testing.T) {
+	// The uploader tests delete every uploaded row of the shared catalog.
+	test_utils.AcquireExclusiveGlobalQueue(t, "spans-uploaded-queue")
 	test_utils.UseIsolatedSegmentWriter(t)
 	dataDir := t.TempDir()
 	projectID := uuid.New()

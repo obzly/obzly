@@ -244,6 +244,7 @@ func (s *Service) gather(now time.Time) (*facts, error) {
 	f := &facts{
 		now: now, controlPlane: env.ServiceMode.IsControlPlane(),
 		objectStorage: env.ObjectStorageURL != "", jetStream: env.UsesJetStream(), replicas: []Replica{},
+		bufferMaxAge: env.IngestL0MaxAge,
 	}
 	db := storage.GetDb()
 	// A replica gone this long has been replaced, or was scaled away with its node.

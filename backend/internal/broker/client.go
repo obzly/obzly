@@ -69,6 +69,12 @@ type keptStream struct {
 type Client struct {
 	Conn      *nats.Conn
 	JetStream jetstream.JetStream
+
+	// service is the address FollowZone asks for brokers, "" when it is off.
+	service string
+	// requests (publishes, reads of pending batches) and fetches (the shard
+	// loops) pass these, so a move to another broker cuts none off.
+	requests, fetches gate
 }
 
 // defaultClient is this process's broker connection, set at startup when
@@ -88,7 +94,11 @@ func Default() *Client {
 
 // Connect dials a broker at url with the shared token, over TLS when
 // tlsConfig is set (ClientTLS).
-func Connect(url, token, name string, tlsConfig *tls.Config) (*Client, error) {
+func Connect(url, token, name string, tlsConfig *tls.Config, opts ...ConnectOption) (*Client, error) {
+	var settings connectSettings
+	for _, opt := range opts {
+		opt(&settings)
+	}
 	options := []nats.Option{
 		nats.Token(token),
 		nats.Name(name),
@@ -98,11 +108,25 @@ func Connect(url, token, name string, tlsConfig *tls.Config) (*Client, error) {
 	if tlsConfig != nil {
 		options = append(options, nats.Secure(tlsConfig))
 	}
+	service := ""
+	if settings.followZone {
+		service = serviceAddress(url)
+	}
+	if service != "" {
+		order := &serviceFirst{service: service, pause: nats.DefaultReconnectWait}
+		options = append(options, nats.ReconnectToServer(order.next),
+			nats.ConnectHandler(order.connected), nats.ReconnectHandler(order.connected))
+	}
 	conn, err := nats.Connect(url, options...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to NATS at %s: %w", url, err)
 	}
-	return newClient(conn)
+	client, err := newClient(conn)
+	if err != nil {
+		return nil, err
+	}
+	client.service = service
+	return client, nil
 }
 
 // ClientTLS is how replicas dial the brokers: nil (plaintext) when every

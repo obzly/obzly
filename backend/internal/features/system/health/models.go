@@ -118,6 +118,8 @@ type BufferStats struct {
 	MaxBytes        float64 `json:"maxBytes"`
 	Messages        float64 `json:"messages"`
 	LaggingReplicas float64 `json:"laggingReplicas"`
+	// OldestSeconds: how long the oldest batch has waited.
+	OldestSeconds float64 `json:"oldestSeconds"`
 }
 
 // What FailedMinutes tells apart.

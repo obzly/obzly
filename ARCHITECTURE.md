@@ -1433,8 +1433,9 @@ embedded in `api` replicas in HA.
   20 s (`Sink.ConfirmAcks`). Drill:
   `Test_Chaos_RollingRestart_KeepsUnackedBatches`. Drop this once NATS fixes it upstream.
 - **Batches are compressed on the brokers (v1.3.9).** Each batch crosses the network about five times (to a
-  broker, to its replicas, to a worker, to every `api` replica that is searched), and plain JSON made that
-  most of a busy Site's cross-zone traffic. The broker package compresses a payload with zstd when it
+  broker, to its replicas, to a worker, to every `api` replica that is searched), and JSON made that most of
+  a busy Site's cross-zone traffic. Copies to and from clients shrink to about a fifth; those between brokers
+  only by about half, since NATS already compressed entries over 8 KB. The broker package compresses a payload with zstd when it
   publishes it and unpacks it when a worker or the query-time tail reads it (`compress.go`), so everything
   else still sees JSON, and buffers, budgets, shard loads and read limits count the JSON's size. Plain and
   compressed batches can be mixed: a zstd frame starts with bytes no JSON does. Workers before v1.3.9 drop a
@@ -1442,6 +1443,19 @@ embedded in `api` replicas in HA.
   until every live worker (the membership the shard leases use) and every replica reporting to Site health
   has been able to read them for 10 minutes (`CompressionGate`), and stops when one that can't shows up.
   `INGEST_COMPRESSION=off` turns it off, which a rollback below v1.3.9 needs first.
+- **`api` and `worker` replicas use the broker in their own zone (v1.3.9, `zone.go`).** The brokers' Service has
+  `trafficDistribution: PreferClose`, so a new connection reaches the broker in the client's zone. A client
+  whose broker restarts used to reconnect to whichever broker answered and stay there: after one rolling
+  restart most sat on one broker. With `NATS_FOLLOW_ZONE` it tries the Service first, and every 5 minutes it
+  opens a few bare connections to the Service to see which broker answers (a NATS server introduces itself
+  before any login). After three checks that never return its current broker it moves. A Service that spreads
+  connections evenly returns the current one too, so on an older Kubernetes, with a network plugin that ignores
+  the preference, or in a zone without a broker, clients stay where they are. A move first holds new publishes,
+  reads and shard fetches back until those under way have ended, and waits while queriers owe an answer, so it
+  cuts none of those off (an open live tail can miss lines for the milliseconds of the reconnect). Queriers don't move: hardly any broker traffic is theirs.
+- **A quiet shard asks for batches every 5 s instead of every second (v1.3.9).** Each ask goes through the
+  shard's three brokers, and 192 of them a second was most of a quiet Site's broker traffic. A batch is still
+  delivered the moment it arrives; only stopping an idle shard waits longer, so hand-offs run in parallel.
 - **Built (14-B, item 1 step 1b): logs through JetStream.** With `INGEST_BUFFER=jetstream` the logs
   receivers (REST, OTLP/HTTP, OTLP/gRPC) publish each accepted batch to
   `ingest.logs.<shard>.<project>` (64 shards, FNV of the project id; JSON arrays of at most 1 MB per

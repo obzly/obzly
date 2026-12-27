@@ -18,8 +18,9 @@ import (
 
 // Batches are zstd-compressed before they are published. Each one crosses the
 // network about five times (to a broker, to its two replicas, to a worker, to
-// every api replica that is queried), and as plain JSON that was most of a
-// busy Site's cross-zone traffic.
+// every api replica that is queried), and as JSON that was most of a busy
+// Site's cross-zone traffic. Between brokers NATS already compressed entries
+// over 8 KB (S2), so those copies shrink less than the ones to and from clients.
 //
 // Only this package knows: everything past it gets the JSON back, and sizes
 // used for buffers, budgets and shard loads are the JSON's.

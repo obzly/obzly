@@ -92,6 +92,10 @@ func (c *Client) PublishIngestWithIDs(
 	payloads [][]byte,
 	msgIDs []string,
 ) error {
+	if err := c.requests.enter(ctx); err != nil {
+		return fmt.Errorf("%w: %w", ErrIngestUnavailable, err)
+	}
+	defer c.requests.leave()
 	futures := make([]jetstream.PubAckFuture, 0, len(payloads))
 	for i, payload := range payloads {
 		future, err := c.JetStream.PublishAsync(laneSubject(signal, projectID), packPayload(signal, payload),

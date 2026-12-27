@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -34,7 +35,8 @@ type rollWorker struct {
 //	OBZLY_CHAOS_ROLLS=4 go test ./internal/broker -run Test_Chaos_Rolling -v -timeout 30m
 //
 // OBZLY_CHAOS_ROLL=kill kills the brokers instead of stopping them;
-// OBZLY_CHAOS_ROLL=all then also kills all three at once.
+// OBZLY_CHAOS_ROLL=all then also kills all three at once. OBZLY_CHAOS_ZONE=1
+// also moves every client to another broker every few seconds (FollowZone).
 func Test_Chaos_RollingRestart_KeepsUnackedBatches(t *testing.T) {
 	rolls, _ := strconv.Atoi(os.Getenv("OBZLY_CHAOS_ROLLS"))
 	if rolls == 0 {
@@ -56,14 +58,18 @@ func rollBrokers(t *testing.T) {
 		require.NoError(t, os.MkdirAll(logDir, 0o750))
 	}
 	brokers, urls := startChaosBrokers(t, logDir)
+	ctx := context.Background()
+	moves := &atomic.Int64{}
 	connect := func(name string) *Client {
+		if os.Getenv("OBZLY_CHAOS_ZONE") != "" {
+			return connectMoving(t, brokers, moves)
+		}
 		client, err := Connect(strings.Join(urls, ","), testToken, name, nil)
 		require.NoError(t, err)
 		t.Cleanup(client.Close)
 		return client
 	}
 	client := connect("publisher")
-	ctx := context.Background()
 	require.Eventually(t, func() bool {
 		attempt, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
@@ -91,8 +97,10 @@ func rollBrokers(t *testing.T) {
 			for n := 0; publishCtx.Err() == nil; n++ {
 				id := fmt.Sprintf("%02d-%08d", shard, n)
 				attempt, cancel := context.WithTimeout(publishCtx, 4*time.Second)
+				_ = client.requests.enter(ctx)
 				_, err := client.JetStream.Publish(attempt,
 					fmt.Sprintf("ingest.logs.%d.%s", shard, project), []byte(id+padding), jetstream.WithMsgID(id))
+				client.requests.leave()
 				cancel()
 				mu.Lock()
 				if err == nil {
@@ -191,8 +199,8 @@ func rollBrokers(t *testing.T) {
 	}
 	info, err := stream.Info(ctx)
 	require.NoError(t, err)
-	t.Logf("%d acked publishes, %d failed, %d acked by worker-a, %d in stream (%d deleted inside); %d MISSING, worker-b holds %d of them",
-		len(published), failures, len(acked), len(stored), info.State.NumDeleted, len(missing), missingHeld)
+	t.Logf("%d acked publishes, %d failed, %d acked by worker-a, %d in stream (%d deleted inside), %d moves; %d MISSING, worker-b holds %d of them",
+		len(published), failures, len(acked), len(stored), info.State.NumDeleted, moves.Load(), len(missing), missingHeld)
 	for _, event := range events {
 		t.Logf("  %s %s", event.at.Format("15:04:05.000"), event.what)
 	}
@@ -203,6 +211,40 @@ func rollBrokers(t *testing.T) {
 		t.Logf("  missing %s published %s", id, published[id].Format("15:04:05.000"))
 	}
 	require.Empty(t, missing, "unacked batches left the stream")
+}
+
+// connectMoving is a client whose Service prefers another broker every few
+// seconds, restarting ones included, and that follows it each time.
+func connectMoving(t *testing.T, brokers []chaosBroker, moves *atomic.Int64) *Client {
+	t.Helper()
+	service := startBrokerService(t)
+	var turn atomic.Int64
+	addresses := make([]string, len(brokers))
+	for i := range brokers {
+		addresses[i] = fmt.Sprintf("127.0.0.1:%d", brokers[i].cfg.ClientPort)
+	}
+	service.route(func() string { return addresses[turn.Load()%int64(len(addresses))] })
+	client := connectFollowing(t, service)
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for ctx.Err() == nil {
+			turn.Add(1)
+			if moved, _ := client.reconnectQuietly(ctx, nil); moved {
+				moves.Add(1)
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(3 * time.Second):
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		stop()
+		<-done
+	})
+	return client
 }
 
 func startRollWorker(t *testing.T, client *Client, shards int) *rollWorker {
@@ -233,8 +275,12 @@ func startRollWorker(t *testing.T, client *Client, shards int) *rollWorker {
 					}
 					consumer = created
 				}
+				if client.fetches.enter(ctx) != nil {
+					return
+				}
 				batch, err := consumer.Fetch(64, jetstream.FetchMaxWait(time.Second))
 				if err != nil {
+					client.fetches.leave()
 					consumer = nil
 					continue
 				}
@@ -243,8 +289,9 @@ func startRollWorker(t *testing.T, client *Client, shards int) *rollWorker {
 					if meta, err := msg.Metadata(); err == nil {
 						seq = meta.Sequence.Stream
 					}
-					worker.hold(string(msg.Data()[:11]), NewAck(client.Conn, msg.Reply(), seq))
+					worker.hold(string(msg.Data()[:11]), NewAck(client, msg.Reply(), seq))
 				}
+				client.fetches.leave()
 			}
 		}()
 	}

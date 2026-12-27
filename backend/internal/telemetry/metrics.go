@@ -548,6 +548,19 @@ var (
 		Help:      "Batches held in a JetStream ingest stream (cluster-wide).",
 	}, []string{"stream"})
 
+	JetStreamOldestBatchAge = factory.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: namespace,
+		Name:      "jetstream_stream_oldest_batch_age_seconds",
+		Help: "How long the oldest batch in a JetStream ingest stream has waited (0: empty). Up to " +
+			"INGEST_L0_MAX_AGE is normal; more means workers are behind.",
+	}, []string{"stream"})
+
+	BrokerZoneMoves = factory.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "broker_zone_moves_total",
+		Help:      "Times this replica moved its broker connection to the broker in its own zone, by result.",
+	}, []string{"result"})
+
 	JetStreamReplicasLagging = factory.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: namespace,
 		Name:      "jetstream_stream_replicas_lagging",

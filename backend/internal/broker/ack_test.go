@@ -51,7 +51,7 @@ func fetchAcks(t *testing.T, client *Client, count int) []Ack {
 	require.NoError(t, err)
 	var acks []Ack
 	for msg := range batch.Messages() {
-		acks = append(acks, NewAck(client.Conn, msg.Reply(), 0))
+		acks = append(acks, NewAck(client, msg.Reply(), 0))
 	}
 	require.Len(t, acks, count)
 	return acks
@@ -61,7 +61,7 @@ func fetchAcks(t *testing.T, client *Client, count int) []Ack {
 // answers with a 503 that once counted as a confirmation.
 func Test_AckAll_ConsumerHasNoLeader_ReturnsTheAckUnconfirmed(t *testing.T) {
 	client := startTestClient(t, 1<<20)
-	ack := NewAck(client.Conn, "$JS.ACK.INGEST_LOGS.logs-shard-00.1.1.1.1.0", 1)
+	ack := NewAck(client, "$JS.ACK.INGEST_LOGS.logs-shard-00.1.1.1.1.0", 1)
 	started := time.Now()
 	require.Equal(t, []Ack{ack}, AckAll([]Ack{ack}))
 	require.Less(t, time.Since(started), ackConfirmWait, "answered, not timed out")

@@ -12,6 +12,8 @@ import (
 	"obzly/internal/broker"
 	"obzly/internal/storage/segments"
 	"obzly/internal/telemetry"
+
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 // SampleInterval is short enough for a 5-minute alert window and cheap: one
@@ -121,6 +123,7 @@ func sampleJetStream(client *broker.Client, name string) error {
 	telemetry.JetStreamStreamBytes.WithLabelValues(name).Set(float64(info.State.Bytes))
 	telemetry.JetStreamStreamMaxBytes.WithLabelValues(name).Set(float64(info.Config.MaxBytes))
 	telemetry.JetStreamStreamMessages.WithLabelValues(name).Set(float64(info.State.Msgs))
+	telemetry.JetStreamOldestBatchAge.WithLabelValues(name).Set(oldestBatchAge(info.State, time.Now().UTC()).Seconds())
 	lagging := 0
 	if info.Cluster != nil {
 		for _, replica := range info.Cluster.Replicas {
@@ -131,6 +134,13 @@ func sampleJetStream(client *broker.Client, name string) error {
 	}
 	telemetry.JetStreamReplicasLagging.WithLabelValues(name).Set(float64(lagging))
 	return nil
+}
+
+func oldestBatchAge(state jetstream.StreamState, now time.Time) time.Duration {
+	if state.Msgs == 0 || state.FirstTime.IsZero() {
+		return 0
+	}
+	return max(0, now.Sub(state.FirstTime))
 }
 
 func (s *sampler) sampleCatalog() error {

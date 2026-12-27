@@ -289,6 +289,10 @@ func Test_ValidateBrokerSettings(t *testing.T) {
 		{"consumer replicas R1 on an R3 stream", EnvVariables{
 			ServiceMode: ServiceModeAll, IngestBuffer: IngestBufferJetStream, JetStreamReplicas: 3,
 			IngestConsumerReplicas: 1,
+		}, false},
+		{"consumer replicas equal to the stream's", EnvVariables{
+			ServiceMode: ServiceModeAll, IngestBuffer: IngestBufferJetStream, JetStreamReplicas: 3,
+			IngestConsumerReplicas: 3,
 		}, true},
 		{"control plane ignores jetstream", EnvVariables{
 			ServiceMode: ServiceModeControlPlane, IngestBuffer: IngestBufferJetStream,

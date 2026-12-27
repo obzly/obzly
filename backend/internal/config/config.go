@@ -216,6 +216,9 @@ type EnvVariables struct {
 	// zstd-compressed once every worker has been able to read them for 10
 	// minutes; IngestCompressionOff never does. Reading them always works.
 	IngestCompression string `env:"INGEST_COMPRESSION"`
+	// NatsFollowZone: api and worker replicas move back to the broker the
+	// Service at NATS_URL prefers. For a Service with trafficDistribution.
+	NatsFollowZone bool `env:"NATS_FOLLOW_ZONE"`
 	// Per-project rate limits on metric samples and spans per second
 	// (bursts 5x); negative turns one off. Logs use each project's own limit.
 	IngestMetricSamplesPerSecond int `env:"INGEST_METRIC_SAMPLES_PER_SECOND"`
@@ -272,9 +275,7 @@ type EnvVariables struct {
 	// (before 1.3.5).
 	IngestMaxAckPending int `env:"INGEST_MAX_ACK_PENDING"`
 	// IngestConsumerReplicas: replicas of each shard consumer's state; 0
-	// (default) follows JETSTREAM_REPLICAS. 1 on a 3-broker cluster puts
-	// 192 consumers' Raft groups on one broker each, at the cost of their
-	// shards pausing while that broker restarts.
+	// (default) follows JETSTREAM_REPLICAS, the only count NATS takes.
 	IngestConsumerReplicas int `env:"INGEST_CONSUMER_REPLICAS"`
 	// IngestCompactJSONMessages (default true) stores a JSON message as sent
 	// instead of re-indented; the UI indents it to show it, and its pattern
@@ -1284,9 +1285,11 @@ func ValidateBrokerSettings(env EnvVariables) error {
 	if env.IngestConsumerReplicas < 0 || env.IngestConsumerReplicas > 5 {
 		return fmt.Errorf("INGEST_CONSUMER_REPLICAS must be between 0 and 5, got %d", env.IngestConsumerReplicas)
 	}
-	// JetStream refuses a consumer with more replicas than its stream.
-	if env.JetStreamReplicas > 0 && env.IngestConsumerReplicas > env.JetStreamReplicas {
-		return fmt.Errorf("INGEST_CONSUMER_REPLICAS (%d) can't exceed JETSTREAM_REPLICAS (%d)",
+	// JetStream refuses any other count on a stream that drops acked messages, and
+	// a worker with such a setting consumed nothing while the buffer filled up.
+	if env.JetStreamReplicas > 0 && env.IngestConsumerReplicas > 0 &&
+		env.IngestConsumerReplicas != env.JetStreamReplicas {
+		return fmt.Errorf("INGEST_CONSUMER_REPLICAS (%d) must equal JETSTREAM_REPLICAS (%d); remove it to follow that",
 			env.IngestConsumerReplicas, env.JetStreamReplicas)
 	}
 	if env.ServiceMode.IsBroker() {
