@@ -104,6 +104,32 @@ func Test_Health_WhenAdmin_ListsChecksReplicasAndAlertChannels(t *testing.T) {
 	assert.True(t, offered[channel])
 }
 
+// A replica from before v1.3.9 reports no readsCompressed; once its reports stop, it's gone.
+func Test_EveryReplicaReadsCompressed_WhileAnOlderOneReports_IsFalse(t *testing.T) {
+	now := time.Now().UTC()
+	r := newReporter("test-"+uuid.NewString()[:8], "api", "1.3.9", logger.GetLogger())
+	require.NoError(t, r.start(now))
+	t.Cleanup(func() { _ = r.stop() })
+	require.NoError(t, storage.GetDb().Exec(
+		"DELETE FROM system_replicas WHERE NOT COALESCE((stats->>'readsCompressed')::boolean, FALSE)").Error)
+	able := func() bool {
+		all, err := EveryReplicaReadsCompressed(t.Context())
+		require.NoError(t, err)
+		return all
+	}
+	require.True(t, able())
+
+	old := Replica{Instance: "test-" + uuid.NewString()[:8], ServiceMode: "api", Version: "1.3.8", StartedAt: now,
+		ReportedAt: now}
+	require.NoError(t, storage.GetDb().Create(&old).Error)
+	t.Cleanup(func() { _ = storage.GetDb().Delete(&old).Error })
+	require.False(t, able())
+
+	require.NoError(t, storage.GetDb().Model(&old).
+		Update("reported_at", now.Add(-replicaMissingAfter-time.Second)).Error)
+	require.True(t, able())
+}
+
 func Test_SaveAlertSettings_EachMode_SetsTheRulesChannels(t *testing.T) {
 	resetAlertSettings(t)
 	first, second, private := createChannel(t, true), createChannel(t, true), createChannel(t, false)

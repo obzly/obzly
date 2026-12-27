@@ -70,6 +70,34 @@ func Test_AppendTail_SegmentAckedAfterItWasReadable_MovesTheCutoffToTheAck(t *te
 	assert.Equal(t, ackedAt, tail.newestReadable)
 }
 
+// A range no pending row is from leaves the brokers alone, and misses nothing.
+func Test_AppendTailNoting_NoPendingRowThatOld_DoesNotReadTheTail(t *testing.T) {
+	base := time.Date(2026, 10, 26, 12, 0, 0, 0, time.UTC)
+	tail := &recordingTail{noneUpTo: base}
+
+	files, complete := AppendTailNoting(context.Background(), tail, uuid.New(), "spans", nil,
+		base.Add(-time.Hour), base, nil)
+	require.False(t, tail.asked)
+	require.Empty(t, files)
+	require.True(t, complete)
+
+	AppendTail(context.Background(), tail, uuid.New(), "spans", nil, base, base.Add(time.Second), nil)
+	require.True(t, tail.asked)
+}
+
+// A range read without the tail is computed again soon, when late rows are
+// written; the day before a daily panel stays cached.
+func Test_CacheTTL_OnlyRangesLateRowsMayStillReachAreKeptShort(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	for ago, want := range map[time.Duration]time.Duration{
+		0: 24 * time.Hour, 59 * time.Minute: 24 * time.Hour, time.Hour: lateRowsRecheck,
+		19 * time.Hour: lateRowsRecheck, 24 * time.Hour: 24 * time.Hour,
+	} {
+		require.Equal(t, want, CacheTTL(now.Add(-ago), now, 24*time.Hour), "ended %s ago", ago)
+	}
+	require.Equal(t, time.Minute, CacheTTL(now.Add(-2*time.Hour), now, time.Minute))
+}
+
 func Test_ResolveFiles_SegmentNotUploadedYet_IsSkippedAsPending(t *testing.T) {
 	dir := t.TempDir()
 	record := &SegmentRecord{ID: uuid.New(), Stream: "spans", Path: filepath.Join(dir, "elsewhere.parquet")}
@@ -85,6 +113,13 @@ func Test_ResolveFiles_SegmentNotUploadedYet_IsSkippedAsPending(t *testing.T) {
 type recordingTail struct {
 	newestReadable time.Time
 	covered        []uint64
+	// noneUpTo: no pending row is from then or before; asked: TailFiles ran.
+	noneUpTo time.Time
+	asked    bool
+}
+
+func (r *recordingTail) MayHoldRows(_ context.Context, _ uuid.UUID, to time.Time) bool {
+	return to.After(r.noneUpTo)
 }
 
 func (r *recordingTail) TailFiles(
@@ -94,6 +129,7 @@ func (r *recordingTail) TailFiles(
 	newestReadable time.Time,
 	covered []uint64,
 ) ([]TailFile, bool) {
+	r.asked = true
 	r.newestReadable = newestReadable
 	r.covered = covered
 	return []TailFile{{Path: "tail.parquet", MinTime: newestReadable, MaxTime: newestReadable.Add(time.Minute)}}, true

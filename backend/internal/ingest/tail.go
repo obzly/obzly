@@ -57,6 +57,10 @@ const (
 	// left is known and finite; a refresh still waiting on the broker isn't
 	// waited for longer), then takes the chunks written so far.
 	TailMaxWaitForRefresh = 8 * time.Second
+	// tailProbeWait and tailProbeRetry: how long MayHoldRows waits for the
+	// brokers, and how long after they didn't answer it doesn't ask again.
+	tailProbeWait  = 500 * time.Millisecond
+	tailProbeRetry = 2 * time.Second
 	// tailWriters: writers per signal, so a refresh decodes this many chunks
 	// at once (and every project's refreshes together no more).
 	tailWriters = 4
@@ -94,6 +98,8 @@ type Tail struct {
 	// tailPageBytes and tailMaxBytes, smaller in tests.
 	wait, maxWait                      time.Duration
 	minChunk, maxChunk, page, maxBytes int
+	// lateMargin: segments.LateRowsMargin, shorter in tests.
+	lateMargin time.Duration
 
 	// apart and holdsOnly: see WithSeparateStream ("" and nil without it).
 	apart     string
@@ -101,7 +107,12 @@ type Tail struct {
 
 	mu      sync.Mutex
 	entries map[tailKey]*tailEntry
-	retired []retiredFile
+	// pendingFrom: per project, a time no batch still pending arrived before
+	// (it only ever grows; see MayHoldRows).
+	pendingFrom map[uuid.UUID]time.Time
+	// probeAgain: the brokers didn't answer MayHoldRows; not asked before then.
+	probeAgain time.Time
+	retired    []retiredFile
 }
 
 // tailKey: a project's rows of the separate stream have a tail of their own.
@@ -213,12 +224,55 @@ func NewTail(signal, dir string, newWriter func() (DeltaWriter, error), log *slo
 	}
 	tail := &Tail{signal: signal, dir: dir, log: log.With("signal", signal), writers: writers, merger: merger.DB,
 		wait: TailWaitForRefresh, maxWait: TailMaxWaitForRefresh, minChunk: tailMinChunkBytes,
-		maxChunk: tailMaxChunkBytes, page: tailPageBytes, maxBytes: tailMaxBytes,
-		entries: map[tailKey]*tailEntry{}}
+		maxChunk: tailMaxChunkBytes, page: tailPageBytes, maxBytes: tailMaxBytes, lateMargin: segments.LateRowsMargin,
+		entries: map[tailKey]*tailEntry{}, pendingFrom: map[uuid.UUID]time.Time{}}
 	for _, option := range options {
 		option(tail)
 	}
 	return tail, nil
+}
+
+// MayHoldRows reports whether the project's pending batches can hold rows from
+// to or before. A query over finished hours used to refresh the tail like any
+// other, reading every batch since the last query from the brokers, only to
+// leave all of its files out.
+//
+// It goes by when the batches arrived, so rows sent more than lateMargin after
+// their own time aren't found until a worker has written them.
+func (t *Tail) MayHoldRows(ctx context.Context, projectID uuid.UUID, to time.Time) bool {
+	client, now := broker.Default(), time.Now().UTC()
+	if client == nil || !to.Before(now.Add(-t.lateMargin)) {
+		return true
+	}
+	t.mu.Lock()
+	from, failing := t.pendingFrom[projectID], now.Before(t.probeAgain)
+	t.mu.Unlock()
+	if to.Before(from.Add(-t.lateMargin)) {
+		return false
+	}
+	if failing {
+		return true
+	}
+	probe, cancel := context.WithTimeout(ctx, tailProbeWait)
+	defer cancel()
+	oldest, pending, err := client.OldestPending(probe, t.signal, projectID)
+	if err != nil {
+		if ctx.Err() == nil {
+			t.mu.Lock()
+			t.probeAgain = time.Now().UTC().Add(tailProbeRetry)
+			t.mu.Unlock()
+		}
+		return true
+	}
+	if !pending {
+		return false
+	}
+	t.mu.Lock()
+	if oldest.After(t.pendingFrom[projectID]) {
+		t.pendingFrom[projectID] = oldest
+	}
+	t.mu.Unlock()
+	return !to.Before(oldest.Add(-t.lateMargin))
 }
 
 // TailFiles returns the project's pending rows of stream. A tail older than

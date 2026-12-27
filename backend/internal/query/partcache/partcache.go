@@ -63,9 +63,12 @@ func (c *Cache) Get(ctx context.Context, keys []string) map[string][]byte {
 	return result
 }
 
-// Put stores one partition; a failure only means it is computed again.
-func (c *Cache) Put(ctx context.Context, key string, value []byte) {
-	if err := c.store.Set(ctx, keyPrefix+key, value, c.ttl); err != nil {
+// TTL is how long partitions are kept at most.
+func (c *Cache) TTL() time.Duration { return c.ttl }
+
+// Put stores one partition for ttl; a failure only means it is computed again.
+func (c *Cache) Put(ctx context.Context, key string, value []byte, ttl time.Duration) {
+	if err := c.store.Set(ctx, keyPrefix+key, value, ttl); err != nil {
 		telemetry.QueryPartitionCache.WithLabelValues("error").Inc()
 	}
 }
@@ -107,6 +110,7 @@ func (v Valkey) Set(ctx context.Context, key string, value []byte, ttl time.Dura
 // Memory is a Store in process memory (tests).
 type Memory struct {
 	Values map[string][]byte
+	TTLs   map[string]time.Duration
 	Gets   int
 }
 
@@ -121,10 +125,10 @@ func (m *Memory) MGet(_ context.Context, keys []string) (map[string][]byte, erro
 	return result, nil
 }
 
-func (m *Memory) Set(_ context.Context, key string, value []byte, _ time.Duration) error {
+func (m *Memory) Set(_ context.Context, key string, value []byte, ttl time.Duration) error {
 	if m.Values == nil {
-		m.Values = map[string][]byte{}
+		m.Values, m.TTLs = map[string][]byte{}, map[string]time.Duration{}
 	}
-	m.Values[key] = value
+	m.Values[key], m.TTLs[key] = value, ttl
 	return nil
 }

@@ -114,7 +114,7 @@ type ownedShard struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 	since  time.Time
-	// bytes / messages: payload and batches fetched since the Balancer last
+	// bytes / messages: payload (as JSON) and batches fetched since the Balancer last
 	// sampled it. pending: the consumer's undelivered batches as of the last
 	// one fetched (0 after a fetch that found none).
 	bytes    atomic.Int64
@@ -404,12 +404,15 @@ func (r *ShardRunner) rebalance(ctx context.Context) {
 	}
 }
 
-// fairShare registers this worker and returns ceil(shards / live workers).
+// fairShare registers this worker, first as a reader of compressed batches
+// (CompressionGate), and returns ceil(shards / live workers).
 func (r *ShardRunner) fairShare(ctx context.Context) (int, error) {
-	key := membersKeyBase + r.scope
+	key, readersKey := membersKeyBase+r.scope, readersKeyBase+r.scope
 	now := time.Now().UTC()
 	cutoff := now.Add(-r.leaseTTL()).UnixMilli()
 	results := r.valkey.DoMulti(ctx,
+		r.valkey.B().Zadd().Key(readersKey).ScoreMember().ScoreMember(float64(now.UnixMilli()), r.memberID).Build(),
+		r.valkey.B().Zremrangebyscore().Key(readersKey).Min("-inf").Max(strconv.FormatInt(cutoff, 10)).Build(),
 		r.valkey.B().Zadd().Key(key).ScoreMember().ScoreMember(float64(now.UnixMilli()), r.memberID).Build(),
 		r.valkey.B().Zremrangebyscore().Key(key).Min("-inf").Max(strconv.FormatInt(cutoff, 10)).Build(),
 		r.valkey.B().Zcard().Key(key).Build(),
@@ -419,7 +422,7 @@ func (r *ShardRunner) fairShare(ctx context.Context) (int, error) {
 			return 0, err
 		}
 	}
-	members, err := results[2].AsInt64()
+	members, err := results[len(results)-1].AsInt64()
 	if err != nil {
 		return 0, err
 	}
@@ -593,17 +596,20 @@ func (r *ShardRunner) consumeShard(ctx context.Context, shard int, owned *ownedS
 			case <-time.After(time.Second):
 			}
 		} else {
+			// Sized by the JSON, not by what a compressed batch takes on the
+			// wire: nothing is ticked during a fetch, so one that takes longer
+			// to handle than AckWait gets its batches a second time.
 			count, bytes, fetchLargest := 0, 0, 0
 			for msg := range batch.Messages() {
 				count++
-				bytes += len(msg.Data())
-				fetchLargest = max(fetchLargest, len(msg.Data()))
 				if meta, err := msg.Metadata(); err == nil {
 					owned.pending.Store(int64(meta.NumPending))
 				}
 				handled := time.Now()
-				r.handle(shard, msg)
+				jsonBytes := r.handle(shard, msg)
 				handling += time.Since(handled)
+				bytes += jsonBytes
+				fetchLargest = max(fetchLargest, jsonBytes)
 			}
 			owned.bytes.Add(int64(bytes))
 			owned.messages.Add(int64(count))
@@ -660,19 +666,26 @@ func fetchBatchCap(largest int) int {
 	return max(1, readMaxBytes/max(largest, minAssumedMessage))
 }
 
-func (r *ShardRunner) handle(shard int, msg jetstream.Msg) {
+// handle gives one batch to the handler and returns its size as JSON.
+func (r *ShardRunner) handle(shard int, msg jetstream.Msg) int {
 	projectID, err := ProjectFromSubject(msg.Subject())
 	if err != nil {
 		// Nothing can ever write it, and it would sit in the stream forever.
 		r.log.Error("Dropping message with an invalid ingest subject", "subject", msg.Subject())
 		_ = msg.Term()
-		return
+		return len(msg.Data())
+	}
+	data, err := unpackPayload(msg.Data())
+	if err != nil {
+		// Redelivery can't fix it: the handler finds it undecodable and drops it.
+		r.log.Error("Failed to decompress an ingest batch", "shard", shard, "project", projectID, "error", err)
+		data = msg.Data()
 	}
 	r.projectMu.Lock()
 	if r.projectBytes == nil {
 		r.projectBytes = map[uuid.UUID]int64{}
 	}
-	r.projectBytes[projectID] += int64(len(msg.Data()))
+	r.projectBytes[projectID] += int64(len(data))
 	r.projectMu.Unlock()
 	var seq uint64
 	meta, err := msg.Metadata()
@@ -684,12 +697,13 @@ func (r *ShardRunner) handle(shard int, msg jetstream.Msg) {
 			"shard", shard, "project", projectID, "deliveries", meta.NumDelivered, "published", meta.Timestamp)
 		telemetry.IngestTerminatedMessages.WithLabelValues(r.signal).Inc()
 		_ = msg.Term()
-		return
+		return len(data)
 	}
-	if err := r.handler.Handle(shard, projectID, msg.Data(), NewAck(r.client.Conn, msg.Reply(), seq)); err != nil {
+	if err := r.handler.Handle(shard, projectID, data, NewAck(r.client.Conn, msg.Reply(), seq)); err != nil {
 		r.log.Error("Failed to buffer ingest message", "shard", shard, "project", projectID, "error", err)
 		_ = msg.NakWithDelay(r.tick)
 	}
+	return len(data)
 }
 
 // poisoned reports whether a batch has been redelivered too often for too

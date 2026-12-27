@@ -102,6 +102,17 @@ func StopReporter() {
 	}
 }
 
+// EveryReplicaReadsCompressed: no replica that is still running is of a version that can't
+// read compressed ingest batches (broker.CompressionGate).
+func EveryReplicaReadsCompressed(ctx context.Context) (bool, error) {
+	var unable int64
+	err := storage.GetDb().WithContext(ctx).Model(&Replica{}).
+		Where("reported_at > ? AND NOT COALESCE((stats->>'readsCompressed')::boolean, FALSE)",
+			time.Now().UTC().Add(-replicaMissingAfter)).
+		Count(&unable).Error
+	return err == nil && unable == 0, err
+}
+
 func newReporter(instance, mode, version string, log *slog.Logger) *Reporter {
 	self, err := process.NewProcess(int32(os.Getpid()))
 	if err != nil {
@@ -171,6 +182,7 @@ func (r *Reporter) measure(now time.Time) ReplicaStats {
 	}
 	stats.Compaction, stats.Buffer = compactionRuns(), bufferStats()
 	_, stats.CompactionSharded = broker.OwnsProject(broker.SignalLogs, uuid.Nil)
+	stats.ReadsCompressed = true
 
 	current := reading{at: now, counters: readCounters()}
 	previous := Counters{}

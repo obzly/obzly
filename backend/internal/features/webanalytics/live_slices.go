@@ -11,6 +11,7 @@ import (
 	"io"
 	"time"
 
+	"obzly/internal/storage/segments"
 	"obzly/internal/util/sketch"
 
 	"github.com/valkey-io/valkey-go"
@@ -126,8 +127,9 @@ func (c *sliceCache) put(request scanRequest, window timeWindow, result *rollup)
 	ctx, cancel := context.WithTimeout(context.Background(), sliceStoreTimeout)
 	defer cancel()
 	client := c.store()
+	ttl := segments.CacheTTL(window.to, time.Now().UTC(), liveSliceTTL)
 	_ = client.Do(ctx, client.B().Set().Key(sliceKey(request, window)).Value(valkey.BinaryString(data)).
-		ExSeconds(int64(liveSliceTTL/time.Second)).Build()).Error()
+		ExSeconds(int64(ttl/time.Second)).Build()).Error()
 }
 
 // sliceKey is everything a slice's result depends on: the project, the

@@ -112,6 +112,8 @@ config:
   # batches; INGEST_CONSUMER_REPLICAS is empty (JETSTREAM_REPLICAS).
   # INGEST_COMPACT_JSON_MESSAGES ("true"; "false" before 1.3.5) stores JSON
   # messages as sent; the UI indents them and patterns don't change.
+  # INGEST_COMPRESSION ("auto") compresses batches on their way through the
+  # brokers; set "off" 15 minutes before going back to a version before 1.3.9.
   # AI usage (1.3.5): AI_USAGE_ROLLUPS ("true": the AI usage and LLM overviews
   # read closed hours from hourly rollups a worker builds; "false" reads raw).
   # Retention, in days, run once a day ("0" keeps forever; docs/configuration.md):

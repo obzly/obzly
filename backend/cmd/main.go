@@ -742,6 +742,12 @@ func setUpBroker(log *slog.Logger) {
 		broker.SetLaneCache(lanes)
 		go lanes.Run(context.Background())
 	}
+	// In-process there is no network to save on.
+	if env.IngestCompression == config.IngestCompressionAuto && !env.EmbedsBroker() {
+		gate := broker.NewCompressionGate(cache.GetCache(), system_health.EveryReplicaReadsCompressed, log)
+		broker.SetCompressionGate(gate)
+		go gate.Run(context.Background())
+	}
 	log.Info("JetStream ingest buffer connected",
 		"embedded", env.EmbedsBroker(), "replicas", env.JetStreamReplicas)
 }

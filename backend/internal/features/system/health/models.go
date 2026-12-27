@@ -108,6 +108,8 @@ type ReplicaStats struct {
 	// CompactionSharded: this worker compacts only the projects whose ingest shard it
 	// owns, so no other worker's pass stands in for its own.
 	CompactionSharded bool `json:"compactionSharded,omitempty"`
+	// ReadsCompressed: it reads compressed ingest batches (v1.3.9).
+	ReadsCompressed bool `json:"readsCompressed,omitempty"`
 }
 
 // BufferStats is one ingest stream on the brokers.

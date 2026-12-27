@@ -391,6 +391,43 @@ func (f *fakeDeltas) write(projectID uuid.UUID, payloads [][]byte) (map[string]*
 	return files, nil
 }
 
+// Rows are taken to arrive within lateMargin of their time, so only a range
+// that ended longer than that before the oldest pending batch can't have any.
+func Test_MayHoldRows_OnlyForRangesReachingTheOldestPendingBatch(t *testing.T) {
+	client := startTailBroker(t)
+	tail := newTestTail(t, &fakeDeltas{})
+	tail.lateMargin = time.Second
+	ctx, project := context.Background(), uuid.New()
+	may := func(to time.Time) bool { return tail.MayHoldRows(ctx, project, to) }
+
+	require.False(t, may(time.Now().Add(-time.Hour)), "nothing is pending")
+	published := time.Now()
+	publish(t, client, project, "first")
+	time.Sleep(2 * tail.lateMargin)
+	publish(t, client, project, "second")
+
+	require.True(t, may(time.Now()))
+	require.True(t, may(published), "a backlog: the range is over, its batch still waits")
+	require.False(t, may(published.Add(-2*tail.lateMargin)))
+
+	ackOldest(t, client, project)
+	require.Eventually(t, func() bool { return !may(published) }, 5*time.Second, 20*time.Millisecond)
+}
+
+// Brokers that don't answer hold a query up once, not again for every panel.
+func Test_MayHoldRows_BrokersDontAnswer_ReadsTheTailAndAsksAgainLater(t *testing.T) {
+	client := startTailBroker(t)
+	tail := newTestTail(t, &fakeDeltas{})
+	client.Conn.Close()
+	old := time.Now().Add(-24 * time.Hour)
+
+	require.True(t, tail.MayHoldRows(context.Background(), uuid.New(), old))
+	require.True(t, tail.probeAgain.After(time.Now()))
+	started := time.Now()
+	require.True(t, tail.MayHoldRows(context.Background(), uuid.New(), old))
+	require.Less(t, time.Since(started), tailProbeWait/2)
+}
+
 func newTestTail(t *testing.T, deltas *fakeDeltas) *Tail {
 	t.Helper()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))

@@ -1432,6 +1432,16 @@ embedded in `api` replicas in HA.
   503 (a consumer between leaders) count as unconfirmed, and a stopping worker retries them for up to
   20 s (`Sink.ConfirmAcks`). Drill:
   `Test_Chaos_RollingRestart_KeepsUnackedBatches`. Drop this once NATS fixes it upstream.
+- **Batches are compressed on the brokers (v1.3.9).** Each batch crosses the network about five times (to a
+  broker, to its replicas, to a worker, to every `api` replica that is searched), and plain JSON made that
+  most of a busy Site's cross-zone traffic. The broker package compresses a payload with zstd when it
+  publishes it and unpacks it when a worker or the query-time tail reads it (`compress.go`), so everything
+  else still sees JSON, and buffers, budgets, shard loads and read limits count the JSON's size. Plain and
+  compressed batches can be mixed: a zstd frame starts with bytes no JSON does. Workers before v1.3.9 drop a
+  compressed batch as undecodable and older `api` replicas can't show its rows, so each publisher waits
+  until every live worker (the membership the shard leases use) and every replica reporting to Site health
+  has been able to read them for 10 minutes (`CompressionGate`), and stops when one that can't shows up.
+  `INGEST_COMPRESSION=off` turns it off, which a rollback below v1.3.9 needs first.
 - **Built (14-B, item 1 step 1b): logs through JetStream.** With `INGEST_BUFFER=jetstream` the logs
   receivers (REST, OTLP/HTTP, OTLP/gRPC) publish each accepted batch to
   `ingest.logs.<shard>.<project>` (64 shards, FNV of the project id; JSON arrays of at most 1 MB per
@@ -1573,6 +1583,14 @@ embedded in `api` replicas in HA.
   and the queriers add it through `segments.AppendTail` (logs `queryFiles`, spans/metrics
   `fromExprFor`), so traces and dashboards are current too. Tail files live under
   `LOGS_DATA_DIR/tail/<signal>`. Not covered: the catalog-based project stats.
+  A query over a range that ended a while ago skips the tail (v1.3.9, `Tail.MayHoldRows`): it used to read
+  every batch since the last query from the brokers and then leave all of its files out. It is skipped when
+  the range ended over an hour before the project's oldest pending batch arrived, so with workers behind,
+  rows still waiting are found as before. Rows that arrive more than an hour after their own time (a
+  collector sending what it queued during an outage) show in such a range once a worker has written them
+  (`INGEST_L0_MAX_AGE`, 10 minutes by default). So log aggregations and web analytics slices over a range
+  that ended 1 to 20 hours ago are cached for 30 minutes at most (`segments.CacheTTL`); an older one keeps
+  `QUERY_CACHE_TTL_HOURS`. If the brokers don't answer, the query reads the tail.
 - **Built (14-B, item 1): date-prefixed object keys, segment levels, batch deletes.** New uploads
   go to `<stream>/<project>/<yyyy>/<mm>/<dd>/<level>/<id>.parquet`, dated by the segment's newest
   row (UTC), so a bucket lifecycle rule on a date prefix (expire, or move to a colder storage class)

@@ -3,7 +3,9 @@ package logs_querier
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -102,6 +104,15 @@ func Test_AggregateByPartition_OpenRange_PartitionsOnlyWhereSegmentsAre(t *testi
 
 	require.EqualValues(t, 200, total(response))
 	require.LessOrEqual(t, len(store.Values), 6, "the hours from the oldest segment to now, not since 1970")
+	for _, ttl := range store.TTLs {
+		require.Equal(t, time.Hour, ttl)
+	}
+
+	_, err = querier.ExecuteAggregation(context.Background(), projectID, &logs_core.AggregationRequestDTO{
+		TimeRange: &logs_core.TimeRangeDTO{From: &from, To: &to}, BucketMs: 60_000,
+	})
+	require.NoError(t, err)
+	require.Contains(t, slices.Collect(maps.Values(store.TTLs)), 30*time.Minute, "late rows may still follow")
 	for _, bucket := range response.Buckets {
 		require.Zero(t, bucket.Timestamp.Nanosecond()%int(time.Second), "1 ms buckets floored at 1 s")
 	}

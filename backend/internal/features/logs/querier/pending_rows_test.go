@@ -16,6 +16,8 @@ import (
 // tailOf is a tail with no files that read all pending rows, or not.
 type tailOf struct{ complete bool }
 
+func (t tailOf) MayHoldRows(context.Context, uuid.UUID, time.Time) bool { return true }
+
 func (t tailOf) TailFiles(context.Context, uuid.UUID, string, time.Time, []uint64) ([]segments.TailFile, bool) {
 	return nil, t.complete
 }

@@ -76,7 +76,15 @@ func Test_PendingIngest_LargeBatches_ReadsEveryOneInRequestsUnderTheByteCap(t *t
 	stream, err := streamFor(SignalLogs)
 	require.NoError(t, err)
 
-	first, more, err := client.directGetBatch(ctx, stream, IngestSubject(SignalLogs, project), 1, 0, pendingBatch)
+	first, more, err := client.directGetBatch(
+		ctx,
+		stream,
+		IngestSubject(SignalLogs, project),
+		1,
+		0,
+		pendingBatch,
+		readMaxBytes,
+	)
 	require.NoError(t, err)
 	require.True(t, more)
 	size := 0

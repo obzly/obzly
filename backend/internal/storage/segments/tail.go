@@ -13,7 +13,11 @@ import (
 // written yet (ingest.Tail). covered: the batches (stream sequences) the
 // query's readable segments hold whose acks may not be confirmed yet, which
 // the tail must leave out. complete: the files hold every such row.
+//
+// MayHoldRows: some of those rows can be from to or before. False saves the
+// query TailFiles, which reads the batches from the brokers.
 type TailSource interface {
+	MayHoldRows(ctx context.Context, projectID uuid.UUID, to time.Time) bool
 	TailFiles(ctx context.Context, projectID uuid.UUID, stream string, newestReadable time.Time,
 		covered []uint64) (files []TailFile, complete bool)
 }
@@ -22,6 +26,27 @@ type TailSource interface {
 type TailFile struct {
 	Path             string
 	MinTime, MaxTime time.Time
+}
+
+// LateRowsMargin: a range that ended longer than this before the oldest
+// pending batch arrived is read without the tail (TailSource.MayHoldRows).
+const LateRowsMargin = time.Hour
+
+const (
+	lateRowsRecheck = 30 * time.Minute
+	// lateRowsUntil stays under a day: a daily panel with trend reads the day
+	// before from the cache, and would compute it again every lateRowsRecheck.
+	lateRowsUntil = 20 * time.Hour
+)
+
+// CacheTTL is how long to keep a result over a range ending at to, at most
+// ttl. One read without the tail lacks rows that arrived late and weren't
+// written yet, so it is computed again once they are.
+func CacheTTL(to, now time.Time, ttl time.Duration) time.Duration {
+	if age := now.Sub(to); age >= LateRowsMargin && age < lateRowsUntil {
+		return min(ttl, lateRowsRecheck)
+	}
+	return ttl
 }
 
 // AppendTail adds tail's files for [from, to] to files. newestReadable,
@@ -54,7 +79,7 @@ func AppendTailNoting(
 	from, to time.Time,
 	files []ResolvedFile,
 ) (all []ResolvedFile, complete bool) {
-	if tail == nil {
+	if tail == nil || !tail.MayHoldRows(ctx, projectID, to) {
 		return files, true
 	}
 	var newestReadable time.Time

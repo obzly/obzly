@@ -74,6 +74,12 @@ const (
 	IngestShardBalanceCount = "count"
 )
 
+// Ingest batch compression (INGEST_COMPRESSION).
+const (
+	IngestCompressionAuto = "auto"
+	IngestCompressionOff  = "off"
+)
+
 // Ingest lanes (INGEST_LANES): a busy project's batches spread over several
 // shards (docs/INGEST_LANES.md), or every project on one.
 const (
@@ -206,6 +212,10 @@ type EnvVariables struct {
 	IngestLanes string `env:"INGEST_LANES"`
 	// IngestMaxLanes caps a project's lanes per signal (1 to 64, default 8).
 	IngestMaxLanes int `env:"INGEST_MAX_LANES"`
+	// IngestCompression: IngestCompressionAuto (default) publishes batches
+	// zstd-compressed once every worker has been able to read them for 10
+	// minutes; IngestCompressionOff never does. Reading them always works.
+	IngestCompression string `env:"INGEST_COMPRESSION"`
 	// Per-project rate limits on metric samples and spans per second
 	// (bursts 5x); negative turns one off. Logs use each project's own limit.
 	IngestMetricSamplesPerSecond int `env:"INGEST_METRIC_SAMPLES_PER_SECOND"`
@@ -1248,6 +1258,12 @@ func ValidateBrokerSettings(env EnvVariables) error {
 	default:
 		return fmt.Errorf("INGEST_LANES must be %q or %q, got %q", IngestLanesAuto, IngestLanesOff, env.IngestLanes)
 	}
+	switch env.IngestCompression {
+	case "", IngestCompressionAuto, IngestCompressionOff:
+	default:
+		return fmt.Errorf("INGEST_COMPRESSION must be %q or %q, got %q",
+			IngestCompressionAuto, IngestCompressionOff, env.IngestCompression)
+	}
 	if env.IngestMaxLanes < 0 || env.IngestMaxLanes > 64 {
 		return fmt.Errorf("INGEST_MAX_LANES must be between 1 and 64, got %d", env.IngestMaxLanes)
 	}
@@ -1513,6 +1529,9 @@ func applyBrokerDefaults(env *EnvVariables) {
 	}
 	if env.IngestLanes == "" {
 		env.IngestLanes = IngestLanesAuto
+	}
+	if env.IngestCompression == "" {
+		env.IngestCompression = IngestCompressionAuto
 	}
 	if env.IngestMaxLanes == 0 {
 		env.IngestMaxLanes = DefaultIngestMaxLanes

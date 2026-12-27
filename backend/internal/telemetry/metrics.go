@@ -560,6 +560,18 @@ var (
 		Help:      "Receiver batches published to JetStream; result ok, full (429) or unavailable (503).",
 	}, []string{"signal", "result"})
 
+	IngestPublishedBytes = factory.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "ingest_published_bytes_total",
+		Help:      "Bytes of the batches published to JetStream: json as encoded, sent as put on the network (compressed).",
+	}, []string{"signal", "form"})
+
+	IngestCompressionActive = factory.NewGauge(prometheus.GaugeOpts{
+		Namespace: namespace,
+		Name:      "ingest_compression_active",
+		Help:      "1 while this replica compresses ingest batches (every worker has been able to read them for 10 minutes).",
+	})
+
 	IngestHeldMessages = factory.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: namespace,
 		Name:      "ingest_held_messages",
