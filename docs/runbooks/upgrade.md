@@ -1110,6 +1110,31 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
     monitor, and needs the Site, the control plane and the probe on v1.3.7. Passed runs' screenshots
     are kept beside the failed ones, at most 2000 more per project
     ([SYNTHETICS.md](../SYNTHETICS.md#screenshots)).
+- **v1.3.8** - pods stay within their data volume, and DuckDB recovers by itself. Sites
+  and the control plane run one new migration, which adds a column.
+  - **Own charts and manifests:** set `SCRATCH_DISK_LIMIT` on api, worker and querier pods to the
+    `sizeLimit` of the `emptyDir` behind `/obzly-data` (e.g. `40Gi`). A pod can't see that limit, and
+    without the variable it can still be evicted for passing it. The Helm chart and the manifests in
+    `deploy/kubernetes/eks/ha` set it. Leave it empty where the volume holds the only copy of the
+    segments (no object storage).
+  - **Node disk:** the chart's `worker.dataSizeLimit` is now `20Gi` (was `10Gi`) and
+    `querier.dataSizeLimit` `28Gi` (was `20Gi`). Values you set yourself stay; compare them with the
+    split in [MEMORY_AND_SIZING.md](../MEMORY_AND_SIZING.md). On a worker below 20 GiB large merges may
+    wait: raise it when the log says "A merge waits" again and again.
+  - **Cache on api pods:** with the chart's `20Gi` the segment cache takes at most 7 GiB, so more
+    segments may be read from object storage again. `api.dataSizeLimit: 40Gi` fits the defaults of
+    cache, spill files and query results.
+  - **Workers** delete local copies of uploaded segments when their part of the volume is full. Before,
+    a worker's volume filled over days until the pod was evicted.
+  - **Queries:** one that needs more disk than the pod has ends with 422 and asks for a narrower time
+    range. Clients of the query APIs shouldn't retry it unchanged.
+  - **`SPILL_DISK_BUDGET`** now covers all DuckDB handles of a replica, searches and merges included.
+    If you lowered it for SQL queries, raise it again.
+  - **Keep fast** computes SQL, span and metric panels for at most 2.5 of every 5 minutes, the quickest
+    first. Slower ones run when someone opens the dashboard
+    (`obzly_dashboard_warm_panels_total{result="skipped"}`).
+  - **Watch** `obzly_scratch_disk_used_bytes` against `obzly_scratch_disk_limit_bytes`, and
+    `obzly_duckdb_reopened_total`: if that keeps rising, one query keeps breaking DuckDB.
 
 ## Order
 
