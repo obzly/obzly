@@ -2,6 +2,7 @@ package otlp_metrics
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -323,4 +324,22 @@ func Test_ToCumulative_WhenASeriesOverflows_UndoesOnlyTheOthers(t *testing.T) {
 	kept, dropped := withoutOverflowed(append([]*metrics_core.MetricSample{sample("gauge", math.Inf(1))}, deltas...), deltas)
 	require.Equal(t, 1, dropped)
 	require.Len(t, kept, 3, "an infinite gauge isn't a delta")
+}
+
+// One round trip per overflowed point ran out of time, and the sender got a
+// 503 for good.
+func Test_ValkeyDeltaTotals_WhenManyPointsOverflow_ResetsThemInTime(t *testing.T) {
+	totals := NewValkeyDeltaTotals(cache.GetCache())
+	run := uuid.NewString()
+	increments := make([]DeltaIncrement, 0, 100_000)
+	for i := range 50_000 {
+		key := fmt.Sprintf("%s:%d", run, i)
+		increments = append(increments, DeltaIncrement{key, math.MaxFloat64}, DeltaIncrement{key, math.MaxFloat64})
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), deltaTotalsTimeout)
+	defer cancel()
+
+	_, err := totals.Add(ctx, increments)
+
+	require.NoError(t, err)
 }

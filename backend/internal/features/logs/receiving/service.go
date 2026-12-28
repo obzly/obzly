@@ -166,13 +166,6 @@ func (s *LogReceivingService) submitAuthorized(
 		return nil, err
 	}
 
-	s.logRejectionsIfAny(projectID, errors)
-	for code, count := range rejectedByCode(errors) {
-		ingestion.GetTracker().Refused(projectID, ingestion.SignalLogs, code, count)
-	}
-	for code, refused := range refusedLogs(request.Logs, errors) {
-		ingestion.GetTracker().RefusedLogs(projectID, code, refused)
-	}
 	// Sampled-out logs still count as accepted: dropping them is policy,
 	// not an error the sender should retry.
 	accepted := len(validLogs)
@@ -182,6 +175,14 @@ func (s *LogReceivingService) submitAuthorized(
 	validLogs, encoded, tooLarge, err := s.queueValidLogs(validLogs, project)
 	if err != nil {
 		return nil, err
+	}
+	// Only now: a sender told to retry sends the refused records again too.
+	s.logRejectionsIfAny(projectID, errors)
+	for code, count := range rejectedByCode(errors) {
+		ingestion.GetTracker().Refused(projectID, ingestion.SignalLogs, code, count)
+	}
+	for code, refused := range refusedLogs(request.Logs, errors) {
+		ingestion.GetTracker().RefusedLogs(projectID, code, refused)
 	}
 	if tooLarge > 0 {
 		ingestion.GetTracker().Refused(projectID, ingestion.SignalLogs, ingestion.RowTooLargeReason, tooLarge)

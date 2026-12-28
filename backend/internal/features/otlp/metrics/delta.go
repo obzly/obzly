@@ -66,7 +66,7 @@ func (v *valkeyDeltaTotals) Add(ctx context.Context, increments []DeltaIncrement
 
 	results := v.client.DoMulti(ctx, commands...)
 	totals := make([]float64, len(increments))
-	var overflowed []string
+	overflowed := map[string]bool{}
 	for i, increment := range increments {
 		total, err := results[i].AsFloat64()
 		switch {
@@ -78,7 +78,7 @@ func (v *valkeyDeltaTotals) Add(ctx context.Context, increments []DeltaIncrement
 			if increment.Value < 0 {
 				totals[i] = math.Inf(-1)
 			}
-			overflowed = append(overflowed, deltaKeyPrefix+increment.Key)
+			overflowed[deltaKeyPrefix+increment.Key] = true
 		default:
 			return nil, fmt.Errorf("failed to add a delta to its running total: %w", err)
 		}
@@ -90,8 +90,15 @@ func (v *valkeyDeltaTotals) Add(ctx context.Context, increments []DeltaIncrement
 	}
 	// Kept, it would fail every later request with the series: the counter
 	// restarts instead, as when the total expires.
-	for _, key := range overflowed {
-		if err := v.client.Do(ctx, v.client.B().Del().Key(key).Build()).Error(); err != nil {
+	if len(overflowed) == 0 {
+		return totals, nil
+	}
+	resets := make(valkey.Commands, 0, len(overflowed))
+	for key := range overflowed {
+		resets = append(resets, v.client.B().Del().Key(key).Build())
+	}
+	for _, result := range v.client.DoMulti(ctx, resets...) {
+		if err := result.Error(); err != nil {
 			return nil, fmt.Errorf("failed to reset a running total: %w", err)
 		}
 	}
