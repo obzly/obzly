@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { parse, parseAllDocuments } from 'yaml';
 
 import { buildKubernetesOtelConfig } from './kubernetesOtelConfig';
 
@@ -8,6 +9,20 @@ const manifest = buildKubernetesOtelConfig({
   namespace: 'obzly',
   clusterName: 'c1',
 });
+
+interface ManifestDocument {
+  kind: string;
+  metadata: { name: string };
+  value?: number;
+  data?: Record<string, string>;
+  spec?: { template?: { spec: Record<string, unknown> } };
+}
+
+const documents = (text: string) =>
+  parseAllDocuments(text).map((doc) => doc.toJS() as ManifestDocument);
+
+const podSpec = (text: string, kind: string) =>
+  documents(text).find((doc) => doc.kind === kind)!.spec!.template!.spec;
 
 describe('buildKubernetesOtelConfig', () => {
   it('drops blank log lines before sending, first in the logs pipeline', () => {
@@ -27,6 +42,14 @@ describe('buildKubernetesOtelConfig', () => {
     expect(manifest).toContain(
       '      extensions: [health_check, file_storage, file_storage/queue]',
     );
+  });
+
+  it('Test_KubernetesManifest_ReadsLogFilesFromTheBeginning_SoNewNodesLoseNothing', () => {
+    // With "end", what the pods of a new node log before the collector starts is lost.
+    expect(manifest).toMatch(
+      /file_log:\n[^\n]*\n[^\n]*\n {8}start_at: beginning\n {8}storage: file_storage\n/,
+    );
+    expect(manifest).not.toContain('start_at: end');
   });
 
   it('mounts a hostPath for the offsets and makes it writable for the collector user', () => {
@@ -70,6 +93,70 @@ describe('buildKubernetesOtelConfig', () => {
       diskQueueGiB: 2.5,
     });
     expect(larger).toContain('queue_size: 2684354560\n');
+  });
+
+  it('Test_KubernetesManifest_TaintedNodes_ToleratesOnlyWhatWasChosen', () => {
+    const options = { baseUrl: 'https://obzly.example.com', apiKey: 'k', namespace: 'obzly' };
+    const none = buildKubernetesOtelConfig({ ...options, taintedNodes: 'none' });
+    expect(none).not.toContain('tolerations');
+
+    // The default: Karpenter clusters lose the last logs of a node without it.
+    const removing = buildKubernetesOtelConfig(options);
+    expect(podSpec(removing, 'DaemonSet').tolerations).toEqual([
+      { key: 'karpenter.sh/disrupted', operator: 'Exists', effect: 'NoSchedule' },
+    ]);
+    // The agent can run on any other node.
+    expect(podSpec(removing, 'Deployment').tolerations).toBeUndefined();
+
+    const all = buildKubernetesOtelConfig({ ...options, taintedNodes: 'all' });
+    expect(podSpec(all, 'DaemonSet').tolerations).toEqual([{ operator: 'Exists' }]);
+    // Nodes where a DaemonSet pod never starts would hold up every rollout.
+    expect(podSpec(all, 'DaemonSet').affinity).toEqual({
+      nodeAffinity: {
+        requiredDuringSchedulingIgnoredDuringExecution: {
+          nodeSelectorTerms: [
+            {
+              matchExpressions: [
+                { key: 'kubernetes.io/os', operator: 'In', values: ['linux'] },
+                { key: 'eks.amazonaws.com/compute-type', operator: 'NotIn', values: ['fargate'] },
+                { key: 'type', operator: 'NotIn', values: ['virtual-kubelet'] },
+              ],
+            },
+          ],
+        },
+      },
+    });
+    expect(podSpec(removing, 'DaemonSet').affinity).toBeUndefined();
+  });
+
+  it('Test_KubernetesManifest_PriorityClass_IsOptInAndOnlyForTheDaemonSet', () => {
+    expect(manifest).not.toMatch(/PriorityClass|priorityClassName/);
+
+    const withPriority = buildKubernetesOtelConfig({
+      baseUrl: 'https://obzly.example.com',
+      apiKey: 'k',
+      namespace: 'obzly',
+      priorityClass: true,
+    });
+    const docs = documents(withPriority);
+    const priorityClass = docs.find((doc) => doc.kind === 'PriorityClass');
+    expect(priorityClass).toMatchObject({ value: 1000000, globalDefault: false });
+    // Pods that name a class that doesn't exist yet are refused.
+    expect(docs.indexOf(priorityClass!)).toBeLessThan(
+      docs.findIndex((doc) => doc.kind === 'DaemonSet'),
+    );
+    expect(podSpec(withPriority, 'DaemonSet').priorityClassName).toBe(priorityClass!.metadata.name);
+    expect(podSpec(withPriority, 'Deployment').priorityClassName).toBeUndefined();
+  });
+
+  it('Test_KubernetesManifest_ClusterAgent_KeepsRetryingFromABoundedQueue', () => {
+    const agent = documents(manifest).find(
+      (doc) => doc.kind === 'ConfigMap' && doc.metadata.name === 'obzly-otel-cluster-agent',
+    );
+    const exporter = parse(agent!.data!['config.yaml']).exporters.otlp_http;
+    // The exporter gives up after 5 minutes by default.
+    expect(exporter.retry_on_failure).toEqual({ max_elapsed_time: '0s' });
+    expect(exporter.sending_queue).toEqual({ sizer: 'bytes', queue_size: 33554432 });
   });
 
   it("names each pod metric's workload for the inventory", () => {
@@ -202,6 +289,8 @@ describe('buildKubernetesOtelConfig', () => {
       filtered: { excludeNamespaces: 'kube-system', excludePods: 'noisy-*', hostNetwork: true },
       'no-cluster-agent': { clusterAgent: false },
       'limit-utilization': { limitUtilization: true },
+      'karpenter-priority': { taintedNodes: 'removing' as const, priorityClass: true },
+      'all-nodes': { taintedNodes: 'all' as const, hostNetwork: true },
     };
     for (const [name, options] of Object.entries(shapes)) {
       fs.writeFileSync(

@@ -40,6 +40,8 @@ const EXTRA_VARIANTS: Record<string, Record<string, string>[]> = {
       excludePods: 'noisy-*',
       hostNetwork: 'yes',
       limitUtilization: 'yes',
+      taintedNodes: 'all',
+      priorityClass: 'yes',
     },
   ],
   'obi-network': [

@@ -392,7 +392,9 @@ Getting started with Obzly is simple and takes just a few minutes:
 2. **Create your first project**: Click "New Project" and copy the generated project ID. Each
    project gets its own isolated space with separate API keys.
 3. **Send data**: Use the **Data Sources** page for a generated OTel Collector config, or point any
-   OTLP exporter/SDK directly at Obzly's OTLP endpoint.
+   OTLP exporter/SDK directly at Obzly's OTLP endpoint. **Project settings → Endpoints** lists every
+   address of a project (OTLP, remote write, Grafana, websites, MCP) with the key it needs;
+   **Obzly settings → Endpoints** those of the deployment (probes, SSO, SCIM, health checks).
 4. **Start viewing**: Watch logs, traces, and metrics stream in real time. Search by text, filter
    by fields, and query within specific time ranges.
 5. **Manage your setup**: Add team members, control access to projects, set API key limits, and

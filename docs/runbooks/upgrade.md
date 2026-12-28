@@ -1172,6 +1172,20 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
   - **Watch** `obzly_jetstream_stream_oldest_batch_age_seconds`: up to `INGEST_L0_MAX_AGE` is normal. The
     `ObzlyIngestBufferBehind` alert in `deploy/observability/prometheus` warns at 45 minutes; raise it if
     you raised `INGEST_L0_MAX_AGE`.
+- **v1.3.10** - collector options for Karpenter and full nodes, and an Endpoints page. No migration.
+  - **Collectors** keep working unchanged. To get the cluster agent's longer retries or the new options,
+    generate the Kubernetes config again in Data sources and apply it.
+  - **Karpenter:** a newly generated config also runs the collector on nodes Karpenter is removing, until
+    the machine stops. Before, a collector that restarted there could not come back, and the last logs of
+    that node were lost. Without Karpenter nothing changes.
+  - **New nodes:** a newly generated config also sends what pods log before the collector starts on their
+    node. Before, about the first 15 seconds were lost. Nodes that already run the collector go on where they
+    were and send nothing twice. A first install on nodes in use also sends the logs their containers' files
+    already hold (usually up to 10 MiB a container). To skip those, change `start_at` to `end` before the
+    first apply. Once every collector is ready, change it back and apply again.
+  - **If you added tolerations by hand**, set **Tainted nodes** to match before you generate: applying a
+    config without them removes the collectors from tainted nodes. `operator: Exists` without a key is
+    **Run on every node, whatever its taints**.
 
 ## Order
 

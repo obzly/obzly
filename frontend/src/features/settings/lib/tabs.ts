@@ -4,6 +4,7 @@ export type SettingsTab =
   | 'overview'
   | 'health'
   | 'general'
+  | 'endpoints'
   | 'sites'
   | 'cloud'
   | 'notifications'
@@ -15,6 +16,7 @@ export const TAB_LABEL: Record<SettingsTab, string> = {
   overview: 'Overview',
   health: 'Health',
   general: 'General',
+  endpoints: 'Endpoints',
   sites: 'Sites',
   cloud: 'Cloud connections',
   notifications: 'Notifications & alerting',

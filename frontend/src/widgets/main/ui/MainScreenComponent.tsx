@@ -88,7 +88,8 @@ type TabName =
   | 'settings'
   | 'api-keys'
   | 'members'
-  | 'data-sources';
+  | 'data-sources'
+  | 'endpoints';
 
 const TAB_NAMES: TabName[] = [
   'overview',
@@ -112,6 +113,7 @@ const TAB_NAMES: TabName[] = [
   'api-keys',
   'members',
   'data-sources',
+  'endpoints',
 ];
 
 // Scoped per Site on a control plane (scopedStorageKey) so one Site's
@@ -134,13 +136,20 @@ const PROJECT_SCOPED_TABS: TabName[] = [
   'settings',
   'api-keys',
   'data-sources',
+  'endpoints',
   'members',
 ];
 
 const isProjectScopedTab = (tab: TabName): boolean => PROJECT_SCOPED_TABS.includes(tab);
 
-const PROJECT_SETTINGS_TABS: TabName[] = ['settings', 'members', 'api-keys', 'data-sources'];
-// The four project pages share one sidebar item and one page with a section list.
+const PROJECT_SETTINGS_TABS: TabName[] = [
+  'settings',
+  'members',
+  'api-keys',
+  'data-sources',
+  'endpoints',
+];
+// The project pages share one sidebar item and one page with a section list.
 const isProjectSettingsTab = (tab: TabName): tab is ProjectSettingsSection =>
   PROJECT_SETTINGS_TABS.includes(tab);
 
@@ -952,6 +961,9 @@ export const MainScreenComponent = () => {
                     initialSection={selectedTab}
                     onSectionChange={setSelectedTab}
                     onOpenRealUsers={() => setSelectedTab('rum')}
+                    site={selectedSite}
+                    isCentralAdmin={centralUser?.role === UserRole.ADMIN}
+                    rumHost={globalSettings?.rumPublicHost}
                   />
                 )}
                 {selectedTab === 'overview' && selectedProject && user && (

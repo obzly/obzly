@@ -11,24 +11,13 @@ import { copyToClipboard } from '../../../../shared/lib';
 import { CodeHighlighter } from '../../../../shared/ui/CodeHighlighter';
 import { isStepUpCancelled, useStepUp } from '../../../../shared/ui/useStepUp';
 import { requestScopes, withScope } from '../../lib/apiKeyScopes';
+import { readSiteEndpoint, rememberSiteEndpoint } from '../../lib/siteEndpoint';
 import { DataSourceIcon } from './DataSourceIcon';
+import { endpointPortHint } from './endpointHint';
 import type { DataSourceBuildContext, DataSourceDefinition } from './types';
-
-// On a control plane, telemetry must go to the Site's own public URL, never
-// window.origin; remember what was used per Site instead.
-const siteEndpointKey = () => `obzly_ingest_endpoint:site:${getCurrentSiteId()}`;
 
 // The control plane's relay for this Site; senders append /v1/logs etc.
 const relayEndpoint = () => `${window.origin}/ingest/${getCurrentSiteId()}`;
-
-function initialEndpoint(): string {
-  if (!IS_CONTROL_PLANE) return window.origin;
-  try {
-    return localStorage.getItem(siteEndpointKey()) ?? '';
-  } catch {
-    return '';
-  }
-}
 
 interface Props {
   projectId: string;
@@ -52,7 +41,7 @@ export const DataSourceConfigModal = ({
 }: Props): React.JSX.Element => {
   const { withStepUp, stepUpModal } = useStepUp();
   const [keyName, setKeyName] = useState(`${definition.name} OTel Collector`);
-  const [baseUrl, setBaseUrl] = useState(initialEndpoint);
+  const [baseUrl, setBaseUrl] = useState(readSiteEndpoint);
   const [fieldValues, setFieldValues] = useState<Record<string, string>>(() =>
     Object.fromEntries(definition.fields.map((field) => [field.key, field.defaultValue])),
   );
@@ -106,6 +95,7 @@ export const DataSourceConfigModal = ({
 
   const selectedKey = existingKeys.find((key) => key.id === selectedKeyId);
   const endpoint = useRelay ? relayEndpoint() : baseUrl.trim().replace(/\/$/, '');
+  const portHint = useRelay ? undefined : endpointPortHint(baseUrl, window.origin);
   const selectedKeyNeedsRelay =
     useRelay && !!selectedKey && !(selectedKey.scopes ?? []).includes(ApiKeyScope.RELAY);
 
@@ -134,13 +124,7 @@ export const DataSourceConfigModal = ({
       );
       return;
     }
-    if (IS_CONTROL_PLANE && !useRelay) {
-      try {
-        localStorage.setItem(siteEndpointKey(), baseUrl.trim());
-      } catch {
-        /* ignore */
-      }
-    }
+    if (!useRelay) rememberSiteEndpoint(baseUrl);
     if (selectedKey && !pastedToken.trim()) {
       setError('Paste the value of the selected API key');
       return;
@@ -369,6 +353,9 @@ export const DataSourceConfigModal = ({
                   ? "The Site's public URL, reachable from wherever this collector runs. Telemetry goes straight to the Site."
                   : "Must be reachable from wherever this collector runs - defaults to the URL you're using right now; change it if that source needs a different address."}
             </div>
+            {portHint && (
+              <div className="mt-1 text-xs text-amber-600 dark:text-amber-400">{portHint}</div>
+            )}
           </div>
 
           {visibleFields.map((field) => (

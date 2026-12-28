@@ -1,22 +1,32 @@
-import { ApiOutlined, KeyOutlined, SettingOutlined, TeamOutlined } from '@ant-design/icons';
+import {
+  ApiOutlined,
+  KeyOutlined,
+  LinkOutlined,
+  SettingOutlined,
+  TeamOutlined,
+} from '@ant-design/icons';
 import { type JSX, type ReactNode, useEffect, useState } from 'react';
 
 import type { ProjectResponse } from '../../../entity/projects';
+import type { Site } from '../../../entity/sites';
 import type { UserProfile } from '../../../entity/users';
 import { PageHeader } from '../../../shared/ui/v2';
 import { ProjectApiKeysComponent } from './ProjectApiKeysComponent';
+import { ProjectEndpointsComponent } from './ProjectEndpointsComponent';
 import { ProjectMembershipComponent } from './ProjectMembershipComponent';
 import { ProjectSettingsComponent } from './ProjectSettingsComponent';
 import { DataSourcesComponent } from './dataSources/DataSourcesComponent';
 
 /** Same keys as the sidebar tabs these sections replace. */
-export type ProjectSettingsSection = 'settings' | 'members' | 'api-keys' | 'data-sources';
+export type ProjectSettingsSection =
+  'settings' | 'members' | 'api-keys' | 'data-sources' | 'endpoints';
 
 const SECTIONS: { key: ProjectSettingsSection; label: string; icon: ReactNode }[] = [
   { key: 'settings', label: 'Project settings', icon: <SettingOutlined /> },
   { key: 'members', label: 'Members', icon: <TeamOutlined /> },
   { key: 'api-keys', label: 'API keys', icon: <KeyOutlined /> },
   { key: 'data-sources', label: 'Data sources', icon: <ApiOutlined /> },
+  { key: 'endpoints', label: 'Endpoints', icon: <LinkOutlined /> },
 ];
 
 interface Props {
@@ -26,9 +36,13 @@ interface Props {
   initialSection?: ProjectSettingsSection;
   onSectionChange?: (section: ProjectSettingsSection) => void;
   onOpenRealUsers?: () => void;
+  /** The selected Site, on a control plane. */
+  site?: Site;
+  isCentralAdmin?: boolean;
+  rumHost?: string;
 }
 
-/** One "Settings" page with a section list: project settings, members, API keys, data sources. */
+/** One "Settings" page with a section list: project settings, members, API keys, data sources, endpoints. */
 export const ProjectSettingsGroupComponent = ({
   projectResponse,
   user,
@@ -36,6 +50,9 @@ export const ProjectSettingsGroupComponent = ({
   initialSection = 'settings',
   onSectionChange,
   onOpenRealUsers,
+  site,
+  isCentralAdmin,
+  rumHost,
 }: Props): JSX.Element => {
   const [section, setSection] = useState<ProjectSettingsSection>(initialSection);
 
@@ -93,6 +110,16 @@ export const ProjectSettingsGroupComponent = ({
                 {section === 'api-keys' && <ProjectApiKeysComponent {...shared} user={user} />}
                 {section === 'data-sources' && (
                   <DataSourcesComponent {...shared} onOpenRealUsers={onOpenRealUsers} />
+                )}
+                {section === 'endpoints' && (
+                  <ProjectEndpointsComponent
+                    {...shared}
+                    site={site}
+                    isCentralAdmin={isCentralAdmin}
+                    rumHost={rumHost}
+                    onOpenApiKeys={() => pick('api-keys')}
+                    onOpenDataSources={() => pick('data-sources')}
+                  />
                 )}
               </div>
             </div>
