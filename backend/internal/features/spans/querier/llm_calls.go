@@ -100,7 +100,11 @@ func withViews(genai, statement string) string {
 // ([A-Za-z0-9_]), else empty.
 func llmCallsSQL(customer, feature string) string {
 	attr := func(key string) string { return "json_extract_string(attributes, '$." + key + "')" }
-	num := func(key string) string { return "TRY_CAST(" + attr(key) + " AS DOUBLE)" }
+	// NULL for NaN and infinity too: JSON has neither, so one emptied the whole answer.
+	num := func(key string) string {
+		number := "TRY_CAST(" + attr(key) + " AS DOUBLE)"
+		return "(CASE WHEN isfinite(" + number + ") THEN " + number + " END)"
+	}
 	chosen := func(key string) string {
 		if key == "" || !attrnames.IsNormal(key) {
 			return "''"
