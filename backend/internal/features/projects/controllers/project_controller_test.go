@@ -21,10 +21,10 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func Test_CreateProjectViaMember_WhenMemberProjectsEnabled_ProjectCreated(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 	users_testing.EnableMemberProjectCreation()
 	defer users_testing.ResetSettingsToDefaults()
@@ -52,7 +52,6 @@ func Test_CreateProjectViaMember_WhenMemberProjectsEnabled_ProjectCreated(t *tes
 }
 
 func Test_CreateProjectViaMember_WhenMemberProjectsDisabled_ReturnsForbidden(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 	defer users_testing.ResetSettingsToDefaults()
 
@@ -85,7 +84,6 @@ func Test_CreateProjectViaMember_WhenMemberProjectsDisabled_ReturnsForbidden(t *
 }
 
 func Test_CreateProjectViaGlobalAdmin_WhenMemberProjectsDisabled_ProjectCreated(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 	users_testing.DisableMemberProjectCreation()
 	defer users_testing.ResetSettingsToDefaults()
@@ -112,7 +110,6 @@ func Test_CreateProjectViaGlobalAdmin_WhenMemberProjectsDisabled_ProjectCreated(
 }
 
 func Test_CreateProject_WithInvalidJSON_ReturnsBadRequest(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 	user := users_testing.CreateTestUser(users_enums.UserRoleAdmin)
 
@@ -128,7 +125,6 @@ func Test_CreateProject_WithInvalidJSON_ReturnsBadRequest(t *testing.T) {
 }
 
 func Test_CreateProject_WithoutAuthToken_ReturnsUnauthorized(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 
 	request := projects_dto.CreateProjectRequestDTO{
@@ -139,7 +135,6 @@ func Test_CreateProject_WithoutAuthToken_ReturnsUnauthorized(t *testing.T) {
 }
 
 func Test_GetUserProjects_WhenUserHasProjects_ReturnsProjectsList(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 	user := users_testing.CreateTestUser(users_enums.UserRoleMember)
 
@@ -167,13 +162,11 @@ func Test_GetUserProjects_WhenUserHasProjects_ReturnsProjectsList(t *testing.T) 
 }
 
 func Test_GetUserProjects_WithoutAuthToken_ReturnsUnauthorized(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 	test_utils.MakeGetRequest(t, router, "/api/v1/projects", "", http.StatusUnauthorized)
 }
 
 func Test_GetSingleProject_WhenUserIsProjectMember_ReturnsProject(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 	user := users_testing.CreateTestUser(users_enums.UserRoleMember)
 
@@ -194,7 +187,6 @@ func Test_GetSingleProject_WhenUserIsProjectMember_ReturnsProject(t *testing.T) 
 }
 
 func Test_GetSingleProject_WhenUserIsNotProjectMember_ReturnsForbidden(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	nonMember := users_testing.CreateTestUser(users_enums.UserRoleMember)
@@ -212,7 +204,6 @@ func Test_GetSingleProject_WhenUserIsNotProjectMember_ReturnsForbidden(t *testin
 }
 
 func Test_GetSingleProject_WhenUserIsGlobalAdmin_ReturnsProject(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 	globalAdmin := users_testing.CreateTestUser(users_enums.UserRoleAdmin)
 	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
@@ -233,7 +224,6 @@ func Test_GetSingleProject_WhenUserIsGlobalAdmin_ReturnsProject(t *testing.T) {
 }
 
 func Test_GetSingleProject_WithInvalidProjectID_ReturnsBadRequest(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 	user := users_testing.CreateTestUser(users_enums.UserRoleMember)
 
@@ -248,7 +238,6 @@ func Test_GetSingleProject_WithInvalidProjectID_ReturnsBadRequest(t *testing.T) 
 }
 
 func Test_UpdateProject_WhenUserIsProjectOwner_ProjectUpdated(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 	user := users_testing.CreateTestUser(users_enums.UserRoleMember)
 
@@ -288,7 +277,6 @@ func Test_UpdateProject_WhenUserIsProjectOwner_ProjectUpdated(t *testing.T) {
 }
 
 func Test_UpdateProject_WhenUserIsProjectMember_ReturnsForbidden(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	member := users_testing.CreateTestUser(users_enums.UserRoleMember)
@@ -312,7 +300,6 @@ func Test_UpdateProject_WhenUserIsProjectMember_ReturnsForbidden(t *testing.T) {
 }
 
 func Test_DeleteProject_WhenUserIsProjectOwner_ProjectDeleted(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 	user := users_testing.CreateTestUser(users_enums.UserRoleMember)
 
@@ -329,7 +316,6 @@ func Test_DeleteProject_WhenUserIsProjectOwner_ProjectDeleted(t *testing.T) {
 }
 
 func Test_DeleteProject_WhenUserIsGlobalAdmin_ProjectDeleted(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 	globalAdmin := users_testing.CreateTestUser(users_enums.UserRoleAdmin)
 	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
@@ -347,7 +333,6 @@ func Test_DeleteProject_WhenUserIsGlobalAdmin_ProjectDeleted(t *testing.T) {
 }
 
 func Test_DeleteProject_WhenUserIsProjectMember_ReturnsForbidden(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	member := users_testing.CreateTestUser(users_enums.UserRoleMember)
@@ -366,7 +351,6 @@ func Test_DeleteProject_WhenUserIsProjectMember_ReturnsForbidden(t *testing.T) {
 }
 
 func Test_UpdateProject_WhenUserIsProjectAdmin_ProjectUpdated(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	projectAdmin := users_testing.CreateTestUser(users_enums.UserRoleMember)
@@ -397,7 +381,6 @@ func Test_UpdateProject_WhenUserIsProjectAdmin_ProjectUpdated(t *testing.T) {
 }
 
 func Test_GetSingleProject_WhenUserIsProjectAdmin_ReturnsProject(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	projectAdmin := users_testing.CreateTestUser(users_enums.UserRoleMember)
@@ -420,7 +403,6 @@ func Test_GetSingleProject_WhenUserIsProjectAdmin_ReturnsProject(t *testing.T) {
 }
 
 func Test_GetProjectAuditLogs_WhenUserIsProjectAdmin_ReturnsAuditLogs(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	projectAdmin := users_testing.CreateTestUser(users_enums.UserRoleMember)
@@ -442,7 +424,6 @@ func Test_GetProjectAuditLogs_WhenUserIsProjectAdmin_ReturnsAuditLogs(t *testing
 }
 
 func Test_GetProjectAuditLogs_WithMultipleProjects_ReturnsOnlyProjectSpecificLogs(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 	owner1 := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	owner2 := users_testing.CreateTestUser(users_enums.UserRoleMember)
@@ -517,7 +498,6 @@ func Test_GetProjectAuditLogs_WithMultipleProjects_ReturnsOnlyProjectSpecificLog
 }
 
 func Test_GetProjectAuditLogs_WithDifferentUserRoles_EnforcesPermissionsCorrectly(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 	globalAdmin := users_testing.CreateTestUser(users_enums.UserRoleAdmin)
 	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
@@ -555,7 +535,6 @@ func Test_GetProjectAuditLogs_WithDifferentUserRoles_EnforcesPermissionsCorrectl
 }
 
 func Test_GetProjectAuditLogs_WithoutAuthToken_ReturnsUnauthorized(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
 
@@ -567,7 +546,6 @@ func Test_GetProjectAuditLogs_WithoutAuthToken_ReturnsUnauthorized(t *testing.T)
 }
 
 func Test_GetProjectWithCache_WhenProjectExists_ReturnsCachedProject(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	project, _ := projects_testing.CreateTestProjectWithToken("Cache Test Project", owner.Token, router)
@@ -587,7 +565,6 @@ func Test_GetProjectWithCache_WhenProjectExists_ReturnsCachedProject(t *testing.
 }
 
 func Test_GetProjectWithCache_WhenProjectNotExists_CachesNotFound(t *testing.T) {
-	users_testing.CleanupPlans()
 	projectService := projects_services.GetProjectService()
 	nonExistentID := uuid.New()
 
@@ -601,7 +578,6 @@ func Test_GetProjectWithCache_WhenProjectNotExists_CachesNotFound(t *testing.T) 
 }
 
 func Test_CreateProject_PrewarmsCacheAutomatically(t *testing.T) {
-	users_testing.CleanupPlans()
 	users_testing.EnableMemberProjectCreation()
 	defer users_testing.ResetSettingsToDefaults()
 
@@ -625,7 +601,6 @@ func Test_CreateProject_PrewarmsCacheAutomatically(t *testing.T) {
 }
 
 func Test_UpdateProject_InvalidatesCache(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 	ownerResponse := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	owner := getUserFromSignInResponse(ownerResponse)
@@ -664,7 +639,6 @@ func Test_UpdateProject_InvalidatesCache(t *testing.T) {
 }
 
 func Test_DeleteProject_InvalidatesCache(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 	ownerResponse := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	owner := getUserFromSignInResponse(ownerResponse)
@@ -683,7 +657,6 @@ func Test_DeleteProject_InvalidatesCache(t *testing.T) {
 }
 
 func Test_GetProjectWithCache_CachesAllProjectFields(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 	ownerResponse := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	owner := getUserFromSignInResponse(ownerResponse)
@@ -727,7 +700,6 @@ func Test_GetProjectWithCache_CachesAllProjectFields(t *testing.T) {
 }
 
 func Test_GetProjectWithCache_MultipleNonExistentProjects_CachesEachSeparately(t *testing.T) {
-	users_testing.CleanupPlans()
 	projectService := projects_services.GetProjectService()
 	nonExistentID1 := uuid.New()
 	nonExistentID2 := uuid.New()
@@ -748,7 +720,7 @@ func Test_GetProjectWithCache_MultipleNonExistentProjects_CachesEachSeparately(t
 }
 
 func Test_CreateProject_WhenUserHasPlan_ProjectReceiveUserPlan(t *testing.T) {
-	users_testing.CleanupPlans()
+	users_testing.HoldPlans(t)
 	router := projects_testing.CreateTestRouter(
 		GetProjectController(),
 		GetMembershipController(),
@@ -777,7 +749,7 @@ func Test_CreateProject_WhenUserHasPlan_ProjectReceiveUserPlan(t *testing.T) {
 		&response,
 	)
 
-	assert.NotNil(t, response.PlanID)
+	require.NotNil(t, response.PlanID)
 	assert.Equal(t, plan.ID, *response.PlanID)
 	assert.Equal(t, plan.LogsPerSecondLimit, response.LogsPerSecondLimit)
 	assert.Equal(t, plan.MaxLogsAmount, response.MaxLogsAmount)
@@ -787,7 +759,7 @@ func Test_CreateProject_WhenUserHasPlan_ProjectReceiveUserPlan(t *testing.T) {
 }
 
 func Test_CreateProject_WhenUserExceededAllowedPlanProjectsCount_ProjectReceiveDefaultPlan(t *testing.T) {
-	users_testing.CleanupPlans()
+	users_testing.HoldPlans(t)
 	router := projects_testing.CreateTestRouter(
 		GetProjectController(),
 		GetMembershipController(),
@@ -831,7 +803,7 @@ func Test_CreateProject_WhenUserExceededAllowedPlanProjectsCount_ProjectReceiveD
 		&response1,
 	)
 
-	assert.NotNil(t, response1.PlanID)
+	require.NotNil(t, response1.PlanID)
 	assert.Equal(t, proPlan.ID, *response1.PlanID)
 	assert.Equal(t, proPlan.LogsPerSecondLimit, response1.LogsPerSecondLimit)
 
@@ -845,7 +817,7 @@ func Test_CreateProject_WhenUserExceededAllowedPlanProjectsCount_ProjectReceiveD
 		&response2,
 	)
 
-	assert.NotNil(t, response2.PlanID)
+	require.NotNil(t, response2.PlanID)
 	assert.Equal(t, proPlan.ID, *response2.PlanID)
 	assert.Equal(t, proPlan.LogsPerSecondLimit, response2.LogsPerSecondLimit)
 
@@ -861,7 +833,7 @@ func Test_CreateProject_WhenUserExceededAllowedPlanProjectsCount_ProjectReceiveD
 		&response3,
 	)
 
-	assert.NotNil(t, response3.PlanID)
+	require.NotNil(t, response3.PlanID)
 	assert.Equal(t, defaultPlan.ID, *response3.PlanID)
 	assert.Equal(t, defaultPlan.LogsPerSecondLimit, response3.LogsPerSecondLimit)
 	assert.Equal(t, defaultPlan.MaxLogsAmount, response3.MaxLogsAmount)
@@ -871,7 +843,7 @@ func Test_CreateProject_WhenUserExceededAllowedPlanProjectsCount_ProjectReceiveD
 }
 
 func Test_CreateProject_WhenThereAreNoPlans_ProjectCreatedWithoutPlan(t *testing.T) {
-	users_testing.CleanupPlans()
+	users_testing.HoldPlans(t)
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 	user := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	defer users_testing.ResetSettingsToDefaults()
@@ -896,7 +868,7 @@ func Test_CreateProject_WhenThereAreNoPlans_ProjectCreatedWithoutPlan(t *testing
 }
 
 func Test_TransferProjectWithDefaultPlan_FromUserWithDefaultPlanToUserWithDefaultPlan_ProjectTransferred(t *testing.T) {
-	users_testing.CleanupPlans()
+	users_testing.HoldPlans(t)
 	router := projects_testing.CreateTestRouter(
 		GetProjectController(),
 		GetMembershipController(),
@@ -929,7 +901,7 @@ func Test_TransferProjectWithDefaultPlan_FromUserWithDefaultPlanToUserWithDefaul
 		&projectBefore,
 	)
 
-	assert.NotNil(t, projectBefore.PlanID)
+	require.NotNil(t, projectBefore.PlanID)
 	assert.Equal(t, defaultPlan.ID, *projectBefore.PlanID)
 
 	transferRequest := projects_dto.TransferOwnershipRequestDTO{
@@ -957,12 +929,12 @@ func Test_TransferProjectWithDefaultPlan_FromUserWithDefaultPlanToUserWithDefaul
 		&projectAfter,
 	)
 
-	assert.NotNil(t, projectAfter.PlanID)
+	require.NotNil(t, projectAfter.PlanID)
 	assert.Equal(t, defaultPlan.ID, *projectAfter.PlanID)
 }
 
 func Test_TransferProjectWithExtendedPlan_FromUserWithExtendedPlanToUserWithDefaultPlan_TransferFailes(t *testing.T) {
-	users_testing.CleanupPlans()
+	users_testing.HoldPlans(t)
 	router := projects_testing.CreateTestRouter(
 		GetProjectController(),
 		GetMembershipController(),
@@ -998,7 +970,7 @@ func Test_TransferProjectWithExtendedPlan_FromUserWithExtendedPlanToUserWithDefa
 		&projectBefore,
 	)
 
-	assert.NotNil(t, projectBefore.PlanID)
+	require.NotNil(t, projectBefore.PlanID)
 	assert.Equal(t, extendedPlan.ID, *projectBefore.PlanID)
 
 	transferRequest := projects_dto.TransferOwnershipRequestDTO{
@@ -1020,7 +992,7 @@ func Test_TransferProjectWithExtendedPlan_FromUserWithExtendedPlanToUserWithDefa
 func Test_TransferProjectWithExtendedPlan_FromUserWithExtendedPlanToUserWithExtendedPlan_ProjectTransferred(
 	t *testing.T,
 ) {
-	users_testing.CleanupPlans()
+	users_testing.HoldPlans(t)
 	router := projects_testing.CreateTestRouter(
 		GetProjectController(),
 		GetMembershipController(),
@@ -1053,7 +1025,7 @@ func Test_TransferProjectWithExtendedPlan_FromUserWithExtendedPlanToUserWithExte
 		&projectBefore,
 	)
 
-	assert.NotNil(t, projectBefore.PlanID)
+	require.NotNil(t, projectBefore.PlanID)
 	assert.Equal(t, extendedPlan.ID, *projectBefore.PlanID)
 
 	transferRequest := projects_dto.TransferOwnershipRequestDTO{
@@ -1081,12 +1053,12 @@ func Test_TransferProjectWithExtendedPlan_FromUserWithExtendedPlanToUserWithExte
 		&projectAfter,
 	)
 
-	assert.NotNil(t, projectAfter.PlanID)
+	require.NotNil(t, projectAfter.PlanID)
 	assert.Equal(t, extendedPlan.ID, *projectAfter.PlanID)
 }
 
 func Test_UpdateProjectLimits_WhenProjectHasPlanWithFixedLimits_LimitsNotUpdated(t *testing.T) {
-	users_testing.CleanupPlans()
+	users_testing.HoldPlans(t)
 	router := projects_testing.CreateTestRouter(
 		GetProjectController(),
 		GetMembershipController(),
@@ -1155,7 +1127,7 @@ func Test_UpdateProjectLimits_WhenProjectHasPlanWithFixedLimits_LimitsNotUpdated
 }
 
 func Test_UpdateProjectLimits_WhenProjectWithoutPlan_LimitsUpdated(t *testing.T) {
-	users_testing.CleanupPlans()
+	users_testing.HoldPlans(t)
 	router := projects_testing.CreateTestRouter(
 		GetProjectController(),
 		GetMembershipController(),
@@ -1207,7 +1179,7 @@ func Test_UpdateProjectLimits_WhenProjectWithoutPlan_LimitsUpdated(t *testing.T)
 }
 
 func Test_UpdateProjectLimits_WhenProjectHasPlanWithUnlimitedLimits_LimitsUpdated(t *testing.T) {
-	users_testing.CleanupPlans()
+	users_testing.HoldPlans(t)
 	router := projects_testing.CreateTestRouter(
 		GetProjectController(),
 		GetMembershipController(),
@@ -1241,7 +1213,7 @@ func Test_UpdateProjectLimits_WhenProjectHasPlanWithUnlimitedLimits_LimitsUpdate
 		&projectBefore,
 	)
 
-	assert.NotNil(t, projectBefore.PlanID)
+	require.NotNil(t, projectBefore.PlanID)
 	assert.Equal(t, plan.ID, *projectBefore.PlanID)
 	assert.Equal(t, 100, projectBefore.LogsPerSecondLimit)
 	assert.Equal(t, 90, projectBefore.MaxLogsLifeDays)
@@ -1298,7 +1270,6 @@ func (a *AuditLogWriterStub) WriteAuditLog(message string, userID *uuid.UUID, pr
 }
 
 func Test_UpdateProject_MessageParsingOptions_AreSavedAndReadBack(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 	user := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	project, _ := projects_testing.CreateTestProjectWithToken("Parsing options", user.Token, router)

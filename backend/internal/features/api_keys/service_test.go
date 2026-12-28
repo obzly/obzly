@@ -14,7 +14,6 @@ import (
 )
 
 func Test_ResolveProjectFromApiKey_WhenDatabaseFails_ReturnsErrorAndCachesNothing(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := CreateApiKeyTestRouter(projects_controllers.GetProjectController())
 	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	project, _ := projects_testing.CreateTestProjectViaAPI("Key Lookup Outage", owner, router)
@@ -44,7 +43,6 @@ func Test_ResolveProjectFromApiKey_WhenKeyUnknown_IsInvalidWithoutError(t *testi
 // from its own memory, even with the database down too; one it never saw is
 // a retryable error, not invalid.
 func Test_ResolveProjectFromApiKey_WhenValkeyAndDatabaseFail_KnownKeyStillResolves(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := CreateApiKeyTestRouter(projects_controllers.GetProjectController())
 	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	project, _ := projects_testing.CreateTestProjectViaAPI("Key Lookup Valkey Outage", owner, router)

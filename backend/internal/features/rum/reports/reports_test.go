@@ -51,7 +51,6 @@ func newTestEnv(t testing.TB) *testEnv {
 	e.service = &Service{store{}, logs_core.GetRUMRepository, rum_apps.GetApp, service.limits, newAnswerCache(), now}
 	e.builder = &Builder{logs: logs_core.GetRUMRepository, projects: rum_apps.ProjectsWithApps,
 		behind: func(context.Context) bool { return false }, log: slog.Default(), now: now}
-	users_testing.CleanupPlans()
 	e.router = projects_testing.CreateTestRouter(projects_controllers.GetProjectController(),
 		projects_controllers.GetMembershipController(), &Controller{e.service})
 	e.owner = users_testing.CreateTestUser(users_enums.UserRoleMember).Token

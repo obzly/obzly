@@ -79,6 +79,7 @@ func Test_CreateProject_AtOrgPlanProjectLimit_ReturnsForbidden(t *testing.T) {
 // A plan's limits only apply with rate limiting on, so the project's owner
 // can't switch it off (the flag is ignored); a global admin still can.
 func Test_UpdateProject_WhenThePlanSetsLimits_OwnerCannotSwitchRateLimitingOff(t *testing.T) {
+	users_testing.HoldPlans(t)
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	admin := users_testing.CreateTestUser(users_enums.UserRoleAdmin)

@@ -23,7 +23,6 @@ import (
 )
 
 func Test_SubmitLogs_WithinRateLimit_LogsAccepted(t *testing.T) {
-	users_testing.CleanupPlans()
 	testData := setupRateLimitTest("Within Rate Limit Test", 10) // 10 logs per second
 
 	// Submit 5 logs (well within limit)
@@ -45,7 +44,6 @@ func Test_SubmitLogs_WithinRateLimit_LogsAccepted(t *testing.T) {
 }
 
 func Test_SubmitLogs_ExceedingRateLimit_ReturnsTooManyRequestsWithRetryAfter(t *testing.T) {
-	users_testing.CleanupPlans()
 	testData := setupRateLimitTest("Exceeding Rate Limit Test", 2) // 2 per second, burst 10
 
 	accepted, throttled := 0, 0
@@ -77,7 +75,6 @@ func Test_SubmitLogs_ExceedingRateLimit_ReturnsTooManyRequestsWithRetryAfter(t *
 }
 
 func Test_SubmitLogs_AfterRateLimitReset_LogsAccepted(t *testing.T) {
-	users_testing.CleanupPlans()
 	testData := setupRateLimitTest("Rate Limit Reset Test", 3) // 3 per second, burst 15
 
 	exhaust := CreateValidLogItems(15, testData.UniqueID+"_exhaust")
@@ -98,7 +95,6 @@ func Test_SubmitLogs_AfterRateLimitReset_LogsAccepted(t *testing.T) {
 }
 
 func Test_SubmitLogs_WithZeroRateLimit_UnlimitedAccess(t *testing.T) {
-	users_testing.CleanupPlans()
 	testData := setupRateLimitTest("Zero Rate Limit Test", 0) // 0 = unlimited
 
 	// Submit many logs rapidly - should all be accepted with unlimited rate
@@ -123,7 +119,6 @@ func Test_SubmitLogs_WithZeroRateLimit_UnlimitedAccess(t *testing.T) {
 }
 
 func Test_SubmitLogs_MultipleSmallBatches_ThrottlesWholeBatchesPastTheBurst(t *testing.T) {
-	users_testing.CleanupPlans()
 	testData := setupRateLimitTest("Multiple Small Batches", 3) // 3 per second, burst 15
 
 	acceptedLogs := 0
@@ -150,7 +145,6 @@ func Test_SubmitLogs_MultipleSmallBatches_ThrottlesWholeBatchesPastTheBurst(t *t
 }
 
 func Test_SubmitLogs_BatchLargerThanTokensLeft_ThrottledWhole(t *testing.T) {
-	users_testing.CleanupPlans()
 	testData := setupRateLimitTest("Batch Larger Than Tokens Left", 10) // 10 per second, burst 50
 
 	resp := makeRateLimitTestRequest(t, testData.Router, testData.Project.ID,
@@ -166,7 +160,6 @@ func Test_SubmitLogs_BatchLargerThanTokensLeft_ThrottledWhole(t *testing.T) {
 }
 
 func Test_SubmitLogs_BatchLargerThanBurst_AcceptedWhenBucketIsFull(t *testing.T) {
-	users_testing.CleanupPlans()
 	testData := setupRateLimitTest("Batch Larger Than Burst", 5) // 5 per second, burst 25
 
 	resp := makeRateLimitTestRequest(t, testData.Router, testData.Project.ID,
@@ -184,7 +177,6 @@ func Test_SubmitLogs_BatchLargerThanBurst_AcceptedWhenBucketIsFull(t *testing.T)
 }
 
 func Test_SubmitLogs_BatchAboveLPSWithinBurst_AllAccepted(t *testing.T) {
-	users_testing.CleanupPlans()
 	testData := setupRateLimitTest("Batch Above LPS Within Burst", 10) // 10 per second, burst 50
 
 	resp := makeRateLimitTestRequest(t, testData.Router, testData.Project.ID,

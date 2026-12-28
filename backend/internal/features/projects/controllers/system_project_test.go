@@ -46,7 +46,6 @@ func Test_EnsureSystemProject_ConcurrentCalls_ReturnOneMemberlessProject(t *test
 }
 
 func Test_SystemProject_VisibleToGlobalAdminOnlyAndNotDeletable(t *testing.T) {
-	users_testing.CleanupPlans()
 	project, err := projects_services.GetProjectService().EnsureSystemProject()
 	require.NoError(t, err)
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())

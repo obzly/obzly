@@ -14,7 +14,6 @@ import (
 )
 
 func Test_GetMCPUsage_OwnCalls_SumsOutcomesDurationsAndBreakdowns(t *testing.T) {
-	users_testing.CleanupPlans()
 	actor := users_testing.CreateTestUser(user_enums.UserRoleMember)
 	router := createRouter()
 	client := "client-" + uuid.NewString()[:8]
@@ -67,7 +66,6 @@ func Test_GetMCPUsage_OwnCalls_SumsOutcomesDurationsAndBreakdowns(t *testing.T) 
 }
 
 func Test_GetMCPUsage_EveryonesCalls_OnlyForAdministrators(t *testing.T) {
-	users_testing.CleanupPlans()
 	admin := users_testing.CreateTestUser(user_enums.UserRoleAdmin)
 	member := users_testing.CreateTestUser(user_enums.UserRoleMember)
 	router := createRouter()

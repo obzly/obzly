@@ -24,7 +24,6 @@ import (
 )
 
 func Test_SubmitLogs_WithValidData_LogsAccepted(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := CreateLogsTestRouter()
 	user := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	uniqueID := uuid.New().String()
@@ -53,7 +52,6 @@ func Test_SubmitLogs_WithValidData_LogsAccepted(t *testing.T) {
 }
 
 func Test_SubmitLogs_WithValidData_RecordsIngestionRate(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := CreateLogsTestRouter()
 	user := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	uniqueID := uuid.New().String()
@@ -89,7 +87,6 @@ func Test_SubmitLogs_WithValidData_RecordsIngestionRate(t *testing.T) {
 }
 
 func Test_SubmitLogs_WithValidData_ShowsTheSourceInIngestionStatus(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := CreateLogsTestRouter()
 	ingestion.GetController().RegisterRoutes(router.Group("/api/v1",
 		users_middleware.AuthMiddleware(users_services.GetUserService())))
@@ -118,7 +115,6 @@ func Test_SubmitLogs_WithValidData_ShowsTheSourceInIngestionStatus(t *testing.T)
 }
 
 func Test_SubmitLogs_WithMultipleLogs_AllLogsAccepted(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := CreateLogsTestRouter()
 	user := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	uniqueID := uuid.New().String()
@@ -148,7 +144,6 @@ func Test_SubmitLogs_WithMultipleLogs_AllLogsAccepted(t *testing.T) {
 }
 
 func Test_SubmitLogs_WithEmptyBatch_ReturnsBadRequest(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := CreateLogsTestRouter()
 	user := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	uniqueID := uuid.New().String()
@@ -172,7 +167,6 @@ func Test_SubmitLogs_WithEmptyBatch_ReturnsBadRequest(t *testing.T) {
 }
 
 func Test_SubmitLogs_WithInvalidProjectID_ReturnsBadRequest(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := CreateLogsTestRouter()
 	uniqueID := uuid.New().String()
 
@@ -194,7 +188,6 @@ func Test_SubmitLogs_WithInvalidProjectID_ReturnsBadRequest(t *testing.T) {
 }
 
 func Test_SubmitLogs_WithNonExistentProject_ReturnsNotFound(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := CreateLogsTestRouter()
 	uniqueID := uuid.New().String()
 	nonExistentProjectID := uuid.New()
@@ -274,7 +267,6 @@ func Test_SubmitLogs_WhenDatabaseHangsAndProjectIsNotCached_Returns503Quickly(t 
 }
 
 func Test_SubmitLogs_WhenRetentionPoliciesHang_AcceptsWithoutWaitingForTheDatabase(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := CreateLogsTestRouter()
 	user := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	uniqueID := uuid.New().String()

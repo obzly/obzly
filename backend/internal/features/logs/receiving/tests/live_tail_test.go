@@ -25,7 +25,6 @@ import (
 )
 
 func Test_SubmitLogs_WithAIContentCaptureOn_LiveTailGetsOnlySearchLogs(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := CreateLogsTestRouter()
 	user := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	uniqueID := uuid.New().String()

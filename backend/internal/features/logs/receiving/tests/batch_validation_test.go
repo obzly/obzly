@@ -22,8 +22,6 @@ import (
 )
 
 func Test_SubmitLogs_WithMaxAllowedBatchSize_LogsAccepted(t *testing.T) {
-	users_testing.CleanupPlans()
-
 	testData := setupBatchTest("Max Allowed Batch Size Test")
 
 	maxBatchSize := logs_receiving.MaxBatchSize
@@ -37,8 +35,6 @@ func Test_SubmitLogs_WithMaxAllowedBatchSize_LogsAccepted(t *testing.T) {
 }
 
 func Test_SubmitLogs_ExceedingMaxBatchCount_ReturnsBadRequest(t *testing.T) {
-	users_testing.CleanupPlans()
-
 	testData := setupBatchTest("Exceeding Max Batch Count Test")
 
 	exceedingBatchSize := logs_receiving.MaxBatchSize + 1
@@ -56,8 +52,6 @@ func Test_SubmitLogs_ExceedingMaxBatchCount_ReturnsBadRequest(t *testing.T) {
 }
 
 func Test_SubmitLogs_ExceedingMaxBatchSizeBytes_ReturnsBadRequest(t *testing.T) {
-	users_testing.CleanupPlans()
-
 	testData := setupBatchTest("Exceeding Max Batch Size Bytes Test")
 
 	// Create logs that exceed 10MB total size
@@ -90,8 +84,6 @@ func Test_SubmitLogs_ExceedingMaxBatchSizeBytes_ReturnsBadRequest(t *testing.T) 
 // The batch size check runs after decoding: without a body limit, any
 // size was read into memory first.
 func Test_SubmitLogs_BodyOverTwiceTheBatchLimit_ReturnsRequestEntityTooLarge(t *testing.T) {
-	users_testing.CleanupPlans()
-
 	testData := setupBatchTest("Oversized Body Test")
 	largeMessage := strings.Repeat("A", 64*1_024)
 	logItems := make([]logs_receiving.LogItemRequestDTO, 2*logs_receiving.MaxBatchSizeBytes/len(largeMessage)+1)
@@ -111,8 +103,6 @@ func Test_SubmitLogs_BodyOverTwiceTheBatchLimit_ReturnsRequestEntityTooLarge(t *
 // An unknown level is kept (a sender never retries one item of an accepted
 // batch); only the empty message is refused.
 func Test_SubmitLogs_WithOddItemsInTheBatch_OnlyTheEmptyMessageRejected(t *testing.T) {
-	users_testing.CleanupPlans()
-
 	testData := setupBatchTest("Mixed Valid Invalid Logs Test")
 
 	validLog1 := logs_receiving.LogItemRequestDTO{

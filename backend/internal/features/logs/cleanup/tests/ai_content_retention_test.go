@@ -20,7 +20,6 @@ import (
 )
 
 func Test_EnforceAIContentRetention_DeletesContentOlderThanProjectRetention(t *testing.T) {
-	users_testing.CleanupPlans()
 	test_utils.AcquireExclusiveGlobalQueue(t, "logs-pending-queue")
 
 	router := projects_testing.CreateTestRouter(
@@ -29,7 +28,7 @@ func Test_EnforceAIContentRetention_DeletesContentOlderThanProjectRetention(t *t
 	)
 	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	uniqueID := uuid.New().String()[:8]
-	project := projects_testing.CreateTestProject("AI Content Retention "+uniqueID, owner, router)
+	project := projects_testing.CreateTestProjectWithoutPlan("AI Content Retention "+uniqueID, owner, router)
 	_, err := aicontent.Save(project.ID, aicontent.SettingsRequest{
 		CaptureContent: true, ContentSamplePercent: 100, ContentRetentionDays: 2, RedactContent: true,
 	}, owner.UserID)
