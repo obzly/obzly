@@ -16,6 +16,7 @@ import (
 	users_middleware "obzly/internal/features/users/middleware"
 	users_services "obzly/internal/features/users/services"
 	users_testing "obzly/internal/features/users/testing"
+	"obzly/internal/storage"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -55,6 +56,22 @@ func CreateTestRouter(controllers ...ControllerInterface) *gin.Engine {
 
 func CreateTestProject(name string, owner *users_dto.SignInResponseDTO, router *gin.Engine) *projects_models.Project {
 	project, _ := CreateTestProjectViaAPI(name, owner, router)
+	return project
+}
+
+// CreateTestProjectWithoutPlan is CreateTestProject for tests that set the project's
+// limits: a plan's limits override them, and another package's test may have a DEFAULT
+// plan, which every new project gets, at that moment.
+func CreateTestProjectWithoutPlan(
+	name string,
+	owner *users_dto.SignInResponseDTO,
+	router *gin.Engine,
+) *projects_models.Project {
+	project := CreateTestProject(name, owner, router)
+	if err := storage.GetDb().Exec("UPDATE projects SET plan_id = NULL WHERE id = ?", project.ID).Error; err != nil {
+		panic(err)
+	}
+	project.PlanID, project.Plan = nil, nil
 	return project
 }
 
@@ -405,7 +422,7 @@ func CreateTestProjectWithConfiguration(
 	router *gin.Engine,
 	config *ProjectConfigurationDTO,
 ) *projects_models.Project {
-	project := CreateTestProject(name, owner, router)
+	project := CreateTestProjectWithoutPlan(name, owner, router)
 
 	rateLimitingEnabled := true
 	if config.IsRateLimitingEnabled != nil {

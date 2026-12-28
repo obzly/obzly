@@ -20,7 +20,6 @@ func boolPtr(b bool) *bool { return &b }
 // Test_SubmitLogs_WithRateLimitingDisabled_BypassesPerSecondLimit: with
 // IsRateLimitingEnabled false, a burst far over LogsPerSecondLimit is accepted.
 func Test_SubmitLogs_WithRateLimitingDisabled_BypassesPerSecondLimit(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := CreateLogsTestRouter()
 	user := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	uniqueID := uuid.New().String()
@@ -47,7 +46,6 @@ func Test_SubmitLogs_WithRateLimitingDisabled_BypassesPerSecondLimit(t *testing.
 // Test_SubmitLogs_WithRateLimitingDisabled_BypassesMaxLogSize: the same for
 // the per-log size cap.
 func Test_SubmitLogs_WithRateLimitingDisabled_BypassesMaxLogSize(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := CreateLogsTestRouter()
 	user := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	uniqueID := uuid.New().String()
@@ -79,7 +77,6 @@ func Test_SubmitLogs_WithRateLimitingDisabled_BypassesMaxLogSize(t *testing.T) {
 // Test_SubmitLogs_WithMaxLogSizeKBZero_AndRateLimitingEnabled_AcceptsAnySize:
 // MaxLogSizeKB 0 means unlimited even with rate limiting on.
 func Test_SubmitLogs_WithMaxLogSizeKBZero_AndRateLimitingEnabled_AcceptsAnySize(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := CreateLogsTestRouter()
 	user := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	uniqueID := uuid.New().String()

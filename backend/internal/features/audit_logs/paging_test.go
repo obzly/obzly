@@ -20,7 +20,6 @@ import (
 // Following nextCursor walks every entry once, in order, entries with the
 // same time included, and the last page has no cursor.
 func Test_GetUserAuditLogs_FollowingNextCursor_ListsEveryEntryOnceInOrder(t *testing.T) {
-	users_testing.CleanupPlans()
 	user := users_testing.CreateTestUser(user_enums.UserRoleMember)
 	router := createRouter()
 	start := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
@@ -63,7 +62,6 @@ func Test_GetUserAuditLogs_FollowingNextCursor_ListsEveryEntryOnceInOrder(t *tes
 // The total stops at maxCount instead of counting every entry; totalCapped
 // says there are more.
 func Test_GetUserAuditLogs_MoreEntriesThanTheCountCap_ReportsACappedTotal(t *testing.T) {
-	users_testing.CleanupPlans()
 	user := users_testing.CreateTestUser(user_enums.UserRoleMember)
 	router := createRouter()
 	require.NoError(t, storage.GetDb().Exec(`INSERT INTO audit_logs (id, user_id, message, created_at)

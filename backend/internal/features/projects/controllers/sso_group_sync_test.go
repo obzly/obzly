@@ -73,7 +73,6 @@ func membershipOf(userID, projectID uuid.UUID) (role users_enums.ProjectRole, ma
 }
 
 func Test_SSOGroupSync_UserInMappedGroup_GetsTaggedMembership(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	user := users_testing.CreateTestUser(users_enums.UserRoleMember)
@@ -91,7 +90,6 @@ func Test_SSOGroupSync_UserInMappedGroup_GetsTaggedMembership(t *testing.T) {
 }
 
 func Test_SSOGroupSync_SeveralGroupsSameProject_HighestRoleWins(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	user := users_testing.CreateTestUser(users_enums.UserRoleMember)
@@ -108,7 +106,6 @@ func Test_SSOGroupSync_SeveralGroupsSameProject_HighestRoleWins(t *testing.T) {
 }
 
 func Test_SSOGroupSync_GroupChanges_RoleUpdatedThenMembershipRemoved(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	user := users_testing.CreateTestUser(users_enums.UserRoleMember)
@@ -130,7 +127,6 @@ func Test_SSOGroupSync_GroupChanges_RoleUpdatedThenMembershipRemoved(t *testing.
 }
 
 func Test_SSOGroupSync_ManuallyAddedMember_NeverChangedOrRemoved(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	user := users_testing.CreateTestUser(users_enums.UserRoleMember)
@@ -151,7 +147,6 @@ func Test_SSOGroupSync_ManuallyAddedMember_NeverChangedOrRemoved(t *testing.T) {
 }
 
 func Test_SSOGroupSync_ProjectOwner_NeverChangedOrRemoved(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	project := projects_testing.CreateTestProject("P", owner, router)
@@ -167,7 +162,6 @@ func Test_SSOGroupSync_ProjectOwner_NeverChangedOrRemoved(t *testing.T) {
 }
 
 func Test_SSOGroupSync_AdminChangesSyncedRole_DetachesFromSync(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	user := users_testing.CreateTestUser(users_enums.UserRoleMember)
@@ -187,7 +181,6 @@ func Test_SSOGroupSync_AdminChangesSyncedRole_DetachesFromSync(t *testing.T) {
 }
 
 func Test_SSOGroupMapping_Validation(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	project := projects_testing.CreateTestProject("P", owner, router)

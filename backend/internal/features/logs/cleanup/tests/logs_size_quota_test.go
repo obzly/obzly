@@ -33,7 +33,6 @@ func randomMessage(t *testing.T, byteLen int) string {
 }
 
 func Test_EnforceProjectQuotas_WhenStorageSizeExceedsMaxLogsSizeMB_DeletesOldestLogs(t *testing.T) {
-	users_testing.CleanupPlans()
 	// No uploader here, so these segments stay pending upload: keep other
 	// packages' global-queue resets out for the whole test.
 	test_utils.AcquireExclusiveGlobalQueue(t, "logs-pending-queue")
@@ -47,7 +46,7 @@ func Test_EnforceProjectQuotas_WhenStorageSizeExceedsMaxLogsSizeMB_DeletesOldest
 
 	// Create test project
 	projectName := "Size Quota Test " + uniqueID
-	project := projects_testing.CreateTestProject(projectName, owner, router)
+	project := projects_testing.CreateTestProjectWithoutPlan(projectName, owner, router)
 
 	// Update project to set MaxLogsSizeMB to a small value (1 MB)
 	updateData := &projects_models.Project{
@@ -144,7 +143,6 @@ func Test_EnforceProjectQuotas_WhenStorageSizeExceedsMaxLogsSizeMB_DeletesOldest
 }
 
 func Test_EnforceProjectQuotas_WhenStorageSizeIsWithinMaxLogsSizeMB_NoLogsDeleted(t *testing.T) {
-	users_testing.CleanupPlans()
 	// No uploader here, so these segments stay pending upload: keep other
 	// packages' global-queue resets out for the whole test.
 	test_utils.AcquireExclusiveGlobalQueue(t, "logs-pending-queue")
@@ -158,7 +156,7 @@ func Test_EnforceProjectQuotas_WhenStorageSizeIsWithinMaxLogsSizeMB_NoLogsDelete
 
 	// Create test project
 	projectName := "Size Within Quota Test " + uniqueID
-	project := projects_testing.CreateTestProject(projectName, owner, router)
+	project := projects_testing.CreateTestProjectWithoutPlan(projectName, owner, router)
 
 	// Update project to set MaxLogsSizeMB to a large value (10 MB)
 	updateData := &projects_models.Project{
@@ -257,7 +255,6 @@ func Test_EnforceProjectQuotas_WhenStorageSizeIsWithinMaxLogsSizeMB_NoLogsDelete
 }
 
 func Test_EnforceProjectQuotas_WhenMaxLogsSizeMBIsZero_NoSizeQuotaEnforcement(t *testing.T) {
-	users_testing.CleanupPlans()
 	// No uploader here, so these segments stay pending upload: keep other
 	// packages' global-queue resets out for the whole test.
 	test_utils.AcquireExclusiveGlobalQueue(t, "logs-pending-queue")
@@ -271,7 +268,7 @@ func Test_EnforceProjectQuotas_WhenMaxLogsSizeMBIsZero_NoSizeQuotaEnforcement(t 
 
 	// Create test project
 	projectName := "Zero Size Quota Test " + uniqueID
-	project := projects_testing.CreateTestProject(projectName, owner, router)
+	project := projects_testing.CreateTestProjectWithoutPlan(projectName, owner, router)
 
 	// Update project to set MaxLogsSizeMB to 0 (no size-based quota)
 	updateData := &projects_models.Project{
@@ -370,7 +367,6 @@ func Test_EnforceProjectQuotas_WhenMaxLogsSizeMBIsZero_NoSizeQuotaEnforcement(t 
 }
 
 func Test_EnforceProjectQuotas_WhenStorageSizeExceedsQuota_DeletesToNinetyPercentOfLimit(t *testing.T) {
-	users_testing.CleanupPlans()
 	// No uploader here, so these segments stay pending upload: keep other
 	// packages' global-queue resets out for the whole test.
 	test_utils.AcquireExclusiveGlobalQueue(t, "logs-pending-queue")
@@ -384,7 +380,7 @@ func Test_EnforceProjectQuotas_WhenStorageSizeExceedsQuota_DeletesToNinetyPercen
 
 	// Create test project
 	projectName := "Exceeds Quota Cleanup Test " + uniqueID
-	project := projects_testing.CreateTestProject(projectName, owner, router)
+	project := projects_testing.CreateTestProjectWithoutPlan(projectName, owner, router)
 
 	// Update project to set MaxLogsSizeMB to 1 MB (small quota)
 	// According to calculateCleanupPercentage, quotas <= 10MB target 85%
@@ -494,7 +490,6 @@ func Test_EnforceProjectQuotas_WhenStorageSizeExceedsQuota_DeletesToNinetyPercen
 }
 
 func Test_EnforceProjectQuotas_WithDifferentProjectsSizeQuotas_DeletesOnlyTargetProjectLogs(t *testing.T) {
-	users_testing.CleanupPlans()
 	// No uploader here, so these segments stay pending upload: keep other
 	// packages' global-queue resets out for the whole test.
 	test_utils.AcquireExclusiveGlobalQueue(t, "logs-pending-queue")
@@ -513,8 +508,8 @@ func Test_EnforceProjectQuotas_WithDifferentProjectsSizeQuotas_DeletesOnlyTarget
 	project1Name := "Project1 Different Size Quota Test " + uniqueID1
 	project2Name := "Project2 Different Size Quota Test " + uniqueID2
 
-	project1 := projects_testing.CreateTestProject(project1Name, owner1, router)
-	project2 := projects_testing.CreateTestProject(project2Name, owner2, router)
+	project1 := projects_testing.CreateTestProjectWithoutPlan(project1Name, owner1, router)
+	project2 := projects_testing.CreateTestProjectWithoutPlan(project2Name, owner2, router)
 
 	// Set different MaxLogsSizeMB for each project
 	// Project 1: 1 MB quota (will exceed and trigger cleanup)

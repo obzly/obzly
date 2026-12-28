@@ -21,7 +21,6 @@ import (
 )
 
 func Test_SubmitLogs_WhenIPFilterEnabled_WithAllowedIP_LogsAccepted(t *testing.T) {
-	users_testing.CleanupPlans()
 	testData := setupIPTest("Allowed IP Test", []string{"192.168.1.100", "10.0.0.5"})
 
 	response := submitTestLogsWithIP(
@@ -39,7 +38,6 @@ func Test_SubmitLogs_WhenIPFilterEnabled_WithAllowedIP_LogsAccepted(t *testing.T
 }
 
 func Test_SubmitLogs_WhenIPFilterEnabled_WithDisallowedIP_ReturnsForbidden(t *testing.T) {
-	users_testing.CleanupPlans()
 	testData := setupIPTest("Disallowed IP Test", []string{"192.168.1.100"})
 
 	resp := submitTestLogsWithIPExpectingError(
@@ -56,7 +54,6 @@ func Test_SubmitLogs_WhenIPFilterEnabled_WithDisallowedIP_ReturnsForbidden(t *te
 }
 
 func Test_SubmitLogs_WhenIPFilterEnabled_WithCIDRRange_LogsAccepted(t *testing.T) {
-	users_testing.CleanupPlans()
 	testData := setupIPTest("CIDR Range Test", []string{"192.168.1.0/24", "10.0.0.0/8"})
 
 	// Test IP within first CIDR range
@@ -100,7 +97,6 @@ func Test_SubmitLogs_WhenIPFilterEnabled_WithCIDRRange_LogsAccepted(t *testing.T
 func Test_SubmitLogs_WhenIPFilterEnabled_XForwardedForClaimingAllowedIP_StillUsesRealDisallowedIP(
 	t *testing.T,
 ) {
-	users_testing.CleanupPlans()
 	testData := setupIPTest("XFF Spoof Test", []string{"203.0.113.45"})
 
 	resp := submitTestLogsWithSpoofedHeader(
@@ -120,7 +116,6 @@ func Test_SubmitLogs_WhenIPFilterEnabled_XForwardedForClaimingAllowedIP_StillUse
 func Test_SubmitLogs_WhenIPFilterEnabled_XForwardedForClaimingDisallowedIP_RealAllowedIPStillAccepted(
 	t *testing.T,
 ) {
-	users_testing.CleanupPlans()
 	testData := setupIPTest("XFF Spoof Test 2", []string{"203.0.113.45"})
 
 	resp := submitTestLogsWithSpoofedHeader(
@@ -142,7 +137,6 @@ func Test_SubmitLogs_WhenIPFilterEnabled_XForwardedForClaimingDisallowedIP_RealA
 func Test_SubmitLogs_WhenIPFilterEnabled_XRealIPClaimingAllowedIP_StillUsesRealDisallowedIP(
 	t *testing.T,
 ) {
-	users_testing.CleanupPlans()
 	testData := setupIPTest("X-Real-IP Spoof Test", []string{"198.51.100.23"})
 
 	resp := submitTestLogsWithSpoofedHeader(
@@ -162,7 +156,6 @@ func Test_SubmitLogs_WhenIPFilterEnabled_XRealIPClaimingAllowedIP_StillUsesRealD
 func Test_SubmitLogs_WhenIPFilterEnabled_XRealIPClaimingDisallowedIP_RealAllowedIPStillAccepted(
 	t *testing.T,
 ) {
-	users_testing.CleanupPlans()
 	testData := setupIPTest("X-Real-IP Spoof Test 2", []string{"198.51.100.23"})
 
 	resp := submitTestLogsWithSpoofedHeader(
@@ -184,8 +177,6 @@ func Test_SubmitLogs_WhenIPFilterEnabled_XRealIPClaimingDisallowedIP_RealAllowed
 // Test_SubmitLogs_WithTrustedProxy_XForwardedForIsHonored: with the proxy in
 // TRUSTED_PROXIES, filtering applies to the proxy's clients.
 func Test_SubmitLogs_WithTrustedProxy_XForwardedForIsHonored(t *testing.T) {
-	users_testing.CleanupPlans()
-
 	router := CreateLogsTestRouter()
 	require.NoError(t, router.SetTrustedProxies([]string{"203.0.113.1/32"}))
 
@@ -223,7 +214,6 @@ func Test_SubmitLogs_WithTrustedProxy_XForwardedForIsHonored(t *testing.T) {
 }
 
 func Test_SubmitLogs_WhenIPFilterDisabled_WithAnyIP_LogsAccepted(t *testing.T) {
-	users_testing.CleanupPlans()
 	testData := setupIPTest("IP Filter Disabled Test", nil)
 
 	// Test with random IP when filtering is disabled
@@ -242,7 +232,6 @@ func Test_SubmitLogs_WhenIPFilterDisabled_WithAnyIP_LogsAccepted(t *testing.T) {
 }
 
 func Test_SubmitLogs_WhenIPFilterEnabled_WithMultipleAllowedIPs_LogsAccepted(t *testing.T) {
-	users_testing.CleanupPlans()
 	testData := setupIPTest("Multiple IPs Test", []string{"192.168.1.100", "10.0.0.5", "203.0.113.45"})
 
 	// Test first allowed IP
@@ -280,7 +269,6 @@ func Test_SubmitLogs_WhenIPFilterEnabled_WithMultipleAllowedIPs_LogsAccepted(t *
 }
 
 func Test_SubmitLogs_WhenIPFilterEnabled_WithMixedIPsAndCIDR_LogsAccepted(t *testing.T) {
-	users_testing.CleanupPlans()
 	testData := setupIPTest("Mixed IPs and CIDR Test", []string{"192.168.1.100", "10.0.0.0/24"})
 
 	// Test specific IP

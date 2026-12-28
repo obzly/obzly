@@ -18,7 +18,7 @@ import (
 )
 
 func Test_GetPlans_WhenUserIsAuthenticated_ReturnsPlans(t *testing.T) {
-	users_testing.CleanupPlans()
+	users_testing.HoldPlans(t)
 	router := createUserPlanTestRouter()
 
 	admin := users_testing.CreateTestUser(users_enums.UserRoleAdmin)
@@ -41,7 +41,7 @@ func Test_GetPlans_WhenUserIsAuthenticated_ReturnsPlans(t *testing.T) {
 
 // A non-public plan must be visible only to an Admin.
 func Test_GetPlans_WhenUserIsMember_OnlyReturnsPublicPlans(t *testing.T) {
-	users_testing.CleanupPlans()
+	users_testing.HoldPlans(t)
 	router := createUserPlanTestRouter()
 
 	admin := users_testing.CreateTestUser(users_enums.UserRoleAdmin)
@@ -70,7 +70,7 @@ func Test_GetPlans_WhenUserIsMember_OnlyReturnsPublicPlans(t *testing.T) {
 }
 
 func Test_GetPlans_WhenNoPlansExist_ReturnsEmptyArray(t *testing.T) {
-	users_testing.CleanupPlans()
+	users_testing.HoldPlans(t)
 	router := createUserPlanTestRouter()
 
 	admin := users_testing.CreateTestUser(users_enums.UserRoleAdmin)
@@ -89,7 +89,7 @@ func Test_GetPlans_WhenNoPlansExist_ReturnsEmptyArray(t *testing.T) {
 }
 
 func Test_CreatePlan_WhenUserIsAdmin_PlanCreated(t *testing.T) {
-	users_testing.CleanupPlans()
+	users_testing.HoldPlans(t)
 	router := createUserPlanTestRouter()
 	admin := users_testing.CreateTestUser(users_enums.UserRoleAdmin)
 
@@ -117,7 +117,7 @@ func Test_CreatePlan_WhenUserIsAdmin_PlanCreated(t *testing.T) {
 }
 
 func Test_CreatePlan_WhenUserIsMember_ReturnsForbidden(t *testing.T) {
-	users_testing.CleanupPlans()
+	users_testing.HoldPlans(t)
 	router := createUserPlanTestRouter()
 	member := users_testing.CreateTestUser(users_enums.UserRoleMember)
 
@@ -136,7 +136,7 @@ func Test_CreatePlan_WhenUserIsMember_ReturnsForbidden(t *testing.T) {
 }
 
 func Test_CreatePlan_WithValidDefaultTypePlan_PlanCreated(t *testing.T) {
-	users_testing.CleanupPlans()
+	users_testing.HoldPlans(t)
 	router := createUserPlanTestRouter()
 	admin := users_testing.CreateTestUser(users_enums.UserRoleAdmin)
 
@@ -158,7 +158,7 @@ func Test_CreatePlan_WithValidDefaultTypePlan_PlanCreated(t *testing.T) {
 }
 
 func Test_CreatePlan_WithDuplicateDefaultPlan_ReturnsBadRequest(t *testing.T) {
-	users_testing.CleanupPlans()
+	users_testing.HoldPlans(t)
 	router := createUserPlanTestRouter()
 	admin := users_testing.CreateTestUser(users_enums.UserRoleAdmin)
 
@@ -179,7 +179,7 @@ func Test_CreatePlan_WithDuplicateDefaultPlan_ReturnsBadRequest(t *testing.T) {
 }
 
 func Test_CreatePlan_WithValidExtendedTypePlan_PlanCreated(t *testing.T) {
-	users_testing.CleanupPlans()
+	users_testing.HoldPlans(t)
 	router := createUserPlanTestRouter()
 	admin := users_testing.CreateTestUser(users_enums.UserRoleAdmin)
 
@@ -201,7 +201,7 @@ func Test_CreatePlan_WithValidExtendedTypePlan_PlanCreated(t *testing.T) {
 }
 
 func Test_CreatePlan_WithMissingRequiredFields_ReturnsBadRequest(t *testing.T) {
-	users_testing.CleanupPlans()
+	users_testing.HoldPlans(t)
 	router := createUserPlanTestRouter()
 	admin := users_testing.CreateTestUser(users_enums.UserRoleAdmin)
 
@@ -250,7 +250,7 @@ func Test_CreatePlan_WithMissingRequiredFields_ReturnsBadRequest(t *testing.T) {
 }
 
 func Test_UpdatePlan_WhenUserIsAdmin_PlanUpdated(t *testing.T) {
-	users_testing.CleanupPlans()
+	users_testing.HoldPlans(t)
 	router := createUserPlanTestRouter()
 	admin := users_testing.CreateTestUser(users_enums.UserRoleAdmin)
 
@@ -281,7 +281,7 @@ func Test_UpdatePlan_WhenUserIsAdmin_PlanUpdated(t *testing.T) {
 }
 
 func Test_UpdatePlan_PartialUpdate_OnlySpecifiedFieldsUpdated(t *testing.T) {
-	users_testing.CleanupPlans()
+	users_testing.HoldPlans(t)
 	router := createUserPlanTestRouter()
 	admin := users_testing.CreateTestUser(users_enums.UserRoleAdmin)
 
@@ -311,7 +311,7 @@ func Test_UpdatePlan_PartialUpdate_OnlySpecifiedFieldsUpdated(t *testing.T) {
 }
 
 func Test_UpdatePlan_ChangingToDefaultType_WhenNoOtherDefault_Success(t *testing.T) {
-	users_testing.CleanupPlans()
+	users_testing.HoldPlans(t)
 
 	router := createUserPlanTestRouter()
 	admin := users_testing.CreateTestUser(users_enums.UserRoleAdmin)
@@ -339,7 +339,7 @@ func Test_UpdatePlan_ChangingToDefaultType_WhenNoOtherDefault_Success(t *testing
 }
 
 func Test_UpdatePlan_ChangingToDefaultType_WhenOtherDefaultExists_ReturnsBadRequest(t *testing.T) {
-	users_testing.CleanupPlans()
+	users_testing.HoldPlans(t)
 
 	router := createUserPlanTestRouter()
 	admin := users_testing.CreateTestUser(users_enums.UserRoleAdmin)
@@ -368,7 +368,7 @@ func Test_UpdatePlan_ChangingToDefaultType_WhenOtherDefaultExists_ReturnsBadRequ
 }
 
 func Test_UpdatePlan_WhenUserIsMember_ReturnsForbidden(t *testing.T) {
-	users_testing.CleanupPlans()
+	users_testing.HoldPlans(t)
 	router := createUserPlanTestRouter()
 	admin := users_testing.CreateTestUser(users_enums.UserRoleAdmin)
 	member := users_testing.CreateTestUser(users_enums.UserRoleMember)
@@ -394,7 +394,7 @@ func Test_UpdatePlan_WhenUserIsMember_ReturnsForbidden(t *testing.T) {
 }
 
 func Test_DeletePlan_WhenUserIsAdminAndNoUsersUsingIt_PlanDeleted(t *testing.T) {
-	users_testing.CleanupPlans()
+	users_testing.HoldPlans(t)
 	router := createUserPlanTestRouter()
 	admin := users_testing.CreateTestUser(users_enums.UserRoleAdmin)
 
@@ -413,7 +413,7 @@ func Test_DeletePlan_WhenUserIsAdminAndNoUsersUsingIt_PlanDeleted(t *testing.T) 
 }
 
 func Test_DeletePlan_WhenUsersAreUsingPlan_ReturnsBadRequest(t *testing.T) {
-	users_testing.CleanupPlans()
+	users_testing.HoldPlans(t)
 	router := createUserPlanTestRouter()
 	admin := users_testing.CreateTestUser(users_enums.UserRoleAdmin)
 
@@ -435,7 +435,7 @@ func Test_DeletePlan_WhenUsersAreUsingPlan_ReturnsBadRequest(t *testing.T) {
 }
 
 func Test_DeletePlan_WhenUserIsMember_ReturnsForbidden(t *testing.T) {
-	users_testing.CleanupPlans()
+	users_testing.HoldPlans(t)
 	router := createUserPlanTestRouter()
 	admin := users_testing.CreateTestUser(users_enums.UserRoleAdmin)
 	member := users_testing.CreateTestUser(users_enums.UserRoleMember)
@@ -455,7 +455,7 @@ func Test_DeletePlan_WhenUserIsMember_ReturnsForbidden(t *testing.T) {
 }
 
 func Test_CreateUnlimitedPlan_PlanCreated(t *testing.T) {
-	users_testing.CleanupPlans()
+	users_testing.HoldPlans(t)
 	router := createUserPlanTestRouter()
 	admin := users_testing.CreateTestUser(users_enums.UserRoleAdmin)
 
