@@ -1159,6 +1159,12 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
   - **Late rows:** queries over a range that ended over an hour before the oldest waiting batch arrived no
     longer read the brokers. Rows that arrive more than an hour late show there once a worker has written
     them.
+  - **Postgres connections:** with `sslmode=verify-ca` and no root certificate (`sslrootcert`), the driver
+    now also checks the host name in the server's certificate, for the app and the migrations. Before, any
+    publicly trusted certificate was accepted. Set `sslrootcert` to your database's CA certificate; other
+    `sslmode` values are unchanged. The driver no longer supports Postgres 14: use 15 or later.
+  - **Valkey:** the bundled one restarts for a refreshed image (still 9.2.2). Ingest rides that out;
+    sign-in and live tail wait for it.
   - **Watch** `obzly_jetstream_stream_oldest_batch_age_seconds`: up to `INGEST_L0_MAX_AGE` is normal. The
     `ObzlyIngestBufferBehind` alert in `deploy/observability/prometheus` warns at 45 minutes; raise it if
     you raised `INGEST_L0_MAX_AGE`.

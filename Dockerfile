@@ -51,7 +51,7 @@ RUN node /precompress-frontend.mjs dist
 # built against a newer glibc fails there with "GLIBC_2.38 not found"
 # (seen after the Phase 6 rebuild). Bookworm's cross toolchains target the
 # same glibc.
-FROM --platform=$BUILDPLATFORM golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS backend-build
+FROM --platform=$BUILDPLATFORM golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS backend-build
 
 ARG TARGETOS
 ARG TARGETARCH
@@ -67,10 +67,6 @@ RUN set -e; \
       apt-get update && apt-get install -y --no-install-recommends $pkgs && rm -rf /var/lib/apt/lists/*; \
     fi
 
-# goose runs in the image (migrations at startup), so it's built for the
-# target; pure Go. A cross-compiled `go install` lands in bin/<os>_<arch>.
-RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go install github.com/pressly/goose/v3/cmd/goose@v3.30.2 && \
-    if [ -f "/go/bin/${TARGETOS}_${TARGETARCH}/goose" ]; then mv "/go/bin/${TARGETOS}_${TARGETARCH}/goose" /go/bin/goose; fi
 # swag only runs here.
 RUN go install github.com/swaggo/swag/cmd/swag@v1.16.6
 
@@ -80,6 +76,16 @@ WORKDIR /app
 # Install Go dependencies
 COPY backend/go.mod backend/go.sum ./
 RUN go mod download
+
+# goose runs in the image (migrations at startup), so it's built for the
+# target; pure Go. Built in a module of its own to give it the app's Postgres
+# driver: both connect with DATABASE_DSN, and goose's releases pin an older one.
+RUN set -e; \
+    pgx=$(go list -m -f '{{.Version}}' github.com/jackc/pgx/v5); \
+    mkdir /goose; cd /goose; \
+    go mod init goose-build; \
+    go get github.com/pressly/goose/v3/cmd/goose@v3.30.2 "github.com/jackc/pgx/v5@$pgx"; \
+    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -o /go/bin/goose github.com/pressly/goose/v3/cmd/goose
 
 # Create required directories for embedding
 RUN mkdir -p /app/ui/build
