@@ -79,6 +79,25 @@ func EncodeItems[T any](items []T) ([][]byte, error) {
 	return encoded, nil
 }
 
+// KeepPublishable encodes items for PublishEncoded without the ones the broker
+// can never take: larger than broker.MaxIngestItem, or without a JSON form. One
+// of those fails its whole batch the same way each time, and a collector told
+// to retry sends it again for good. refused is how many it left out.
+func KeepPublishable[T any](items []T) (kept []T, encoded [][]byte, refused int) {
+	kept = make([]T, 0, len(items))
+	encoded = make([][]byte, 0, len(items))
+	for _, item := range items {
+		data, err := json.Marshal(item)
+		if err != nil || len(data) > broker.MaxIngestItem {
+			refused++
+			continue
+		}
+		kept = append(kept, item)
+		encoded = append(encoded, data)
+	}
+	return kept, encoded, refused
+}
+
 // PublishEncoded is Publish with each item's JSON already encoded
 // (EncodeItems; encoded[i] is items[i]'s).
 func PublishEncoded[T any](
@@ -86,6 +105,9 @@ func PublishEncoded[T any](
 ) error {
 	if len(encoded) != len(items) {
 		return fmt.Errorf("%d items with %d encodings", len(items), len(encoded))
+	}
+	if len(items) == 0 {
+		return nil
 	}
 	payloads, msgIDs := payloadsWithIDs(items, encoded)
 

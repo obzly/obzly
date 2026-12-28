@@ -117,6 +117,14 @@ func (s *OtlpMetricsService) ExportForProject(
 		ingestion.GetTracker().Refused(projectID, ingestion.SignalMetrics, ingestion.InvalidTimestampReason, outOfRange)
 		rejected += outOfRange
 	}
+	if broker.Default() != nil {
+		var notFinite int
+		converted, notFinite = metrics_core.KeepFinite(converted)
+		if notFinite > 0 {
+			ingestion.GetTracker().Refused(projectID, ingestion.SignalMetrics, ingestion.InvalidValueReason, notFinite)
+			rejected += notFinite
+		}
+	}
 	if len(converted) == 0 {
 		telemetry.IngestRejectedRows.WithLabelValues(telemetry.SignalMetrics).Add(float64(rejected))
 		return 0, rejected, nil
@@ -144,7 +152,12 @@ func (s *OtlpMetricsService) ExportForProject(
 
 	entries := map[uuid.UUID][]*metrics_core.MetricSample{projectID: converted}
 	if client := broker.Default(); client != nil {
-		if err := ingest.Publish(client, broker.SignalMetrics, projectID, converted); err != nil {
+		kept, encoded, refused := ingest.KeepPublishable(converted)
+		if refused > 0 {
+			ingestion.GetTracker().Refused(projectID, ingestion.SignalMetrics, ingestion.RowTooLargeReason, refused)
+			converted, rejected = kept, rejected+refused
+		}
+		if err := ingest.PublishEncoded(client, broker.SignalMetrics, projectID, converted, encoded); err != nil {
 			s.undoCumulative(undo)
 			ingestion.GetTracker().Refused(projectID, ingestion.SignalMetrics,
 				ingestion.PublishRefusalReason(err), len(converted))

@@ -368,8 +368,8 @@ ${readerRetryYaml('        ')}
         metric_groups: [container, pod, node, volume]
 ${limitMetricsYAML}
     processors:
-${MEMORY_LIMITER_YAML}      # send_batch_max_size caps every export at 2500 records (half of
-      # Obzly's own server-side MaxBatchSize=5000, leaving margin) -
+${MEMORY_LIMITER_YAML}      # send_batch_max_size caps every export at 1000 records (Obzly takes
+      # 5000 records and 10 MB a request: 2500 lines of 3 KB were too much) -
       # Obzly's ingest API hard-rejects (whole batch, no partial
       # acceptance) any single request over that limit; leaving this
       # unset uses the batch processor's own default (send_batch_size:
@@ -380,8 +380,8 @@ ${MEMORY_LIMITER_YAML}      # send_batch_max_size caps every export at 2500 reco
       # larger batches, which compress better.
       batch:
         timeout: 1s
-        send_batch_size: 2500
-        send_batch_max_size: 2500
+        send_batch_size: 1000
+        send_batch_max_size: 1000
 ${blankLinesFilterYaml('      ')}
       # The file_log receiver's container operator unwraps the runtime's log
       # format but never sets severity, so every tailed line arrived as
@@ -702,8 +702,8 @@ data:
     processors:
 ${MEMORY_LIMITER_YAML}      batch:
         timeout: 1s
-        send_batch_size: 2500
-        send_batch_max_size: 2500
+        send_batch_size: 1000
+        send_batch_max_size: 1000
       resource_detection:
         detectors: [env, eks, aks]
         timeout: 5s

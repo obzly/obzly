@@ -122,9 +122,13 @@ const (
 
 // RateLimitReason: a request over the project's ingest rate (retried).
 // InvalidTimestampReason: rows dated outside what a segment can store.
+// InvalidValueReason: metric samples that are not a number, or infinite.
+// RowTooLargeReason: a single row larger than the ingest buffer takes.
 const (
 	RateLimitReason        = logs_core.ErrorRateLimitExceeded
 	InvalidTimestampReason = logs_core.ErrorInvalidTimestamp
+	InvalidValueReason     = "INVALID_VALUE"
+	RowTooLargeReason      = logs_core.ErrorLogTooLarge
 )
 
 // writeRefusals adds a flush window's refusal counts; a project deleted

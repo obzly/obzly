@@ -1,11 +1,13 @@
 package metrics_core
 
 import (
+	"math"
 	"time"
 
 	time_parser "obzly/internal/util/time"
 
 	"github.com/google/uuid"
+	"github.com/prometheus/prometheus/model/value"
 )
 
 // LabelIndexKeep is how long metric_label_index keeps a label value after
@@ -45,4 +47,21 @@ func KeepStorable(samples []*MetricSample) ([]*MetricSample, int) {
 		}
 	}
 	return kept, len(samples) - len(kept)
+}
+
+// KeepFinite drops samples that are NaN or infinite, which the ingest buffer's
+// JSON can't hold: one failed its whole batch. refused leaves out Prometheus'
+// staleness markers, which only say that a series ended.
+func KeepFinite(samples []*MetricSample) (kept []*MetricSample, refused int) {
+	kept = samples[:0]
+	for _, sample := range samples {
+		switch {
+		case value.IsStaleNaN(sample.Value):
+		case math.IsNaN(sample.Value) || math.IsInf(sample.Value, 0):
+			refused++
+		default:
+			kept = append(kept, sample)
+		}
+	}
+	return kept, refused
 }

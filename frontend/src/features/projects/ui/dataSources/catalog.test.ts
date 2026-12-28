@@ -207,7 +207,7 @@ describe('data source catalog', () => {
           continue;
         const where = `${source.id} ${file.filename}`;
         expect(file.content, where).toContain('X-API-Key: "${env:OBZLY_API_KEY}"');
-        expect(file.content, where).toContain('send_batch_max_size: 2500');
+        expect(file.content, where).toContain('send_batch_max_size: 1000');
         expect(file.content, where).toMatch(/batch:\n\s+timeout: 1s\n/);
         expect(file.content, where).toMatch(/processors: \[memory_limiter, /);
         expect(file.content, where).not.toMatch(/processors: \[(?!memory_limiter)/);

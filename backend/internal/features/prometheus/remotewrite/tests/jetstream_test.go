@@ -1,14 +1,17 @@
 package prometheus_remotewrite_tests
 
 import (
+	"math"
 	"net/http"
 	"strconv"
 	"testing"
 	"time"
 
+	"obzly/internal/broker"
 	"obzly/internal/ingest"
 	"obzly/internal/ingest/ingesttest"
 
+	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/prompb"
 	"github.com/stretchr/testify/require"
 )
@@ -31,4 +34,27 @@ func Test_RemoteWrite_WhenIngestBufferFull_Returns503WithRetryAfter(t *testing.T
 
 	require.Equal(t, http.StatusServiceUnavailable, code)
 	require.Equal(t, strconv.Itoa(ingest.RetryAfterSeconds), retryAfter)
+}
+
+// Prometheus writes a staleness marker (a NaN) whenever a series ends, and
+// sends a batch answered with 503 again until it is taken.
+func Test_RemoteWrite_WithJetStreamAndStalenessMarker_StoresTheOtherSamples(t *testing.T) {
+	client := ingesttest.StartBroker(t, 64<<20)
+	router, apiKey, _ := setUpFixture("Remote Write JetStream stale")
+	series := func(name string, number float64) prompb.TimeSeries {
+		return prompb.TimeSeries{
+			Labels:  []prompb.Label{{Name: "__name__", Value: name}},
+			Samples: []prompb.Sample{{Value: number, Timestamp: time.Now().UTC().UnixMilli()}},
+		}
+	}
+	stale := series("ended", math.Float64frombits(value.StaleNaN))
+
+	recorder := postRemoteWrite(t, router, apiKey.Token, &prompb.WriteRequest{Timeseries: []prompb.TimeSeries{stale}})
+	require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
+	require.Zero(t, ingesttest.StreamMessages(t, client, broker.SignalMetrics))
+
+	recorder = postRemoteWrite(t, router, apiKey.Token,
+		&prompb.WriteRequest{Timeseries: []prompb.TimeSeries{stale, series("alive", 1)}})
+	require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
+	require.EqualValues(t, 1, ingesttest.StreamMessages(t, client, broker.SignalMetrics))
 }

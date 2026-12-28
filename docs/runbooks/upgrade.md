@@ -1193,9 +1193,10 @@ keep working: migrations are additive (expand first, contract a release later). 
 releases is refused by Upgrade status as a blocker; restore Postgres instead
 ([backup-restore.md](backup-restore.md)) if you must.
 
-From v1.3.9 to an older version, first set `INGEST_COMPRESSION=off` on every pod, wait 15 minutes, and
-check that `obzly_ingest_compression_active` is 0 and the ingest buffer has drained: older workers drop
-compressed batches they still find in it.
+From v1.3.9 to an older version, first set `INGEST_COMPRESSION=off` on every pod and check that
+`obzly_ingest_compression_active` is 0. Then wait at least 15 minutes, until
+`obzly_jetstream_stream_oldest_batch_age_seconds` is lower, for every stream, than the time since the last
+pod changed: older workers drop compressed batches they still find in the buffer.
 
 ## After
 

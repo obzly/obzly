@@ -108,6 +108,15 @@ func (s *RemoteWriteService) WriteForProject(
 		ingestion.GetTracker().Refused(projectID, ingestion.SignalMetrics, ingestion.InvalidTimestampReason, rejected)
 		telemetry.IngestRejectedRows.WithLabelValues(telemetry.SignalMetrics).Add(float64(rejected))
 	}
+	if broker.Default() != nil {
+		var notFinite int
+		converted, notFinite = metrics_core.KeepFinite(converted)
+		if notFinite > 0 {
+			ingestion.GetTracker().Refused(projectID, ingestion.SignalMetrics, ingestion.InvalidValueReason, notFinite)
+			telemetry.IngestRejectedRows.WithLabelValues(telemetry.SignalMetrics).Add(float64(notFinite))
+			rejected += notFinite
+		}
+	}
 	if len(converted) == 0 {
 		return 0, rejected, nil
 	}
@@ -131,7 +140,13 @@ func (s *RemoteWriteService) WriteForProject(
 
 	entries := map[uuid.UUID][]*metrics_core.MetricSample{projectID: converted}
 	if client := broker.Default(); client != nil {
-		if err := ingest.Publish(client, broker.SignalMetrics, projectID, converted); err != nil {
+		kept, encoded, refused := ingest.KeepPublishable(converted)
+		if refused > 0 {
+			ingestion.GetTracker().Refused(projectID, ingestion.SignalMetrics, ingestion.RowTooLargeReason, refused)
+			telemetry.IngestRejectedRows.WithLabelValues(telemetry.SignalMetrics).Add(float64(refused))
+			converted, rejected = kept, rejected+refused
+		}
+		if err := ingest.PublishEncoded(client, broker.SignalMetrics, projectID, converted, encoded); err != nil {
 			ingestion.GetTracker().Refused(projectID, ingestion.SignalMetrics,
 				ingestion.PublishRefusalReason(err), len(converted))
 			return 0, 0, publishError(err)

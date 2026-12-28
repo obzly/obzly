@@ -179,15 +179,19 @@ func (s *LogReceivingService) submitAuthorized(
 	sent := validLogs
 	validLogs = sampleLogs(validLogs, projects_services.GetRetentionPolicyService().LogSampleRules(projectID))
 	validLogs = aicontent.PrepareLogs(projectID, validLogs)
-	encoded, err := s.queueValidLogs(validLogs, project)
+	validLogs, encoded, tooLarge, err := s.queueValidLogs(validLogs, project)
 	if err != nil {
 		return nil, err
+	}
+	if tooLarge > 0 {
+		ingestion.GetTracker().Refused(projectID, ingestion.SignalLogs, ingestion.RowTooLargeReason, tooLarge)
+		accepted = max(accepted-tooLarge, 0)
 	}
 	// What the source sent, sampled-out logs included.
 	ingestion.GetTracker().ObserveLogs(projectID, sent)
 	system_metrics.RecordIngestion(len(validLogs), acceptedBytes)
 	telemetry.IngestAcceptedRows.WithLabelValues(telemetry.SignalLogs).Add(float64(len(validLogs)))
-	telemetry.IngestRejectedRows.WithLabelValues(telemetry.SignalLogs).Add(float64(len(errors)))
+	telemetry.IngestRejectedRows.WithLabelValues(telemetry.SignalLogs).Add(float64(len(errors) + tooLarge))
 
 	// Fire-and-forget: Live Tail is a best-effort broadcast, so a slow transport
 	// must never delay or fail ingest. validLogs is not mutated after this.
@@ -198,7 +202,7 @@ func (s *LogReceivingService) submitAuthorized(
 
 	return &SubmitLogsResponseDTO{
 		Accepted: accepted,
-		Rejected: len(errors),
+		Rejected: len(errors) + tooLarge,
 		Errors:   errors,
 	}, nil
 }
@@ -403,18 +407,23 @@ func allTimestamped(items []LogItemRequestDTO) bool {
 	return true
 }
 
-// queueValidLogs stores the batch. With the broker it returns each item's
-// JSON as published, which Live Tail sends again instead of encoding it anew.
+// queueValidLogs stores the batch and returns what it stored. With the broker
+// that leaves out the tooLarge items, which it can't take, and comes with each
+// item's JSON as published, which Live Tail sends again instead of encoding it anew.
 func (s *LogReceivingService) queueValidLogs(
 	validLogs []*logs_core.LogItem,
 	project *projects_models.Project,
-) ([][]byte, error) {
+) (stored []*logs_core.LogItem, encoded [][]byte, tooLarge int, err error) {
 	if len(validLogs) == 0 {
-		return nil, nil
+		return validLogs, nil, 0, nil
 	}
 
 	if client := broker.Default(); client != nil {
-		return s.publishValidLogs(client, validLogs, project.ID)
+		stored, encoded, tooLarge = ingest.KeepPublishable(validLogs)
+		if err := s.publishValidLogs(client, stored, encoded, project.ID); err != nil {
+			return nil, nil, 0, err
+		}
+		return stored, encoded, tooLarge, nil
 	}
 
 	// Without the broker, straight into this replica's segment writer, as
@@ -422,9 +431,9 @@ func (s *LogReceivingService) queueValidLogs(
 	if err := storeBatch(map[uuid.UUID][]*logs_core.LogItem{project.ID: validLogs}); err != nil {
 		s.logger.Error("Failed to store logs",
 			slog.String("projectId", project.ID.String()), slog.String("error", err.Error()))
-		return nil, fmt.Errorf("failed to store logs: %w", err)
+		return nil, nil, 0, fmt.Errorf("failed to store logs: %w", err)
 	}
-	return nil, nil
+	return validLogs, nil, 0, nil
 }
 
 // storeBatch routes AI tool events and kept AI content to their own
@@ -447,25 +456,23 @@ func storeBatch(batch map[uuid.UUID][]*logs_core.LogItem) error {
 func (s *LogReceivingService) publishValidLogs(
 	client *broker.Client,
 	validLogs []*logs_core.LogItem,
+	encoded [][]byte,
 	projectID uuid.UUID,
-) ([][]byte, error) {
-	encoded, err := ingest.EncodeItems(validLogs)
-	if err == nil {
-		err = ingest.PublishEncoded(client, broker.SignalLogs, projectID, validLogs, encoded)
-	}
+) error {
+	err := ingest.PublishEncoded(client, broker.SignalLogs, projectID, validLogs, encoded)
 	switch {
 	case err == nil:
-		return encoded, nil
+		return nil
 	case errors.Is(err, broker.ErrIngestFull):
 		s.logger.Warn("Logs ingest buffer is full", slog.String("projectId", projectID.String()))
-		return nil, &logs_core.ValidationError{
+		return &logs_core.ValidationError{
 			Code:    logs_core.ErrorIngestBufferFull,
 			Message: "ingest buffer is full, retry later",
 		}
 	default:
 		s.logger.Error("Failed to publish logs to the ingest buffer",
 			slog.String("projectId", projectID.String()), slog.String("error", err.Error()))
-		return nil, &logs_core.ValidationError{
+		return &logs_core.ValidationError{
 			Code:    logs_core.ErrorIngestUnavailable,
 			Message: "ingest buffer is unavailable, retry later",
 		}

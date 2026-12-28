@@ -138,7 +138,13 @@ func (s *OtlpTracesService) ExportForProject(
 	content := aicontent.ExtractFromSpans(projectID, converted)
 	entries := map[uuid.UUID][]*spans_core.Span{projectID: converted}
 	if client := broker.Default(); client != nil {
-		if err := ingest.Publish(client, broker.SignalSpans, projectID, converted); err != nil {
+		kept, encoded, refused := ingest.KeepPublishable(converted)
+		if refused > 0 {
+			ingestion.GetTracker().Refused(projectID, ingestion.SignalTraces, ingestion.RowTooLargeReason, refused)
+			telemetry.IngestRejectedRows.WithLabelValues(telemetry.SignalSpans).Add(float64(refused))
+			converted, rejected = kept, rejected+refused
+		}
+		if err := ingest.PublishEncoded(client, broker.SignalSpans, projectID, converted, encoded); err != nil {
 			ingestion.GetTracker().Refused(projectID, ingestion.SignalTraces,
 				ingestion.PublishRefusalReason(err), len(converted))
 			return 0, 0, publishError(err)
