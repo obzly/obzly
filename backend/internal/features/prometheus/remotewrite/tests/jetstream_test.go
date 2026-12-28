@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"obzly/internal/broker"
+	"obzly/internal/features/ingestion"
 	"obzly/internal/ingest"
 	"obzly/internal/ingest/ingesttest"
 
@@ -57,4 +58,32 @@ func Test_RemoteWrite_WithJetStreamAndStalenessMarker_StoresTheOtherSamples(t *t
 		&prompb.WriteRequest{Timeseries: []prompb.TimeSeries{stale, series("alive", 1)}})
 	require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
 	require.EqualValues(t, 1, ingesttest.StreamMessages(t, client, broker.SignalMetrics))
+}
+
+// Prometheus sends a refused request again: its NaN was counted each time.
+func Test_RemoteWrite_WhenIngestBufferFull_CountsLeftOutSamplesOnlyOnceTaken(t *testing.T) {
+	client := ingesttest.StartBroker(t, 2048)
+	router, apiKey, projectID := setUpFixture("Remote Write JetStream left out")
+	at := time.Now().UTC().UnixMilli()
+	request := func(number float64) *prompb.WriteRequest {
+		return &prompb.WriteRequest{Timeseries: []prompb.TimeSeries{{
+			Labels:  []prompb.Label{{Name: "__name__", Value: "ratio"}},
+			Samples: []prompb.Sample{{Value: math.NaN(), Timestamp: at}, {Value: number, Timestamp: at}},
+		}}}
+	}
+	refused := func() int64 { return ingestion.GetTracker().PendingRefused(projectID) }
+
+	taken, code := int64(0), http.StatusNoContent
+	for ; code == http.StatusNoContent; taken++ {
+		require.Less(t, taken, int64(20))
+		code = postRemoteWrite(t, router, apiKey.Token, request(float64(taken))).Code
+	}
+	taken--
+	require.Equal(t, http.StatusServiceUnavailable, code)
+	require.Equal(t, taken+1, refused(), "a NaN for each request taken, and the good sample of the refused one")
+	for i := range int64(3) {
+		require.Equal(t, code, postRemoteWrite(t, router, apiKey.Token, request(float64(taken))).Code)
+		require.Equal(t, taken+2+i, refused(), "the good sample only")
+	}
+	require.EqualValues(t, taken, ingesttest.StreamMessages(t, client, broker.SignalMetrics))
 }

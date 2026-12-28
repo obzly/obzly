@@ -122,13 +122,17 @@ func (s *OtlpTracesService) ExportForProject(
 	for _, span := range converted {
 		span.ID = ids.Next()
 	}
-	converted, rejected = spans_core.KeepStorable(converted)
-	if rejected > 0 {
-		ingestion.GetTracker().Refused(projectID, ingestion.SignalTraces, ingestion.InvalidTimestampReason, rejected)
-		telemetry.IngestRejectedRows.WithLabelValues(telemetry.SignalSpans).Add(float64(rejected))
+	leftOut := ingestion.NewLeftOut(projectID, ingestion.SignalTraces)
+	// Only when the sender won't send the request again.
+	countLeftOut := func() int {
+		leftOut.Count()
+		telemetry.IngestRejectedRows.WithLabelValues(telemetry.SignalSpans).Add(float64(leftOut.Total()))
+		return leftOut.Total()
 	}
+	converted, outOfRange := spans_core.KeepStorable(converted)
+	leftOut.Add(ingestion.InvalidTimestampReason, outOfRange)
 	if len(converted) == 0 {
-		return 0, rejected, nil
+		return 0, countLeftOut(), nil
 	}
 	if allowed, retryAfter := otlp.TakeSpans(projectID, len(converted)); !allowed {
 		ingestion.GetTracker().Refused(projectID, ingestion.SignalTraces, ingestion.RateLimitReason, len(converted))
@@ -138,12 +142,9 @@ func (s *OtlpTracesService) ExportForProject(
 	content := aicontent.ExtractFromSpans(projectID, converted)
 	entries := map[uuid.UUID][]*spans_core.Span{projectID: converted}
 	if client := broker.Default(); client != nil {
-		kept, encoded, refused := ingest.KeepPublishable(converted)
-		if refused > 0 {
-			ingestion.GetTracker().Refused(projectID, ingestion.SignalTraces, ingestion.RowTooLargeReason, refused)
-			telemetry.IngestRejectedRows.WithLabelValues(telemetry.SignalSpans).Add(float64(refused))
-			converted, rejected = kept, rejected+refused
-		}
+		kept, encoded, tooLarge := ingest.KeepPublishable(converted)
+		converted = kept
+		leftOut.Add(ingestion.RowTooLargeReason, tooLarge)
 		if err := ingest.PublishEncoded(client, broker.SignalSpans, projectID, converted, encoded); err != nil {
 			ingestion.GetTracker().Refused(projectID, ingestion.SignalTraces,
 				ingestion.PublishRefusalReason(err), len(converted))
@@ -159,7 +160,7 @@ func (s *OtlpTracesService) ExportForProject(
 	}
 	ingestion.GetTracker().ObserveResourceSpans(projectID, resourceSpans)
 	telemetry.IngestAcceptedRows.WithLabelValues(telemetry.SignalSpans).Add(float64(len(converted)))
-	return len(converted), rejected, nil
+	return len(converted), countLeftOut(), nil
 }
 
 func spansRateLimited(retryAfter time.Duration) error {

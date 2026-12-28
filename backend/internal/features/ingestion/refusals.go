@@ -88,6 +88,40 @@ func (t *Tracker) Refused(projectID uuid.UUID, signal, reason string, count int)
 	entry.last = now
 }
 
+// LeftOut collects the records a receiver leaves out of a request it otherwise
+// takes, by reason. Count them only once the request is answered for good: a
+// sender told to retry sends the same records again, and every attempt counted.
+type LeftOut struct {
+	projectID uuid.UUID
+	signal    string
+	counts    map[string]int
+}
+
+func NewLeftOut(projectID uuid.UUID, signal string) *LeftOut {
+	return &LeftOut{projectID, signal, map[string]int{}}
+}
+
+func (l *LeftOut) Add(reason string, count int) {
+	if count > 0 {
+		l.counts[reason] += count
+	}
+}
+
+func (l *LeftOut) Total() int {
+	total := 0
+	for _, count := range l.counts {
+		total += count
+	}
+	return total
+}
+
+// Count adds them to the project's refusals.
+func (l *LeftOut) Count() {
+	for reason, count := range l.counts {
+		GetTracker().Refused(l.projectID, l.signal, reason, count)
+	}
+}
+
 // PendingRefused is how many refused records of projectID wait for the next
 // flush, all signals and reasons together.
 func (t *Tracker) PendingRefused(projectID uuid.UUID) int64 {

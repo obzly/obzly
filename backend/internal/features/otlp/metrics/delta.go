@@ -3,7 +3,9 @@ package otlp_metrics
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"time"
@@ -26,7 +28,8 @@ const (
 // DeltaTotals keeps a running total per series, shared by every api replica.
 type DeltaTotals interface {
 	// Add adds each increment to its key's total, in order, and returns the
-	// total after each one.
+	// total after each one: infinite where it passes what a float64 holds, and
+	// that key then starts again from zero.
 	Add(ctx context.Context, increments []DeltaIncrement) ([]float64, error)
 }
 
@@ -63,16 +66,33 @@ func (v *valkeyDeltaTotals) Add(ctx context.Context, increments []DeltaIncrement
 
 	results := v.client.DoMulti(ctx, commands...)
 	totals := make([]float64, len(increments))
-	for i := range increments {
+	var overflowed []string
+	for i, increment := range increments {
 		total, err := results[i].AsFloat64()
-		if err != nil {
+		switch {
+		case err == nil:
+			totals[i] = total
+		case errors.Is(err, strconv.ErrRange):
+			// Valkey adds in long double, so it stores totals a float64 can't hold.
+			totals[i] = math.Inf(1)
+			if increment.Value < 0 {
+				totals[i] = math.Inf(-1)
+			}
+			overflowed = append(overflowed, deltaKeyPrefix+increment.Key)
+		default:
 			return nil, fmt.Errorf("failed to add a delta to its running total: %w", err)
 		}
-		totals[i] = total
 	}
 	for _, result := range results[len(increments):] {
 		if err := result.Error(); err != nil {
 			return nil, fmt.Errorf("failed to refresh a running total's TTL: %w", err)
+		}
+	}
+	// Kept, it would fail every later request with the series: the counter
+	// restarts instead, as when the total expires.
+	for _, key := range overflowed {
+		if err := v.client.Do(ctx, v.client.B().Del().Key(key).Build()).Error(); err != nil {
+			return nil, fmt.Errorf("failed to reset a running total: %w", err)
 		}
 	}
 	return totals, nil
@@ -90,7 +110,7 @@ func SetDeltaTotalsForTest(totals DeltaTotals) (restore func()) {
 // total. A series' points are added oldest first; across requests they are
 // added in arrival order, so a late point adds to the current total.
 // It returns the increments that undo it, for a request whose samples
-// then fail to store.
+// then fail to store; a series that overflowed was reset, so it has none.
 func toCumulative(
 	ctx context.Context,
 	totals DeltaTotals,
@@ -122,12 +142,40 @@ func toCumulative(
 	if err != nil {
 		return nil, err
 	}
-	undo := make([]DeltaIncrement, len(increments))
+	reset := map[string]bool{}
 	for i, sample := range ordered {
 		sample.Value = values[i]
-		undo[i] = DeltaIncrement{increments[i].Key, -increments[i].Value}
+		if math.IsInf(values[i], 0) {
+			reset[increments[i].Key] = true
+		}
+	}
+	undo := make([]DeltaIncrement, 0, len(increments))
+	for _, increment := range increments {
+		if !reset[increment.Key] {
+			undo = append(undo, DeltaIncrement{increment.Key, -increment.Value})
+		}
 	}
 	return undo, nil
+}
+
+// withoutOverflowed drops the deltas whose running total is infinite.
+func withoutOverflowed(samples, deltas []*metrics_core.MetricSample) (kept []*metrics_core.MetricSample, dropped int) {
+	overflowed := map[*metrics_core.MetricSample]bool{}
+	for _, sample := range deltas {
+		if math.IsInf(sample.Value, 0) {
+			overflowed[sample] = true
+		}
+	}
+	if len(overflowed) == 0 {
+		return samples, 0
+	}
+	kept = samples[:0]
+	for _, sample := range samples {
+		if !overflowed[sample] {
+			kept = append(kept, sample)
+		}
+	}
+	return kept, len(overflowed)
 }
 
 // deltaSeriesKey is the project plus the stored series' id (metric name and

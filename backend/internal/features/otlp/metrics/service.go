@@ -103,7 +103,8 @@ func (s *OtlpMetricsService) ExportForProject(
 		}
 	}
 	conversion := ConvertResourceMetrics(projectID, resourceMetrics)
-	converted, rejected := conversion.Samples, conversion.Rejected
+	converted := conversion.Samples
+	leftOut := ingestion.NewLeftOut(projectID, ingestion.SignalMetrics)
 	ids := otlp.RowIDs(
 		projectID,
 		&collectormetricsv1.ExportMetricsServiceRequest{ResourceMetrics: resourceMetrics},
@@ -114,22 +115,25 @@ func (s *OtlpMetricsService) ExportForProject(
 	converted, outOfRange := metrics_core.KeepStorable(converted)
 	if outOfRange > 0 {
 		conversion.Delta, _ = metrics_core.KeepStorable(conversion.Delta)
-		ingestion.GetTracker().Refused(projectID, ingestion.SignalMetrics, ingestion.InvalidTimestampReason, outOfRange)
-		rejected += outOfRange
+		leftOut.Add(ingestion.InvalidTimestampReason, outOfRange)
 	}
 	if broker.Default() != nil {
 		var notFinite int
 		converted, notFinite = metrics_core.KeepFinite(converted)
-		if notFinite > 0 {
-			ingestion.GetTracker().Refused(projectID, ingestion.SignalMetrics, ingestion.InvalidValueReason, notFinite)
-			rejected += notFinite
-		}
+		leftOut.Add(ingestion.InvalidValueReason, notFinite)
+	}
+	// Only when the sender won't send the request again.
+	countLeftOut := func() int {
+		leftOut.Count()
+		total := conversion.Rejected + leftOut.Total()
+		telemetry.IngestRejectedRows.WithLabelValues(telemetry.SignalMetrics).Add(float64(total))
+		return total
 	}
 	if len(converted) == 0 {
-		telemetry.IngestRejectedRows.WithLabelValues(telemetry.SignalMetrics).Add(float64(rejected))
-		return 0, rejected, nil
+		return 0, countLeftOut(), nil
 	}
 	if len(converted) > maxSamplesPerExport {
+		countLeftOut()
 		ingestion.GetTracker().
 			Refused(projectID, ingestion.SignalMetrics, ingestion.TooLargeReason, len(converted))
 		return 0, 0, &ExportError{
@@ -149,14 +153,17 @@ func (s *OtlpMetricsService) ExportForProject(
 	if err != nil {
 		return 0, 0, err
 	}
+	converted, overflowed := withoutOverflowed(converted, conversion.Delta)
+	leftOut.Add(ingestion.InvalidValueReason, overflowed)
+	if len(converted) == 0 {
+		return 0, countLeftOut(), nil
+	}
 
 	entries := map[uuid.UUID][]*metrics_core.MetricSample{projectID: converted}
 	if client := broker.Default(); client != nil {
-		kept, encoded, refused := ingest.KeepPublishable(converted)
-		if refused > 0 {
-			ingestion.GetTracker().Refused(projectID, ingestion.SignalMetrics, ingestion.RowTooLargeReason, refused)
-			converted, rejected = kept, rejected+refused
-		}
+		kept, encoded, tooLarge := ingest.KeepPublishable(converted)
+		converted = kept
+		leftOut.Add(ingestion.RowTooLargeReason, tooLarge)
 		if err := ingest.PublishEncoded(client, broker.SignalMetrics, projectID, converted, encoded); err != nil {
 			s.undoCumulative(undo)
 			ingestion.GetTracker().Refused(projectID, ingestion.SignalMetrics,
@@ -170,8 +177,7 @@ func (s *OtlpMetricsService) ExportForProject(
 
 	ingestion.GetTracker().ObserveResourceMetrics(projectID, resourceMetrics)
 	telemetry.IngestAcceptedRows.WithLabelValues(telemetry.SignalMetrics).Add(float64(len(converted)))
-	telemetry.IngestRejectedRows.WithLabelValues(telemetry.SignalMetrics).Add(float64(rejected))
-	return len(converted), rejected, nil
+	return len(converted), countLeftOut(), nil
 }
 
 // makeCumulative turns delta samples into running totals. Without Valkey the

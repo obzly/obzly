@@ -286,3 +286,41 @@ func Test_ToCumulative_UndoAfterARefusedRequest_RetryCountsOnce(t *testing.T) {
 
 	assert.Equal(t, []float64{3}, values(retried))
 }
+
+func Test_ValkeyDeltaTotals_WhenTotalOverflows_ReportsInfinityAndStartsAgain(t *testing.T) {
+	client := cache.GetCache()
+	totals := NewValkeyDeltaTotals(client)
+	for stored, increment := range map[string]float64{"3e308": 1, "-3e308": -1} {
+		key, healthy := uuid.NewString(), uuid.NewString()
+		ctx := context.Background()
+		require.NoError(t, client.Do(ctx, client.B().Set().Key(deltaKeyPrefix+key).Value(stored).Build()).Error())
+
+		values, err := totals.Add(ctx, []DeltaIncrement{{healthy, 5}, {key, increment}})
+		require.NoError(t, err, stored)
+		require.Equal(t, float64(5), values[0])
+		require.True(t, math.IsInf(values[1], int(increment)), "%s: %v", stored, values)
+
+		values, err = totals.Add(ctx, []DeltaIncrement{{key, 2}, {healthy, 1}})
+		require.NoError(t, err)
+		require.Equal(t, []float64{2, 6}, values, stored)
+	}
+}
+
+func Test_ToCumulative_WhenASeriesOverflows_UndoesOnlyTheOthers(t *testing.T) {
+	projectID, totals := uuid.New(), NewValkeyDeltaTotals(cache.GetCache())
+	now := time.Now().UTC()
+	sample := func(name string, value float64) *metrics_core.MetricSample {
+		return &metrics_core.MetricSample{MetricName: name, Value: value, Timestamp: now}
+	}
+	deltas := []*metrics_core.MetricSample{
+		sample("bad", math.MaxFloat64), sample("good", 4), sample("bad", math.MaxFloat64),
+	}
+
+	undo, err := toCumulative(context.Background(), totals, projectID, deltas)
+
+	require.NoError(t, err)
+	require.Equal(t, []DeltaIncrement{{deltaSeriesKey(projectID, deltas[1]), -4}}, undo)
+	kept, dropped := withoutOverflowed(append([]*metrics_core.MetricSample{sample("gauge", math.Inf(1))}, deltas...), deltas)
+	require.Equal(t, 1, dropped)
+	require.Len(t, kept, 3, "an infinite gauge isn't a delta")
+}
