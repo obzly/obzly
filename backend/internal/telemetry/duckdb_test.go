@@ -2,7 +2,10 @@ package telemetry_test
 
 import (
 	"database/sql"
+	"fmt"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"obzly/internal/telemetry"
 
@@ -39,6 +42,40 @@ func Test_DuckDBCollector_HandleThatCantAnswer_ReportsItsLastReading(t *testing.
 	require.NoError(t, db.Close()) // every query now fails, as one past the scrape timeout does
 
 	require.Equal(t, before, duckDBMemory(t, "test_busy_handle"), "the series stays, at its last reading")
+}
+
+// duckdb_memory()'s temporary_storage_bytes keeps what a statement had spilled
+// when it ran out of memory: the metric only ever grew, past the disk's size.
+func Test_DuckDBCollector_TemporaryStorage_IsWhatIsOnDiskNow(t *testing.T) {
+	db, err := sql.Open("duckdb", "")
+	require.NoError(t, err)
+	defer db.Close()
+	for _, setting := range []string{
+		fmt.Sprintf("SET temp_directory = '%s'", t.TempDir()), "SET memory_limit = '200MB'", "SET threads = 4",
+		"SET preserve_insertion_order = false",
+	} {
+		_, err = db.Exec(setting)
+		require.NoError(t, err)
+	}
+	telemetry.RegisterDuckDB("test_spill", db, 200_000_000)
+	defer telemetry.UnregisterDuckDB(db)
+	spilled := func() float64 { return duckDBGauge(t, "obzly_duckdb_temporary_storage_bytes", "test_spill") }
+	const wideRows = `SELECT random() AS k, array_to_string([md5(random()::VARCHAR || n) FOR n IN range(33)], ' ') AS s
+		FROM range(250000)`
+
+	_, err = db.Exec("CREATE TEMP TABLE spilling AS " + wideRows)
+	require.NoError(t, err)
+	require.Greater(t, spilled(), float64(50_000_000), "a table past the memory limit is partly on disk")
+	_, err = db.Exec("DROP TABLE spilling")
+	require.NoError(t, err)
+
+	_, err = db.Exec(fmt.Sprintf("COPY (%s ORDER BY k) TO '%s' (FORMAT PARQUET, ROW_GROUP_SIZE 262144)",
+		wideRows, filepath.Join(t.TempDir(), "sorted.parquet")))
+	require.ErrorContains(t, err, "Out of Memory")
+
+	// DuckDB frees a failed statement's spill files in the background.
+	require.Eventually(t, func() bool { return spilled() < 1_000_000 }, 10*time.Second, 50*time.Millisecond,
+		"a failed statement leaves nothing on disk")
 }
 
 func Test_DuckDBHandles_GroupsRegisteredHandlesByKindAndLimit(t *testing.T) {

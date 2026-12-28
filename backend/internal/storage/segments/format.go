@@ -7,18 +7,24 @@ import (
 	"time"
 )
 
-// parquetCopyOptions is how every segment file is written: ZSTD, row groups of
-// 262,144 rows (enough for min/max pruning after compaction) and V2 data
-// pages, about 48% smaller than DuckDB's defaults on logs. Old Snappy files
-// stay readable. format_test.go fails if a go-duckdb bump ignores them.
-const parquetCopyOptions = "FORMAT PARQUET, COMPRESSION ZSTD, COMPRESSION_LEVEL 3, " +
-	"ROW_GROUP_SIZE 262144, PARQUET_VERSION V2"
+// parquetCopyOptions is how every segment file is written, beside its
+// ROW_GROUP_SIZE: ZSTD and V2 data pages, about 48% smaller than DuckDB's
+// defaults on logs. Old Snappy files stay readable. format_test.go fails if a
+// go-duckdb bump ignores them.
+const parquetCopyOptions = "FORMAT PARQUET, COMPRESSION ZSTD, COMPRESSION_LEVEL 3, PARQUET_VERSION V2"
 
-// compactionCopyOptions also bounds the row group buffer for wide rows
-// (262,144 rows of ~1 KB logs is ~256 MB). DuckDB rejects
-// ROW_GROUP_SIZE_BYTES unless preserve_insertion_order is off, which it is
-// only on the compactor's handle.
-const compactionCopyOptions = parquetCopyOptions + ", ROW_GROUP_SIZE_BYTES '64MB'"
+const (
+	// maxRowGroupRows is every segment's ROW_GROUP_SIZE, enough for min/max
+	// pruning after compaction. Only a sort of wide rows on several threads
+	// uses fewer (rowGroupRows).
+	maxRowGroupRows = 262_144
+	// rowGroupRowStep is DuckDB's vector size: it writes whole vectors.
+	rowGroupRowStep = 2_048
+	// compactionRowGroupMB bounds the rows a merge buffers while writing:
+	// 262,144 rows of ~1 KB logs would be ~256 MB. On one thread it is the
+	// size of a row group, on several that of one row group per thread.
+	compactionRowGroupMB = 64
+)
 
 // CompactionSortColumns orders the rows of every compacted file, per stream,
 // so row-group min/max stats can skip data. Nothing relies on file order -
@@ -83,12 +89,35 @@ var CompactionTimeBucket = map[string]time.Duration{
 // copyToParquetSQL builds the COPY statement that writes query's rows to
 // path with parquetCopyOptions.
 func copyToParquetSQL(query, path string) string {
-	return fmt.Sprintf(`COPY (%s) TO '%s' (%s)`, query, path, parquetCopyOptions)
+	return fmt.Sprintf(`COPY (%s) TO '%s' (%s, ROW_GROUP_SIZE %d)`, query, path, parquetCopyOptions, maxRowGroupRows)
 }
 
-// compactionCopySQL is copyToParquetSQL for the compactor's handle.
+// compactionCopySQL is copyToParquetSQL for the compactor's handle, with the
+// row groups bounded in bytes too. DuckDB rejects ROW_GROUP_SIZE_BYTES unless
+// preserve_insertion_order is off, which it is only on that handle, and
+// ignores it for an ordered COPY on several threads (sizedCompactionCopySQL).
 func compactionCopySQL(query, path string) string {
-	return fmt.Sprintf(`COPY (%s) TO '%s' (%s)`, query, path, compactionCopyOptions)
+	return sizedCompactionCopySQL(query, path, compactorBaseThreads, 0)
+}
+
+// sizedCompactionCopySQL is compactionCopySQL for a sort on threads of rows
+// that average rowBytes raw bytes (0: unknown).
+func sizedCompactionCopySQL(query, path string, threads int, rowBytes int64) string {
+	return fmt.Sprintf(`COPY (%s) TO '%s' (%s, ROW_GROUP_SIZE %d, ROW_GROUP_SIZE_BYTES '%dMB')`,
+		query, path, parquetCopyOptions, rowGroupRows(threads, rowBytes), compactionRowGroupMB)
+}
+
+// rowGroupRows is the ROW_GROUP_SIZE that keeps the row groups of all threads
+// together within compactionRowGroupMB. It stays at maxRowGroupRows on one
+// thread, where ROW_GROUP_SIZE_BYTES does this, for rows of unknown size and
+// for rows so narrow that a full row group fits.
+func rowGroupRows(threads int, rowBytes int64) int64 {
+	const bound = compactionRowGroupMB << 20
+	if threads <= 1 || rowBytes <= bound/maxRowGroupRows {
+		return maxRowGroupRows
+	}
+	rows := bound / int64(threads) / rowBytes
+	return min(max(rows/rowGroupRowStep*rowGroupRowStep, rowGroupRowStep), maxRowGroupRows)
 }
 
 // sortedSelect returns a SELECT over fromExpr ordered by the sort columns

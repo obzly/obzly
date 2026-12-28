@@ -11,7 +11,8 @@ import (
 
 // On several threads DuckDB buffers whole row groups of 262,144 rows and
 // ignores ROW_GROUP_SIZE_BYTES, so rows unlike each other took a merge over
-// the memory limit every time. It has to end on one thread then.
+// the memory limit every time. Rows of a known size get smaller groups; these
+// records have no raw size, so the merge has to end on one thread.
 func Test_MergeSegmentsAt_OutOfMemoryOnSeveralThreads_MergesOnOne(t *testing.T) {
 	defer SetCompactionThreads(0)
 	SetCompactionThreads(4)
