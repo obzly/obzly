@@ -8,7 +8,6 @@ import (
 	api_keys "obzly/internal/features/api_keys"
 	"obzly/internal/features/ingestion"
 	logs_receiving "obzly/internal/features/logs/receiving"
-	users_testing "obzly/internal/features/users/testing"
 	test_utils "obzly/internal/util/testing"
 
 	"github.com/gin-gonic/gin"
@@ -20,7 +19,6 @@ import (
 // caller the project doesn't accept must not be able to add to its refused
 // counts on Ingestion status.
 func Test_SubmitLogs_WithoutApiKeyOnProtectedProject_CountsNoRefusal(t *testing.T) {
-	users_testing.CleanupPlans()
 	testData := setupApiKeyTest("Refusals No Key", true)
 
 	status := submitLogsForRefusals(t, testData.Router, testData.Project.ID, "", 50, testData.UniqueID)
@@ -30,7 +28,6 @@ func Test_SubmitLogs_WithoutApiKeyOnProtectedProject_CountsNoRefusal(t *testing.
 }
 
 func Test_SubmitLogs_WithInvalidApiKey_CountsNoRefusal(t *testing.T) {
-	users_testing.CleanupPlans()
 	testData := setupApiKeyTest("Refusals Invalid Key", true)
 
 	status := submitLogsForRefusals(t, testData.Router, testData.Project.ID, generateInvalidApiKeyToken(), 50,
@@ -43,7 +40,6 @@ func Test_SubmitLogs_WithInvalidApiKey_CountsNoRefusal(t *testing.T) {
 // The size check runs before the project is looked up, so an oversized batch
 // used to be counted for whoever sent it.
 func Test_SubmitLogs_OversizedBatchWithoutApiKey_CountsNoRefusal(t *testing.T) {
-	users_testing.CleanupPlans()
 	testData := setupApiKeyTest("Refusals Oversized No Key", true)
 
 	status := submitLogsForRefusals(t, testData.Router, testData.Project.ID, "", logs_receiving.MaxBatchSize+1,
@@ -66,7 +62,6 @@ func Test_SubmitLogs_ToUnknownProject_TracksNoRefusal(t *testing.T) {
 }
 
 func Test_SubmitLogs_OversizedBatchWithValidApiKey_CountsRefusalCappedAtMaxBatchSize(t *testing.T) {
-	users_testing.CleanupPlans()
 	testData := setupApiKeyTest("Refusals Oversized Valid Key", true)
 	apiKey := api_keys.CreateTestApiKey("Refusals Key", testData.Project.ID, testData.User.Token, testData.Router)
 
@@ -78,7 +73,6 @@ func Test_SubmitLogs_OversizedBatchWithValidApiKey_CountsRefusalCappedAtMaxBatch
 }
 
 func Test_SubmitLogs_RateLimitedBatchFromAcceptedCaller_CountsRefusal(t *testing.T) {
-	users_testing.CleanupPlans()
 	testData := setupRateLimitTest("Refusals Rate Limited", 5) // 5 per second, burst 25
 
 	// A full bucket admits 30 and then owes 5: the next 3 are refused.

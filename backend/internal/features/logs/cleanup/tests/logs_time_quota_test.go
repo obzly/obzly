@@ -19,7 +19,6 @@ import (
 )
 
 func Test_EnforceLogRetention_WhenMaxLogsLifeDaysIsSet_DeletesLogsOlderThanRetentionPeriod(t *testing.T) {
-	users_testing.CleanupPlans()
 	// No uploader here, so these segments stay pending upload: keep other
 	// packages' global-queue resets out for the whole test.
 	test_utils.AcquireExclusiveGlobalQueue(t, "logs-pending-queue")
@@ -33,7 +32,7 @@ func Test_EnforceLogRetention_WhenMaxLogsLifeDaysIsSet_DeletesLogsOlderThanReten
 
 	// Create test project
 	projectName := "Log Retention Test " + uniqueID
-	project := projects_testing.CreateTestProject(projectName, owner, router)
+	project := projects_testing.CreateTestProjectWithoutPlan(projectName, owner, router)
 
 	// Update project to set MaxLogsLifeDays to 7 days
 	updateData := &projects_models.Project{
@@ -98,7 +97,6 @@ func Test_EnforceLogRetention_WhenMaxLogsLifeDaysIsSet_DeletesLogsOlderThanReten
 }
 
 func Test_EnforceLogRetention_WhenMaxLogsLifeDaysIsZero_NoRetentionEnforcement(t *testing.T) {
-	users_testing.CleanupPlans()
 	// No uploader here, so these segments stay pending upload: keep other
 	// packages' global-queue resets out for the whole test.
 	test_utils.AcquireExclusiveGlobalQueue(t, "logs-pending-queue")
@@ -112,7 +110,7 @@ func Test_EnforceLogRetention_WhenMaxLogsLifeDaysIsZero_NoRetentionEnforcement(t
 
 	// Create test project
 	projectName := "Zero Retention Test " + uniqueID
-	project := projects_testing.CreateTestProject(projectName, owner, router)
+	project := projects_testing.CreateTestProjectWithoutPlan(projectName, owner, router)
 
 	// Update project to set MaxLogsLifeDays to 0 (no retention)
 	updateData := &projects_models.Project{
@@ -170,7 +168,6 @@ func Test_EnforceLogRetention_WhenMaxLogsLifeDaysIsZero_NoRetentionEnforcement(t
 }
 
 func Test_EnforceLogRetention_WhenMaxLogsLifeDaysIsNegative_NoRetentionEnforcement(t *testing.T) {
-	users_testing.CleanupPlans()
 	// No uploader here, so these segments stay pending upload: keep other
 	// packages' global-queue resets out for the whole test.
 	test_utils.AcquireExclusiveGlobalQueue(t, "logs-pending-queue")
@@ -184,7 +181,7 @@ func Test_EnforceLogRetention_WhenMaxLogsLifeDaysIsNegative_NoRetentionEnforceme
 
 	// Create test project
 	projectName := "Negative Retention Test " + uniqueID
-	project := projects_testing.CreateTestProject(projectName, owner, router)
+	project := projects_testing.CreateTestProjectWithoutPlan(projectName, owner, router)
 
 	// Update project to set MaxLogsLifeDays to -1 (no retention)
 	updateData := &projects_models.Project{
@@ -247,7 +244,6 @@ func Test_EnforceLogRetention_WhenMaxLogsLifeDaysIsNegative_NoRetentionEnforceme
 }
 
 func Test_EnforceProjectQuotas_WithDifferentProjectsTimeQuotas_DeletesOnlyTargetProjectLogs(t *testing.T) {
-	users_testing.CleanupPlans()
 	// No uploader here, so these segments stay pending upload: keep other
 	// packages' global-queue resets out for the whole test.
 	test_utils.AcquireExclusiveGlobalQueue(t, "logs-pending-queue")
@@ -266,8 +262,8 @@ func Test_EnforceProjectQuotas_WithDifferentProjectsTimeQuotas_DeletesOnlyTarget
 	project1Name := "Project1 Different Quota Test " + uniqueID1
 	project2Name := "Project2 Different Quota Test " + uniqueID2
 
-	project1 := projects_testing.CreateTestProject(project1Name, owner1, router)
-	project2 := projects_testing.CreateTestProject(project2Name, owner2, router)
+	project1 := projects_testing.CreateTestProjectWithoutPlan(project1Name, owner1, router)
+	project2 := projects_testing.CreateTestProjectWithoutPlan(project2Name, owner2, router)
 
 	// Set different MaxLogsLifeDays for each project
 	// Project 1: 7 days retention (should delete old logs)

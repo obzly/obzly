@@ -18,7 +18,6 @@ import (
 // project; an explicit per-project grant that ranks higher wins for that
 // project; and dropping the Site-wide grant removes the memberships it made.
 func Test_SyncCentralMemberships_AllProjectsRole_ExpandsAndMerges(t *testing.T) {
-	users_testing.CleanupPlans()
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	user := users_testing.CreateTestUser(users_enums.UserRoleMember)

@@ -19,7 +19,6 @@ import (
 )
 
 func Test_EnforceProjectQuotas_WhenLogCountExceedsMaxLogsAmount_DeletesOldestLogs(t *testing.T) {
-	users_testing.CleanupPlans()
 	// No uploader here, so these segments stay pending upload: keep other
 	// packages' global-queue resets out for the whole test.
 	test_utils.AcquireExclusiveGlobalQueue(t, "logs-pending-queue")
@@ -33,7 +32,7 @@ func Test_EnforceProjectQuotas_WhenLogCountExceedsMaxLogsAmount_DeletesOldestLog
 
 	// Create test project
 	projectName := "Count Quota Test " + uniqueID
-	project := projects_testing.CreateTestProject(projectName, owner, router)
+	project := projects_testing.CreateTestProjectWithoutPlan(projectName, owner, router)
 
 	// Update project to set MaxLogsAmount to 10 logs
 	updateData := &projects_models.Project{
@@ -136,7 +135,6 @@ func Test_EnforceProjectQuotas_WhenLogCountExceedsMaxLogsAmount_DeletesOldestLog
 }
 
 func Test_EnforceProjectQuotas_WhenLogCountIsWithinMaxLogsAmount_NoLogsDeleted(t *testing.T) {
-	users_testing.CleanupPlans()
 	// No uploader here, so these segments stay pending upload: keep other
 	// packages' global-queue resets out for the whole test.
 	test_utils.AcquireExclusiveGlobalQueue(t, "logs-pending-queue")
@@ -150,7 +148,7 @@ func Test_EnforceProjectQuotas_WhenLogCountIsWithinMaxLogsAmount_NoLogsDeleted(t
 
 	// Create test project
 	projectName := "Count Within Quota Test " + uniqueID
-	project := projects_testing.CreateTestProject(projectName, owner, router)
+	project := projects_testing.CreateTestProjectWithoutPlan(projectName, owner, router)
 
 	// Update project to set MaxLogsAmount to 50 logs (large enough to not trigger cleanup)
 	updateData := &projects_models.Project{
@@ -238,7 +236,6 @@ func Test_EnforceProjectQuotas_WhenLogCountIsWithinMaxLogsAmount_NoLogsDeleted(t
 }
 
 func Test_EnforceProjectQuotas_WhenMaxLogsAmountIsZero_NoQuotaEnforcement(t *testing.T) {
-	users_testing.CleanupPlans()
 	// No uploader here, so these segments stay pending upload: keep other
 	// packages' global-queue resets out for the whole test.
 	test_utils.AcquireExclusiveGlobalQueue(t, "logs-pending-queue")
@@ -252,7 +249,7 @@ func Test_EnforceProjectQuotas_WhenMaxLogsAmountIsZero_NoQuotaEnforcement(t *tes
 
 	// Create test project
 	projectName := "Zero Count Quota Test " + uniqueID
-	project := projects_testing.CreateTestProject(projectName, owner, router)
+	project := projects_testing.CreateTestProjectWithoutPlan(projectName, owner, router)
 
 	// Update project to set MaxLogsAmount to 0 (no count-based quota)
 	updateData := &projects_models.Project{
@@ -341,7 +338,6 @@ func Test_EnforceProjectQuotas_WhenMaxLogsAmountIsZero_NoQuotaEnforcement(t *tes
 }
 
 func Test_EnforceProjectQuotas_WithDifferentProjectsCountQuotas_DeletesOnlyTargetProjectLogs(t *testing.T) {
-	users_testing.CleanupPlans()
 	// No uploader here, so these segments stay pending upload: keep other
 	// packages' global-queue resets out for the whole test.
 	test_utils.AcquireExclusiveGlobalQueue(t, "logs-pending-queue")
@@ -360,8 +356,8 @@ func Test_EnforceProjectQuotas_WithDifferentProjectsCountQuotas_DeletesOnlyTarge
 	project1Name := "Project1 Different Count Quota Test " + uniqueID1
 	project2Name := "Project2 Different Count Quota Test " + uniqueID2
 
-	project1 := projects_testing.CreateTestProject(project1Name, owner1, router)
-	project2 := projects_testing.CreateTestProject(project2Name, owner2, router)
+	project1 := projects_testing.CreateTestProjectWithoutPlan(project1Name, owner1, router)
+	project2 := projects_testing.CreateTestProjectWithoutPlan(project2Name, owner2, router)
 
 	// Set different MaxLogsAmount for each project
 	// Project 1: 10 logs quota (will exceed and trigger cleanup)
@@ -529,7 +525,6 @@ func Test_EnforceProjectQuotas_WhenLogsCreatedWithNanosecondPrecision_KeepsNewes
 			"underlying Parquet data is true nanosecond precision.",
 	)
 
-	users_testing.CleanupPlans()
 	// No uploader here, so these segments stay pending upload: keep other
 	// packages' global-queue resets out for the whole test.
 	test_utils.AcquireExclusiveGlobalQueue(t, "logs-pending-queue")
@@ -542,7 +537,7 @@ func Test_EnforceProjectQuotas_WhenLogsCreatedWithNanosecondPrecision_KeepsNewes
 	uniqueID := uuid.New().String()[:8]
 
 	projectName := "Nanosecond Precision Test " + uniqueID
-	project := projects_testing.CreateTestProject(projectName, owner, router)
+	project := projects_testing.CreateTestProjectWithoutPlan(projectName, owner, router)
 
 	updateData := &projects_models.Project{
 		Name:                  project.Name,
@@ -635,7 +630,6 @@ func Test_EnforceProjectQuotas_WhenLogsCreatedWithinSameNanosecond_CannotDeleteL
 			"underlying Parquet data is true nanosecond precision.",
 	)
 
-	users_testing.CleanupPlans()
 	// No uploader here, so these segments stay pending upload: keep other
 	// packages' global-queue resets out for the whole test.
 	test_utils.AcquireExclusiveGlobalQueue(t, "logs-pending-queue")
@@ -648,7 +642,7 @@ func Test_EnforceProjectQuotas_WhenLogsCreatedWithinSameNanosecond_CannotDeleteL
 	uniqueID := uuid.New().String()[:8]
 
 	projectName := "Same Nanosecond Test " + uniqueID
-	project := projects_testing.CreateTestProject(projectName, owner, router)
+	project := projects_testing.CreateTestProjectWithoutPlan(projectName, owner, router)
 
 	updateData := &projects_models.Project{
 		Name:                  project.Name,

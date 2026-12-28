@@ -22,7 +22,6 @@ import (
 // turning off rate limiting & quotas stops count/size quota deletion, but log
 // retention (MaxLogsLifeDays) still applies.
 func Test_EnforceProjectQuotas_WithRateLimitingDisabled_SkipsQuotasButKeepsRetention(t *testing.T) {
-	users_testing.CleanupPlans()
 	// No uploader here, so these segments stay pending upload: keep other
 	// packages' global-queue resets out for the whole test.
 	test_utils.AcquireExclusiveGlobalQueue(t, "logs-pending-queue")
@@ -35,7 +34,7 @@ func Test_EnforceProjectQuotas_WithRateLimitingDisabled_SkipsQuotasButKeepsReten
 	uniqueID := uuid.New().String()[:8]
 
 	projectName := "Rate Limiting Toggle Test " + uniqueID
-	project := projects_testing.CreateTestProject(projectName, owner, router)
+	project := projects_testing.CreateTestProjectWithoutPlan(projectName, owner, router)
 
 	// MaxLogsAmount would trigger count cleanup and MaxLogsLifeDays would
 	// delete the old logs; only IsRateLimitingEnabled false differs.

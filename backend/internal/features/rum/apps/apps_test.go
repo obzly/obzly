@@ -36,7 +36,6 @@ type testProject struct {
 
 func newTestProject(t *testing.T) testProject {
 	t.Helper()
-	users_testing.CleanupPlans()
 	router := projects_testing.CreateTestRouter(GetController(),
 		projects_controllers.GetProjectController(), projects_controllers.GetMembershipController())
 	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)

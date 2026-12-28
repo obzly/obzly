@@ -18,7 +18,6 @@ import (
 )
 
 func Test_GetGlobalAuditLogs_WithDifferentUserRoles_EnforcesPermissionsCorrectly(t *testing.T) {
-	users_testing.CleanupPlans()
 	adminUser := users_testing.CreateTestUser(user_enums.UserRoleAdmin)
 	memberUser := users_testing.CreateTestUser(user_enums.UserRoleMember)
 	router := createRouter()
@@ -49,7 +48,6 @@ func Test_GetGlobalAuditLogs_WithDifferentUserRoles_EnforcesPermissionsCorrectly
 }
 
 func Test_GetUserAuditLogs_WithDifferentUserRoles_EnforcesPermissionsCorrectly(t *testing.T) {
-	users_testing.CleanupPlans()
 	adminUser := users_testing.CreateTestUser(user_enums.UserRoleAdmin)
 	user1 := users_testing.CreateTestUser(user_enums.UserRoleMember)
 	user2 := users_testing.CreateTestUser(user_enums.UserRoleMember)
@@ -104,7 +102,6 @@ func Test_GetUserAuditLogs_WithDifferentUserRoles_EnforcesPermissionsCorrectly(t
 }
 
 func Test_GetGlobalAuditLogs_WithBeforeDateFilter_ReturnsFilteredLogs(t *testing.T) {
-	users_testing.CleanupPlans()
 	adminUser := users_testing.CreateTestUser(user_enums.UserRoleAdmin)
 	router := createRouter()
 	baseTime := time.Now().UTC()
@@ -155,7 +152,6 @@ func getGlobalAuditLogs(t *testing.T, router *gin.Engine, token, query string) G
 }
 
 func Test_GetGlobalAuditLogs_FilterByActionAndUser_TotalMatchesFilter(t *testing.T) {
-	users_testing.CleanupPlans()
 	admin := users_testing.CreateTestUser(user_enums.UserRoleAdmin)
 	actor := users_testing.CreateTestUser(user_enums.UserRoleMember)
 	router := createRouter()
@@ -179,7 +175,6 @@ func Test_GetGlobalAuditLogs_FilterByActionAndUser_TotalMatchesFilter(t *testing
 }
 
 func Test_GetGlobalAuditLogs_SearchWildcardsMatchLiterally(t *testing.T) {
-	users_testing.CleanupPlans()
 	admin := users_testing.CreateTestUser(user_enums.UserRoleAdmin)
 	router := createRouter()
 	marker := uuid.NewString()[:8]
@@ -190,7 +185,6 @@ func Test_GetGlobalAuditLogs_SearchWildcardsMatchLiterally(t *testing.T) {
 }
 
 func Test_GetGlobalAuditLogs_SortByCreatedAt_OrdersBothWays(t *testing.T) {
-	users_testing.CleanupPlans()
 	admin := users_testing.CreateTestUser(user_enums.UserRoleAdmin)
 	router := createRouter()
 	marker := uuid.NewString()[:8]
@@ -207,7 +201,6 @@ func Test_GetGlobalAuditLogs_SortByCreatedAt_OrdersBothWays(t *testing.T) {
 }
 
 func Test_GetGlobalAuditLogs_FilterByMCPCategoryAndToken_ReturnsThatTokensCalls(t *testing.T) {
-	users_testing.CleanupPlans()
 	admin := users_testing.CreateTestUser(user_enums.UserRoleAdmin)
 	actor := users_testing.CreateTestUser(user_enums.UserRoleMember)
 	router := createRouter()

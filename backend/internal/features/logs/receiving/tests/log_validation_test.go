@@ -24,7 +24,6 @@ import (
 )
 
 func Test_SubmitLogs_WithValidLogLevels_LogsAccepted(t *testing.T) {
-	users_testing.CleanupPlans()
 	testData := setupValidationTest("Valid Log Levels Test")
 
 	validLevels := []logs_core.LogLevel{
@@ -48,7 +47,6 @@ func Test_SubmitLogs_WithValidLogLevels_LogsAccepted(t *testing.T) {
 }
 
 func Test_SubmitLogs_WithUnknownLogLevel_LogKept(t *testing.T) {
-	users_testing.CleanupPlans()
 	testData := setupValidationTest("Invalid Log Level Test")
 
 	invalidLogItem := logs_receiving.LogItemRequestDTO{
@@ -71,7 +69,6 @@ func Test_SubmitLogs_WithUnknownLogLevel_LogKept(t *testing.T) {
 
 // Empty messages are still refused: ingesting them crashed before.
 func Test_SubmitLogs_WithEmptyMessage_LogRejected(t *testing.T) {
-	users_testing.CleanupPlans()
 	testData := setupValidationTest("Empty Message Test")
 
 	emptyMessageLogItem := logs_receiving.LogItemRequestDTO{
@@ -93,7 +90,6 @@ func Test_SubmitLogs_WithEmptyMessage_LogRejected(t *testing.T) {
 }
 
 func Test_SubmitLogs_WithWhitespaceMessage_LogRejected(t *testing.T) {
-	users_testing.CleanupPlans()
 	testData := setupValidationTest("Whitespace Message Test")
 
 	whitespaceMessages := []string{
@@ -125,7 +121,6 @@ func Test_SubmitLogs_WithWhitespaceMessage_LogRejected(t *testing.T) {
 }
 
 func Test_SubmitLogs_WithLogExceedingMaxSize_LogKept(t *testing.T) {
-	users_testing.CleanupPlans()
 	testData := setupValidationTest("Log Exceeding Max Size Test")
 
 	largeMessage := strings.Repeat("A", 65*1024)
@@ -150,7 +145,6 @@ func Test_SubmitLogs_WithLogExceedingMaxSize_LogKept(t *testing.T) {
 // The organization's plan caps a log's size even with the project's rate
 // limiting off: the message is cut to fit, never refused.
 func Test_SubmitLogs_OrgPlanMaxLogSize_AppliesWithRateLimitingOff(t *testing.T) {
-	users_testing.CleanupPlans()
 	t.Cleanup(func() { orgplan.Set(orgplan.Limits{}) })
 	router := CreateLogsTestRouter()
 	user := users_testing.CreateTestUser(users_enums.UserRoleMember)
@@ -173,7 +167,6 @@ func Test_SubmitLogs_OrgPlanMaxLogSize_AppliesWithRateLimitingOff(t *testing.T) 
 }
 
 func Test_SubmitLogs_WithCustomFields_LogsAccepted(t *testing.T) {
-	users_testing.CleanupPlans()
 	testData := setupValidationTest("Custom Fields Test")
 
 	customFieldsLogItem := logs_receiving.LogItemRequestDTO{
@@ -208,7 +201,6 @@ func Test_SubmitLogs_WithCustomFields_LogsAccepted(t *testing.T) {
 }
 
 func Test_SubmitLogs_WithFutureTimestamp_LogKept(t *testing.T) {
-	users_testing.CleanupPlans()
 	testData := setupValidationTest("Future Timestamp Test")
 
 	futureTime := time.Now().UTC().Add(1 * time.Hour)
@@ -232,7 +224,6 @@ func Test_SubmitLogs_WithFutureTimestamp_LogKept(t *testing.T) {
 }
 
 func Test_SubmitLogs_WithTimestampOutsideStorableRange_LogKept(t *testing.T) {
-	users_testing.CleanupPlans()
 	testData := setupValidationTest("Ancient Timestamp Test")
 
 	items := []logs_receiving.LogItemRequestDTO{

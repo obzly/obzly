@@ -17,6 +17,7 @@ import (
 )
 
 func Test_ProjectLifecycleE2E_CompletesSuccessfully(t *testing.T) {
+	users_testing.HoldPlans(t) // A plan would override the limits set below.
 	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
 	users_testing.EnableMemberProjectCreation()
 	defer users_testing.ResetSettingsToDefaults()
