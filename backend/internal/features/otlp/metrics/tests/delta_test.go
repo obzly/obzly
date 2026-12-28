@@ -162,3 +162,22 @@ func storedValues(t *testing.T, fixture *TestFixture, name, le string) []float64
 	}
 	return result
 }
+
+// The total stayed too large for a float64, so every request with the series
+// got a 503 for good, and each retry added the healthy series' deltas again.
+func Test_OtlpHttpExport_DeltaTotalPassesFloat64_RestartsOnlyThatSeries(t *testing.T) {
+	fixture := SetUpFixture("OTLP Metrics HTTP Delta Overflow")
+	now := time.Now().UTC()
+
+	for i, value := range []float64{math.MaxFloat64, math.MaxFloat64, 1, 2} {
+		at := now.Add(time.Duration(i-10) * time.Second)
+		request := BuildSumExportRequest("overflowing", delta, at, value)
+		request.ResourceMetrics = append(request.ResourceMetrics,
+			BuildSumExportRequest("healthy", delta, at, 1).ResourceMetrics...)
+		recorder := postOtlpMetrics(t, fixture, fixture.ApiKey.Token, request)
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	}
+
+	assert.Equal(t, []float64{math.MaxFloat64, 1, 3}, storedValues(t, fixture, "overflowing", ""))
+	assert.Equal(t, []float64{1, 2, 3, 4}, storedValues(t, fixture, "healthy", ""))
+}

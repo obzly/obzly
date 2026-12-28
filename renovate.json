@@ -27,14 +27,14 @@
   },
   "customManagers": [
     {
-      "description": "Go tools installed with `go install <module>[/cmd/<tool>]@<version>` in CI and the Dockerfile, so both move together",
+      "description": "Go tools installed with `go install` or `go get <module>[/cmd/<tool>]@<version>` in CI and the Dockerfile, so both move together",
       "customType": "regex",
       "managerFilePatterns": [
         "/^\\.github/workflows/[^/]+\\.ya?ml$/",
         "/(^|/)Dockerfile$/"
       ],
       "matchStrings": [
-        "go install (?<depName>[^@\\s]+?)(?:/cmd/[^@\\s]+)?@(?<currentValue>v[\\w.+-]+)"
+        "go (?:install|get) (?<depName>[^@\\s]+?)(?:/cmd/[^@\\s]+)?@(?<currentValue>v[\\w.+-]+)"
       ],
       "datasourceTemplate": "go"
     },

@@ -131,10 +131,11 @@ export function otlpReceiverYaml(fieldValues: Record<string, string>): string {
 // Obzly rejects a whole ingest request over MaxBatchSize (5000 records), and
 // the batch processor has no hard cap by default, so busy sources exceeded it.
 // A second (200 ms by default) makes fewer, larger batches, which compress better.
+// 1000 records: 2500 lines of 3 KB passed its 10 MB limit, and all of them were dropped.
 export const BATCH_PROCESSOR_YAML = `  batch:
     timeout: 1s
-    send_batch_size: 2500
-    send_batch_max_size: 2500`;
+    send_batch_size: 1000
+    send_batch_max_size: 1000`;
 
 // First in every pipeline: refuses data (the sender retries) before the
 // collector runs out of memory.

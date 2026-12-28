@@ -13,7 +13,9 @@ export const REFUSAL_HELP: Record<string, { what: string; fix?: string }> = {
   },
   BATCH_TOO_LARGE: {
     what: 'A whole request was over the size limit, so every record in it was refused.',
-    fix: 'Lower the sender’s batch size (the generated collector configs send at most 2,500 records).',
+    fix:
+      'Lower the sender’s batch size, or generate the collector config again: since v1.3.9 it sends ' +
+      'at most 1,000 records.',
   },
   RATE_LIMIT_EXCEEDED: {
     what: 'Requests over the project’s ingest rate. Senders retry them, so they are late, not lost.',

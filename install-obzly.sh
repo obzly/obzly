@@ -57,7 +57,7 @@
 set -euo pipefail
 
 # The release job rewrites this line in the copy it attaches to a release.
-OBZLY_DEFAULT_IMAGE_TAG="v1.3.8"
+OBZLY_DEFAULT_IMAGE_TAG="v1.3.9"
 
 # Everything runs from main, called on the last line: a download cut off
 # halfway (curl | bash) then defines nothing and runs nothing.
@@ -357,7 +357,7 @@ services:
       retries: 10
 
   valkey:
-    image: valkey/valkey:9.2-alpine@sha256:ae04a5023e8dcdcf6aee74542ca38e1e55769bad888e7b2fb99c232b6a63b21a
+    image: valkey/valkey:9.2-alpine@sha256:63acba13b60aa26caba528dd1db935fc635607daf043cd49f76162187059784c
     container_name: obzly-valkey
     restart: unless-stopped
     # Evicts cold cache entries (keys with a TTL, least recently used first)

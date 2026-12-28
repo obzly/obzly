@@ -37,9 +37,9 @@ export interface ObiKubernetesConfigOptions {
 // so a re-pushed tag can't change what runs; Renovate moves both, in step with
 // deploy/kubernetes/obi.
 const OBI_IMAGE =
-  'otel/ebpf-instrument:v0.14.0@sha256:0b063b9ec47e10dd4503ce1dc21f273acd3c85ffc9c135f0b753ee64de9c0819';
+  'otel/ebpf-instrument:v0.15.2@sha256:101b5c773ac84545cac007ce3dbaf38bfb0e7091f26e813c08d649f35dca253e';
 const K8S_CACHE_IMAGE =
-  'otel/opentelemetry-ebpf-k8s-cache:v0.14.0@sha256:e3c31fcbb8c014f78b1a567cfa8f45cb150f3c38250f13a1d88f8fd9ab1b8138';
+  'otel/opentelemetry-ebpf-k8s-cache:v0.15.2@sha256:924626c3fe621844ef87465c99313638664270918fadcc49c85830af5104c32e';
 const K8S_CACHE_PORT = 50055;
 
 const yamlQuote = (value: string): string =>

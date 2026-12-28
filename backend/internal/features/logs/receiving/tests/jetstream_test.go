@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"obzly/internal/broker"
+	"obzly/internal/features/ingestion"
 	logs_core "obzly/internal/features/logs/core"
 	logs_jetstream "obzly/internal/features/logs/jetstream"
 	logs_parquetstore "obzly/internal/features/logs/parquetstore"
@@ -142,4 +143,32 @@ func storedLogs(t *testing.T, projectID uuid.UUID) int64 {
 	stats, err := logs_core.GetLogCoreRepository().GetProjectLogStats(projectID)
 	require.NoError(t, err)
 	return stats.TotalLogs
+}
+
+// A collector sends a refused batch again: its blank lines were counted each time.
+func Test_SubmitLogs_WhenIngestBufferFull_CountsBlankLinesOnlyOnceTaken(t *testing.T) {
+	ingesttest.StartBroker(t, 2048)
+	router := CreateLogsTestRouter()
+	user := users_testing.CreateTestUser(users_enums.UserRoleMember)
+	uniqueID := uuid.NewString()
+	project := projects_testing.CreateTestProject("Blank lines "+uniqueID[:8], user, router)
+	send := func(uniqueID string) int {
+		items := CreateValidLogItems(2, uniqueID)
+		items[1].Message = ""
+		return test_utils.MakePostRequest(t, router, fmt.Sprintf("/api/v1/logs/receiving/%s", project.ID), "",
+			&logs_receiving.SubmitLogsRequestDTO{Logs: items}, 0).StatusCode
+	}
+	refused := func() int64 { return ingestion.GetTracker().PendingRefused(project.ID) }
+
+	taken, code := int64(0), http.StatusAccepted
+	for ; code == http.StatusAccepted; taken++ {
+		require.Less(t, taken, int64(20))
+		code = send(fmt.Sprintf("%s-%d", uniqueID, taken))
+	}
+	taken--
+	require.Equal(t, http.StatusTooManyRequests, code)
+	// The whole batch as buffer full, and no blank line on top.
+	require.Equal(t, taken+2, refused(), "each batch taken counted its blank line")
+	require.Equal(t, code, send(uniqueID+"-again"))
+	require.Equal(t, taken+4, refused())
 }

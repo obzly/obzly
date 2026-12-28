@@ -5,6 +5,8 @@ package otlp_traces
 
 import (
 	"encoding/hex"
+	"math"
+	"strconv"
 	"time"
 
 	rum_core "obzly/internal/features/rum/core"
@@ -176,6 +178,10 @@ func anyValueToGo(value *commonv1.AnyValue) any {
 	case *commonv1.AnyValue_IntValue:
 		return value.GetIntValue()
 	case *commonv1.AnyValue_DoubleValue:
+		// JSON has no NaN or infinity: one failed its whole batch.
+		if number := value.GetDoubleValue(); math.IsNaN(number) || math.IsInf(number, 0) {
+			return strconv.FormatFloat(number, 'g', -1, 64)
+		}
 		return value.GetDoubleValue()
 	case *commonv1.AnyValue_BytesValue:
 		return hex.EncodeToString(value.GetBytesValue())

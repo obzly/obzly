@@ -177,6 +177,43 @@ func Test_GetLLMCalls_ReturnsSlowestAndFailedWithTraceIDsAndNoContent(t *testing
 	assert.NotContains(t, string(body.Body), secretContent)
 }
 
+// One such span emptied the page and failed its hour's rollup: JSON has no NaN.
+func Test_GetLLMOverviewAndCalls_WithNumbersThatAreNotFinite_LeaveThemOut(t *testing.T) {
+	router, project, token := setupProjectWithLLMSpans(t)
+	at := time.Now().UTC().Add(-10 * time.Minute)
+	var spans []*spans_core.Span
+	for _, number := range []string{"NaN", "+Inf", "-Inf"} {
+		spans = append(spans, &spans_core.Span{
+			ID: uuid.New(), ProjectID: project.ID, TraceID: uuid.NewString()[:32], SpanID: uuid.NewString()[:16],
+			Name: "llm", ServiceName: "support-bot", Kind: spans_core.SpanKindClient, StartTime: at,
+			EndTime: at.Add(time.Second), StatusCode: spans_core.StatusCodeOK, Attributes: map[string]any{
+				"gen_ai.operation.name": "chat", "gen_ai.request.model": "claude-sonnet-4-5",
+				"gen_ai.response.time_to_first_chunk": number, "gen_ai.usage.input_tokens": number,
+				"gen_ai.usage.output_tokens": int64(10),
+			},
+		})
+	}
+	repository := spans_core.GetSpanCoreRepository()
+	require.NoError(t, repository.StoreSpansBatch(map[uuid.UUID][]*spans_core.Span{project.ID: spans}))
+	require.NoError(t, repository.ForceFlush())
+
+	var overview aiusage.LLMOverviewResponseDTO
+	test_utils.MakeGetRequestAndUnmarshal(t, router, llmURL("overview", project.ID, nil),
+		"Bearer "+token, http.StatusOK, &overview)
+	assert.Equal(t, int64(7), overview.Summary.Calls)
+	assert.Equal(t, int64(1600), overview.Summary.InputTokens)
+	assert.Equal(t, int64(290), overview.Summary.OutputTokens)
+	assert.InDelta(t, 500, overview.Summary.TTFTP50Ms, 1e-6)
+
+	var calls aiusage.LLMCallsResponseDTO
+	test_utils.MakeGetRequestAndUnmarshal(t, router, llmURL("calls", project.ID, nil),
+		"Bearer "+token, http.StatusOK, &calls)
+	assert.NotEmpty(t, calls.Slowest)
+
+	hour := at.Truncate(time.Hour)
+	require.NoError(t, aiusage.GetRollupBuilder().BuildHour(t.Context(), project.ID, "llm", hour, 0))
+}
+
 func Test_GetLLMOverview_WhenUserIsNotProjectMember_ReturnsForbidden(t *testing.T) {
 	router, project, _ := setupProjectWithLLMSpans(t)
 	outsider := users_testing.CreateTestUser(users_enums.UserRoleMember)

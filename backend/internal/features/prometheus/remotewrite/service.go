@@ -103,15 +103,25 @@ func (s *RemoteWriteService) WriteForProject(
 	for _, sample := range converted {
 		sample.ID = ids.Next()
 	}
-	converted, rejected = metrics_core.KeepStorable(converted)
-	if rejected > 0 {
-		ingestion.GetTracker().Refused(projectID, ingestion.SignalMetrics, ingestion.InvalidTimestampReason, rejected)
-		telemetry.IngestRejectedRows.WithLabelValues(telemetry.SignalMetrics).Add(float64(rejected))
+	leftOut := ingestion.NewLeftOut(projectID, ingestion.SignalMetrics)
+	// Only when the sender won't send the request again.
+	countLeftOut := func() int {
+		leftOut.Count()
+		telemetry.IngestRejectedRows.WithLabelValues(telemetry.SignalMetrics).Add(float64(leftOut.Total()))
+		return leftOut.Total()
+	}
+	converted, outOfRange := metrics_core.KeepStorable(converted)
+	leftOut.Add(ingestion.InvalidTimestampReason, outOfRange)
+	if broker.Default() != nil {
+		var notFinite int
+		converted, notFinite = metrics_core.KeepFinite(converted)
+		leftOut.Add(ingestion.InvalidValueReason, notFinite)
 	}
 	if len(converted) == 0 {
-		return 0, rejected, nil
+		return 0, countLeftOut(), nil
 	}
 	if len(converted) > maxSamplesPerWrite {
+		countLeftOut()
 		ingestion.GetTracker().
 			Refused(projectID, ingestion.SignalMetrics, ingestion.TooLargeReason, len(converted))
 		return 0, 0, &WriteError{
@@ -131,7 +141,10 @@ func (s *RemoteWriteService) WriteForProject(
 
 	entries := map[uuid.UUID][]*metrics_core.MetricSample{projectID: converted}
 	if client := broker.Default(); client != nil {
-		if err := ingest.Publish(client, broker.SignalMetrics, projectID, converted); err != nil {
+		kept, encoded, tooLarge := ingest.KeepPublishable(converted)
+		converted = kept
+		leftOut.Add(ingestion.RowTooLargeReason, tooLarge)
+		if err := ingest.PublishEncoded(client, broker.SignalMetrics, projectID, converted, encoded); err != nil {
 			ingestion.GetTracker().Refused(projectID, ingestion.SignalMetrics,
 				ingestion.PublishRefusalReason(err), len(converted))
 			return 0, 0, publishError(err)
@@ -142,7 +155,7 @@ func (s *RemoteWriteService) WriteForProject(
 
 	ingestion.GetTracker().ObserveSamples(projectID, converted)
 	telemetry.IngestAcceptedRows.WithLabelValues(telemetry.SignalMetrics).Add(float64(len(converted)))
-	return len(converted), rejected, nil
+	return len(converted), countLeftOut(), nil
 }
 
 // publishError maps a JetStream publish failure to a retryable WriteError.

@@ -73,9 +73,10 @@ any trace span more than one service, so cross-service linking needs separate wo
 context propagation setting, or whether the services call each other directly rather than
 through an external load balancer). Note that a pod on a node with no matching
 workload also stops at "attaching uprobes"; check a node that runs the target pods.
-The images are pinned (`otel/ebpf-instrument:v0.14.0`, the first release with the tracefs
-uprobe fallback, and the matching `otel/opentelemetry-ebpf-k8s-cache:v0.14.0`): `main` moves, and
-pods on one cluster ended up on different builds.
+The images are pinned, OBI and its cache to the same version, because `main` moves and pods on one
+cluster ended up on different builds. Use v0.14.0 or later: it is the first release with the tracefs
+uprobe fallback. The results above are from v0.14.0 or earlier; v0.15.2 has not been checked on a live
+cluster yet, so try it on one before you roll it out widely.
 
 If you generate this bundle from a control plane, set the endpoint to the Site's public URL:
 the control plane does not accept telemetry.

@@ -671,6 +671,7 @@ test.describe('errors', () => {
       });
     });
     expect(isSent).toBe(true);
+    await expect.poll(() => servers.callsTo('/data/beacon').length).toBe(1);
     await expect.poll(() => servers.ofType('error').length).toBeGreaterThan(5);
     expect(servers.batches.reduce((sum, { bytes }) => sum + bytes, 0)).toBeLessThan(32 * 1024);
   });

@@ -2,6 +2,7 @@ package otlp_metrics
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -285,4 +286,60 @@ func Test_ToCumulative_UndoAfterARefusedRequest_RetryCountsOnce(t *testing.T) {
 	retried := convertAndAccumulate(t, totals, projectID, sumMetric("tokens", delta, timedValue{now, 3}))
 
 	assert.Equal(t, []float64{3}, values(retried))
+}
+
+func Test_ValkeyDeltaTotals_WhenTotalOverflows_ReportsInfinityAndStartsAgain(t *testing.T) {
+	client := cache.GetCache()
+	totals := NewValkeyDeltaTotals(client)
+	for stored, increment := range map[string]float64{"3e308": 1, "-3e308": -1} {
+		key, healthy := uuid.NewString(), uuid.NewString()
+		ctx := context.Background()
+		require.NoError(t, client.Do(ctx, client.B().Set().Key(deltaKeyPrefix+key).Value(stored).Build()).Error())
+
+		values, err := totals.Add(ctx, []DeltaIncrement{{healthy, 5}, {key, increment}})
+		require.NoError(t, err, stored)
+		require.Equal(t, float64(5), values[0])
+		require.True(t, math.IsInf(values[1], int(increment)), "%s: %v", stored, values)
+
+		values, err = totals.Add(ctx, []DeltaIncrement{{key, 2}, {healthy, 1}})
+		require.NoError(t, err)
+		require.Equal(t, []float64{2, 6}, values, stored)
+	}
+}
+
+func Test_ToCumulative_WhenASeriesOverflows_UndoesOnlyTheOthers(t *testing.T) {
+	projectID, totals := uuid.New(), NewValkeyDeltaTotals(cache.GetCache())
+	now := time.Now().UTC()
+	sample := func(name string, value float64) *metrics_core.MetricSample {
+		return &metrics_core.MetricSample{MetricName: name, Value: value, Timestamp: now}
+	}
+	deltas := []*metrics_core.MetricSample{
+		sample("bad", math.MaxFloat64), sample("good", 4), sample("bad", math.MaxFloat64),
+	}
+
+	undo, err := toCumulative(context.Background(), totals, projectID, deltas)
+
+	require.NoError(t, err)
+	require.Equal(t, []DeltaIncrement{{deltaSeriesKey(projectID, deltas[1]), -4}}, undo)
+	kept, dropped := withoutOverflowed(append([]*metrics_core.MetricSample{sample("gauge", math.Inf(1))}, deltas...), deltas)
+	require.Equal(t, 1, dropped)
+	require.Len(t, kept, 3, "an infinite gauge isn't a delta")
+}
+
+// One round trip per overflowed point ran out of time, and the sender got a
+// 503 for good.
+func Test_ValkeyDeltaTotals_WhenManyPointsOverflow_ResetsThemInTime(t *testing.T) {
+	totals := NewValkeyDeltaTotals(cache.GetCache())
+	run := uuid.NewString()
+	increments := make([]DeltaIncrement, 0, 100_000)
+	for i := range 50_000 {
+		key := fmt.Sprintf("%s:%d", run, i)
+		increments = append(increments, DeltaIncrement{key, math.MaxFloat64}, DeltaIncrement{key, math.MaxFloat64})
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), deltaTotalsTimeout)
+	defer cancel()
+
+	_, err := totals.Add(ctx, increments)
+
+	require.NoError(t, err)
 }

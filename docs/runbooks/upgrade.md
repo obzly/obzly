@@ -1135,6 +1135,43 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
     (`obzly_dashboard_warm_panels_total{result="skipped"}`).
   - **Watch** `obzly_scratch_disk_used_bytes` against `obzly_scratch_disk_limit_bytes`, and
     `obzly_duckdb_reopened_total`: if that keeps rising, one query keeps breaking DuckDB.
+- **v1.3.9** - broker restarts keep the batches workers hold, and brokers send less traffic between zones.
+  No migration.
+  - **`INGEST_CONSUMER_REPLICAS`:** remove it, or set it to the value of `JETSTREAM_REPLICAS`. With any
+    other value the pods now refuse to start; before, workers consumed nothing.
+  - **Broker restarts on the old version:** if one restarted recently, wait until the workers have
+    written what they hold (`INGEST_L0_MAX_AGE`, 10 minutes by default) before you upgrade. Until then
+    a worker restart can still lose batches. Brokers on v1.3.9 don't have this problem.
+  - **Compression** starts by itself once every worker and api replica has been able to read compressed
+    batches for 10 minutes (`obzly_ingest_compression_active` turns 1), so not while old and new pods run
+    side by side. Going back to an older version needs a step first: see [Rolling back](#rolling-back).
+  - **Zones:** the Helm chart makes api and worker pods use the broker in their own zone, with three
+    brokers on Kubernetes 1.31 or later (`broker.followZone: false` turns it off). With your own
+    manifests, set `trafficDistribution: PreferClose` on the brokers' Service and `NATS_FOLLOW_ZONE=true`
+    on api and worker pods; the manifests in `deploy/kubernetes/eks/ha` do. On an older Kubernetes,
+    remove `trafficDistribution` from them. It only helps pods in a zone that has a broker. An open live
+    tail can miss lines for the milliseconds of a move (`obzly_broker_zone_moves_total`).
+  - **Collectors** keep working unchanged. To give them the disk buffer, generate their configs again in
+    Data Sources and apply them. Each of logs, traces and metrics can use 1 GiB per machine (2 GiB on
+    Windows; the **Disk buffer** field on Kubernetes), so check the free disk first.
+  - **API keys:** switch collectors to the new key, wait until they have restarted and sent what waits on
+    disk, and only then delete the old key. Data sent with a deleted key is dropped.
+  - **Late rows:** queries over a range that ended over an hour before the oldest waiting batch arrived no
+    longer read the brokers. Rows that arrive more than an hour late show there once a worker has written
+    them.
+  - **Postgres connections:** with `sslmode=verify-ca` and no root certificate (`sslrootcert`), the driver
+    now also checks the host name in the server's certificate, for the app and the migrations. Before, any
+    publicly trusted certificate was accepted. Set `sslrootcert` to your database's CA certificate; other
+    `sslmode` values are unchanged. The driver no longer supports Postgres 14: use 15 or later.
+  - **Valkey:** the bundled one restarts for a refreshed image (still 9.2.2). Ingest rides that out;
+    sign-in and live tail wait for it.
+  - **OBI** (optional eBPF bundle) is now v0.15.2. Obzly's upgrade doesn't touch a running one. With
+    application traces on, applying the new manifests renames spans (gRPC, database, GraphQL, AI calls)
+    and drops the port from `server_address`, so Service Map nodes named `host:port` become `host`.
+    Try it on one cluster first. The network flow metrics keep their names.
+  - **Watch** `obzly_jetstream_stream_oldest_batch_age_seconds`: up to `INGEST_L0_MAX_AGE` is normal. The
+    `ObzlyIngestBufferBehind` alert in `deploy/observability/prometheus` warns at 45 minutes; raise it if
+    you raised `INGEST_L0_MAX_AGE`.
 
 ## Order
 
@@ -1156,9 +1193,10 @@ keep working: migrations are additive (expand first, contract a release later). 
 releases is refused by Upgrade status as a blocker; restore Postgres instead
 ([backup-restore.md](backup-restore.md)) if you must.
 
-From v1.3.9 to an older version, first set `INGEST_COMPRESSION=off` on every pod, wait 15 minutes, and
-check that `obzly_ingest_compression_active` is 0 and the ingest buffer has drained: older workers drop
-compressed batches they still find in it.
+From v1.3.9 to an older version, first set `INGEST_COMPRESSION=off` on every pod and check that
+`obzly_ingest_compression_active` is 0. Then wait at least 15 minutes, until
+`obzly_jetstream_stream_oldest_batch_age_seconds` is lower, for every stream, than the time since the last
+pod changed: older workers drop compressed batches they still find in the buffer.
 
 ## After
 

@@ -37,8 +37,13 @@ export const script = readFileSync(
 /** The ?wait= values the APIs follow: a timer never gets a number from a request. */
 const WAITS_MS = [200, 400, 1000, 2000, 3000];
 
-const listen = async (handler: (req: IncomingMessage, res: ServerResponse) => void) => {
-  const server = createServer(handler);
+const listen = async (handler: (req: IncomingMessage, res: ServerResponse) => Promise<void>) => {
+  const server = createServer((req, res) => {
+    handler(req, res).catch((error: unknown) => {
+      // A request cut off half-way (a page or a test that ends) is no failure; anything else is.
+      if (error !== req.errored) throw error;
+    });
+  });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   return { server, origin: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
 };
@@ -72,10 +77,10 @@ export class Servers {
   private servers: Server[] = [];
 
   async start() {
-    const api = await listen((req, res) => void this.serveApi(req, res));
-    const other = await listen((req, res) => void this.serveApi(req, res));
-    const obzly = await listen((req, res) => void this.serveObzly(req, res));
-    const site = await listen((req, res) => void this.serveSite(req, res));
+    const api = await listen((req, res) => this.serveApi(req, res));
+    const other = await listen((req, res) => this.serveApi(req, res));
+    const obzly = await listen((req, res) => this.serveObzly(req, res));
+    const site = await listen((req, res) => this.serveSite(req, res));
     this.servers = [api, other, obzly, site].map(({ server }) => server);
     [this.api, this.other, this.obzly, this.site] = [api, other, obzly, site].map(
       ({ origin }) => origin,

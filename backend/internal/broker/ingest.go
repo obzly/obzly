@@ -26,6 +26,10 @@ const MaxIngestPayload = 1 << 20
 // one log line may be larger than MaxIngestPayload.
 const maxServerPayload = 8 << 20
 
+// MaxIngestItem is the largest encoded row the broker takes: maxServerPayload
+// less room for the message's headers and the array around the row.
+const MaxIngestItem = maxServerPayload - 64<<10
+
 // maxClientPending is how much the broker queues for one client connection.
 const maxClientPending = 256 << 20
 
