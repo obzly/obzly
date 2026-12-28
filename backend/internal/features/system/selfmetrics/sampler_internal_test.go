@@ -10,6 +10,7 @@ import (
 	"obzly/internal/telemetry"
 
 	"github.com/google/uuid"
+	"github.com/nats-io/nats.go/jetstream"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -48,4 +49,11 @@ func Test_SampleCatalog_CountsSegmentsEveryFewMinutes_PendingUploadsEverySample(
 	require.NoError(t, s.sampleCatalog())
 	require.Equal(t, 2.0, testutil.ToFloat64(telemetry.CatalogSegments.WithLabelValues(stream)))
 	require.Equal(t, 2.0, testutil.ToFloat64(telemetry.CatalogSmallSegments.WithLabelValues(stream)))
+}
+
+func Test_OldestBatchAge_EmptyStream_IsZero(t *testing.T) {
+	now := time.Now().UTC()
+	require.Zero(t, oldestBatchAge(jetstream.StreamState{FirstTime: now.Add(-time.Hour)}, now))
+	require.Equal(t, time.Hour, oldestBatchAge(jetstream.StreamState{Msgs: 1, FirstTime: now.Add(-time.Hour)}, now))
+	require.Zero(t, oldestBatchAge(jetstream.StreamState{Msgs: 1, FirstTime: now.Add(time.Second)}, now), "clocks differ")
 }

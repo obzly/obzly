@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"testing"
@@ -42,6 +43,25 @@ func Test_PendingIngest_ReturnsOnlyTheProjectsUnackedBatchesInOrder(t *testing.T
 	require.Equal(t, "p-1", string(pending[0].Data))
 }
 
+// The broker sent every batch twice: the reply inbox also matched the
+// connection's own subscription for request replies.
+func Test_PendingIngest_ReceivesEachBatchOnce(t *testing.T) {
+	client := startTestClient(t, 64<<20)
+	ctx := context.Background()
+	project := uuid.New()
+	// A request first, as in any running replica: that subscription starts then.
+	require.NoError(t, client.PublishIngest(ctx, SignalLogs, project, [][]byte{bytes.Repeat([]byte("x"), 512<<10)}))
+	_, _, err := client.OldestPending(ctx, SignalLogs, uuid.New())
+	require.NoError(t, err)
+
+	before := client.Conn.Stats().InBytes
+	pending, err := client.PendingIngest(ctx, SignalLogs, project, 64<<20)
+	require.NoError(t, err)
+	require.Len(t, pending, 1)
+	require.NoError(t, client.Conn.Flush())
+	require.Less(t, client.Conn.Stats().InBytes-before, uint64(768<<10))
+}
+
 func Test_PendingIngest_OverTheByteLimit_ReturnsTheOldestAndErrPendingTooLarge(t *testing.T) {
 	client := startTestClient(t, 64<<20)
 	ctx := context.Background()
@@ -76,7 +96,15 @@ func Test_PendingIngest_LargeBatches_ReadsEveryOneInRequestsUnderTheByteCap(t *t
 	stream, err := streamFor(SignalLogs)
 	require.NoError(t, err)
 
-	first, more, err := client.directGetBatch(ctx, stream, IngestSubject(SignalLogs, project), 1, 0, pendingBatch)
+	first, more, err := client.directGetBatch(
+		ctx,
+		stream,
+		IngestSubject(SignalLogs, project),
+		1,
+		0,
+		pendingBatch,
+		readMaxBytes,
+	)
 	require.NoError(t, err)
 	require.True(t, more)
 	size := 0

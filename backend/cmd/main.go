@@ -721,7 +721,8 @@ func setUpBroker(log *slog.Logger) {
 	if env.EmbedsBroker() {
 		client, err = broker.StartInProcess(env.NatsServerName, env.JetStreamDir, log)
 	} else {
-		client, err = broker.Connect(env.NatsURL, env.NatsToken, name, natsClientTLS(log))
+		client, err = broker.Connect(env.NatsURL, env.NatsToken, name, natsClientTLS(log),
+			broker.WithZoneFollowing(env.NatsFollowZone))
 	}
 	if err != nil {
 		log.Error("Failed to connect to the NATS broker", "error", err)
@@ -734,6 +735,7 @@ func setUpBroker(log *slog.Logger) {
 		os.Exit(1)
 	}
 	broker.SetDefault(client)
+	go client.FollowZone(context.Background(), log, query.RemoteRunning)
 	segments.SetUploadNotifier(func(record *segments.SegmentRecord) { query.PublishUploaded(client.Conn, record) })
 	// Receivers spread a busy project's batches over its lanes; workers place
 	// lane shards by the same counts.
@@ -741,6 +743,12 @@ func setUpBroker(log *slog.Logger) {
 		lanes := broker.NewLaneCache(broker.NewPostgresLaneStore(storage.GetDb()), cache.GetCache(), log)
 		broker.SetLaneCache(lanes)
 		go lanes.Run(context.Background())
+	}
+	// In-process there is no network to save on.
+	if env.IngestCompression == config.IngestCompressionAuto && !env.EmbedsBroker() {
+		gate := broker.NewCompressionGate(cache.GetCache(), system_health.EveryReplicaReadsCompressed, log)
+		broker.SetCompressionGate(gate)
+		go gate.Run(context.Background())
 	}
 	log.Info("JetStream ingest buffer connected",
 		"embedded", env.EmbedsBroker(), "replicas", env.JetStreamReplicas)
@@ -777,6 +785,10 @@ const workerRareSearchMemoryLimit = "64MB"
 // ingestConsumers stops the JetStream shard runners and waits for them to
 // release their shards (flush, upload, ack). Nil unless they run.
 var ingestConsumers func()
+
+// ackConfirmTimeout: how long a stopping worker waits for JetStream to confirm
+// its last acks, within the 180 s grace period of the shipped manifests.
+const ackConfirmTimeout = 20 * time.Second
 
 // startIngestConsumers makes this all/worker replica a segment writer for its
 // share of each signal's ingest shards.
@@ -857,6 +869,13 @@ func startIngestConsumers(log *slog.Logger) {
 	ingestConsumers = func() {
 		cancel()
 		wg.Wait()
+		confirmCtx, stop := context.WithTimeout(context.Background(), ackConfirmTimeout)
+		defer stop()
+		var confirming sync.WaitGroup
+		for _, sink := range sinks {
+			confirming.Go(func() { sink.ConfirmAcks(confirmCtx) })
+		}
+		confirming.Wait()
 	}
 	log.Info("JetStream ingest consumers started", "l0TargetBytes", target, "l0MaxAge", maxAge,
 		"bufferBudget", budgetBytes, "maxAckPending", env.IngestMaxAckPending,

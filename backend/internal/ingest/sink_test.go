@@ -12,6 +12,7 @@ import (
 	"obzly/internal/storage/segments"
 
 	"github.com/google/uuid"
+	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/require"
 )
 
@@ -153,6 +154,42 @@ func Test_SinkRelease_FlushedBatches_RecordTheirSeqsUntilTheAcksAreConfirmed(t *
 	writer.mu.Lock()
 	defer writer.mu.Unlock()
 	require.Equal(t, []segments.IngestSeqs{{7, 9}}, writer.seqs)
+	require.Len(t, writer.acked, 1, "the segment is marked acked")
+}
+
+// A worker that stops while a consumer has no leader (brokers restart in the
+// same upgrade) keeps acking until there is one.
+func Test_SinkConfirmAcks_ConsumerGetsItsLeaderLater_ConfirmsTheAcks(t *testing.T) {
+	srv, err := broker.StartServer(broker.ServerConfig{Name: "all-1", StoreDir: t.TempDir(), InProcess: true},
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		srv.Shutdown()
+		srv.WaitForShutdown()
+	})
+	client, err := broker.ConnectInProcess(srv, "test")
+	require.NoError(t, err)
+	t.Cleanup(client.Close)
+
+	writer := &countingWriter{}
+	sink := newTestSink(writer)
+	projectID := uuid.New()
+	shard := broker.ShardFor(projectID)
+	require.NoError(t, sink.Handle(shard, projectID, []byte("rows"), broker.NewAck(client, "acks.1", 7)))
+	sink.Release(context.Background(), shard)
+	require.Len(t, sink.unacked, 1, "nobody answered the ack")
+
+	short, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	sink.ConfirmAcks(short)
+	require.Len(t, sink.unacked, 1, "gave up in time")
+
+	_, err = client.Conn.Subscribe("acks.1", func(msg *nats.Msg) { _ = msg.Respond(nil) })
+	require.NoError(t, err)
+	ctx, cancelLong := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelLong()
+	sink.ConfirmAcks(ctx)
+	require.Empty(t, sink.unacked)
 	require.Len(t, writer.acked, 1, "the segment is marked acked")
 }
 

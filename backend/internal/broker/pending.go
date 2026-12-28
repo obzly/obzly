@@ -5,14 +5,23 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/nats-io/nats.go"
 )
 
-// pendingBatch is how many messages one direct-get request returns.
-const pendingBatch = 256
+const (
+	// pendingBatch is how many messages one direct-get request returns.
+	pendingBatch = 256
+	// firstReadShare: a read's first request asks for this fraction of its byte
+	// limit, as compressed batches unpack to several times their stored size.
+	// Later ones go by the size seen, so little is fetched and thrown away.
+	firstReadShare = 8
+	minReadBytes   = 256 << 10
+)
 
 // PendingMessage is one stored ingest batch no worker has acked yet: its
 // rows are in no queryable segment.
@@ -21,6 +30,8 @@ type PendingMessage struct {
 	// Subject names the lane shard the batch went to.
 	Subject string
 	Data    []byte
+	// storedAt is when the brokers stored it.
+	storedAt time.Time
 }
 
 type directGetRequest struct {
@@ -59,7 +70,7 @@ func (c *Client) FirstPendingSeqs(ctx context.Context, signal string, subjects [
 	}
 	firsts := map[string]uint64{}
 	for _, subject := range subjects {
-		batch, _, err := c.directGetBatch(ctx, stream, subject, 1, 0, 1)
+		batch, _, err := c.directGetBatch(ctx, stream, subject, 1, 0, 1, readMaxBytes)
 		if err != nil {
 			return nil, err
 		}
@@ -68,6 +79,33 @@ func (c *Client) FirstPendingSeqs(ctx context.Context, signal string, subjects [
 		}
 	}
 	return firsts, nil
+}
+
+// OldestPending is when the project's oldest pending batch was stored; ok is
+// false when it has none. A broker replica that lags answers with an older
+// batch, never a newer one.
+func (c *Client) OldestPending(
+	ctx context.Context,
+	signal string,
+	projectID uuid.UUID,
+) (at time.Time, ok bool, err error) {
+	stream, err := streamFor(signal)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	subject := ProjectSubjects(signal, projectID)
+	batch, _, err := c.directGetBatch(ctx, stream, subject, 1, 0, 1, readMaxBytes)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	if len(batch) == 0 {
+		// The replica that answered may not have the batch yet.
+		return c.oldestOnLeader(ctx, stream, subject)
+	}
+	if batch[0].storedAt.IsZero() {
+		return time.Time{}, false, fmt.Errorf("direct get on %s: no storage time", stream)
+	}
+	return batch[0].storedAt, true, nil
 }
 
 // PendingIngestRange is PendingIngest for sequences fromSeq..upToSeq
@@ -86,14 +124,26 @@ func (c *Client) PendingIngestRange(
 
 	subject := ProjectSubjects(signal, projectID)
 	var messages []PendingMessage
-	total := 0
+	total, stored := 0, 0
 	next := max(fromSeq, 1)
 	for {
-		batch, more, err := c.directGetBatch(ctx, stream, subject, next, upToSeq, pendingBatch)
+		readBytes := maxBytes / firstReadShare
+		if total > 0 {
+			readBytes = int(float64(maxBytes-total) * float64(stored) / float64(total))
+		}
+		batch, more, err := c.directGetBatch(ctx, stream, subject, next, upToSeq, pendingBatch,
+			min(max(readBytes, minReadBytes), readMaxBytes))
 		if err != nil {
 			return nil, err
 		}
 		for _, msg := range batch {
+			stored += len(msg.Data)
+			// Unpacked one by one, so a read never holds more than maxBytes of
+			// JSON. One that can't be unpacked goes on as it is, for the reader
+			// to skip like any other undecodable batch.
+			if data, err := unpackPayload(msg.Data); err == nil {
+				msg.Data = data
+			}
 			if total+len(msg.Data) > maxBytes {
 				return messages, ErrPendingTooLarge
 			}
@@ -108,20 +158,27 @@ func (c *Client) PendingIngestRange(
 }
 
 // directGetBatch fetches up to pendingBatch messages on subject from seq on.
-// more reports whether the server says further ones match.
+// The server stops after the one that reaches maxBytes. more reports whether
+// it says further ones match.
 func (c *Client) directGetBatch(
 	ctx context.Context,
 	stream, subject string,
 	seq, upToSeq uint64,
-	batchSize int,
+	batchSize, maxBytes int,
 ) ([]PendingMessage, bool, error) {
 	request, err := json.Marshal(directGetRequest{
-		Seq: seq, NextFor: subject, Batch: batchSize, UpToSeq: upToSeq, MaxBytes: readMaxBytes,
+		Seq: seq, NextFor: subject, Batch: batchSize, UpToSeq: upToSeq, MaxBytes: maxBytes,
 	})
 	if err != nil {
 		return nil, false, err
 	}
-	inbox := c.Conn.NewRespInbox()
+	if err := c.requests.enter(ctx); err != nil {
+		return nil, false, fmt.Errorf("direct get on %s: %w", stream, err)
+	}
+	defer c.requests.leave()
+	// Not NewRespInbox: the connection's own subscription for request replies
+	// matches those too, and the broker then sends every batch twice.
+	inbox := c.Conn.NewInbox()
 	sub, err := c.Conn.SubscribeSync(inbox)
 	if err != nil {
 		return nil, false, err
@@ -152,8 +209,50 @@ func (c *Client) directGetBatch(
 		if err != nil {
 			return nil, false, fmt.Errorf("direct get on %s: bad sequence header: %w", stream, err)
 		}
-		batch = append(batch, PendingMessage{Seq: msgSeq, Subject: msg.Header.Get(nats.JSSubject), Data: msg.Data})
+		// Only OldestPending needs the time, and it checks.
+		storedAt, _ := time.Parse(time.RFC3339Nano, msg.Header.Get(nats.JSTimeStamp))
+		batch = append(batch, PendingMessage{
+			Seq: msgSeq, Subject: msg.Header.Get(nats.JSSubject), Data: msg.Data, storedAt: storedAt,
+		})
 	}
+}
+
+// oldestOnLeader is OldestPending answered by the stream's leader. It sends the
+// batch base64-encoded, so it is only asked when there should be none.
+func (c *Client) oldestOnLeader(ctx context.Context, stream, subject string) (time.Time, bool, error) {
+	request, err := json.Marshal(directGetRequest{Seq: 1, NextFor: subject})
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	if err := c.requests.enter(ctx); err != nil {
+		return time.Time{}, false, fmt.Errorf("message get on %s: %w", stream, err)
+	}
+	defer c.requests.leave()
+	reply, err := c.Conn.RequestWithContext(ctx, "$JS.API.STREAM.MSG.GET."+stream, request)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("message get on %s: %w", stream, err)
+	}
+	var response struct {
+		Message *struct {
+			Time time.Time `json:"time"`
+		} `json:"message"`
+		Error *struct {
+			Code        int    `json:"code"`
+			Description string `json:"description"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(reply.Data, &response); err != nil {
+		return time.Time{}, false, fmt.Errorf("message get on %s: %w", stream, err)
+	}
+	switch {
+	case response.Error != nil && response.Error.Code == http.StatusNotFound:
+		return time.Time{}, false, nil
+	case response.Error != nil:
+		return time.Time{}, false, fmt.Errorf("message get on %s: %s", stream, response.Error.Description)
+	case response.Message == nil || response.Message.Time.IsZero():
+		return time.Time{}, false, fmt.Errorf("message get on %s: no storage time", stream)
+	}
+	return response.Message.Time, true, nil
 }
 
 func streamFor(signal string) (string, error) {

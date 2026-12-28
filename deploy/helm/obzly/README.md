@@ -196,6 +196,10 @@ older image on this chart can't write `runtime-config.js` to its read-only root 
   runs out of memory before the replay ends crash-loops. Alert on `obzly_broker_raft_log_bytes`
   well before it reaches a third of the limit; a stuck broker recovers with a higher limit (see
   [the broker runbook](../../../docs/runbooks/broker-memory.md)).
+- Zones: with three brokers on Kubernetes 1.31 or later, `api` and `worker` pods use the broker in their own
+  zone (`broker.followZone`) and return to it after a broker restart, which saves cross-zone traffic. It only
+  helps pods in a zone that has a broker, so run them in the brokers' three zones. Some network plugins need a
+  setting to honor a Service's `trafficDistribution`; without it nothing changes.
 - Valkey: the bundled one is a single pod without persistence. Ingest rides out a Valkey outage
   (projects and API keys come from each replica's memory, rate limits from its own bucket, shard
   workers keep consuming), but sign-in, live tail, query caches and leader-locked tasks wait for

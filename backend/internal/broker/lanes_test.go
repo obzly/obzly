@@ -58,8 +58,13 @@ func Test_PublishIngest_LaneBehind_BatchesGoToTheOtherLanes(t *testing.T) {
 
 	require.Zero(t, subjectCount(t, client, fmt.Sprintf("ingest.logs.%d.%s", behind, project)))
 	for lane := 1; lane < 3; lane++ {
-		require.Equal(t, 15, subjectCount(t, client, fmt.Sprintf("ingest.logs.%d.%s", LaneShard(project, lane), project)),
-			"lane %d", lane)
+		require.Equal(
+			t,
+			15,
+			subjectCount(t, client, fmt.Sprintf("ingest.logs.%d.%s", LaneShard(project, lane), project)),
+			"lane %d",
+			lane,
+		)
 	}
 
 	every := map[int]float64{}
@@ -176,7 +181,7 @@ func withLanesBacklog(t *testing.T, signal string, project uuid.UUID, lanes int,
 
 func subjectCount(t *testing.T, client *Client, subject string) int {
 	t.Helper()
-	messages, _, err := client.directGetBatch(context.Background(), "INGEST_LOGS", subject, 1, 0, 1000)
+	messages, _, err := client.directGetBatch(context.Background(), "INGEST_LOGS", subject, 1, 0, 1000, readMaxBytes)
 	require.NoError(t, err)
 	return len(messages)
 }

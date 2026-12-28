@@ -1,5 +1,16 @@
 import { buildKubernetesOtelConfig } from '../kubernetesOtelConfig';
+import { DEFAULT_DISK_QUEUE_GIB } from './otelCollectorCommon';
 import type { DataSourceDefinition } from './types';
+
+// Opening a queue takes about 10 MiB of memory per GiB, for each signal, out of
+// the collector's 512 MiB.
+const MAX_DISK_QUEUE_GIB = 5;
+
+/** The disk queue field's size, or undefined when it isn't a usable number. */
+function diskQueueGiB(value: string | undefined): number | undefined {
+  const size = Number((value ?? '').trim() || DEFAULT_DISK_QUEUE_GIB);
+  return size >= 0.1 && size <= MAX_DISK_QUEUE_GIB ? size : undefined;
+}
 
 export const kubernetesDataSource: DataSourceDefinition = {
   id: 'kubernetes',
@@ -48,6 +59,20 @@ export const kubernetesDataSource: DataSourceDefinition = {
       helpText: 'Skip logs and metrics from pods whose name matches, in any namespace.',
     },
     {
+      key: 'diskQueueGiB',
+      label: 'Disk buffer (GiB)',
+      defaultValue: String(DEFAULT_DISK_QUEUE_GIB),
+      helpText:
+        'When Obzly is busy or unreachable, each collector keeps data on its node and sends it ' +
+        'later. Size it as the logs one node writes during your longest outage. Logs, traces and ' +
+        'metrics can each use this much, on every node at once, so each node needs three times as ' +
+        'much free disk, on top of the 15% Kubernetes wants free before it evicts pods.',
+      validate: (value) =>
+        diskQueueGiB(value) === undefined
+          ? `Enter a number from 0.1 to ${MAX_DISK_QUEUE_GIB}.`
+          : undefined,
+    },
+    {
       key: 'clusterAgent',
       label: 'Cluster agent',
       type: 'checkbox',
@@ -93,6 +118,7 @@ export const kubernetesDataSource: DataSourceDefinition = {
       hostNetwork: fieldValues.hostNetwork === 'yes',
       clusterAgent: fieldValues.clusterAgent !== 'no',
       limitUtilization: fieldValues.limitUtilization === 'yes',
+      diskQueueGiB: diskQueueGiB(fieldValues.diskQueueGiB),
     }),
     instructions:
       `Apply with: kubectl apply -f obzly-otel-collector.yaml. Point in-cluster apps at ` +

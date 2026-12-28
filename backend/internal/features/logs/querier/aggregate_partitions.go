@@ -263,7 +263,8 @@ func (q *LogQuerier) partitionTotals(
 				counts = []partitionCount{}
 			}
 			if raw, err := json.Marshal(counts); err == nil {
-				q.partitionCache.Put(ctx, keyBase+strconv.FormatInt(part.id, 10), raw)
+				q.partitionCache.Put(ctx, keyBase+strconv.FormatInt(part.id, 10), raw,
+					segments.CacheTTL(to, now, q.partitionCache.TTL()))
 			}
 		}
 		if emit != nil && len(groupTotals) > 0 {

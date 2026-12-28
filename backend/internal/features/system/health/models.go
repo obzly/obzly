@@ -108,6 +108,8 @@ type ReplicaStats struct {
 	// CompactionSharded: this worker compacts only the projects whose ingest shard it
 	// owns, so no other worker's pass stands in for its own.
 	CompactionSharded bool `json:"compactionSharded,omitempty"`
+	// ReadsCompressed: it reads compressed ingest batches (v1.3.9).
+	ReadsCompressed bool `json:"readsCompressed,omitempty"`
 }
 
 // BufferStats is one ingest stream on the brokers.
@@ -116,6 +118,8 @@ type BufferStats struct {
 	MaxBytes        float64 `json:"maxBytes"`
 	Messages        float64 `json:"messages"`
 	LaggingReplicas float64 `json:"laggingReplicas"`
+	// OldestSeconds: how long the oldest batch has waited.
+	OldestSeconds float64 `json:"oldestSeconds"`
 }
 
 // What FailedMinutes tells apart.

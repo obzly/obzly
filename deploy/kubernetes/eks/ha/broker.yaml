@@ -35,6 +35,9 @@ metadata:
   name: obzly-broker
   namespace: obzly
 spec:
+  # With NATS_FOLLOW_ZONE, api and worker pods reach the broker in their own
+  # zone when there is one. Needs Kubernetes 1.31: remove it on an older one.
+  trafficDistribution: PreferClose
   selector:
     app: obzly-broker
   ports:

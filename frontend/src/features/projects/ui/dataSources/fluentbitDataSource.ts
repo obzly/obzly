@@ -29,6 +29,7 @@ export const fluentbitDataSource: DataSourceDefinition = {
     Traces_uri        ${prefix}/v1/traces
     Metrics_uri       ${prefix}/v1/metrics
     Header            X-API-Key ${apiKey}
+    Compress          gzip
     Log_response_payload true
 `;
 

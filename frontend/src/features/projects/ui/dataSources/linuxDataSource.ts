@@ -5,9 +5,11 @@ import {
   MEMORY_LIMITER_PROCESSOR_YAML,
   OTLP_REMOTE_FIELD,
   RESOURCEDETECTION_PROCESSOR_YAML,
+  diskQueueNote,
   extensionsYaml,
   otlpHttpExporterYaml,
   otlpReceiverYaml,
+  readerRetryYaml,
   serviceExtensionsYaml,
 } from './otelCollectorCommon';
 import type { DataSourceDefinition } from './types';
@@ -27,6 +29,7 @@ export const linuxDataSource: DataSourceDefinition = {
   # file_storage, so a restart resumes where it stopped.
   journald:
     storage: file_storage
+${readerRetryYaml('    ')}
 
   host_metrics:
     collection_interval: 30s
@@ -48,7 +51,7 @@ ${RESOURCEDETECTION_PROCESSOR_YAML}
 ${extensionsYaml({ fileStorageDir: FILE_STORAGE_DIR })}
 
 exporters:
-${otlpHttpExporterYaml(baseUrl)}
+${otlpHttpExporterYaml(baseUrl, { diskQueue: true })}
 
 service:
 ${serviceExtensionsYaml(true)}
@@ -96,12 +99,15 @@ cat > /etc/systemd/system/otelcol-contrib.service.d/obzly-env.conf << ENV_EOF
 Environment="OBZLY_API_KEY=${apiKey}"
 # journald access requires the service account to be in the systemd-journal group
 SupplementaryGroups=systemd-journal
-# /var/lib/otelcol, owned by the service user: file_storage keeps the journal cursor there
+# /var/lib/otelcol, owned by the service user: file_storage keeps the journal cursor and the
+# data still to send there
 StateDirectory=otelcol
 ENV_EOF
 
 systemctl daemon-reload
-systemctl enable --now otelcol-contrib
+systemctl enable otelcol-contrib
+# restart, not start: the package may have started it, and a second run changes the config.
+systemctl restart otelcol-contrib
 systemctl status otelcol-contrib --no-pager
 `;
 
@@ -112,7 +118,8 @@ systemctl status otelcol-contrib --no-pager
       instructions:
         'Download this as install-obzly-collector.sh and run: sudo bash install-obzly-collector.sh ' +
         '(Debian/Ubuntu - installs the official .deb package). For RPM-based distros, swap the .deb ' +
-        'download for the matching .rpm from the same GitHub release and use rpm/dnf instead of dpkg.',
+        'download for the matching .rpm from the same GitHub release and use rpm/dnf instead of dpkg. ' +
+        diskQueueNote(),
     };
   },
 };

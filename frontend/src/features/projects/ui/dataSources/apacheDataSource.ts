@@ -9,6 +9,7 @@ import {
   extensionsYaml,
   otlpHttpExporterYaml,
   otlpReceiverYaml,
+  readerRetryYaml,
   serviceExtensionsYaml,
   sourceNameAttributeYaml,
 } from './otelCollectorCommon';
@@ -61,6 +62,7 @@ receivers:
     include: [${accessLogPath}]
     start_at: end
     storage: file_storage
+${readerRetryYaml('    ')}
     operators:
       - type: regex_parser
         regex: '^(?P<remote_addr>\\S+) \\S+ (?P<remote_user>\\S+) \\[(?P<time>[^\\]]+)\\] "(?P<method>\\S+) (?P<path>\\S+) (?P<protocol>[^"]+)" (?P<status>\\d+) (?P<bytes_sent>\\S+)'
@@ -79,6 +81,7 @@ receivers:
     include: [${errorLogPath}]
     start_at: end
     storage: file_storage
+${readerRetryYaml('    ')}
     operators:
       - type: regex_parser
         regex: '^\\[(?P<time>[^\\]]+)\\] \\[[^:]+:(?P<level>\\w+)\\]'
@@ -111,7 +114,7 @@ ${RESOURCEDETECTION_PROCESSOR_YAML}
 ${extensionsYaml({ fileStorageDir: FILE_STORAGE_DIR })}
 
 exporters:
-${otlpHttpExporterYaml(baseUrl)}
+${otlpHttpExporterYaml(baseUrl, { diskQueue: true })}
 
 service:
 ${serviceExtensionsYaml(true)}

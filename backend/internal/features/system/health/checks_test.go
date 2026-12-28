@@ -51,7 +51,7 @@ func healthyFacts() *facts {
 	}
 	worker.Stats.Buffer = map[string]BufferStats{"INGEST_LOGS": {Bytes: 10, MaxBytes: 100}}
 	return &facts{
-		now: testNow, objectStorage: true, jetStream: true, replicas: []Replica{replica("api-0", "api"), worker},
+		now: testNow, objectStorage: true, jetStream: true, bufferMaxAge: 10 * time.Minute, replicas: []Replica{replica("api-0", "api"), worker},
 	}
 }
 
@@ -137,6 +137,16 @@ func Test_Evaluate_EachProblem_IsReportedByItsCheck(t *testing.T) {
 		}},
 		{"buffer filling", "ingest-buffer", StatusCritical, "INGEST_LOGS is 95% full", func(f *facts) {
 			f.replicas[1].Stats.Buffer["INGEST_LOGS"] = BufferStats{Bytes: 95, MaxBytes: 100}
+		}},
+		{"batches waiting in a nearly empty buffer", "ingest-buffer", StatusWarning,
+			"oldest batch in INGEST_SPANS has waited 45 minutes", func(f *facts) {
+				f.replicas[1].Stats.Buffer["INGEST_SPANS"] = BufferStats{Bytes: 5, MaxBytes: 100, OldestSeconds: 45 * 60}
+			}},
+		{"batches waiting for hours", "ingest-buffer", StatusCritical, "has waited 3 hours", func(f *facts) {
+			f.replicas[1].Stats.Buffer["INGEST_LOGS"] = BufferStats{Bytes: 5, MaxBytes: 100, OldestSeconds: 3 * 3600}
+		}},
+		{"batches waiting for their file to fill", "ingest-buffer", StatusOK, "10% full", func(f *facts) {
+			f.replicas[1].Stats.Buffer["INGEST_LOGS"] = BufferStats{Bytes: 10, MaxBytes: 100, OldestSeconds: 25 * 60}
 		}},
 		{"broker copy behind", "ingest-buffer", StatusWarning, "1 broker copy behind", func(f *facts) {
 			f.replicas[1].Stats.Buffer["INGEST_LOGS"] = BufferStats{MaxBytes: 100, LaggingReplicas: 1}

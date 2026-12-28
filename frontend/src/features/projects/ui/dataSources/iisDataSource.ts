@@ -4,10 +4,12 @@ import {
   OTLP_REMOTE_FIELD,
   RESOURCEDETECTION_PROCESSOR_YAML,
   SOURCE_NAME_FIELD,
+  WINDOWS_DISK_QUEUE_NOTE,
   WINDOWS_FILE_STORAGE_DIR,
   extensionsYaml,
   otlpHttpExporterYaml,
   otlpReceiverYaml,
+  readerRetryYaml,
   serviceExtensionsYaml,
   sourceNameAttributeYaml,
 } from './otelCollectorCommon';
@@ -46,6 +48,7 @@ receivers:
     include: ["${accessLogPath.replace(/\\/g, '\\\\')}"]
     start_at: end
     storage: file_storage
+${readerRetryYaml('    ')}
     operators:
       # W3C logs start with #Fields: header lines and are space-delimited
       # after that - this parser skips comment lines automatically.
@@ -82,7 +85,7 @@ ${RESOURCEDETECTION_PROCESSOR_YAML}
 ${extensionsYaml({ fileStorageDir: WINDOWS_FILE_STORAGE_DIR })}
 
 exporters:
-${otlpHttpExporterYaml(baseUrl)}
+${otlpHttpExporterYaml(baseUrl, { diskQueue: true })}
 
 service:
 ${serviceExtensionsYaml(true)}
@@ -105,7 +108,7 @@ ${serviceExtensionsYaml(true)}
       filename: 'otel-collector-config.yaml',
       language: 'yaml',
       content,
-      instructions: `Install the collector as a Windows service, set OBZLY_API_KEY=${apiKey} in its environment, and point it at this config file.`,
+      instructions: `Install the collector as a Windows service, set OBZLY_API_KEY=${apiKey} in its environment, and point it at this config file. ${WINDOWS_DISK_QUEUE_NOTE}`,
     };
   },
 };

@@ -83,7 +83,8 @@ func (c *Client) PublishIngest(ctx context.Context, signal string, projectID uui
 // acked without being stored again, so a client resending a stored batch
 // (receivers derive ids from its rows, ingest.Publish) doesn't duplicate it.
 // The window is per stream, so a resend on another lane is caught too. A
-// project with lanes spreads its payloads over them (laneSubject).
+// project with lanes spreads its payloads over them (laneSubject). Payloads are
+// compressed on the way once every worker can read that (CompressionGate).
 func (c *Client) PublishIngestWithIDs(
 	ctx context.Context,
 	signal string,
@@ -91,9 +92,13 @@ func (c *Client) PublishIngestWithIDs(
 	payloads [][]byte,
 	msgIDs []string,
 ) error {
+	if err := c.requests.enter(ctx); err != nil {
+		return fmt.Errorf("%w: %w", ErrIngestUnavailable, err)
+	}
+	defer c.requests.leave()
 	futures := make([]jetstream.PubAckFuture, 0, len(payloads))
 	for i, payload := range payloads {
-		future, err := c.JetStream.PublishAsync(laneSubject(signal, projectID), payload,
+		future, err := c.JetStream.PublishAsync(laneSubject(signal, projectID), packPayload(signal, payload),
 			jetstream.WithMsgID(msgIDs[i]))
 		if err != nil {
 			return classifyPublishError(err)

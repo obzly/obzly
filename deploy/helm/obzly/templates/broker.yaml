@@ -36,6 +36,10 @@ metadata:
   labels:
     {{- include "obzly.labels" $ctx | nindent 4 }}
 spec:
+  {{- if include "obzly.followZone" . }}
+  # api and worker pods reach the broker in their own zone when there is one.
+  trafficDistribution: PreferClose
+  {{- end }}
   selector:
     {{- include "obzly.selectorLabels" $ctx | nindent 4 }}
   ports:

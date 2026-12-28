@@ -1156,6 +1156,10 @@ keep working: migrations are additive (expand first, contract a release later). 
 releases is refused by Upgrade status as a blocker; restore Postgres instead
 ([backup-restore.md](backup-restore.md)) if you must.
 
+From v1.3.9 to an older version, first set `INGEST_COMPRESSION=off` on every pod, wait 15 minutes, and
+check that `obzly_ingest_compression_active` is 0 and the ingest buffer has drained: older workers drop
+compressed batches they still find in it.
+
 ## After
 
 Watch for 20 minutes: worker memory and restarts, the ingest buffer draining, query latency

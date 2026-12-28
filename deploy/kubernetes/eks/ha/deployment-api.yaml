@@ -77,6 +77,9 @@ spec:
               value: "jetstream"
             - name: NATS_URL
               value: "nats://obzly-broker.obzly.svc:4222"
+            # Back to the broker in this pod's zone after a broker restart.
+            - name: NATS_FOLLOW_ZONE
+              value: "true"
             # Keep serving for 15s after SIGTERM with /system/ready failing,
             # so the Service/LB stops routing here before connections close.
             - name: SHUTDOWN_DRAIN_SECONDS

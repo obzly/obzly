@@ -1068,7 +1068,14 @@ covering many sources, per `frontend/src/features/projects/ui/dataSources/`.
   first and `batch` (capped under the ingest `MaxBatchSize`) last in every pipeline,
   `resource_detection` for the cloud/host attributes Infrastructure reads, a `health_check`
   extension, and `file_storage` offsets for every receiver that tails files, the journal or the
-  Windows Event Log, so a restart neither skips nor re-sends lines. The collector's own OTLP
+  Windows Event Log, so a restart neither skips nor re-sends lines. Those configs also queue on disk
+  (`file_storage/queue`, 1 GiB per signal, a field for Kubernetes) and retry until Obzly takes the
+  data: with the exporter's own queue, in memory, a burst that Obzly answered with 429/503 lost lines
+  or got the collector OOM-killed. A full queue pauses reading (`block_on_overflow`), and the readers'
+  `retry_on_failure` covers what `memory_limiter` refuses. A collector stopped while its queue is full
+  reads the last lines again, so some arrive twice; one killed then can lose the few thousand records its
+  batch processor holds. The Kubernetes pods carry a hash of the generated manifest, so a regenerated
+  one restarts them. The collector's own OTLP
   receiver has no authentication, so host templates bind it to 127.0.0.1 unless "Accept OTLP from
   other machines" is ticked (Docker publishes its ports on 127.0.0.1 the same way; Kubernetes
   serves it in-cluster). `catalog.test.ts` renders every
@@ -1415,6 +1422,40 @@ embedded in `api` replicas in HA.
   NATS `/healthz` probes) ships as a preview outside the kustomization. Verified locally: three
   brokers + `api` + `worker` formed R3 streams; stopping one broker showed one lagging replica per
   stream with `api` still ready, and it caught up on restart.
+- **Consumer states are rebuilt when a clustered broker starts (v1.3.9).** Before it starts NATS, a
+  broker with routes deletes the state file (`obs/<consumer>/o.dat`) of every replicated consumer
+  (`clearReplicatedConsumerStates`), so its Raft snapshot and log supply the state. With nats-server
+  2.15.3 and 2.15.4 a broker that came back during a rolling restart could settle its saved pending
+  entries before it rejoined, refuse the leader's older-looking snapshot, and once it led delete batches
+  a worker still held unacked; a worker restart then lost them. Without the file the worst case is a
+  second delivery. Consumers without a Raft group keep the file, their only copy. Acks refused with a
+  503 (a consumer between leaders) count as unconfirmed, and a stopping worker retries them for up to
+  20 s (`Sink.ConfirmAcks`). Drill:
+  `Test_Chaos_RollingRestart_KeepsUnackedBatches`. Drop this once NATS fixes it upstream.
+- **Batches are compressed on the brokers (v1.3.9).** Each batch crosses the network about five times (to a
+  broker, to its replicas, to a worker, to every `api` replica that is searched), and JSON made that most of
+  a busy Site's cross-zone traffic. Copies to and from clients shrink to about a fifth; those between brokers
+  only by about half, since NATS already compressed entries over 8 KB. The broker package compresses a payload with zstd when it
+  publishes it and unpacks it when a worker or the query-time tail reads it (`compress.go`), so everything
+  else still sees JSON, and buffers, budgets, shard loads and read limits count the JSON's size. Plain and
+  compressed batches can be mixed: a zstd frame starts with bytes no JSON does. Workers before v1.3.9 drop a
+  compressed batch as undecodable and older `api` replicas can't show its rows, so each publisher waits
+  until every live worker (the membership the shard leases use) and every replica reporting to Site health
+  has been able to read them for 10 minutes (`CompressionGate`), and stops when one that can't shows up.
+  `INGEST_COMPRESSION=off` turns it off, which a rollback below v1.3.9 needs first.
+- **`api` and `worker` replicas use the broker in their own zone (v1.3.9, `zone.go`).** The brokers' Service has
+  `trafficDistribution: PreferClose`, so a new connection reaches the broker in the client's zone. A client
+  whose broker restarts used to reconnect to whichever broker answered and stay there: after one rolling
+  restart most sat on one broker. With `NATS_FOLLOW_ZONE` it tries the Service first, and every 5 minutes it
+  opens a few bare connections to the Service to see which broker answers (a NATS server introduces itself
+  before any login). After three checks that never return its current broker it moves. A Service that spreads
+  connections evenly returns the current one too, so on an older Kubernetes, with a network plugin that ignores
+  the preference, or in a zone without a broker, clients stay where they are. A move first holds new publishes,
+  reads and shard fetches back until those under way have ended, and waits while queriers owe an answer, so it
+  cuts none of those off (an open live tail can miss lines for the milliseconds of the reconnect). Queriers don't move: hardly any broker traffic is theirs.
+- **A quiet shard asks for batches every 5 s instead of every second (v1.3.9).** Each ask goes through the
+  shard's three brokers, and 192 of them a second was most of a quiet Site's broker traffic. A batch is still
+  delivered the moment it arrives; only stopping an idle shard waits longer, so hand-offs run in parallel.
 - **Built (14-B, item 1 step 1b): logs through JetStream.** With `INGEST_BUFFER=jetstream` the logs
   receivers (REST, OTLP/HTTP, OTLP/gRPC) publish each accepted batch to
   `ingest.logs.<shard>.<project>` (64 shards, FNV of the project id; JSON arrays of at most 1 MB per
@@ -1556,6 +1597,14 @@ embedded in `api` replicas in HA.
   and the queriers add it through `segments.AppendTail` (logs `queryFiles`, spans/metrics
   `fromExprFor`), so traces and dashboards are current too. Tail files live under
   `LOGS_DATA_DIR/tail/<signal>`. Not covered: the catalog-based project stats.
+  A query over a range that ended a while ago skips the tail (v1.3.9, `Tail.MayHoldRows`): it used to read
+  every batch since the last query from the brokers and then leave all of its files out. It is skipped when
+  the range ended over an hour before the project's oldest pending batch arrived, so with workers behind,
+  rows still waiting are found as before. Rows that arrive more than an hour after their own time (a
+  collector sending what it queued during an outage) show in such a range once a worker has written them
+  (`INGEST_L0_MAX_AGE`, 10 minutes by default). So log aggregations and web analytics slices over a range
+  that ended 1 to 20 hours ago are cached for 30 minutes at most (`segments.CacheTTL`); an older one keeps
+  `QUERY_CACHE_TTL_HOURS`. If the brokers don't answer, the query reads the tail.
 - **Built (14-B, item 1): date-prefixed object keys, segment levels, batch deletes.** New uploads
   go to `<stream>/<project>/<yyyy>/<mm>/<dd>/<level>/<id>.parquet`, dated by the segment's newest
   row (UTC), so a bucket lifecycle rule on a date prefix (expire, or move to a colder storage class)

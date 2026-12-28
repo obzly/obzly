@@ -5,8 +5,10 @@ import {
   MEMORY_LIMITER_PROCESSOR_YAML,
   RESOURCEDETECTION_PROCESSOR_YAML,
   blankLinesFilterYaml,
+  diskQueueNote,
   extensionsYaml,
   otlpHttpExporterYaml,
+  readerRetryYaml,
   serviceExtensionsYaml,
 } from './otelCollectorCommon';
 import type { DataSourceDefinition } from './types';
@@ -53,6 +55,7 @@ receivers:
     include: [/var/lib/docker/containers/*/*-json.log]
     start_at: end
     storage: file_storage
+${readerRetryYaml('    ')}
     include_file_path: true
     include_file_name: false
     operators:
@@ -101,7 +104,7 @@ ${blankLinesFilterYaml()}
 ${extensionsYaml({ fileStorageDir: FILE_STORAGE_DIR, healthCheckEndpoint: '0.0.0.0:13133' })}
 
 exporters:
-${otlpHttpExporterYaml(baseUrl)}
+${otlpHttpExporterYaml(baseUrl, { diskQueue: true })}
 
 service:
 ${serviceExtensionsYaml(true)}
@@ -151,7 +154,8 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       # The host's /proc, /sys and filesystems, for host_metrics.
       - /:/hostfs:ro
-      # Log read offsets, so a restart or upgrade neither skips nor re-sends lines.
+      # Log read offsets, so a restart or upgrade neither skips nor re-sends lines,
+      # and the data still to send.
       - obzly-otel-storage:/var/lib/otelcol
     ports:
       - "${publish}4317:4317"
@@ -172,12 +176,14 @@ volumes:
         { filename: 'docker-compose.yml', language: 'yaml', content: composeYaml },
       ],
       instructions:
-        'Save both files next to each other, then run: docker compose up -d otel-collector. ' +
+        'Save both files next to each other, then run: docker compose up -d --force-recreate ' +
+        'otel-collector (so it also picks up a changed config). ' +
         'Point other containers’ OTEL_EXPORTER_OTLP_ENDPOINT at http://otel-collector:4318 ' +
         '(or :4317 for gRPC) if they’re on the same Docker network. Keep the two files separate ' +
         '- don’t paste otel-collector-config.yaml’s contents into docker-compose.yml, its ' +
         '${env:OBZLY_API_KEY} is OTel Collector’s own env-var syntax and will break Docker ' +
-        'Compose’s interpolation if it ends up there.',
+        'Compose’s interpolation if it ends up there. ' +
+        diskQueueNote(),
     };
   },
 };

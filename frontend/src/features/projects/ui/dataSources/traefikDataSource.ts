@@ -9,6 +9,7 @@ import {
   extensionsYaml,
   otlpHttpExporterYaml,
   otlpReceiverYaml,
+  readerRetryYaml,
   serviceExtensionsYaml,
   sourceNameAttributeYaml,
 } from './otelCollectorCommon';
@@ -55,6 +56,7 @@ receivers:
     include: [${accessLogPath}]
     start_at: end
     storage: file_storage
+${readerRetryYaml('    ')}
     operators:
       # Traefik's JSON access log already has structured fields - no
       # regex needed, just parse it and promote the useful ones.
@@ -94,7 +96,7 @@ ${RESOURCEDETECTION_PROCESSOR_YAML}
 ${extensionsYaml({ fileStorageDir: FILE_STORAGE_DIR })}
 
 exporters:
-${otlpHttpExporterYaml(baseUrl)}
+${otlpHttpExporterYaml(baseUrl, { diskQueue: true })}
 
 service:
 ${serviceExtensionsYaml(true)}

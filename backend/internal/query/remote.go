@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"obzly/internal/storage/segments"
@@ -298,6 +299,15 @@ func (e *remoteExecutor) ID() string {
 	return e.id
 }
 
+// remoteRunning counts this process's fragments waiting for a querier's answer.
+var remoteRunning atomic.Int64
+
+// RemoteRunning reports whether a querier still owes this process an answer,
+// which a reconnect to the brokers would lose.
+func RemoteRunning() bool {
+	return remoteRunning.Load() > 0
+}
+
 func (e *remoteExecutor) Affinity() string {
 	if e.affinity != "" {
 		return e.affinity
@@ -341,7 +351,9 @@ func (e *remoteExecutor) Execute(ctx context.Context, fragment Fragment, resultP
 	request := nats.NewMsg(execSubjectBase + e.id)
 	request.Data = payload
 	request.Header.Set(signatureHeader, sign(e.token, payload))
+	remoteRunning.Add(1)
 	reply, err := e.conn.RequestMsgWithContext(requestCtx, request)
+	remoteRunning.Add(-1)
 	if err != nil {
 		if errors.Is(context.Cause(requestCtx), ErrExecutorLeft) {
 			return fmt.Errorf("executor %s: %w", e.id, ErrExecutorLeft)
@@ -423,7 +435,8 @@ func (r *Registry) refresh() {
 	if err != nil {
 		return
 	}
-	inbox := r.conn.NewRespInbox()
+	// Not NewRespInbox: the connection would receive every answer twice.
+	inbox := r.conn.NewInbox()
 	subscription, err := r.conn.SubscribeSync(inbox)
 	if err != nil {
 		r.log.Warn("query executor discovery failed", "error", err)
