@@ -29,7 +29,7 @@ require (
 	github.com/aws/smithy-go v1.32.1
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/chromedp/cdproto v0.162.7
-	github.com/chromedp/chromedp v0.24.9
+	github.com/chromedp/chromedp v0.25.0
 	github.com/coreos/go-oidc/v3 v3.22.0
 	github.com/gin-contrib/cors v1.7.12
 	github.com/gin-contrib/gzip v1.2.11
