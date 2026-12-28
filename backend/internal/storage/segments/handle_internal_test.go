@@ -40,9 +40,22 @@ func reopened(kind string) float64 {
 
 func openTestHandle(t *testing.T, kind string) *Handle {
 	t.Helper()
+	return openTestHandleCapped(t, kind, 0)
+}
+
+// openUnwatchedTestHandle is for tests that expect a broken database to be gone at once:
+// with a fixed spill cap, watchSpill never takes a connection, which would keep the
+// database open for some milliseconds more.
+func openUnwatchedTestHandle(t *testing.T, kind string) *Handle {
+	t.Helper()
+	return openTestHandleCapped(t, kind, 1_000_000_000)
+}
+
+func openTestHandleCapped(t *testing.T, kind string, maxSpill int64) *Handle {
+	t.Helper()
 	handle, err := OpenHandle(HandleOptions{
 		Kind: kind, MemoryLimit: "64MB", Threads: 1, SpillRoot: filepath.Join(t.TempDir(), "spill"),
-		Setup: RegisterNormalizationFunctions,
+		MaxSpill: maxSpill, Setup: RegisterNormalizationFunctions,
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = handle.Close() })
@@ -50,7 +63,7 @@ func openTestHandle(t *testing.T, kind string) *Handle {
 }
 
 func Test_Handle_AfterItsDatabaseBreaks_NextStatementRunsOnANewOneWithTheSameSettings(t *testing.T) {
-	handle := openTestHandle(t, "test_heals")
+	handle := openUnwatchedTestHandle(t, "test_heals")
 	spillDir, before := handle.SpillDirectory(), reopened("test_heals")
 
 	err := breakDatabase(t, handle.DB)
@@ -74,7 +87,7 @@ func Test_Handle_AfterItsDatabaseBreaks_NextStatementRunsOnANewOneWithTheSameSet
 }
 
 func Test_Handle_DatabaseBreaksUnderAHeldConnection_KeepsTheReasonAndTheOpenRows(t *testing.T) {
-	handle := openTestHandle(t, "test_held")
+	handle := openUnwatchedTestHandle(t, "test_held")
 	ctx := context.Background()
 	spillDir := handle.SpillDirectory()
 	held, err := handle.DB.Conn(ctx)
@@ -198,7 +211,7 @@ func Test_Handle_DatabaseBreaksUnderALongQuery_StopsItAndRunsItOnTheNewOne(t *te
 }
 
 func Test_Handle_DatabaseBreaksWithIdleConnections_ClosesThem(t *testing.T) {
-	handle := openTestHandle(t, "test_idle_conns")
+	handle := openUnwatchedTestHandle(t, "test_idle_conns")
 	ctx := context.Background()
 	spillDir := handle.SpillDirectory()
 	first, err := handle.DB.Conn(ctx)
