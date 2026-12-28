@@ -1,8 +1,10 @@
 package correlation_api_test
 
 import (
+	"context"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"testing"
 	"time"
@@ -64,6 +66,130 @@ func Test_GetSessionImpact_RanksSessionServicesByErrorSignalsInWindow(t *testing
 	assert.Equal(t, correlation_core.ServiceImpactDTO{
 		ServiceName: "web", ErrorLogs: 1, ErrorSpans: 0, Total: 1,
 	}, response.Services[2])
+}
+
+// A monitor's impact is its own failed runs, from the session alone: its logs
+// share the probe's service name with every other monitor's.
+func Test_GetSessionImpact_WhenTheIncidentIsAMonitors_ReturnsItsFailedRunsWithoutAnyScan(t *testing.T) {
+	router := createCorrelationTestRouter()
+	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
+	project, _ := projects_testing.CreateTestProjectWithToken("Monitor Impact", owner.Token, router)
+	start := time.Now().UTC().Add(-72 * time.Hour).Truncate(time.Millisecond)
+	session := &correlation_core.IncidentSession{
+		ProjectID: project.ID, ServiceName: "Public API health", Services: []string{"Public API health"},
+		MonitorID: "mon-1", ErrorLogs: 12, WindowStart: start, WindowEnd: start.Add(48 * time.Hour),
+		TriggerType: correlation_core.TriggerTypeMonitorDown,
+	}
+	require.NoError(t, correlation_core.GetIncidentSessionRepository().CreateSession(session,
+		[]*correlation_core.IncidentSessionSignal{{
+			SignalType: correlation_core.SignalTypeLog, SignalRef: correlation_core.SignalRefLog(uuid.NewString()),
+			OccurredAt: start,
+		}}))
+	logs, spans := logs_core.GetLogCoreRepository(), spans_core.GetSpanCoreRepository()
+	// Any read would panic on the nil repositories.
+	logs_core.SetRepository(struct{ logs_core.LogRepository }{})
+	spans_core.SetRepository(struct{ spans_core.SpanRepository }{})
+	t.Cleanup(func() {
+		logs_core.SetRepository(logs)
+		spans_core.SetRepository(spans)
+	})
+
+	var response correlation_core.SessionImpactDTO
+	test_utils.MakeGetRequestAndUnmarshal(t, router,
+		fmt.Sprintf("/api/v1/correlation/sessions/%s/%s/impact", project.ID, session.ID),
+		"Bearer "+owner.Token, http.StatusOK, &response)
+
+	assert.Equal(t, []correlation_core.ServiceImpactDTO{
+		{ServiceName: "Public API health", ErrorLogs: 12, Total: 12},
+	}, response.Services)
+	assert.Equal(t, start, response.WindowStart.UTC())
+	assert.Equal(t, start.Add(48*time.Hour), response.WindowEnd.UTC())
+}
+
+// contextSessions records the context a detail is asked for with.
+type contextSessions struct {
+	correlation_core.IncidentSessionRepository
+	ctx context.Context
+}
+
+func (r *contextSessions) GetSessionDetail(
+	ctx context.Context, projectID, sessionID uuid.UUID,
+) (*correlation_core.SessionDetailDTO, error) {
+	r.ctx = ctx
+	return r.IncidentSessionRepository.GetSessionDetail(ctx, projectID, sessionID)
+}
+
+// The searches for the signals stop when the caller leaves, and the answer
+// says how long the incident stays open.
+func Test_GetSessionDetail_UsesTheRequestsContextAndReturnsTheQuietPeriod(t *testing.T) {
+	router := createCorrelationTestRouter()
+	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
+	project, _ := projects_testing.CreateTestProjectWithToken("Incident Detail", owner.Token, router)
+	at := time.Now().UTC()
+	session := &correlation_core.IncidentSession{
+		ProjectID: project.ID, ServiceName: "Nightly report", Services: []string{"Nightly report"}, MonitorID: "mon-1",
+		WindowStart: at, WindowEnd: at, Quiet: 65 * time.Minute, TriggerType: correlation_core.TriggerTypeMonitorDown,
+	}
+	previous := correlation_core.GetIncidentSessionRepository()
+	require.NoError(t, previous.CreateSession(session, []*correlation_core.IncidentSessionSignal{{
+		SignalType: correlation_core.SignalTypeLog, SignalRef: correlation_core.SignalRefLog(uuid.NewString()), OccurredAt: at,
+	}}))
+	recorded := &contextSessions{IncidentSessionRepository: previous}
+	correlation_core.SetRepository(recorded)
+	t.Cleanup(func() { correlation_core.SetRepository(previous) })
+	ctx, leave := context.WithCancel(context.Background())
+	defer leave()
+	request := httptest.NewRequestWithContext(ctx, http.MethodGet,
+		fmt.Sprintf("/api/v1/correlation/sessions/%s/%s", project.ID, session.ID), nil)
+	request.Header.Set("Authorization", "Bearer "+owner.Token)
+	response := httptest.NewRecorder()
+
+	router.ServeHTTP(response, request)
+
+	require.Equal(t, http.StatusOK, response.Code)
+	assert.Contains(t, response.Body.String(), `"quietSeconds":3900`)
+	require.NoError(t, recorded.ctx.Err())
+	leave()
+	require.ErrorIs(t, recorded.ctx.Err(), context.Canceled)
+}
+
+// An incident can last days: only its last 24 hours are counted, and the
+// answer says so.
+func Test_GetSessionImpact_WhenTheIncidentIsLong_CountsItsLastDay(t *testing.T) {
+	router := createCorrelationTestRouter()
+	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
+	project, _ := projects_testing.CreateTestProjectWithToken("Long Impact", owner.Token, router)
+	end := time.Now().UTC().Add(-time.Hour).Truncate(time.Millisecond)
+	var logs []*logs_core.LogItem
+	for _, ago := range []time.Duration{0, 23 * time.Hour, 25 * time.Hour, 40 * time.Hour} {
+		logs = append(logs, &logs_core.LogItem{
+			ID: uuid.New(), ProjectID: project.ID, Timestamp: end.Add(-ago), Level: logs_core.LogLevelError,
+			Message: "failed", Fields: map[string]any{"service.name": "checkout"},
+		})
+	}
+	require.NoError(t, logs_core.GetLogCoreRepository().StoreLogsBatch(
+		map[uuid.UUID][]*logs_core.LogItem{project.ID: logs}))
+	require.NoError(t, logs_core.GetLogCoreRepository().ForceFlush())
+	session := &correlation_core.IncidentSession{
+		ProjectID: project.ID, ServiceName: "checkout", Services: []string{"checkout", "payments"}, ErrorLogs: 4,
+		WindowStart: end.Add(-40 * time.Hour), WindowEnd: end, TriggerType: correlation_core.TriggerTypeErrorLog,
+	}
+	require.NoError(t, correlation_core.GetIncidentSessionRepository().CreateSession(session,
+		[]*correlation_core.IncidentSessionSignal{{
+			SignalType: correlation_core.SignalTypeLog, SignalRef: correlation_core.SignalRefLog(logs[0].ID.String()),
+			OccurredAt: end,
+		}}))
+
+	var response correlation_core.SessionImpactDTO
+	test_utils.MakeGetRequestAndUnmarshal(t, router,
+		fmt.Sprintf("/api/v1/correlation/sessions/%s/%s/impact", project.ID, session.ID),
+		"Bearer "+owner.Token, http.StatusOK, &response)
+
+	assert.Equal(t, []correlation_core.ServiceImpactDTO{
+		{ServiceName: "checkout", ErrorLogs: 2, Total: 2}, {ServiceName: "payments"},
+	}, response.Services)
+	assert.Equal(t, end.Add(-24*time.Hour), response.WindowStart.UTC())
+	assert.Equal(t, end, response.WindowEnd.UTC())
 }
 
 func Test_GetSessionImpact_NonMember_ReturnsForbidden(t *testing.T) {

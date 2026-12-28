@@ -1,25 +1,31 @@
-import { CopyOutlined, LoadingOutlined } from '@ant-design/icons';
+import { CopyOutlined, LoadingOutlined, RadarChartOutlined } from '@ant-design/icons';
 import { App, Button, Empty, Spin, Tag } from 'antd';
 import dayjs from 'dayjs';
-import React, { useEffect, useState } from 'react';
+import React, { Fragment, useEffect, useState } from 'react';
 
 import {
   type ServiceImpact,
   type Session,
   type SessionDetail,
+  type SessionImpact,
   type SignalDetail,
   correlationApi,
+  isOngoing,
 } from '../../../entity/correlation';
 import { formatLogMessage } from '../../../shared/lib/formatLogMessage';
 import { LogMessageComponent } from '../../../shared/ui/LogMessageComponent';
 import { Card, RankedList } from '../../../shared/ui/v2';
 import { useServiceColor } from '../../traces/ui/traceColors';
-import { formatWindow, triggerTypeColor, triggerTypeLabel } from './sessionFormat';
+import { isImpactPartial, signalGap } from '../lib/sessions';
+import { OngoingMark, SessionSubject } from './SessionSubject';
+import { formatDuration, formatWindow, triggerTypeColor, triggerTypeLabel } from './sessionFormat';
 
 interface Props {
   projectId: string;
   sessionId: string;
   onBack: () => void;
+  /** Opens a monitor in Synthetics; without it a monitor's incident has no such button. */
+  onOpenMonitor?: (monitorId: string) => void;
 }
 
 const formatTimestamp = (value: string): string => dayjs(value).format('YYYY-MM-DD HH:mm:ss.SSS');
@@ -78,7 +84,7 @@ const SignalContent = ({ signal }: { signal: SignalDetail }): React.JSX.Element 
     return (
       <div className="rounded-lg border border-dashed border-gray-300 bg-gray-50 px-3 py-2 text-sm text-gray-400 italic dark:border-gray-600 dark:bg-gray-900/40 dark:text-gray-500">
         {signal.signalType} signal from {formatTimestamp(signal.occurredAt)} — no longer available
-        (likely removed by retention)
+        (removed by retention, or the lookup took too long)
       </div>
     );
   }
@@ -152,22 +158,33 @@ const SignalRow = ({ signal }: { signal: SignalDetail }): React.JSX.Element => (
   </div>
 );
 
+// Where the response left signals out of a long incident.
+const GapRow = ({ hidden }: { hidden: number }): React.JSX.Element => (
+  <div className="flex items-center gap-3 border-t border-gray-200 py-2.5 text-xs text-gray-500 dark:border-gray-700 dark:text-gray-400">
+    <span className="h-px flex-1 bg-gray-200 dark:bg-gray-700" />
+    {hidden.toLocaleString()} signals not shown
+    <span className="h-px flex-1 bg-gray-200 dark:bg-gray-700" />
+  </div>
+);
+
 const impactBreakdown = (row: ServiceImpact): string =>
   [
     `${row.errorLogs.toLocaleString()} log${row.errorLogs === 1 ? '' : 's'}`,
     `${row.errorSpans.toLocaleString()} span${row.errorSpans === 1 ? '' : 's'}`,
   ].join(' · ');
 
-// Error logs and spans per service in the session window, counted live.
+// Error logs and spans per service, or a monitor's failed runs, counted live.
 const ImpactBySessionService = ({
   projectId,
-  sessionId,
+  session,
 }: {
   projectId: string;
-  sessionId: string;
+  session: Session;
 }): React.JSX.Element => {
+  const sessionId = session.id;
+  const isMonitor = !!session.monitorId;
   const serviceColor = useServiceColor();
-  const [impact, setImpact] = useState<ServiceImpact[] | null>(null);
+  const [impact, setImpact] = useState<SessionImpact | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -178,7 +195,7 @@ const ImpactBySessionService = ({
     correlationApi
       .getSessionImpact(projectId, sessionId)
       .then((response) => {
-        if (!cancelled) setImpact(response.services);
+        if (!cancelled) setImpact(response);
       })
       .catch((e: unknown) => {
         if (!cancelled) setError((e as Error).message);
@@ -191,11 +208,17 @@ const ImpactBySessionService = ({
     };
   }, [projectId, sessionId]);
 
+  // A long incident is counted over its last hours only, so say which.
+  const counted =
+    impact && isImpactPartial(session.windowStart, impact.windowStart)
+      ? `the last ${formatDuration(Date.parse(impact.windowEnd) - Date.parse(impact.windowStart))} of the incident`
+      : 'the session window';
+
   return (
     <Card
       className="flex-[1_1_320px]"
-      title="Impact by service"
-      subtitle="Error logs and error spans in the session window"
+      title={isMonitor ? 'Failed runs' : 'Impact by service'}
+      subtitle={isMonitor ? `In ${counted}` : `Error logs and error spans in ${counted}`}
     >
       {isLoading && (
         <div className="flex justify-center py-4">
@@ -209,12 +232,16 @@ const ImpactBySessionService = ({
       )}
       {!isLoading && !error && impact && (
         <RankedList
-          empty="No services recorded for this session"
-          rows={impact.map((row) => ({
+          empty={
+            isMonitor
+              ? 'No failed runs recorded for this session'
+              : 'No services recorded for this session'
+          }
+          rows={impact.services.map((row) => ({
             key: row.serviceName,
             label: row.serviceName,
             value: row.total,
-            extra: impactBreakdown(row),
+            extra: isMonitor ? (row.total === 1 ? 'run' : 'runs') : impactBreakdown(row),
             color: serviceColor(row.serviceName),
           }))}
         />
@@ -227,13 +254,15 @@ export const SessionDetailComponent = ({
   projectId,
   sessionId,
   onBack,
+  onOpenMonitor,
 }: Props): React.JSX.Element => {
-  const serviceColor = useServiceColor();
   const { message } = App.useApp();
 
   const [isLoading, setIsLoading] = useState(true);
   const [session, setSession] = useState<Session | null>(null);
   const [signals, setSignals] = useState<SignalDetail[]>([]);
+  const [signalCount, setSignalCount] = useState<number>();
+  const [loadedAt, setLoadedAt] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -244,6 +273,8 @@ export const SessionDetailComponent = ({
       .then((detail: SessionDetail) => {
         if (cancelled) return;
         setSession(detail.session);
+        setSignalCount(detail.signalCount);
+        setLoadedAt(Date.now());
         // The backend doesn't guarantee an order.
         setSignals(
           [...detail.signals].sort(
@@ -261,6 +292,9 @@ export const SessionDetailComponent = ({
     };
   }, [projectId, sessionId]);
 
+  const monitorId = session?.monitorId;
+  const gap = signalGap(signals.length, signalCount);
+
   return (
     <div className="flex flex-col gap-4">
       <div>
@@ -277,14 +311,8 @@ export const SessionDetailComponent = ({
         <>
           <Card bodyClassName="flex flex-col gap-2.5">
             <div className="flex flex-wrap items-center gap-2">
-              <Tag
-                color={serviceColor(session.serviceName)}
-                variant="solid"
-                className="rounded-full"
-              >
-                {session.serviceName}
-              </Tag>
-              <Tag color={triggerTypeColor(session.triggerType)} className="rounded-full">
+              <SessionSubject session={session} />
+              <Tag color={triggerTypeColor(session.triggerType)} className="m-0 rounded-full">
                 {triggerTypeLabel(session.triggerType)}
               </Tag>
               <span className="text-xs text-gray-500 dark:text-gray-400">
@@ -293,6 +321,17 @@ export const SessionDetailComponent = ({
               <span className="text-xs text-gray-500 dark:text-gray-400">
                 Window: {formatWindow(session.windowStart, session.windowEnd)}
               </span>
+              {isOngoing(session, loadedAt) && <OngoingMark />}
+              {monitorId && onOpenMonitor && (
+                <Button
+                  size="small"
+                  className="ml-auto"
+                  icon={<RadarChartOutlined />}
+                  onClick={() => onOpenMonitor(monitorId)}
+                >
+                  Open monitor
+                </Button>
+              )}
             </div>
             {session.triggerSummary && (
               <div className="text-[15px] text-gray-900 dark:text-gray-50">
@@ -302,21 +341,25 @@ export const SessionDetailComponent = ({
           </Card>
 
           <div className="flex flex-wrap items-start gap-4">
-            <Card className="min-w-0 flex-[999_1_480px]" title="Signals" subtitle="Oldest first">
+            <Card
+              className="min-w-0 flex-[999_1_480px]"
+              title="Signals"
+              subtitle={gap ? `Oldest first · ${gap.text}` : 'Oldest first'}
+            >
               {signals.length === 0 ? (
                 <Empty description="No signals recorded for this session" className="py-4" />
               ) : (
                 <div>
                   {signals.map((signal, index) => (
-                    <SignalRow
-                      key={`${signal.signalType}-${signal.occurredAt}-${index}`}
-                      signal={signal}
-                    />
+                    <Fragment key={`${signal.signalType}-${signal.occurredAt}-${index}`}>
+                      {gap?.index === index && <GapRow hidden={gap.hidden} />}
+                      <SignalRow signal={signal} />
+                    </Fragment>
                   ))}
                 </div>
               )}
             </Card>
-            <ImpactBySessionService projectId={projectId} sessionId={sessionId} />
+            <ImpactBySessionService projectId={projectId} session={session} />
           </div>
         </>
       )}

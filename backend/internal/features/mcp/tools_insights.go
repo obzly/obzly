@@ -117,8 +117,8 @@ func (t *toolSet) registerInsights(server *mcp.Server, add func(name, descriptio
 			"failing."+jobNote+untrustedNote),
 		wrap("service_errors", untrusted(t.serviceErrors)))
 	mcp.AddTool(server, add("incident_impact",
-		"For one correlated session (incident), error logs and error spans per service inside its window, most "+
-			"first. Use it after list_correlation_sessions/get_correlation_session to see the blast radius."+untrustedNote),
+		"For one correlated session (incident), error logs and error spans per service inside its window (its last "+
+			"24 h at most), most first. Use it after list_correlation_sessions/get_correlation_session to see the blast radius."+untrustedNote),
 		wrap("incident_impact", untrusted(t.incidentImpact)))
 	mcp.AddTool(server, add("log_pattern_trends",
 		"Message patterns over a window from per-minute counts: the biggest plus every new, spiking or dropping "+

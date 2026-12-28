@@ -178,6 +178,12 @@ export const TEMPLATE_VARIABLES: TemplateVariable[] = [
   },
   {
     group: 'Incident',
+    snippet: '{{.Incident.Monitor}}',
+    label: '.Incident.Monitor',
+    description: "The synthetic monitor's name (empty for services)",
+  },
+  {
+    group: 'Incident',
     snippet: '{{.Incident.SignalCount}}',
     label: '.Incident.SignalCount',
     description: 'Error signals (.ErrorLogs + .ErrorSpans)',

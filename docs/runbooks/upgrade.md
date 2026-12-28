@@ -1172,7 +1172,15 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
   - **Watch** `obzly_jetstream_stream_oldest_batch_age_seconds`: up to `INGEST_L0_MAX_AGE` is normal. The
     `ObzlyIngestBufferBehind` alert in `deploy/observability/prometheus` warns at 45 minutes; raise it if
     you raised `INGEST_L0_MAX_AGE`.
-- **v1.3.10** - collector options for Karpenter and full nodes, and an Endpoints page. No migration.
+- **v1.3.10** - collector options for Karpenter and full nodes, an Endpoints page, and one incident per outage.
+  - **Migration:** one, additive (incident columns and indexes). It rebuilds an index on the stored incident
+    signals, which holds up storing new incidents for about a second per million signals. Workers of the
+    previous version keep working while the pods roll.
+  - **Incidents:** an outage is now one incident that grows, not one per minute, and a failing synthetic
+    monitor's incident is named after the monitor instead of `obzly-probe`. Older incidents stay as they
+    were. Upgrade the probes too: they now send how often a monitor runs, which keeps the incident of
+    one that runs less than every 15 minutes together. `INCIDENT_SESSION_RETENTION_DAYS` now counts from
+    an incident's end, not its start.
   - **Collectors** keep working unchanged. To get the cluster agent's longer retries or the new options,
     generate the Kubernetes config again in Data sources and apply it.
   - **Karpenter:** a newly generated config also runs the collector on nodes Karpenter is removing, until

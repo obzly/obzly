@@ -3311,7 +3311,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Lists dimensionally+temporally correlated incident sessions for a project (not semantic/ML-based correlation - see correlation_core's package doc comment)",
+                "description": "Lists dimensionally+temporally correlated incident sessions for a project, latest activity first (not semantic/ML-based correlation - see correlation_core's package doc comment). A synthetic monitor's incident has monitorId and the monitor's name as serviceName",
                 "produces": [
                     "application/json"
                 ],
@@ -3329,7 +3329,7 @@ const docTemplate = `{
                     },
                     {
                         "type": "string",
-                        "description": "Range start, RFC3339",
+                        "description": "Range start, RFC3339: sessions with a signal since, and those still open at the range's end",
                         "name": "from",
                         "in": "query"
                     },
@@ -3390,7 +3390,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Re-hydrates every signal belonging to a session against its live owning stream (logs/spans) - a signal whose underlying row no longer exists (e.g. retention deleted it) is marked unavailable rather than failing the whole response",
+                "description": "Re-hydrates the signals belonging to a session against its live owning stream (logs/spans) - a signal whose underlying row no longer exists (e.g. retention deleted it) is marked unavailable rather than failing the whole response. signals holds at most the first 100 and the latest 200, oldest first; signalCount is how many the session has",
                 "produces": [
                     "application/json"
                 ],
@@ -3458,7 +3458,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Error logs and error spans per service within the session window, for the session's services, most first",
+                "description": "Error logs and error spans per service within the session window, for the session's services, most first. At most the session's last 24 hours are counted (windowStart and windowEnd are what was counted); a synthetic monitor's incident is one row with its failed runs",
                 "produces": [
                     "application/json"
                 ],
@@ -27504,6 +27504,9 @@ const docTemplate = `{
                 "session": {
                     "$ref": "#/definitions/correlation_core.SessionSummaryDTO"
                 },
+                "signalCount": {
+                    "type": "integer"
+                },
                 "signals": {
                     "type": "array",
                     "items": {
@@ -27538,14 +27541,37 @@ const docTemplate = `{
                 "createdAt": {
                     "type": "string"
                 },
+                "errorLogs": {
+                    "description": "ErrorLogs and ErrorSpans count the incident's signals; a monitor's\nfailed runs are its error logs.",
+                    "type": "integer"
+                },
+                "errorSpans": {
+                    "type": "integer"
+                },
                 "id": {
+                    "type": "string"
+                },
+                "monitorId": {
+                    "description": "MonitorID is set when the incident is a synthetic monitor's.",
                     "type": "string"
                 },
                 "projectId": {
                     "type": "string"
                 },
+                "quietSeconds": {
+                    "description": "QuietSeconds: the incident is still open this long after windowEnd.\nSites before v1.3.10 send none.",
+                    "type": "integer"
+                },
                 "serviceName": {
+                    "description": "ServiceName is the incident's first service, or the monitor's name.",
                     "type": "string"
+                },
+                "services": {
+                    "description": "Services is every service of the incident, sorted.",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
                 },
                 "triggerSummary": {
                     "type": "string"
@@ -34848,6 +34874,10 @@ const docTemplate = `{
                 },
                 "icmp": {
                     "$ref": "#/definitions/spec.ICMPInfo"
+                },
+                "intervalSeconds": {
+                    "description": "IntervalSeconds: how often a scheduled check runs, so incidents know how\nlong to wait for its next run; 0 for an editor Test.",
+                    "type": "integer"
                 },
                 "location": {
                     "type": "string"

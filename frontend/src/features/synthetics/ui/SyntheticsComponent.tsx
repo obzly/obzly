@@ -34,6 +34,8 @@ interface Props {
   contentHeight: number;
   /** Admins manage monitors, probes and destinations; everyone else reads. */
   canManage: boolean;
+  /** Opens this monitor's drawer once the monitors load (an incident's "Open monitor"). */
+  initialMonitorId?: string;
 }
 
 type View = 'overview' | 'monitors' | 'maintenance' | 'map' | 'probes' | 'destinations';
@@ -45,7 +47,7 @@ const POLLED_VIEWS = new Set<View>(['overview', 'monitors', 'map']);
 const MAINTENANCE_BACK_MS = RANGE_SECONDS['7d'] * 1000;
 const MAINTENANCE_AHEAD_MS = 15 * 86_400_000;
 
-export const SyntheticsComponent = ({ contentHeight, canManage }: Props) => {
+export const SyntheticsComponent = ({ contentHeight, canManage, initialMonitorId }: Props) => {
   const { message } = App.useApp();
   const [checks, setChecks] = useState<CheckView[]>();
   const [probes, setProbes] = useState<Probe[]>([]);
@@ -56,6 +58,8 @@ export const SyntheticsComponent = ({ contentHeight, canManage }: Props) => {
   const [range, setRange] = useState<RangeKey>('24h');
   const [refresh, setRefresh] = useState(0);
   const [openId, setOpenId] = useState<string>();
+  // Dropped once handled, so closing the drawer or a later reload doesn't open it again.
+  const [pendingMonitorId, setPendingMonitorId] = useState(initialMonitorId);
   // The editor has no tab or link of its own: it opens only from Edit or
   // New monitor, so a saved monitor is never overwritten by accident.
   const [editing, setEditing] = useState<CheckView | 'new'>();
@@ -178,6 +182,12 @@ export const SyntheticsComponent = ({ contentHeight, canManage }: Props) => {
   }, [probes, allChecks, result.data]);
   const openCheck = allChecks.find((check) => check.id === openId);
   const openMonitor = useCallback((check: CheckView) => setOpenId(check.id), []);
+  useEffect(() => {
+    if (!pendingMonitorId || !checks) return;
+    setPendingMonitorId(undefined);
+    if (checks.some((check) => check.id === pendingMonitorId)) setOpenId(pendingMonitorId);
+    else message.warning("This monitor was deleted, or you don't have access to it");
+  }, [pendingMonitorId, checks, message]);
   const statusOf = useCallback(
     (check: CheckView) => result.data.get(check.id)?.state.status ?? 'none',
     [result.data],

@@ -81,7 +81,8 @@ One place for all three signals, correlated by the same project/API key:
 - **Dashboards**: build your own (a log SQL result can be saved as a panel), start from a preset
   (AWS WAF among them), export one to another project or Obzly with its queries, or import the layout
   of a Grafana or OpenObserve dashboard JSON
-- **Incidents**: error logs, failed spans and their shared traces grouped into incident sessions
+- **Incidents**: error logs, failed spans and their shared traces grouped into one incident per outage;
+  a failing synthetic monitor is an incident of its own
 - **AI Observability**: Claude Code usage per project - cost, tokens, cache use and sessions;
   LLM apps instrumented with OpenTelemetry `gen_ai.*` (calls, tokens, latency, errors, estimated
   cost); and budgets per project, user or model that alert before spend runs away

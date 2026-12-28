@@ -174,7 +174,7 @@ identity ([Helm setup for each](../deploy/helm/obzly/README.md#object-storage)):
 | `ALERT_EVAL_SHARDS` | `1` | Rule evaluation split this many ways, each under its own leader lock |
 | `INVENTORY_RETENTION_DAYS` | `30` | Infrastructure inventory: an asset not seen for this many days is dropped (terminated pods and containers after 24 hours, deleted workloads after 7 days; a Job or CronJob run's pod once it succeeds, or a day after it failed) |
 | `SYNTHETICS_SCREENSHOT_RETENTION_DAYS` | `14` | Browser monitors' screenshots older than this are deleted, hourly; a project also keeps at most its newest 2000 of failed runs and 2000 of passed ones (1 to 365) |
-| `INCIDENT_SESSION_RETENTION_DAYS` | `90` | Correlated sessions (incidents) whose window started longer ago than this are deleted once a day with their signals; the logs and spans they point at follow their own retention. `0` keeps them (0 to 36500) |
+| `INCIDENT_SESSION_RETENTION_DAYS` | `90` | Correlated sessions (incidents) that ended longer ago than this are deleted once a day with their signals; one that began earlier but went on keeps its signals from within this time; the logs and spans they point at follow their own retention. `0` keeps them (0 to 36500) |
 | `CLOUD_COST_RETENTION_DAYS` | `1900` | Cloud cost daily rows older than this are deleted once a day; the default covers the longest range Cost Explorer offers. `0` keeps them (0 to 36500) |
 | `COST_ANOMALY_RETENTION_DAYS` | `90` | Cost anomalies older than this are deleted once a day; the Anomalies page shows the last 90 days. `0` keeps them (0 to 36500) |
 | `POSTURE_RESOLVED_RETENTION_DAYS` | `90` | Posture findings resolved longer ago than this are deleted once a day with their history; open and suppressed findings stay. Posture Trends counts opened and resolved findings from them, so periods older than this undercount; raise it (or `0`, keep) to keep long trends exact (0 to 36500) |
@@ -235,7 +235,8 @@ Both are set up in **Obzly settings**, not the environment:
   `.Severity`, `.Rule.Name`, `.Rule.Description` (the rule's runbook), `.Summary`, `.Value`,
   `.Comparison`, `.Threshold`, `.Labels`/`.SortedLabels`, `.StartsAt`, `.Duration`,
   `.Project.Name`, `.Site.Name`, `.Source`, `.Link` and, on incident notifications, `.Incident`
-  (services, signal counts, top impacted services). Every value is escaped for its channel
+  (services, signal counts, top impacted services; `.Incident.Monitor` is the monitor's name when a
+  synthetic monitor failed, else empty). Every value is escaped for its channel
   (Slack's `& < >`, JSON for webhooks, control characters dropped for email and PagerDuty), so
   text from telemetry can't add a mention or link or break the JSON. Emoji: Critical firing
   📣❗🔥, High 📣❗🚨, Medium 📣 🔔⚠️, Low 🔔🔔👀, resolved ✅️, tests 🧪. A template that fails at
@@ -248,10 +249,14 @@ Both are set up in **Obzly settings**, not the environment:
   Without either it is empty (the built-in templates then leave the link out).
 - **Incident notifications** (Incidents › gear icon, project owners and admins): notify chosen
   channels when an incident opens, and optionally when it ends, once it holds at least N error
-  signals or N services (default 3 or 2), at a chosen severity (default High). The correlation
-  scanner folds the sessions it keeps creating for the same services into one incident (a session
-  sharing a service within 15 minutes joins it), so each incident notifies once when it opens and
-  once when it ends (15 minutes without a new session). They go through the same outbox (retries,
+  signals or N services (default 3 or 2), at a chosen severity (default High). An incident goes on
+  while its services keep logging errors or failing spans, and sessions that share a service within 15
+  minutes count as one, so each incident notifies once when it opens and once when it ends (15
+  minutes without a new signal). A failing synthetic monitor is an incident of its own, named after the
+  monitor, with its failed runs as signals; it ends after twice the monitor's interval plus 5 minutes
+  (15 minutes to 6 hours) without a failed run. While Obzly is still catching up on a project's
+  errors, their endings come later by as much. Signals that arrive after the ending notification
+  open the incident again once they reach the thresholds. They go through the same outbox (retries,
   circuit breaker) and carry the labels `alertname=Incident`, `obzly_kind=incident` and
   `severity`, so a silence matching those mutes them; silences on other labels (a service's
   alerts) don't, as an incident spans services.

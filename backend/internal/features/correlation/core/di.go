@@ -1,6 +1,7 @@
 package correlation_core
 
 import (
+	"context"
 	"errors"
 	"time"
 
@@ -39,6 +40,18 @@ func (unavailableRepository) CreateSession(*IncidentSession, []*IncidentSessionS
 	return errRepositoryUnavailable
 }
 
+func (unavailableRepository) ExtendSession(uuid.UUID, uuid.UUID, []*IncidentSessionSignal, time.Duration) error {
+	return errRepositoryUnavailable
+}
+
+func (unavailableRepository) OpenSessions(uuid.UUID, SessionFilter, SessionFilter) ([]*IncidentSession, error) {
+	return nil, errRepositoryUnavailable
+}
+
+func (unavailableRepository) StoredSignalKeys(uuid.UUID, time.Time, time.Time) (map[string]bool, error) {
+	return nil, errRepositoryUnavailable
+}
+
 func (unavailableRepository) ListSessions(
 	uuid.UUID,
 	*ListSessionsRequestDTO,
@@ -46,15 +59,16 @@ func (unavailableRepository) ListSessions(
 	return nil, errRepositoryUnavailable
 }
 
-func (unavailableRepository) GetSessionDetail(uuid.UUID, uuid.UUID) (*SessionDetailDTO, error) {
+func (unavailableRepository) GetSessionDetail(context.Context, uuid.UUID, uuid.UUID) (*SessionDetailDTO, error) {
 	return nil, errRepositoryUnavailable
 }
 
-func (unavailableRepository) GetSessionSignals(
-	uuid.UUID,
-	uuid.UUID,
-) (*IncidentSession, []*IncidentSessionSignal, error) {
-	return nil, nil, errRepositoryUnavailable
+func (unavailableRepository) GetSession(uuid.UUID, uuid.UUID) (*IncidentSession, error) {
+	return nil, errRepositoryUnavailable
+}
+
+func (unavailableRepository) NewestSignals(uuid.UUID, int) ([]*IncidentSessionSignal, error) {
+	return nil, errRepositoryUnavailable
 }
 
 func (unavailableRepository) GetWatermark(uuid.UUID) (time.Time, error) {

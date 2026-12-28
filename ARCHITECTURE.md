@@ -654,7 +654,19 @@ tackling that — see Phase 6's implementation notes below.
   same-service, overlapping-time-window signals (logs/spans) that contain a genuine anomaly
   (ERROR log, non-OK span status, or a shared trace_id) into persisted `incident_sessions`, using the
   Service Map's graph to prune which cross-service pairs are even worth comparing — without that
-  pruning, cross-service correlation would be an O(services²) comparison as service count grows. No
+  pruning, cross-service correlation would be an O(services²) comparison as service count grows.
+  Since v1.3.10 **a session is one incident that grows**: a group whose services the session already
+  has, and that begins within its quiet period (15 minutes), extends it (`ExtendSession`) instead of
+  becoming another one. A synthetic monitor's failed runs (the probe's error logs, matched by
+  `check_id`) are an incident of the monitor, apart from every service's, with a quiet period of twice
+  its interval plus 5 minutes (15 minutes to 6 hours); `quiet_seconds` keeps the longest one asked for,
+  and the API returns it as `quietSeconds`, so the UI knows until when an incident is ongoing.
+  Each run also reads the 15 minutes before its watermark again for signals that arrived late, and
+  drops those already stored (by log id, or trace and span id). When that look-back holds more than the
+  5,000 signals one read returns, the monitors' failed runs and the last 3 minutes are read separately,
+  so stored errors can't hide a late signal. A run begins at most 1,000 incidents per project and moves
+  the watermark only up to the first group left for the next run: a sender chooses its monitor and
+  service names, and mustn't hold up the other projects. No
   metric-threshold trigger: checked for an existing alerting/threshold concept in `metrics/` to reuse
   and found none, so the trigger set was narrowed rather than building one net-new for this MVP.
 - **Real test-isolation bug found and fixed while proving the worker's bounded-scan-cost safeguard**
@@ -1635,7 +1647,9 @@ embedded in `api` replicas in HA.
   0.3 s, and hour-first, one-day files fix it at the source.) The compactor's DuckDB
   handle is limited to 1 GB, 1 thread and `preserve_insertion_order = false`, and its merges cap
   Parquet row groups at 64 MB (`ROW_GROUP_SIZE_BYTES`, which DuckDB allows only with insertion
-  order off, so writer flushes don't use it); one pass merges at most 512 MB of input per project,
+  order off, so writer flushes don't use it; a sort on several threads ignores it, so since v1.3.10
+  `rowGroupRows` also sets that sort's `ROW_GROUP_SIZE` from the average raw row, for the row groups of
+  all threads together to fit in 64 MB: 2,048 to 262,144 rows); one pass merges at most 512 MB of input per project,
   so a backlog is worked off over several passes. **Why (2026-10-01):** the first version had no
   raw cap and sorted every merge with DuckDB's default limit (80% of RAM): on the test Site a
   ~3,000-file backlog of old L0 made the worker sort millions of rows per merge, take ~7 GB, push the
@@ -2283,7 +2297,9 @@ Rules and alerts for every SLO that has a metric today ship in
 `deploy/observability/prometheus/obzly-rules.yaml`, validated by a Go test against the metric
 definitions. **Part 2:** `obzly_duckdb_memory_bytes` / `obzly_duckdb_temporary_storage_bytes` per
 handle kind (writer, querier per stream, compactor, token filter, tail merger, footer reader) from
-`duckdb_memory()` at scrape time (a handle that misses the scrape timeout reports its last reading),
+`duckdb_memory()` and, for the spill, the files `duckdb_temporary_files()` lists (the former never
+gives back what a statement that ran out of memory had spilled) at scrape time (a handle that misses
+the scrape timeout reports its last reading),
 beside `obzly_duckdb_memory_limit_bytes` — every handle now has an explicit `memory_limit` (DuckDB's
 default is 80% of RAM each). All writers share one database (384 MB), all compactors one (1 GB, where a
 gate lets one in-memory sort or several streaming merges run at a time) and the token and trace filter builders
@@ -2390,10 +2406,15 @@ design, project-scoped), `alert_states` (per rule and label fingerprint), `notif
   `templates`, applied by the Site in the channel transaction. PagerDuty severity follows the
   rule's; Slack uses an attachment coloured by severity/status. Incident notifications:
   `incident_notification_settings` per project and `incident_notifications`, one row per incident
-  into which the correlation scanner folds its sessions (shared service, within 15 minutes);
+  into which the correlation scanner folds what each run adds to its sessions (the same session, the
+  same monitor, or a shared service, within the quiet period);
   crossing min signals or min services queues the opening (top services from the session impact
-  query, once), 15 quiet minutes end it (`EndQuietIncidents`, end queued once by a guarded
-  `UPDATE ... WHERE ended_at IS NULL`); both go through the outbox with labels
+  query, once), and `quiet_seconds` without a signal end it (15 minutes, up to 6 hours for a monitor
+  that runs rarely; `EndQuietIncidents`, end queued once by a guarded
+  `UPDATE ... WHERE ended_at IS NULL`). A project whose scan is behind
+  ends its incidents as of the time it was scanned to, or an outage read more slowly than it happens
+  would end and open again on every pass. An incident's notifications go to a channel one after
+  another (`claimOutbox`), so an outage read after it was over isn't resolved before it fires. Both go through the outbox with labels
   `alertname=Incident`, `obzly_kind=incident`, `severity`.
 - Measured: rule to notification 15.2 s with the real loops (target < 60 s). Not yet:
   org-scoped channels (item 9).

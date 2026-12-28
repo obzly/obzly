@@ -204,6 +204,11 @@ export const MainScreenComponent = () => {
       ? { traceId: INITIAL_LINK.traceId, at: INITIAL_LINK.at ?? new Date().toISOString() }
       : undefined,
   );
+  // The monitor the Synthetics tab opens (from an incident); cleared on leaving it.
+  const [openMonitorId, setOpenMonitorId] = useState<string | undefined>(undefined);
+  useEffect(() => {
+    if (selectedTab !== 'synthetics') setOpenMonitorId(undefined);
+  }, [selectedTab]);
   // The Posture view the Cost summary's links open; cleared on leaving Posture.
   const [postureView, setPostureView] = useState<PostureView | undefined>(undefined);
   useEffect(() => {
@@ -828,6 +833,7 @@ export const MainScreenComponent = () => {
               <SyntheticsComponent
                 contentHeight={contentHeight}
                 canManage={centralUser?.role === UserRole.ADMIN}
+                initialMonitorId={openMonitorId}
               />
             )}
             {selectedTab === 'infrastructure' && (
@@ -1044,6 +1050,16 @@ export const MainScreenComponent = () => {
                     contentHeight={contentHeight}
                     initialSessionId={
                       selectedProject.id === INITIAL_LINK?.projectId ? linkSessionId : undefined
+                    }
+                    // Monitors live on the control plane; a Site has no Synthetics tab.
+                    onOpenMonitor={
+                      IS_CONTROL_PLANE
+                        ? (monitorId) =>
+                            confirmLeave(() => {
+                              setOpenMonitorId(monitorId);
+                              setTab('synthetics');
+                            })
+                        : undefined
                     }
                     canManageNotifications={
                       user.role === UserRole.ADMIN ||

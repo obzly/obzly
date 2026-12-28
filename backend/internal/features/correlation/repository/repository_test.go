@@ -14,6 +14,7 @@ import (
 	spans_core "obzly/internal/features/spans/core"
 	spans_testsupport "obzly/internal/features/spans/testsupport"
 	"obzly/internal/storage"
+	"obzly/internal/util/retention"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
@@ -169,7 +170,7 @@ func Test_GetSessionDetail_RehydratesLogAndSpanSignals(t *testing.T) {
 	}
 	require.NoError(t, repo.CreateSession(session, signals))
 
-	detail, err := repo.GetSessionDetail(projectID, session.ID)
+	detail, err := repo.GetSessionDetail(context.Background(), projectID, session.ID)
 	require.NoError(t, err)
 	require.Len(t, detail.Signals, 3)
 
@@ -222,7 +223,7 @@ func Test_Watermark_GetSetRoundTrip(t *testing.T) {
 	require.WithinDuration(t, t2, got, time.Millisecond)
 }
 
-// Sessions past the retention go with their signals; newer ones and other
+// Sessions that ended before the retention go with their signals; newer ones and other
 // projects' stay.
 func Test_DeleteSessionsBefore_RemovesOnlyTheProjectsOlderSessionsAndTheirSignals(t *testing.T) {
 	projectID := createTestProject(t)
@@ -253,4 +254,42 @@ func Test_DeleteSessionsBefore_RemovesOnlyTheProjectsOlderSessionsAndTheirSignal
 	require.NoError(t, storage.GetDb().Table("incident_session_signals").Where("session_id = ?", old).
 		Count(&orphanSignals).Error)
 	require.Zero(t, orphanSignals)
+}
+
+// Regression: retention went by a session's start, so an incident longer than
+// it was deleted while it went on, with its newest signals.
+func Test_DeleteSessionsBefore_WhenAnIncidentGoesOnPastTheCutoff_DeletesOnlyItsOldSignals(t *testing.T) {
+	projectID := createTestProject(t)
+	repo := correlation_repository.New()
+	previousBatch := retention.BatchRows
+	retention.BatchRows = 2
+	t.Cleanup(func() { retention.BatchRows = previousBatch })
+	cutoff := time.Now().UTC().AddDate(0, 0, -90)
+	create := func(end time.Duration, signalDays ...int) uuid.UUID {
+		session := &correlation_core.IncidentSession{ProjectID: projectID, ServiceName: "checkout",
+			WindowStart: cutoff.AddDate(0, 0, signalDays[0]), WindowEnd: cutoff.Add(end),
+			TriggerType: correlation_core.TriggerTypeErrorLog}
+		var signals []*correlation_core.IncidentSessionSignal
+		for _, day := range signalDays {
+			signals = append(signals, &correlation_core.IncidentSessionSignal{SignalType: correlation_core.SignalTypeLog,
+				SignalRef: correlation_core.SignalRefLog(uuid.NewString()), OccurredAt: cutoff.AddDate(0, 0, day)})
+		}
+		require.NoError(t, repo.CreateSession(session, signals))
+		return session.ID
+	}
+	goesOn := create(5*24*time.Hour, -5, -4, -3, -2, -1, 1, 5)
+	ended := create(-time.Hour, -5, -4, -3, -2, -1)
+
+	deleted, err := repo.DeleteSessionsBefore(context.Background(), projectID, cutoff)
+
+	require.NoError(t, err)
+	require.Equal(t, int64(1), deleted)
+	_, err = repo.GetSession(projectID, ended)
+	require.ErrorIs(t, err, correlation_core.ErrSessionNotFound)
+	_, err = repo.GetSession(projectID, goesOn)
+	require.NoError(t, err)
+	left, err := repo.NewestSignals(goesOn, 10)
+	require.NoError(t, err)
+	require.Len(t, left, 2)
+	require.WithinDuration(t, cutoff.AddDate(0, 0, 1), left[1].OccurredAt, time.Millisecond)
 }

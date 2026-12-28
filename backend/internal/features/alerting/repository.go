@@ -234,11 +234,22 @@ func (r *repository) deleteSilence(projectID, silenceID uuid.UUID) (bool, error)
 // claimOutbox takes up to limit notifications due now, oldest first, and
 // leases them until leaseUntil: no other dispatcher sees them before then,
 // and the claim is committed before anything is sent.
+//
+// An incident's notifications go to a channel one after another: the next one
+// waits until the one before was sent or given up. A pass that reads an outage
+// already over queues its opening and its ending together, and a pager told of
+// the end first would keep the incident open.
 func (r *repository) claimOutbox(limit int, now, leaseUntil time.Time) ([]*OutboxItem, error) {
 	var items []*OutboxItem
 	err := storage.GetDb().Transaction(func(tx *gorm.DB) error {
 		query := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
 			Where("sent_at IS NULL AND failed_at IS NULL AND next_attempt_at <= ?", now)
+		query = query.Where(`(fingerprint NOT LIKE ? OR NOT EXISTS (
+			SELECT 1 FROM notification_outbox earlier
+			WHERE earlier.channel_id = notification_outbox.channel_id
+				AND earlier.fingerprint = notification_outbox.fingerprint
+				AND earlier.created_at < notification_outbox.created_at
+				AND earlier.sent_at IS NULL AND earlier.failed_at IS NULL))`, incidentFingerprint+"%")
 		if r.outboxProject != uuid.Nil {
 			query = query.Where("project_id = ?", r.outboxProject)
 		}

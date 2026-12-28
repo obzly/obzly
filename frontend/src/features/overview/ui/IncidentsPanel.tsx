@@ -36,8 +36,8 @@ export const IncidentsPanel = ({
           const week = sessions.filter((session) => Date.parse(session.windowEnd) >= now - WEEK_MS);
           const summary = summarizeIncidents(week, now);
           const sub: Record<IncidentGroup, string> = {
-            ongoing: 'a signal in the last 15 min',
-            recent: 'quiet for 15 min or more',
+            ongoing: 'may still be failing',
+            recent: 'no new failures since',
             earlier: summary.topService
               ? `most this week from ${summary.topService}`
               : 'more than a day ago',

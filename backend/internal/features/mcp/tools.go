@@ -378,12 +378,14 @@ func (t *toolSet) register(server *mcp.Server) {
 		"One dashboard's definition: panels and their queries."+untrustedNote),
 		wrap("get_dashboard", untrusted(t.getDashboard)))
 	mcp.AddTool(server, add("list_correlation_sessions",
-		"Recent correlated sessions (incidents) linking logs, traces and metrics for one request flow, newest "+
-			"first; since/from/to pick another window."+notPaged+untrustedNote),
+		"Correlated sessions (incidents) linking the error logs and spans of related services, latest activity "+
+			"first; since/from/to pick another window. A failing synthetic monitor's incident has monitorId and "+
+			"its name in serviceName."+notPaged+untrustedNote),
 		wrap("list_correlation_sessions", untrusted(t.listCorrelationSessions)))
 	mcp.AddTool(server, add("get_correlation_session",
-		"Everything linked to one correlated session; includeImpact adds error logs and spans per service "+
-			"in its window."+untrustedNote),
+		"One correlated session with its first 100 and latest 200 signals, oldest first (signalCount is the "+
+			"total); includeImpact adds error logs and spans per service. With monitorId it is a synthetic "+
+			"monitor's incident: serviceName is the monitor, the signals its failed runs."+untrustedNote),
 		wrap("get_correlation_session", untrusted(t.getCorrelationSession)))
 	t.registerCloud(server, add)
 	t.registerAlerts(server, add)
@@ -1316,7 +1318,7 @@ func (t *toolSet) listCorrelationSessions(
 	return map[string]any{"sessions": response.Sessions, "returned": len(response.Sessions)}, nil
 }
 
-// getCorrelationSession is {session, signals} as the Site returns it, plus
+// getCorrelationSession is {session, signals, signalCount} as the Site returns it, plus
 // impact when asked for: the same shape either way.
 func (t *toolSet) getCorrelationSession(
 	ctx context.Context, user *users_models.User, args correlationGetArgs,
@@ -1329,14 +1331,18 @@ func (t *toolSet) getCorrelationSession(
 		return nil, errors.New("sessionId is required - see list_correlation_sessions")
 	}
 	var response struct {
-		Session any `json:"session"`
-		Signals any `json:"signals"`
+		Session     any    `json:"session"`
+		Signals     any    `json:"signals"`
+		SignalCount *int64 `json:"signalCount"`
 	}
 	if err := t.exec.siteCall(ctx, user, args.Site, http.MethodGet,
 		"/correlation/sessions/"+projectID+"/"+url.PathEscape(args.SessionID), nil, nil, &response); err != nil {
 		return nil, err
 	}
 	result := map[string]any{"session": response.Session, "signals": response.Signals}
+	if response.SignalCount != nil { // Sites before v1.3.10 send every signal and no count
+		result["signalCount"] = *response.SignalCount
+	}
 	addLink(result, "uiUrl", t.links(args.Site, projectID).incident(strings.TrimSpace(args.SessionID)))
 	if !args.IncludeImpact {
 		return result, nil

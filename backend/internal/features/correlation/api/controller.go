@@ -26,12 +26,12 @@ func (c *CorrelationController) RegisterRoutes(router *gin.RouterGroup) {
 
 // ListSessions
 // @Summary List incident sessions
-// @Description Lists dimensionally+temporally correlated incident sessions for a project (not semantic/ML-based correlation - see correlation_core's package doc comment)
+// @Description Lists dimensionally+temporally correlated incident sessions for a project, latest activity first (not semantic/ML-based correlation - see correlation_core's package doc comment). A synthetic monitor's incident has monitorId and the monitor's name as serviceName
 // @Tags correlation
 // @Produce json
 // @Security BearerAuth
 // @Param projectId path string true "Project ID"
-// @Param from query string false "Range start, RFC3339"
+// @Param from query string false "Range start, RFC3339: sessions with a signal since, and those still open at the range's end"
 // @Param to query string false "Range end, RFC3339"
 // @Param limit query int false "Max sessions returned"
 // @Success 200 {object} correlation_core.ListSessionsResponseDTO
@@ -71,7 +71,7 @@ func (c *CorrelationController) ListSessions(ctx *gin.Context) {
 
 // GetSessionDetail
 // @Summary Get one incident session's re-hydrated detail
-// @Description Re-hydrates every signal belonging to a session against its live owning stream (logs/spans) - a signal whose underlying row no longer exists (e.g. retention deleted it) is marked unavailable rather than failing the whole response
+// @Description Re-hydrates the signals belonging to a session against its live owning stream (logs/spans) - a signal whose underlying row no longer exists (e.g. retention deleted it) is marked unavailable rather than failing the whole response. signals holds at most the first 100 and the latest 200, oldest first; signalCount is how many the session has
 // @Tags correlation
 // @Produce json
 // @Security BearerAuth
@@ -101,7 +101,7 @@ func (c *CorrelationController) GetSessionDetail(ctx *gin.Context) {
 		return
 	}
 
-	detail, err := c.service.GetSessionDetail(projectID, sessionID, user)
+	detail, err := c.service.GetSessionDetail(ctx.Request.Context(), projectID, sessionID, user)
 	if err != nil {
 		c.handleError(ctx, err)
 		return
@@ -112,7 +112,7 @@ func (c *CorrelationController) GetSessionDetail(ctx *gin.Context) {
 
 // GetSessionImpact
 // @Summary Get an incident session's impact by service
-// @Description Error logs and error spans per service within the session window, for the session's services, most first
+// @Description Error logs and error spans per service within the session window, for the session's services, most first. At most the session's last 24 hours are counted (windowStart and windowEnd are what was counted); a synthetic monitor's incident is one row with its failed runs
 // @Tags correlation
 // @Produce json
 // @Security BearerAuth

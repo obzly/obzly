@@ -215,6 +215,9 @@ func Test_Dispatch_SendsSilencesRetriesAndRefusesPrivateReceivers(t *testing.T) 
 	rec.mu.Lock()
 	rec.status = http.StatusInternalServerError
 	rec.mu.Unlock()
+	// Queued after the resolved one: the same created_at would leave to
+	// Postgres which of the two outbox returns last.
+	f.clock = f.clock.Add(time.Second)
 	f.advanceWith(t, rule, sample{labels: Labels{"service": "db"}, value: 1})
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		_, err = f.dispatcher.dispatchOnce(context.Background())

@@ -2,6 +2,7 @@ package correlation_repository
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	correlation_core "obzly/internal/features/correlation/core"
@@ -18,13 +19,21 @@ import (
 // history (each signal used to read every segment of the retention).
 var signalWindows = []time.Duration{time.Minute, 24 * time.Hour}
 
-// maxIDsPerLookup bounds the ids one log lookup ORs together.
-const maxIDsPerLookup = 100
+const (
+	// maxIDsPerLookup bounds the ids one log lookup ORs together, and the
+	// signals one span lookup looks for.
+	maxIDsPerLookup = 100
+	// maxLookupSpan bounds the time between the first and the last signal of
+	// one lookup: an incident can last days, and one lookup over all of them
+	// would read every segment in between.
+	maxLookupSpan = 6 * time.Hour
+)
 
 // rehydrateSignals is every signal's detail, best-effort: a row that is gone
-// (e.g. retention) comes back with Available false. Logs are looked up
-// together, by id within the window around their times; spans by trace,
-// in one scan.
+// (e.g. retention), or not found before ctx ends, comes back with Available
+// false. Signals close in time
+// are looked up together, within the window around their times: logs by id,
+// spans by trace.
 func rehydrateSignals(ctx context.Context, projectID uuid.UUID, rows []signalRow) []correlation_core.SignalDetailDTO {
 	details := make([]correlation_core.SignalDetailDTO, len(rows))
 	logAt := map[string][]int{}
@@ -74,18 +83,16 @@ type spanKey struct {
 	traceID, spanID string
 }
 
-// lookupLogs finds the logs by id between the earliest and latest of their
-// signals' times, widened by margin.
+// lookupLogs finds the logs by id, each chunk between the earliest and latest
+// of its signals' times, widened by margin.
 func lookupLogs(
 	ctx context.Context, projectID uuid.UUID, rows []signalRow, logAt map[string][]int, margin time.Duration,
 ) map[string]*correlation_core.LogSignalContentDTO {
 	found := map[string]*correlation_core.LogSignalContentDTO{}
-	ids := make([]string, 0, len(logAt))
-	for logID := range logAt {
-		ids = append(ids, logID)
-	}
-	for start := 0; start < len(ids); start += maxIDsPerLookup {
-		chunk := ids[start:min(start+maxIDsPerLookup, len(ids))]
+	for _, chunk := range lookupChunks(rows, logAt) {
+		if ctx.Err() != nil {
+			break
+		}
 		var indexes []int
 		children := make([]logs_core.QueryNode, 0, len(chunk))
 		for _, logID := range chunk {
@@ -123,45 +130,74 @@ func lookupLogs(
 	return found
 }
 
-// lookupSpans reads the spans' traces in one scan between the earliest and
-// latest of their signals' times, widened by margin.
+// lookupSpans reads the spans' traces, each chunk in one scan between the
+// earliest and latest of its signals' times, widened by margin.
 func lookupSpans(
 	ctx context.Context, projectID uuid.UUID, rows []signalRow, spanAt map[spanKey][]int, margin time.Duration,
 ) map[spanKey]*correlation_core.SpanSignalContentDTO {
 	found := map[spanKey]*correlation_core.SpanSignalContentDTO{}
-	traces := map[string]bool{}
-	var traceIDs []string
-	var indexes []int
-	for key, at := range spanAt {
-		indexes = append(indexes, at...)
-		if !traces[key.traceID] {
-			traces[key.traceID] = true
-			traceIDs = append(traceIDs, key.traceID)
+	for _, chunk := range lookupChunks(rows, spanAt) {
+		if ctx.Err() != nil {
+			break
 		}
-	}
-	from, to := spanOf(rows, indexes, margin)
-	spansByTrace, err := spans_core.GetSpanCoreRepository().GetTraces(ctx, projectID, traceIDs,
-		&spans_core.TimeRangeDTO{From: &from, To: &to}, 0)
-	if err != nil {
-		return found
-	}
-	for traceID, spans := range spansByTrace {
-		for _, span := range spans {
-			key := spanKey{traceID: traceID, spanID: span.SpanID}
-			if _, wanted := spanAt[key]; !wanted {
-				continue
+		traces := map[string]bool{}
+		var traceIDs []string
+		var indexes []int
+		for _, key := range chunk {
+			indexes = append(indexes, spanAt[key]...)
+			if !traces[key.traceID] {
+				traces[key.traceID] = true
+				traceIDs = append(traceIDs, key.traceID)
 			}
-			found[key] = &correlation_core.SpanSignalContentDTO{
-				Name:        span.Name,
-				ServiceName: span.ServiceName,
-				StatusCode:  span.StatusCode,
-				TraceID:     span.TraceID,
-				SpanID:      span.SpanID,
-				StartTime:   span.StartTime,
+		}
+		from, to := spanOf(rows, indexes, margin)
+		spansByTrace, err := spans_core.GetSpanCoreRepository().GetTraces(ctx, projectID, traceIDs,
+			&spans_core.TimeRangeDTO{From: &from, To: &to}, 0)
+		if err != nil {
+			continue
+		}
+		for traceID, spans := range spansByTrace {
+			for _, span := range spans {
+				key := spanKey{traceID: traceID, spanID: span.SpanID}
+				if _, wanted := spanAt[key]; !wanted {
+					continue
+				}
+				found[key] = &correlation_core.SpanSignalContentDTO{
+					Name:        span.Name,
+					ServiceName: span.ServiceName,
+					StatusCode:  span.StatusCode,
+					TraceID:     span.TraceID,
+					SpanID:      span.SpanID,
+					StartTime:   span.StartTime,
+				}
 			}
 		}
 	}
 	return found
+}
+
+// lookupChunks splits the wanted keys, in time order, into lookups of at most
+// maxIDsPerLookup keys within maxLookupSpan of each other. at holds the rows
+// that point at each key (the first one places it in time).
+func lookupChunks[K comparable](rows []signalRow, at map[K][]int) [][]K {
+	keys := make([]K, 0, len(at))
+	for key := range at {
+		keys = append(keys, key)
+	}
+	timeOf := func(key K) time.Time { return rows[at[key][0]].OccurredAt }
+	slices.SortFunc(keys, func(a, b K) int { return timeOf(a).Compare(timeOf(b)) })
+	var chunks [][]K
+	start := 0
+	for i := range keys {
+		if i-start == maxIDsPerLookup || timeOf(keys[i]).Sub(timeOf(keys[start])) > maxLookupSpan {
+			chunks = append(chunks, keys[start:i])
+			start = i
+		}
+	}
+	if start < len(keys) {
+		chunks = append(chunks, keys[start:])
+	}
+	return chunks
 }
 
 // spanOf is the earliest and latest time of rows[indexes], widened by

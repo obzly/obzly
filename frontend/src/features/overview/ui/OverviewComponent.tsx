@@ -39,6 +39,7 @@ import {
   errorRate,
   formatMs,
   formatRate,
+  incidentsInWindow,
   logVolume,
   overviewWindow,
   percentChange,
@@ -224,7 +225,7 @@ export const OverviewComponent = ({
     [logs.data, period],
   );
   const inRange = useMemo(
-    () => sessions.data?.filter((session) => Date.parse(session.windowEnd) >= period.from),
+    () => sessions.data && incidentsInWindow(sessions.data, period),
     [sessions.data, period],
   );
 

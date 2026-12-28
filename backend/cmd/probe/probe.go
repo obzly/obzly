@@ -202,6 +202,7 @@ func (p *probe) loop(ctx context.Context, check spec.ProbeCheck, destination spe
 		// failure, and the restarted loop only runs from the next slot. Retries end by the next
 		// slot, so runs never overlap.
 		result := runner.RunWithRetries(context.WithoutCancel(ctx), check, next)
+		result.IntervalSeconds = int(interval / time.Second)
 		<-slots
 		p.settleBrowserRun(result)
 		storeScreenshot(context.WithoutCancel(ctx), p.sender.out, destination, &result, p.log)

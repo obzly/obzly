@@ -163,9 +163,10 @@ var toolMetas = map[string]toolMeta{
 		"sessions": listField("Sessions: id, service, window, trigger, uiUrl"), "returned": typed("integer", ""),
 	})},
 	"get_correlation_session": {"Get correlated session", output(jsonSchema{
-		"session": anyValue("The session's summary"), "signals": listField("Linked logs, spans and metrics"),
-		"impact": anyValue("With includeImpact: incident_impact's result, or why it isn't available"),
-		"uiUrl":  uiURL,
+		"session": anyValue("The session's summary"), "signals": listField("Linked logs and spans"),
+		"signalCount": anyValue("How many signals the session has"),
+		"impact":      anyValue("With includeImpact: incident_impact's result, or why it isn't available"),
+		"uiUrl":       uiURL,
 	})},
 	"list_saved_queries": {"List saved queries", pagedOutput(jsonSchema{
 		"savedQueries": listField("id (for run_saved_query), name (dashboard / panel), kind, its query, sql or " +

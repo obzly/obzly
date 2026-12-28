@@ -4,12 +4,12 @@ import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
 import React, { useEffect, useState } from 'react';
 
-import { type Session, correlationApi } from '../../../entity/correlation';
+import { type Session, correlationApi, isOngoing } from '../../../entity/correlation';
 import { Card, PageHeader } from '../../../shared/ui/v2';
 import { type TimeRange, TimeRangePickerComponent } from '../../query';
-import { useServiceColor } from '../../traces/ui/traceColors';
 import { IncidentNotificationsModal } from './IncidentNotificationsModal';
 import { SessionDetailComponent } from './SessionDetailComponent';
+import { OngoingMark, SessionSubject } from './SessionSubject';
 import { SessionsKpiTiles } from './SessionsKpiTiles';
 import { formatWindow, triggerTypeColor, triggerTypeLabel } from './sessionFormat';
 
@@ -20,14 +20,17 @@ interface Props {
   initialSessionId?: string;
   /** Project owners and admins change incident notifications; others see them read-only. */
   canManageNotifications?: boolean;
+  /** Opens a monitor in Synthetics; only a control plane has it. */
+  onOpenMonitor?: (monitorId: string) => void;
 }
 
 // Stated plainly so the grouping isn't mistaken for AI root-cause analysis.
-const SUBTITLE_TEXT = 'Grouped by service + time + known anomaly signals';
+const SUBTITLE_TEXT = 'One incident per service or monitor for as long as it keeps failing';
 const SUBTITLE_TOOLTIP =
-  'Not AI/semantic root-cause analysis. Sessions group signals that share a service and an ' +
-  'overlapping time window, and only when a genuine anomaly signal is present: an ERROR log, ' +
-  'a non-OK span status, or a shared trace ID link.';
+  'Grouped by fixed rules, not AI root-cause analysis. Error logs and failed spans of a service, ' +
+  'or of services linked by a trace, form one incident; so do the failed runs of a synthetic ' +
+  'monitor. It ends after 15 minutes without a new failure. A monitor that runs less often than ' +
+  'every 5 minutes stays open longer: twice its interval plus 5 minutes, at most 6 hours.';
 
 const SESSION_LIMIT = 50;
 const PAGE_SIZE = 20;
@@ -40,8 +43,8 @@ export const SessionsListComponent = ({
   contentHeight,
   initialSessionId,
   canManageNotifications = false,
+  onOpenMonitor,
 }: Props): React.JSX.Element => {
-  const serviceColor = useServiceColor();
   const { message } = App.useApp();
 
   const [timeRange, setTimeRange] = useState<TimeRange | null>(null);
@@ -49,9 +52,14 @@ export const SessionsListComponent = ({
   const [isSearching, setIsSearching] = useState(false);
   const [hasSearched, setHasSearched] = useState(false);
   const [sessions, setSessions] = useState<Session[]>([]);
+  // "Ongoing" is judged as of the load, like the rest of the list.
+  const [loadedAt, setLoadedAt] = useState(0);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(
     initialSessionId ?? null,
   );
+  // Behind an open incident the list stays mounted, so going back finds its range and rows as they
+  // were. A link straight to an incident loads it only then.
+  const [isListNeeded, setIsListNeeded] = useState(!initialSessionId);
   const [isNotificationsOpen, setIsNotificationsOpen] = useState(false);
 
   useEffect(() => {
@@ -71,6 +79,7 @@ export const SessionsListComponent = ({
         SESSION_LIMIT,
       );
       setSessions(response.sessions);
+      setLoadedAt(Date.now());
       setSearchedRange(timeRange);
     } catch (e) {
       message.error((e as Error).message);
@@ -87,20 +96,19 @@ export const SessionsListComponent = ({
 
   const columns: ColumnsType<Session> = [
     {
-      title: 'Service',
+      title: 'Service or monitor',
       dataIndex: 'serviceName',
-      render: (value: string) => (
-        <Tag color={serviceColor(value)} variant="solid" className="rounded-full">
-          {value}
-        </Tag>
-      ),
+      render: (_, session) => <SessionSubject session={session} />,
     },
     {
       title: 'Window',
       dataIndex: 'windowStart',
       render: (_, session) => (
-        <span className="font-mono text-xs whitespace-nowrap text-gray-700 dark:text-gray-200">
-          {formatWindow(session.windowStart, session.windowEnd)}
+        <span className="inline-flex items-center gap-2">
+          <span className="font-mono text-xs whitespace-nowrap text-gray-700 dark:text-gray-200">
+            {formatWindow(session.windowStart, session.windowEnd)}
+          </span>
+          {isOngoing(session, loadedAt) && <OngoingMark />}
         </span>
       ),
     },
@@ -135,20 +143,25 @@ export const SessionsListComponent = ({
     },
   ];
 
-  if (selectedSessionId) {
-    return (
-      <div className={CONTAINER_CLASS} style={{ height: contentHeight }}>
-        <SessionDetailComponent
-          projectId={projectId}
-          sessionId={selectedSessionId}
-          onBack={() => setSelectedSessionId(null)}
-        />
-      </div>
-    );
-  }
-
-  return (
+  const detail = selectedSessionId && (
     <div className={CONTAINER_CLASS} style={{ height: contentHeight }}>
+      <SessionDetailComponent
+        projectId={projectId}
+        sessionId={selectedSessionId}
+        onBack={() => {
+          setIsListNeeded(true);
+          setSelectedSessionId(null);
+        }}
+        onOpenMonitor={onOpenMonitor}
+      />
+    </div>
+  );
+
+  const list = isListNeeded && (
+    <div
+      className={CONTAINER_CLASS}
+      style={{ height: contentHeight, display: selectedSessionId ? 'none' : undefined }}
+    >
       <PageHeader
         title="Incidents"
         subtitle={
@@ -203,7 +216,7 @@ export const SessionsListComponent = ({
 
       <Card
         title="Sessions"
-        subtitle={`Up to ${SESSION_LIMIT} sessions · click a row for its signals`}
+        subtitle={`Up to ${SESSION_LIMIT} sessions, latest activity first · click a row for its signals`}
       >
         {((!hasSearched && !timeRange) || (isSearching && sessions.length === 0)) && (
           <div className="flex justify-center py-8">
@@ -235,5 +248,12 @@ export const SessionsListComponent = ({
         )}
       </Card>
     </div>
+  );
+
+  return (
+    <>
+      {detail}
+      {list}
+    </>
   );
 };
