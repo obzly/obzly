@@ -1165,6 +1165,10 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
     `sslmode` values are unchanged. The driver no longer supports Postgres 14: use 15 or later.
   - **Valkey:** the bundled one restarts for a refreshed image (still 9.2.2). Ingest rides that out;
     sign-in and live tail wait for it.
+  - **OBI** (optional eBPF bundle) is now v0.15.2. Obzly's upgrade doesn't touch a running one. With
+    application traces on, applying the new manifests renames spans (gRPC, database, GraphQL, AI calls)
+    and drops the port from `server_address`, so Service Map nodes named `host:port` become `host`.
+    Try it on one cluster first. The network flow metrics keep their names.
   - **Watch** `obzly_jetstream_stream_oldest_batch_age_seconds`: up to `INGEST_L0_MAX_AGE` is normal. The
     `ObzlyIngestBufferBehind` alert in `deploy/observability/prometheus` warns at 45 minutes; raise it if
     you raised `INGEST_L0_MAX_AGE`.
