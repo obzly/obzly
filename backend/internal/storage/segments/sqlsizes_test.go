@@ -2,7 +2,6 @@ package segments
 
 import (
 	"database/sql"
-	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -27,6 +26,9 @@ func Test_ParsesAsSingleSelect_WithAnExpressionThatMakesAHugeValue_RefusesIt(t *
 		"bar":                 "SELECT bar(count(*), 0, 100, 1500000000) FROM logs",
 		"loop in a loop":      "SELECT list_transform(range(20000), x -> list_transform(range(20000), y -> x * y)) FROM logs",
 		"comprehension":       "SELECT [[X * y for y in range(20000)] for x in range(20000)] FROM logs",
+		"loops on their own":  "SELECT [[0 for y in range(20000)] for x in range(20000)] FROM logs",
+		"column in a loop":    "SELECT list_transform(range(20000), x -> length(lpad(message, 20000, ' '))) FROM logs",
+		"in a COALESCE":       "SELECT coalesce(level, repeat('a', 1500000000)) FROM logs",
 		"filter in a loop":    "SELECT list_transform(range(20000), x -> len(list_filter(range(20000), y -> y < x))) FROM logs",
 		"texts of a loop":     "SELECT list_transform(range(20000), x -> lpad(x::VARCHAR, 20000, '0')) FROM logs",
 		"loop over a loop":    "SELECT list_transform(list_transform(range(20000), x -> x + 1), x -> repeat(x::VARCHAR, 20000)) FROM logs",
@@ -94,6 +96,8 @@ func Test_ParsesAsSingleSelect_WithEverydayListsAndTexts_AcceptsThem(t *testing.
 		`SELECT format('{{"from":1767225600000,"service":"{}","n":{}}}', level, count(*)) FROM logs GROUP BY level`,
 		"SELECT format('https://obzly.example.com/logs?range=%221767225600000%22&q={}', level) FROM logs",
 		"SELECT printf('100%%5000000d %s', level), format('{{:5000000}} {}', level) FROM logs",
+		"SELECT printf('%.2000000s', message), format('{:.2000000}', message), printf('%-20.2000000s', message) FROM logs",
+		"SELECT len(repeat([1], 2000000)), len(repeat(range(0, 60), 20160)), bitstring('0', 2000000) FROM logs",
 		// Reading the result so far isn't joining it to itself.
 		"SELECT list_reduce([[1], [2], [3], [4], [5], [6], [7], [8], [9], [10], [11], [12], [13], [14], [15], [16], " +
 			"[17], [18], [19], [20], [21], [22]], (a, b) -> list_concat(a, [a[-1] + b[1]])) FROM logs",
@@ -105,8 +109,10 @@ func Test_ParsesAsSingleSelect_WithEverydayListsAndTexts_AcceptsThem(t *testing.
 		"SELECT list_transform([5, 250, 90000000], x -> repeat('#', if(x > 1000, 40, x // 25))) FROM logs",
 		"SELECT [strftime(to_timestamp(t), '%H:%M') for t in range(1735689600, 1735776000) if t % 3600 = 0] FROM logs",
 		"SELECT list_transform(range(20000), x -> CASE WHEN x = 5 THEN repeat(x::VARCHAR, 20000) END) FROM logs",
+		"SELECT list_transform(range(20000), x -> coalesce(x::VARCHAR, repeat(x::VARCHAR, 20000))) FROM logs",
+		"SELECT [t for t in range(1767225600, 1767225600 + 180 * 86400) if t % 3600 = 0] FROM logs",
 		// DuckDB computes what doesn't read the parameter once.
-		"SELECT list_transform(range(20000), x -> x + len(list_transform(range(20000), y -> y + 1))) FROM logs",
+		"SELECT list_transform(range(1440), x -> len(list_filter(range(1440), y -> y % 60 = 0))) FROM logs",
 		"SELECT list_filter(range(1, 65536), p -> NOT list_contains(range(8000, 9000), p)) FROM logs",
 		"SELECT list_transform(range(86400), s -> TIMESTAMP '2026-01-01 00:00:00' + to_seconds(s)) FROM logs",
 		"SELECT list_transform(range(86400), i -> ['night', 'morning', 'afternoon', 'evening'][i // 21600 + 1]) FROM logs",
@@ -123,13 +129,12 @@ func Test_ParsesAsSingleSelect_WithEverydayListsAndTexts_AcceptsThem(t *testing.
 // Each is allowed alone, but DuckDB computes them all before the time limit counts.
 func Test_ParsesAsSingleSelect_WithManyLargeValues_RefusesThemTogether(t *testing.T) {
 	db := sizesTestDB(t)
-	columns := "len(range('inf', 'inf')), " + strings.Repeat("len(range(1000000)), ", 9)
+	columns := "len(range('inf', 'inf')), " + strings.Repeat("len(range(1000000)), ", 19)
 	require.NoError(t, ParsesAsSingleSelect(db, "SELECT "+columns+"1 FROM logs", "logs"))
-	require.ErrorContains(t, ParsesAsSingleSelect(db, "SELECT "+columns+columns+"1 FROM logs", "logs"), "at most 10000000 are allowed")
+	require.ErrorContains(t, ParsesAsSingleSelect(db, "SELECT "+columns+columns+"1 FROM logs", "logs"), "at most 20000000 are allowed")
 }
 
-// Regression: the check walked the rest of the statement at each level, and
-// copied the parameters around each lambda.
+// Regression: the check walked the rest of the statement at each level.
 func Test_CheckMadeSizes_WithDeepNestingAroundALongList_TakesNoLongerThanReadingIt(t *testing.T) {
 	list := map[string]any{"type": "ARRAY_CONSTRUCTOR", "children": []any{}}
 	one := map[string]any{"type": "VALUE_CONSTANT", "value": map[string]any{"value": 1.0}}
@@ -140,21 +145,9 @@ func Test_CheckMadeSizes_WithDeepNestingAroundALongList_TakesNoLongerThanReading
 	for range 900 {
 		tree = map[string]any{"type": "FUNCTION", "function_name": "lpad", "children": []any{one, tree}}
 	}
-	params, loops := []any{}, []any{}
-	for i := range 20_000 {
-		name := map[string]any{"type": "COLUMN_REF", "column_names": []any{fmt.Sprint("p", i)}}
-		params = append(params, name)
-		loops = append(loops, loopOver(one, name, name))
-	}
-	tree = []any{tree, loopOver(one, map[string]any{"children": params}, loops)}
 	start := time.Now()
 	require.NoError(t, checkMadeSizes(tree))
 	require.Less(t, time.Since(start), 2*time.Second)
-}
-
-func loopOver(list, params, body any) map[string]any {
-	lambda := map[string]any{"type": "LAMBDA", "lhs": params, "expr": body}
-	return map[string]any{"type": "FUNCTION", "function_name": "list_transform", "children": []any{list, lambda}}
 }
 
 func nestedReplace(function string, times int, text, arguments string) string {

@@ -1250,7 +1250,7 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
   - **SQL mode errors** show the place in the statement and a hint, and no longer quote stored values.
     Not-a-number and infinite results, such as a rate over zero logs, are empty instead of failing the query.
   - **Very large values in SQL** are refused: numbers written in a query may ask for one text of at most
-    1,000,000 characters (`repeat('a', 1500000000)`), and for at most 10,000,000 characters and list entries in
+    1,000,000 characters (`repeat('a', 1500000000)`), and for at most 20,000,000 characters and list entries in
     all. DuckDB computes those before the time limit applies. This counts for saved panels and alert rules too;
     sizes that come from your logs aren't limited.
   - **Trace and span ids** sent as OTLP/HTTP with JSON are stored as sent. Before, they were stored as other,

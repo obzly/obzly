@@ -213,7 +213,7 @@ replacement of the structured builder, which stays available as an "Advanced fil
      materialized under its own timeout, within `QUERY_MAX_SCAN_GB`, and only for a range with a start
      (`timeRange.from` is required in SQL mode).
   5. `segments.checkMadeSizes` refuses a statement that is sure to make one text of over 1,000,000 characters,
-     or 10,000,000 characters and list entries in all, by the numbers written in it. DuckDB computes constants
+     or 20,000,000 characters and list entries in all, by the numbers written in it. DuckDB computes constants
      while it prepares a statement, and any expression for up to 2,048 rows at a time, and checks neither the
      timeout nor its memory limit meanwhile. Turning constant folding off (`disabled_optimizers`) only moves
      that work to the run, once per block of rows. A size that isn't certain (it depends on a column, a

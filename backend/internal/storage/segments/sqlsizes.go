@@ -16,8 +16,8 @@ const (
 	maxMadeText = 1_000_000
 
 	// maxMadeInAll caps what a statement's expressions make together, in
-	// characters and list entries: well under a second of work.
-	maxMadeInAll = 10_000_000
+	// characters and list entries: about a second of work.
+	maxMadeInAll = 20_000_000
 )
 
 var (
@@ -27,10 +27,11 @@ var (
 		"list_filter", "array_filter", "filter", "list_reduce", "array_reduce", "reduce",
 	}
 
-	// formatWidths and printfWidths: {:0>20.3f} and %-20.3f, a width and a
-	// precision.
-	formatWidths = regexp.MustCompile(`\{[^{}:]*:(?:[^{}]?[<>=^])?[-+ ]?#?(\d+)?(?:\.(\d+))?[a-zA-Z]?\}`)
-	printfWidths = regexp.MustCompile(`%[-+ #]*(\d+)?(?:\.(\d+))?[a-zA-Z]`)
+	// formatWidths and printfWidths: {:0>20.3f} and %-20.3f, a width and the
+	// digits of a number. {:.3} and %.3s only cut a text.
+	formatWidths = regexp.MustCompile(
+		`\{[^{}:]*:(?:[^{}]?[<>=^])?[-+ ]?#?(\d+)?(?:\.(?:(\d+)[a-rt-zA-Z]|\d+s?)|[a-zA-Z])?\}`)
+	printfWidths = regexp.MustCompile(`%[-+ #]*(\d+)?(?:\.(?:(\d+)[a-rt-zA-Z]|\d+s)|[a-zA-Z])`)
 )
 
 // checkMadeSizes refuses a statement that is sure to make a huge value by the
@@ -45,7 +46,7 @@ var (
 // statement. Table functions are left out: DuckDB makes their rows bit by bit.
 func checkMadeSizes(tree any) error {
 	sizes := &madeSizes{}
-	made, err := sizes.measure(tree, nil)
+	made, err := sizes.measure(tree, false)
 	if err != nil {
 		return err
 	}
@@ -57,37 +58,29 @@ type madeSizes struct {
 	inAll float64
 }
 
-// lambdaScope is the lambda around an expression, with those around it.
-type lambdaScope struct {
-	depth  int // from 1
-	params map[string]bool
-	around *lambdaScope
-}
-
 // made is what an expression makes.
 type made struct {
 	// size is that of its value, at least: 1 for anything not known.
 	size float64
+	list bool
 	// repeated is what it makes each time the lambda around it runs.
 	repeated float64
-	// lambda is the depth of the outermost lambda whose parameter it reads,
-	// 0 for none: DuckDB computes such an expression once, also in a lambda.
-	lambda int
+	// varies: it reads a column or a parameter, or holds a lambda. DuckDB
+	// computes any other expression once, also in a lambda.
+	varies bool
 }
 
 func (m *made) include(part made) {
 	m.repeated += part.repeated
-	if part.lambda > 0 && (m.lambda == 0 || part.lambda < m.lambda) {
-		m.lambda = part.lambda
-	}
+	m.varies = m.varies || part.varies
 }
 
-func (s *madeSizes) measure(node any, scope *lambdaScope) (made, error) {
+func (s *madeSizes) measure(node any, inLambda bool) (made, error) {
 	result := made{size: 1}
 	switch typed := node.(type) {
 	case []any:
 		for _, child := range typed {
-			part, err := s.measure(child, scope)
+			part, err := s.measure(child, inLambda)
 			if err != nil {
 				return made{}, err
 			}
@@ -97,7 +90,7 @@ func (s *madeSizes) measure(node any, scope *lambdaScope) (made, error) {
 		switch typed["type"] {
 		case "TABLE_FUNCTION":
 			function, _ := typed["function"].(map[string]any)
-			return s.measure(function["children"], scope)
+			return s.measure(function["children"], inLambda)
 		case "VALUE_CONSTANT":
 			value, _ := typed["value"].(map[string]any)
 			if text, ok := value["value"].(string); ok {
@@ -105,25 +98,25 @@ func (s *madeSizes) measure(node any, scope *lambdaScope) (made, error) {
 			}
 			return result, nil
 		case "COLUMN_REF":
-			result.lambda = scope.depthOf(typed)
+			result.varies = true
 			return result, nil
 		case "OPERATOR_CAST":
-			part, err := s.measure(typed["child"], scope)
+			part, err := s.measure(typed["child"], inLambda)
 			if child, _ := typed["child"].(map[string]any); child["type"] == "VALUE_CONSTANT" {
 				part.size = 1
 			}
 			return part, err
 		case "FUNCTION":
-			return s.measureFunction(typed, scope)
+			return s.measureFunction(typed, inLambda)
 		}
 		for _, child := range typed {
-			part, err := s.measure(child, scope)
+			part, err := s.measure(child, inLambda)
 			if err != nil {
 				return made{}, err
 			}
 			result.include(part)
 		}
-		if typed["type"] == "CASE_EXPR" {
+		if typed["type"] == "CASE_EXPR" || typed["type"] == "OPERATOR_COALESCE" {
 			// A branch may run for one entry only.
 			repeated := result.repeated
 			result.repeated = 0
@@ -133,30 +126,30 @@ func (s *madeSizes) measure(node any, scope *lambdaScope) (made, error) {
 	return result, nil
 }
 
-func (s *madeSizes) measureFunction(function map[string]any, scope *lambdaScope) (made, error) {
+func (s *madeSizes) measureFunction(function map[string]any, inLambda bool) (made, error) {
 	name, _ := function["function_name"].(string)
 	name = strings.ToLower(name)
 	args, _ := function["children"].([]any)
 	result := made{size: 1}
 	for _, clause := range []string{"filter", "order_bys"} {
-		part, err := s.measure(function[clause], scope)
+		part, err := s.measure(function[clause], inLambda)
 		if err != nil {
 			return made{}, err
 		}
 		result.include(part)
 	}
 	if slices.Contains(listLoops, name) && len(args) > 1 {
-		return s.measureLoop(name, args, result, scope)
+		return s.measureLoop(name, args, result, inLambda)
 	}
 
-	first := 1.0
+	first := made{size: 1}
 	for i, arg := range args {
-		part, err := s.measure(arg, scope)
+		part, err := s.measure(arg, inLambda)
 		if err != nil {
 			return made{}, err
 		}
 		if i == 0 {
-			first = part.size
+			first = part
 		}
 		result.include(part)
 	}
@@ -168,24 +161,26 @@ func (s *madeSizes) measureFunction(function map[string]any, scope *lambdaScope)
 		number, _ := writtenNumber(args[i])
 		return max(0, number)
 	}
-	isText := true
 	switch name {
 	case "range", "generate_series":
-		result.size, isText = rangeSize(args), false
+		result.size, result.list = rangeSize(args), true
 	case "list_resize", "array_resize":
-		result.size, isText = count(1), false
+		result.size, result.list = count(1), true
 	case "repeat":
-		result.size = first * count(1)
-	case "lpad", "rpad", "bitstring":
+		result.size, result.list = first.size*count(1), first.list
+	case "lpad", "rpad":
 		result.size = count(1)
+	case "bitstring":
+		result.size = count(1) / 8
 	case "bar":
 		result.size = count(3)
 	case "format", "printf":
 		result.size = writtenWidth(name, args)
 	default:
+		result.list = name == "list_value" || name == "list_pack"
 		return result, s.settle(&result)
 	}
-	if isText && result.size > maxMadeText {
+	if !result.list && result.size > maxMadeText {
 		return made{}, fmt.Errorf("%s makes a text of about %.3g characters: at most %d are allowed",
 			name, result.size, maxMadeText)
 	}
@@ -195,8 +190,8 @@ func (s *madeSizes) measureFunction(function map[string]any, scope *lambdaScope)
 
 // measureLoop measures a list function that runs its lambda for each entry of
 // a list.
-func (s *madeSizes) measureLoop(name string, args []any, result made, scope *lambdaScope) (made, error) {
-	list, err := s.measure(args[0], scope)
+func (s *madeSizes) measureLoop(name string, args []any, result made, inLambda bool) (made, error) {
+	list, err := s.measure(args[0], inLambda)
 	if err != nil {
 		return made{}, err
 	}
@@ -204,39 +199,34 @@ func (s *madeSizes) measureLoop(name string, args []any, result made, scope *lam
 	for _, arg := range args[1:] {
 		lambda, _ := arg.(map[string]any)
 		if lambda["type"] != "LAMBDA" {
-			part, err := s.measure(arg, scope)
+			part, err := s.measure(arg, inLambda)
 			if err != nil {
 				return made{}, err
 			}
 			result.include(part)
 			continue
 		}
-		inner := &lambdaScope{depth: 1, params: map[string]bool{}, around: scope}
-		if scope != nil {
-			inner.depth = scope.depth + 1
-		}
-		for _, param := range columnNames(lambda["lhs"]) {
-			inner.params[param] = true
-		}
-		body, err := s.measure(lambda["expr"], inner)
+		body, err := s.measure(lambda["expr"], true)
 		if err != nil {
 			return made{}, err
 		}
-		if body.lambda == inner.depth {
-			body.lambda = 0
-		}
-		body.repeated = list.size * (1 + body.repeated)
+		body.repeated *= list.size
 		result.include(body)
 	}
+	if inLambda {
+		// The list is made once, but gone through each time.
+		result.repeated += list.size
+	}
+	result.list, result.varies = true, true
 	if strings.HasSuffix(name, "transform") || strings.HasSuffix(name, "apply") {
 		result.size = list.size
 	}
-	return result, s.settle(&result)
+	return result, nil
 }
 
-// settle counts what an expression makes once, unless it depends on a lambda.
+// settle counts what an expression makes once.
 func (s *madeSizes) settle(result *made) error {
-	if result.lambda > 0 {
+	if result.varies {
 		return nil
 	}
 	repeated := result.repeated
@@ -250,37 +240,6 @@ func (s *madeSizes) add(size float64) error {
 			"at most %d are allowed", s.inAll, maxMadeInAll)
 	}
 	return nil
-}
-
-// depthOf is the depth of the lambda whose parameter column is, 0 for none.
-func (l *lambdaScope) depthOf(column map[string]any) int {
-	names := columnNames(column)
-	for ; l != nil && len(names) > 0; l = l.around {
-		if l.params[names[0]] {
-			return l.depth
-		}
-	}
-	return 0
-}
-
-// columnNames are the parts of a column's name, lowercased; of a lambda's
-// left side its parameters.
-func columnNames(node any) []string {
-	typed, _ := node.(map[string]any)
-	names := []string{}
-	if typed["type"] == "COLUMN_REF" {
-		parts, _ := typed["column_names"].([]any)
-		for _, part := range parts {
-			name, _ := part.(string)
-			names = append(names, strings.ToLower(name))
-		}
-		return names
-	}
-	params, _ := typed["children"].([]any)
-	for _, param := range params {
-		names = append(names, columnNames(param)...)
-	}
-	return names
 }
 
 // rangeSize is the number of entries of range(stop), range(start, stop) or
@@ -380,7 +339,7 @@ func isFinite(number float64) bool {
 	return !math.IsNaN(number) && !math.IsInf(number, 0)
 }
 
-// writtenWidth is the largest width or precision in a written format string,
+// writtenWidth is the largest width or number of digits in a written format string,
 // else 1.
 func writtenWidth(function string, args []any) float64 {
 	if len(args) == 0 {
