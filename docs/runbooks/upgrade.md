@@ -1248,6 +1248,14 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
     ([MCP_ACCESS.md](../MCP_ACCESS.md)).
   - **SQL mode errors** show the place in the statement and a hint, and no longer quote stored values.
     Not-a-number and infinite results, such as a rate over zero logs, are empty instead of failing the query.
+  - **Very large values in SQL** are refused: an expression may make at most 1,000,000 characters or list
+    entries out of numbers written in the query (`repeat('a', 1500000000)`). DuckDB computes those before the
+    time limit applies. This counts for saved panels and alert rules too; values from your logs aren't limited.
+  - **Trace and span ids** sent as OTLP/HTTP with JSON are stored as sent. Before, they were stored as other,
+    longer ids. Logs and traces stored before the upgrade keep those. Protobuf and gRPC were right.
+  - **Alert rules on installs with separate `worker` pods** (not new): a log or metric rule reads what is
+    already stored, and a quiet project's data can take `INGEST_L0_MAX_AGE` (10 minutes) to get there. Give
+    such rules a window of 15 minutes or more.
 
 ## Order
 

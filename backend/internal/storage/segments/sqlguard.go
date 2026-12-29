@@ -136,7 +136,8 @@ func ValidateSingleStatementSelect(sqlText string) (string, error) {
 
 // ParsesAsSingleSelect has DuckDB's own parser confirm statement is exactly
 // one SELECT that reads no relation but tables (case-insensitive) and its
-// own CTEs, and calls no blocked function. json_serialize_sql only parses;
+// own CTEs, calls no blocked function and makes no huge value
+// (checkMadeSizes). json_serialize_sql only parses;
 // nothing runs.
 func ParsesAsSingleSelect(db *sql.DB, statement string, tables ...string) error {
 	var serialized string
@@ -170,6 +171,9 @@ func ParsesAsSingleSelect(db *sql.DB, statement string, tables ...string) error 
 		return fmt.Errorf("failed to parse query: %w", err)
 	}
 	if err := checkReferences(tree, tables); err != nil {
+		return err
+	}
+	if err := checkMadeSizes(tree); err != nil {
 		return err
 	}
 	return checkWindowClauses(db, statement, append(slices.Clone(tables), allCTENames(tree)...))

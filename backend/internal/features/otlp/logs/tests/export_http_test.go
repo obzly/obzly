@@ -3,12 +3,17 @@ package otlp_logs_tests
 import (
 	"bytes"
 	"compress/gzip"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
+	logs_core "obzly/internal/features/logs/core"
 	test_utils "obzly/internal/util/testing"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -118,6 +123,29 @@ func Test_OtlpHttpExport_WithJSONContentType_Accepted(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	fixture.Router.ServeHTTP(recorder, req)
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+}
+
+// Regression: OTLP JSON writes ids in hex, and they were stored garbled.
+func Test_OtlpHttpExport_WithHexIDsInJSON_StoresThemAsSent(t *testing.T) {
+	fixture := SetUpFixture("OTLP HTTP JSON Hex IDs")
+	body := fmt.Sprintf(`{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"%d","severityNumber":9,
+		"body":{"stringValue":"json with ids"},
+		"traceId":"5B8EFFF798038103D269B633813FC60C","spanId":"eee19b7ec3c1b174"}]}]}]}`, time.Now().UnixNano())
+	req, err := http.NewRequest(http.MethodPost, "/v1/logs", strings.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-API-Key", fixture.ApiKey.Token)
+	recorder := httptest.NewRecorder()
+	fixture.Router.ServeHTTP(recorder, req)
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+
+	require.NoError(t, logs_core.GetLogCoreRepository().ForceFlush())
+	from, to := time.Now().UTC().Add(-time.Hour), time.Now().UTC().Add(time.Hour)
+	stored, err := logs_core.GetLogCoreRepository().ExecuteSQLQuery(uuid.MustParse(fixture.ProjectID),
+		&logs_core.ExecuteSQLQueryRequestDTO{SQL: "SELECT trace_id, span_id FROM logs",
+			TimeRange: &logs_core.TimeRangeDTO{From: &from, To: &to}})
+	require.NoError(t, err)
+	require.Equal(t, [][]any{{"5b8efff798038103d269b633813fc60c", "eee19b7ec3c1b174"}}, stored.Rows)
 }
 
 func Test_OtlpHttpExport_WithInvalidApiKey_RefusedWithoutReadingBody(t *testing.T) {
