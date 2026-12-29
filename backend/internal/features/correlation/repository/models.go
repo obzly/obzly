@@ -32,6 +32,29 @@ type sessionRow struct {
 	ErrorSpans     int64      `gorm:"column:error_spans"`
 	// QuietSeconds 0 is stored as the column's default.
 	QuietSeconds int `gorm:"column:quiet_seconds;default:900"`
+	// Signals the incident notifications haven't counted (see PendingSignals).
+	PendingLogs  int64      `gorm:"column:pending_logs"`
+	PendingSpans int64      `gorm:"column:pending_spans"`
+	PendingFrom  *time.Time `gorm:"column:pending_from"`
+	PendingTo    *time.Time `gorm:"column:pending_to"`
+}
+
+func (r *sessionRow) addPending(signals []*correlation_core.IncidentSessionSignal) {
+	for _, signal := range signals {
+		at := signal.OccurredAt
+		if r.PendingFrom == nil || at.Before(*r.PendingFrom) {
+			r.PendingFrom = &at
+		}
+		if r.PendingTo == nil || at.After(*r.PendingTo) {
+			r.PendingTo = &at
+		}
+		switch signal.SignalType {
+		case correlation_core.SignalTypeLog:
+			r.PendingLogs++
+		case correlation_core.SignalTypeSpan:
+			r.PendingSpans++
+		}
+	}
 }
 
 func (sessionRow) TableName() string {

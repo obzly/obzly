@@ -64,6 +64,14 @@ type IncidentSession struct {
 	CreatedAt      time.Time
 }
 
+// PendingSignals is what incident notifications don't know of a session yet.
+type PendingSignals struct {
+	Session    *IncidentSession
+	ErrorLogs  int64
+	ErrorSpans int64
+	From, To   time.Time
+}
+
 // IncidentSessionSignal is one signal of a session. SignalRef points at the
 // row in its own stream (re-queried on read, never copied).
 type IncidentSessionSignal struct {

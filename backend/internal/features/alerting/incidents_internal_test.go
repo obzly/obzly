@@ -24,13 +24,13 @@ func Test_IncidentNotifications_CrossingThresholds_NotifiesOpenAndEndOnce(t *tes
 
 	// Below both thresholds: tracked, not notified.
 	first := observed([]string{"checkout"}, 2, 1, start)
-	require.NoError(t, ObserveIncidentSessions(f.projectID, []ObservedSession{first}, start))
+	require.NoError(t, ObserveIncidentSessions(f.projectID, []ObservedSession{first}, start, nil))
 	require.Empty(t, f.outbox(t))
 
 	// A session sharing checkout within the quiet period joins it and
 	// crosses minSignals (3 + 3 >= 5).
 	second := observed([]string{"checkout", "payments"}, 2, 1, start.Add(time.Minute))
-	require.NoError(t, ObserveIncidentSessions(f.projectID, []ObservedSession{second}, start.Add(time.Minute)))
+	require.NoError(t, ObserveIncidentSessions(f.projectID, []ObservedSession{second}, start.Add(time.Minute), nil))
 	items := f.outbox(t)
 	require.Len(t, items, 1)
 	require.Equal(t, StatusFiring, items[0].Status)
@@ -44,7 +44,7 @@ func Test_IncidentNotifications_CrossingThresholds_NotifiesOpenAndEndOnce(t *tes
 
 	// More sessions of the same incident: no new notification.
 	third := observed([]string{"payments"}, 10, 0, start.Add(2*time.Minute))
-	require.NoError(t, ObserveIncidentSessions(f.projectID, []ObservedSession{third}, start.Add(2*time.Minute)))
+	require.NoError(t, ObserveIncidentSessions(f.projectID, []ObservedSession{third}, start.Add(2*time.Minute), nil))
 	require.Len(t, f.outbox(t), 1)
 
 	// Still within the quiet period: not ended.
@@ -82,7 +82,7 @@ func Test_IncidentNotifications_ServicesThresholdAndSeparateIncidents(t *testing
 		observed([]string{"a", "b"}, 1, 0, start),
 		observed([]string{"c", "d"}, 1, 0, start),
 		observed([]string{"a", "b"}, 1, 0, start.Add(IncidentQuietPeriod+10*time.Minute)),
-	}, start))
+	}, start, nil))
 	require.Len(t, f.outbox(t), 3)
 
 	// notifyEnd off: ending queues nothing.
@@ -96,11 +96,11 @@ func Test_IncidentNotifications_WhenOff_QueuesNothing(t *testing.T) {
 	start := time.Now().UTC()
 	require.NoError(t, ObserveIncidentSessions(f.projectID, []ObservedSession{
 		observed([]string{"a", "b", "c"}, 50, 50, start),
-	}, start))
+	}, start, nil))
 	saveIncidentSettings(t, f, false, false, 1, 1)
 	require.NoError(t, ObserveIncidentSessions(f.projectID, []ObservedSession{
 		observed([]string{"a", "b", "c"}, 50, 50, start),
-	}, start))
+	}, start, nil))
 	require.Empty(t, f.outbox(t))
 	var tracked int64
 	require.NoError(t, storage.GetDb().Model(&incidentRecord{}).Where("project_id = ?", f.projectID).
@@ -119,7 +119,7 @@ func Test_IncidentNotifications_MatchingSilence_MutesIt(t *testing.T) {
 	}))
 	require.NoError(t, ObserveIncidentSessions(f.projectID, []ObservedSession{
 		observed([]string{"a"}, 3, 0, f.clock),
-	}, f.clock))
+	}, f.clock, nil))
 	_, err := f.dispatcher.dispatchOnce(context.Background())
 	require.NoError(t, err)
 	require.Empty(t, rec.payloads())
@@ -136,7 +136,7 @@ func Test_IncidentNotifications_WhenASessionIsExtended_OpensOnceAndCountsEachSig
 	for i := range 4 {
 		session.WindowStart = start.Add(time.Duration(i) * time.Minute)
 		session.WindowEnd = session.WindowStart
-		require.NoError(t, ObserveIncidentSessions(f.projectID, []ObservedSession{session}, session.WindowEnd))
+		require.NoError(t, ObserveIncidentSessions(f.projectID, []ObservedSession{session}, session.WindowEnd, nil))
 	}
 
 	items := f.outbox(t)
@@ -155,10 +155,10 @@ func Test_IncidentNotifications_WhenMonitorsFail_NotifiesEachAndNamesIt(t *testi
 	first.MonitorID, second.MonitorID = "mon-1", "mon-2"
 	service := observed([]string{"Shop"}, 1, 0, start)
 
-	require.NoError(t, ObserveIncidentSessions(f.projectID, []ObservedSession{first, second, service}, start))
+	require.NoError(t, ObserveIncidentSessions(f.projectID, []ObservedSession{first, second, service}, start, nil))
 	renamed := observed([]string{"Web shop"}, 1, 0, start.Add(time.Minute))
 	renamed.MonitorID = "mon-1"
-	require.NoError(t, ObserveIncidentSessions(f.projectID, []ObservedSession{renamed}, start))
+	require.NoError(t, ObserveIncidentSessions(f.projectID, []ObservedSession{renamed}, start, nil))
 
 	items := f.outbox(t)
 	require.Len(t, items, 3, "a renamed monitor is still the same one")
@@ -191,7 +191,7 @@ func Test_IncidentNotifications_WhenASessionAsksForALongerQuietPeriod_EndsOnlyAf
 	monitor := observed([]string{"Nightly report"}, 1, 0, start)
 	monitor.MonitorID, monitor.Quiet = "mon-1", 65*time.Minute
 	usual := observed([]string{"checkout"}, 1, 0, start)
-	require.NoError(t, ObserveIncidentSessions(f.projectID, []ObservedSession{monitor, usual}, start))
+	require.NoError(t, ObserveIncidentSessions(f.projectID, []ObservedSession{monitor, usual}, start, nil))
 	require.Len(t, f.outbox(t), 2)
 
 	require.NoError(t, f.endQuiet(monitor.WindowEnd.Add(20*time.Minute)))
@@ -203,7 +203,7 @@ func Test_IncidentNotifications_WhenASessionAsksForALongerQuietPeriod_EndsOnlyAf
 	again.Quiet = 0 // it moved to an older probe: the longest quiet period seen counts
 	again.WindowStart = monitor.WindowEnd.Add(60 * time.Minute)
 	again.WindowEnd = again.WindowStart
-	require.NoError(t, ObserveIncidentSessions(f.projectID, []ObservedSession{again}, again.WindowEnd))
+	require.NoError(t, ObserveIncidentSessions(f.projectID, []ObservedSession{again}, again.WindowEnd, nil))
 	require.Len(t, f.outbox(t), 3, "the same incident")
 
 	require.NoError(t, f.endQuiet(again.WindowEnd.Add(66*time.Minute)))
@@ -223,7 +223,7 @@ func Test_IncidentNotifications_WhenSignalsArriveAfterTheEnd_ContinuesTheInciden
 			saveIncidentSettings(t, f, true, notifyEnd, 3, 5)
 			start := time.Now().UTC().Add(-time.Hour)
 			session := observed([]string{"checkout"}, 3, 0, start)
-			require.NoError(t, ObserveIncidentSessions(f.projectID, []ObservedSession{session}, start))
+			require.NoError(t, ObserveIncidentSessions(f.projectID, []ObservedSession{session}, start, nil))
 			ended := session.WindowEnd.Add(IncidentQuietPeriod + time.Minute)
 			require.NoError(t, f.endQuiet(ended))
 			told := len(f.outbox(t))
@@ -232,7 +232,7 @@ func Test_IncidentNotifications_WhenSignalsArriveAfterTheEnd_ContinuesTheInciden
 			late.ErrorLogs = 1
 			late.WindowStart = session.WindowEnd.Add(10 * time.Minute)
 			late.WindowEnd = late.WindowStart
-			require.NoError(t, ObserveIncidentSessions(f.projectID, []ObservedSession{late}, ended.Add(time.Minute)))
+			require.NoError(t, ObserveIncidentSessions(f.projectID, []ObservedSession{late}, ended.Add(time.Minute), nil))
 
 			require.Len(t, f.outbox(t), told, "one late signal announces nothing")
 			records := f.incidents(t)
@@ -240,7 +240,7 @@ func Test_IncidentNotifications_WhenSignalsArriveAfterTheEnd_ContinuesTheInciden
 			require.Nil(t, records[0].EndedAt)
 
 			late.ErrorLogs = 2
-			require.NoError(t, ObserveIncidentSessions(f.projectID, []ObservedSession{late}, ended.Add(time.Minute)))
+			require.NoError(t, ObserveIncidentSessions(f.projectID, []ObservedSession{late}, ended.Add(time.Minute), nil))
 			if notifyEnd {
 				items := f.outbox(t)
 				require.Len(t, items, told+1, "told that it ended, the user hears that it goes on")
@@ -267,7 +267,7 @@ func Test_EndQuietIncidents_WhenAProjectIsBehind_EndsWhatWasQuietByTheTimeItWasS
 		require.NoError(t, ObserveIncidentSessions(f.projectID, []ObservedSession{
 			observed([]string{"recovered"}, 1, 0, start),
 			observed([]string{"failing"}, 1, 0, start.Add(50*time.Minute)),
-		}, start))
+		}, start, nil))
 	}
 	scope := IncidentScope{Only: []uuid.UUID{behind.projectID, idle.projectID}}
 
@@ -296,9 +296,9 @@ func Test_IncidentNotifications_WhenSeveralAreDue_SendsThemInOrder(t *testing.T)
 	saveIncidentSettings(t, f, true, true, 1, 1)
 	now := time.Now().UTC()
 	session := observed([]string{"checkout"}, 3, 0, now.Add(-time.Hour))
-	require.NoError(t, ObserveIncidentSessions(f.projectID, []ObservedSession{session}, now))
+	require.NoError(t, ObserveIncidentSessions(f.projectID, []ObservedSession{session}, now, nil))
 	require.NoError(t, f.endQuiet(now.Add(time.Second)))
-	require.NoError(t, ObserveIncidentSessions(f.projectID, []ObservedSession{session}, now.Add(2*time.Second)))
+	require.NoError(t, ObserveIncidentSessions(f.projectID, []ObservedSession{session}, now.Add(2*time.Second), nil))
 	require.Len(t, f.outbox(t), 3)
 	dispatch := func(at time.Time) []string {
 		f.clock = at
@@ -330,7 +330,7 @@ func Test_IncidentNotifications_WhenTheOpeningWasGivenUp_StillSendsTheEnding(t *
 	saveIncidentSettings(t, f, true, true, 1, 1)
 	now := time.Now().UTC()
 	require.NoError(t, ObserveIncidentSessions(f.projectID,
-		[]ObservedSession{observed([]string{"checkout"}, 3, 0, now.Add(-time.Hour))}, now))
+		[]ObservedSession{observed([]string{"checkout"}, 3, 0, now.Add(-time.Hour))}, now, nil))
 	require.NoError(t, f.endQuiet(now.Add(time.Second)))
 	require.NoError(t, storage.GetDb().Model(&OutboxItem{}).Where("id = ?", f.outbox(t)[0].ID).
 		Update("failed_at", now).Error)

@@ -59,6 +59,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/valkey-io/valkey-go"
+	"gorm.io/gorm"
 )
 
 const (
@@ -78,6 +79,9 @@ const (
 	// up to 10 s and retried up to 5 min apart, so most arrive after the scan
 	// that covered their time.
 	lateLookback = 15 * time.Minute
+	// maxPendingPerTransaction: how many sessions the notifications count at
+	// once, to keep a transaction short and its statements' parameters few.
+	maxPendingPerTransaction = 1000
 	// recentLookback is the end of the look-back that is read on its own when a
 	// busy project has more signals in it than one read returns: most late
 	// signals arrive within it.
@@ -451,7 +455,6 @@ func (s *CorrelationBackgroundService) store(
 	if err != nil {
 		return time.Time{}, err
 	}
-	observed := make([]alerting.ObservedSession, 0, len(incidents))
 	begun := 0
 	known := through
 	for _, incident := range incidents {
@@ -468,10 +471,10 @@ func (s *CorrelationBackgroundService) store(
 		if !incident.stored {
 			begun++
 		}
-		observed = append(observed, incident.observed())
 	}
-	// Incident notifications never fail the scan: the sessions are stored.
-	if err := alerting.ObserveIncidentSessions(projectID, observed, time.Now().UTC()); err != nil {
+	// Incident notifications never fail the scan: the sessions are stored, and
+	// what couldn't be counted stays pending for the next run.
+	if err := observePending(projectID, time.Now().UTC()); err != nil {
 		s.logger.Error("Failed to queue incident notifications",
 			slog.String("projectId", projectID.String()),
 			slog.String("error", err.Error()))
@@ -766,16 +769,36 @@ func (i *incident) signals() []*correlation_core.IncidentSessionSignal {
 	return signals
 }
 
-// observed is what this run added to the incident, as incident notifications
-// see it: they keep their own totals, so signals of earlier runs would count
-// twice.
-func (i *incident) observed() alerting.ObservedSession {
-	added := newSession(i.session.ProjectID, i.groups)
-	return alerting.ObservedSession{
-		ID: i.session.ID, Services: i.session.Services, MonitorID: i.session.MonitorID,
-		ErrorLogs: int(added.ErrorLogs), ErrorSpans: int(added.ErrorSpans),
-		WindowStart: added.WindowStart, WindowEnd: added.WindowEnd, Quiet: i.session.Quiet,
+// observePending tells incident notifications of the signals stored since they
+// last were: this run's, and those of one that stopped, or couldn't tell them,
+// after it had stored its own. They keep their own totals, so each signal is
+// told once.
+func observePending(projectID uuid.UUID, now time.Time) error {
+	for {
+		told, err := observeEarliestPending(projectID, now)
+		if err != nil || told < maxPendingPerTransaction {
+			return err
+		}
 	}
+}
+
+func observeEarliestPending(projectID uuid.UUID, now time.Time) (told int, err error) {
+	repository := correlation_core.GetIncidentSessionRepository()
+	since := now.Add(-maxColdStartLookback - lateLookback)
+	pending, err := repository.PendingSignals(projectID, since, maxPendingPerTransaction)
+	if err != nil {
+		return 0, err
+	}
+	observed := make([]alerting.ObservedSession, 0, len(pending))
+	for _, added := range pending {
+		observed = append(observed, alerting.ObservedSession{
+			ID: added.Session.ID, Services: added.Session.Services, MonitorID: added.Session.MonitorID,
+			ErrorLogs: int(added.ErrorLogs), ErrorSpans: int(added.ErrorSpans),
+			WindowStart: added.From, WindowEnd: added.To, Quiet: added.Session.Quiet,
+		})
+	}
+	return len(pending), alerting.ObserveIncidentSessions(projectID, observed, now,
+		func(tx *gorm.DB) error { return repository.ClearPending(tx, pending) })
 }
 
 // newSession is a session of groups alone. Its ServiceName is the
@@ -830,7 +853,9 @@ func newSignals(projectID uuid.UUID, signals, late []candidateSignal) (fresh, fr
 		return nil, nil, nil
 	}
 	from, to := all[0].OccurredAt, all[0].OccurredAt
+	refs := make([]correlation_core.JSONMap, 0, len(all))
 	for _, sig := range all {
+		refs = append(refs, sig.Ref)
 		if sig.OccurredAt.Before(from) {
 			from = sig.OccurredAt
 		}
@@ -839,7 +864,7 @@ func newSignals(projectID uuid.UUID, signals, late []candidateSignal) (fresh, fr
 		}
 	}
 	seen, err := correlation_core.GetIncidentSessionRepository().
-		StoredSignalKeys(projectID, from.Add(-storedTimePadding), to.Add(storedTimePadding))
+		StoredSignalKeys(projectID, refs, from.Add(-storedTimePadding), to.Add(storedTimePadding))
 	if err != nil {
 		return nil, nil, err
 	}

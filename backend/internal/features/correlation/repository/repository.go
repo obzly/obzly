@@ -2,9 +2,11 @@ package correlation_repository
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"time"
 
 	correlation_core "obzly/internal/features/correlation/core"
@@ -57,6 +59,7 @@ func (r *IncidentSessionRepository) CreateSession(
 
 	return storage.GetDb().Transaction(func(tx *gorm.DB) error {
 		row := sessionRowFromModel(session)
+		row.addPending(signals)
 		if err := tx.Create(&row).Error; err != nil {
 			return fmt.Errorf("failed to create incident session: %w", err)
 		}
@@ -101,6 +104,7 @@ func (r *IncidentSessionRepository) ExtendSession(
 				session.ErrorSpans++
 			}
 		}
+		row.addPending(signals)
 		err = tx.Model(&sessionRow{}).Where("id = ?", sessionID).Updates(map[string]any{
 			"window_start":    session.WindowStart,
 			"window_end":      session.WindowEnd,
@@ -108,6 +112,10 @@ func (r *IncidentSessionRepository) ExtendSession(
 			"error_spans":     session.ErrorSpans,
 			"quiet_seconds":   max(row.QuietSeconds, int(quiet/time.Second)),
 			"trigger_summary": session.Summary(),
+			"pending_logs":    row.PendingLogs,
+			"pending_spans":   row.PendingSpans,
+			"pending_from":    row.PendingFrom,
+			"pending_to":      row.PendingTo,
 		}).Error
 		if err != nil {
 			return fmt.Errorf("failed to extend incident session: %w", err)
@@ -154,16 +162,30 @@ func (r *IncidentSessionRepository) OpenSessions(
 	return sessions, nil
 }
 
+// StoredSignalKeys: see correlation_core.IncidentSessionRepository. The
+// sessions are read one by one (OFFSET 0) and the refs' IN is within IS TRUE
+// so that Postgres joins neither: taking a busy project's signals for a few,
+// it compared each with every session, or (up to version 17) with every ref,
+// for minutes.
 func (r *IncidentSessionRepository) StoredSignalKeys(
-	projectID uuid.UUID, from, to time.Time,
+	projectID uuid.UUID, refs []correlation_core.JSONMap, from, to time.Time,
 ) (map[string]bool, error) {
+	wanted, err := json.Marshal(refs)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal signal refs: %w", err)
+	}
 	var rows []signalRow
-	err := storage.GetDb().Raw(`
-		SELECT s.signal_type, s.signal_ref FROM incident_sessions i
-		JOIN incident_session_signals s ON s.session_id = i.id
-		WHERE i.project_id = ? AND i.window_end >= ? AND i.window_start <= ?
-			AND s.occurred_at >= ? AND s.occurred_at <= ?`,
-		projectID, from, to, from, to).Scan(&rows).Error
+	err = storage.GetDb().Raw(`
+		SELECT s.signal_type, s.signal_ref
+		FROM unnest(ARRAY(
+			SELECT i.id FROM incident_sessions i
+			WHERE i.project_id = ? AND i.window_end >= ? AND i.window_start <= ?)) AS near(id)
+		CROSS JOIN LATERAL (
+			SELECT signal_type, signal_ref FROM incident_session_signals
+			WHERE session_id = near.id AND occurred_at >= ? AND occurred_at <= ?
+				AND (signal_ref IN (SELECT jsonb_array_elements(?::jsonb))) IS TRUE
+			OFFSET 0) s`,
+		projectID, from, to, from, to, string(wanted)).Scan(&rows).Error
 	if err != nil {
 		return nil, fmt.Errorf("failed to list stored incident signals: %w", err)
 	}
@@ -172,6 +194,50 @@ func (r *IncidentSessionRepository) StoredSignalKeys(
 		keys[correlation_core.SignalKey(correlation_core.SignalType(row.SignalType), row.SignalRef)] = true
 	}
 	return keys, nil
+}
+
+func (r *IncidentSessionRepository) PendingSignals(
+	projectID uuid.UUID, since time.Time, limit int,
+) ([]*correlation_core.PendingSignals, error) {
+	var rows []sessionRow
+	err := storage.GetDb().Where("project_id = ? AND pending_to >= ?", projectID, since).
+		Order("pending_from, id").Limit(limit).Find(&rows).Error
+	if err != nil {
+		return nil, fmt.Errorf("failed to list incident sessions with pending signals: %w", err)
+	}
+	pending := make([]*correlation_core.PendingSignals, 0, len(rows))
+	for _, row := range rows {
+		pending = append(pending, &correlation_core.PendingSignals{
+			Session: row.toModel(), ErrorLogs: row.PendingLogs, ErrorSpans: row.PendingSpans,
+			From: row.PendingFrom.UTC(), To: row.PendingTo.UTC(),
+		})
+	}
+	return pending, nil
+}
+
+func (r *IncidentSessionRepository) ClearPending(tx *gorm.DB, counted []*correlation_core.PendingSignals) error {
+	var ids, logs, spans []string
+	var ends []time.Time
+	for _, pending := range counted {
+		ids = append(ids, pending.Session.ID.String())
+		logs = append(logs, strconv.FormatInt(pending.ErrorLogs, 10))
+		spans = append(spans, strconv.FormatInt(pending.ErrorSpans, 10))
+		ends = append(ends, pending.To)
+	}
+	cleared := tx.Exec(`
+		UPDATE incident_sessions s
+		SET pending_logs = 0, pending_spans = 0, pending_from = NULL, pending_to = NULL
+		FROM unnest(?::uuid[], ?::bigint[], ?::bigint[], ?::timestamptz[]) AS counted(id, logs, spans, ends)
+		WHERE s.id = counted.id AND s.pending_logs = counted.logs AND s.pending_spans = counted.spans
+			AND s.pending_to = counted.ends`,
+		storage.TextArray(ids), storage.TextArray(logs), storage.TextArray(spans), storage.TimeArray(ends))
+	if cleared.Error != nil {
+		return fmt.Errorf("failed to clear pending incident signals: %w", cleared.Error)
+	}
+	if cleared.RowsAffected != int64(len(counted)) {
+		return correlation_core.ErrPendingChanged
+	}
+	return nil
 }
 
 func (r *IncidentSessionRepository) ListSessions(

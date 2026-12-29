@@ -668,7 +668,8 @@ tackling that — see Phase 6's implementation notes below.
   its interval plus 5 minutes (15 minutes to 6 hours); `quiet_seconds` keeps the longest one asked for,
   and the API returns it as `quietSeconds`, so the UI knows until when an incident is ongoing.
   Each run also reads the 15 minutes before its watermark again for signals that arrived late, and
-  drops those already stored (by log id, or trace and span id). When that look-back holds more than the
+  drops those already stored (by log id, or trace and span id; Postgres matches them, as an error storm
+  stores millions in 15 minutes). When that look-back holds more than the
   5,000 signals one read returns, the monitors' failed runs and the last 3 minutes are read separately,
   so stored errors can't hide a late signal. A run begins at most 1,000 incidents per project and moves
   the watermark only up to the first group left for the next run: a sender chooses its monitor and
@@ -2427,7 +2428,9 @@ design, project-scoped), `alert_states` (per rule and label fingerprint), `notif
   rule's; Slack uses an attachment coloured by severity/status. Incident notifications:
   `incident_notification_settings` per project and `incident_notifications`, one row per incident
   into which the correlation scanner folds what each run adds to its sessions (the same session, the
-  same monitor, or a shared service, within the quiet period);
+  same monitor, or a shared service, within the quiet period). What a run stores stays in the session's
+  `pending_*` columns until the transaction that counts it, so a worker that stops in between loses no
+  opening;
   crossing min signals or min services queues the opening (top services from the session impact
   query, once), and `quiet_seconds` without a signal end it (15 minutes, up to 6 hours for a monitor
   that runs rarely; `EndQuietIncidents`, end queued once by a guarded

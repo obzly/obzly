@@ -224,13 +224,24 @@ func (s *Service) SaveIncidentNotifications(
 // Signals can arrive after their incident ended here. It then goes on: with
 // no second opening when nobody was told that it ended, else counted from
 // zero, so that it is announced again only if it really continues.
-func ObserveIncidentSessions(projectID uuid.UUID, sessions []ObservedSession, now time.Time) error {
+//
+// counted, when set, runs in the transaction that counts them, or alone when
+// the project wants no notifications.
+func ObserveIncidentSessions(
+	projectID uuid.UUID, sessions []ObservedSession, now time.Time, counted func(tx *gorm.DB) error,
+) error {
 	if len(sessions) == 0 {
 		return nil
 	}
 	settings, err := incidentSettings(storage.GetDb(), projectID)
-	if err != nil || settings == nil || (!settings.NotifyOpen && !settings.NotifyEnd) {
+	if err != nil {
 		return err
+	}
+	if counted == nil {
+		counted = func(*gorm.DB) error { return nil }
+	}
+	if settings == nil || (!settings.NotifyOpen && !settings.NotifyEnd) {
+		return counted(storage.GetDb())
 	}
 	sorted := append([]ObservedSession(nil), sessions...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].WindowStart.Before(sorted[j].WindowStart) })
@@ -294,7 +305,7 @@ func ObserveIncidentSessions(projectID uuid.UUID, sessions []ObservedSession, no
 				return err
 			}
 		}
-		return nil
+		return counted(tx)
 	})
 }
 

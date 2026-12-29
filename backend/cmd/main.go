@@ -2158,7 +2158,7 @@ func runMigrations(log *slog.Logger) {
 
 	err := leaderlock.RunExclusiveBlocking(
 		context.Background(), cache.GetCache(), "db-migrations",
-		2*time.Minute, 3*time.Minute, 500*time.Millisecond,
+		2*time.Minute, 10*time.Minute, 500*time.Millisecond,
 		func(ctx context.Context) error {
 			cmd := exec.CommandContext(ctx, "goose", "up")
 			cmd.Env = append(

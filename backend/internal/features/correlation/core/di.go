@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 )
 
 // activeRepository is set at startup; read it lazily, never during
@@ -34,6 +35,9 @@ var errRepositoryUnavailable = errors.New("correlation storage is unavailable")
 // ErrSessionNotFound: the project has no session with that id.
 var ErrSessionNotFound = errors.New("incident session not found")
 
+// ErrPendingChanged: see IncidentSessionRepository.ClearPending.
+var ErrPendingChanged = errors.New("another worker changed the pending incident signals")
+
 type unavailableRepository struct{}
 
 func (unavailableRepository) CreateSession(*IncidentSession, []*IncidentSessionSignal) error {
@@ -48,8 +52,16 @@ func (unavailableRepository) OpenSessions(uuid.UUID, SessionFilter, SessionFilte
 	return nil, errRepositoryUnavailable
 }
 
-func (unavailableRepository) StoredSignalKeys(uuid.UUID, time.Time, time.Time) (map[string]bool, error) {
+func (unavailableRepository) StoredSignalKeys(uuid.UUID, []JSONMap, time.Time, time.Time) (map[string]bool, error) {
 	return nil, errRepositoryUnavailable
+}
+
+func (unavailableRepository) PendingSignals(uuid.UUID, time.Time, int) ([]*PendingSignals, error) {
+	return nil, errRepositoryUnavailable
+}
+
+func (unavailableRepository) ClearPending(*gorm.DB, []*PendingSignals) error {
+	return errRepositoryUnavailable
 }
 
 func (unavailableRepository) ListSessions(

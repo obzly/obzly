@@ -1173,9 +1173,24 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
     `ObzlyIngestBufferBehind` alert in `deploy/observability/prometheus` warns at 45 minutes; raise it if
     you raised `INGEST_L0_MAX_AGE`.
 - **v1.3.10** - collector options for Karpenter and full nodes, an Endpoints page, and one incident per outage.
-  - **Migration:** one, additive (incident columns and indexes). It rebuilds an index on the stored incident
-    signals, which holds up storing new incidents for about a second per million signals. Workers of the
-    previous version keep working while the pods roll.
+  - **Migrations:** two, additive (incident columns, then indexes). The indexes are built without locking, so
+    the previous version keeps working while the pods roll. The first new pod waits for them: about a second
+    per million stored incident signals, more on a small database. Count them first:
+
+    ```sql
+    SELECT reltuples::bigint FROM pg_class WHERE relname = 'incident_session_signals';
+    ```
+
+    Above 50 million, build the large one by hand before you upgrade, or the startup probe may stop the pod
+    before it is done; the migration keeps an index that is there. Let it finish before the upgrade:
+
+    ```sql
+    CREATE INDEX CONCURRENTLY idx_incident_session_signals_session_occurred
+        ON incident_session_signals (session_id, occurred_at);
+    ```
+
+    Don't upgrade while `pg_dump` or another long transaction runs: building an index waits for it.
+    Incidents pages may show an error once or twice until all `api` pods are replaced.
   - **Incidents:** an outage is now one incident that grows, not one per minute, and a failing synthetic
     monitor's incident is named after the monitor instead of `obzly-probe`. Older incidents stay as they
     were. Upgrade the probes too: they now send how often a monitor runs, which keeps the incident of
@@ -1199,9 +1214,10 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
     name. Single runs stored before go a day after they were last seen; a CronJob that runs less often is
     listed again from its next run. The list holds up to 200 sources of each state (sending, quiet, stopped)
     instead of 200 in all, and the API's `totals` counts them all.
-  - **CPU of `api` and `all` pods:** large SQL queries now follow the pod's CPU limit instead of using a
-    thread for every core of the machine, which made uploads wait. From a 3 CPU limit on, searches and SQL
-    mode also leave one CPU to incoming data. Give `api` more CPU if SQL mode feels slow. SQL panels of
+  - **CPU of `api` and `all` pods:** large queries (searches, SQL mode, traces, metrics) now follow the pod's
+    CPU limit instead of using a thread for every core of the machine, which made uploads wait. From a 3 CPU
+    limit on they also leave one CPU to incoming data. Give `api` more CPU if queries feel slow. If you set
+    `GOMAXPROCS` yourself below the CPUs a pod may use, queries now keep to it: remove it. SQL panels of
     dashboards marked *Keep fast* are refreshed on one thread.
   - **Memory limit larger than the machine:** such a pod now sizes itself for the machine (its memory less a
     quarter, at most 4 GiB), warns at startup and shows it in Settings → Health. SQL queries on it get less

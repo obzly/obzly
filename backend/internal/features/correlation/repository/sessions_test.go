@@ -52,7 +52,7 @@ func Test_ExtendSession_WhenTheSessionIsGoneOrAnotherProjects_ReturnsNotFound(t 
 		correlation_core.ErrSessionNotFound)
 }
 
-func Test_StoredSignalKeys_ReturnsTheProjectsSignalsWithinTheRange(t *testing.T) {
+func Test_StoredSignalKeys_ReturnsOnlyTheAskedOnesOfTheProjectWithinTheRange(t *testing.T) {
 	projectID, otherProjectID := createTestProject(t), createTestProject(t)
 	repo := correlation_repository.New()
 	at := time.Now().UTC()
@@ -68,7 +68,14 @@ func Test_StoredSignalKeys_ReturnsTheProjectsSignalsWithinTheRange(t *testing.T)
 	store(projectID, correlation_core.SignalRefLog("log-before"), correlation_core.SignalTypeLog, at.Add(-time.Hour))
 	store(otherProjectID, correlation_core.SignalRefLog("log-other"), correlation_core.SignalTypeLog, at)
 
-	keys, err := repo.StoredSignalKeys(projectID, at.Add(-time.Minute), at.Add(time.Millisecond))
+	store(projectID, correlation_core.SignalRefLog("log-not-asked"), correlation_core.SignalTypeLog, at)
+
+	keys, err := repo.StoredSignalKeys(projectID, []correlation_core.JSONMap{
+		correlation_core.SignalRefLog("log-1"), correlation_core.SignalRefLog("log-1"),
+		correlation_core.SignalRefSpan("trace-1", "span-1"), correlation_core.SignalRefSpan("trace-1", "span-2"),
+		correlation_core.SignalRefLog("log-before"), correlation_core.SignalRefLog("log-other"),
+		correlation_core.SignalRefLog("log-new"),
+	}, at.Add(-time.Minute), at.Add(time.Millisecond))
 
 	require.NoError(t, err)
 	require.Equal(t, map[string]bool{

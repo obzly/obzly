@@ -158,8 +158,9 @@ func RunAtMostEvery(
 
 // RunExclusiveBlocking polls for name's lock until it is acquired or maxWait elapses,
 // then runs fn and releases. For startup actions every replica must wait for
-// (migrations): the loser waits instead of skipping. fn must be idempotent; this only
-// prevents concurrent runs.
+// (migrations): the loser waits instead of skipping. The lock is renewed while fn runs,
+// but losing it doesn't cancel fn: a migration cut off halfway is worse than two at once.
+// fn must be idempotent.
 func RunExclusiveBlocking(
 	ctx context.Context,
 	client valkey.Client,
@@ -179,6 +180,8 @@ func RunExclusiveBlocking(
 		}
 		if acquired {
 			defer func() { _ = lock.Release(ctx) }()
+			stopRenewing := lock.keepRenewed(ctx, nil)
+			defer stopRenewing()
 			return runObserved(ctx, name, fn)
 		}
 
@@ -202,7 +205,8 @@ func RunUnlocked(ctx context.Context, name string, fn func(ctx context.Context) 
 
 // keepRenewed renews the lock every ttl/3 until the returned stop is
 // called, and calls lost when the lock is taken by another owner or a
-// renewal fails so late that the lease would expire before the next one.
+// renewal fails so late that the lease would expire before the next one. With
+// lost nil it goes on trying instead, for work that isn't cancelled.
 func (l *Lock) keepRenewed(ctx context.Context, lost context.CancelFunc) (stop func()) {
 	interval := max(l.ttl/3, time.Millisecond)
 	done := make(chan struct{})
@@ -224,6 +228,7 @@ func (l *Lock) keepRenewed(ctx context.Context, lost context.CancelFunc) (stop f
 			switch {
 			case err == nil && held:
 				lastRenewed = time.Now()
+			case lost == nil:
 			case err == nil, time.Since(lastRenewed)+interval >= l.ttl:
 				lost()
 				return
