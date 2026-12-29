@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	audit_logs "obzly/internal/features/audit_logs"
 	"obzly/internal/util/logger"
@@ -58,12 +60,12 @@ var (
 	}
 )
 
-// auditToolCall queues an audit entry for a tool call (kind "tool") or a
-// resource read (kind "resource").
+// auditToolCall queues an audit entry for a tool call (kind "tool"), a write
+// that didn't run (kind "write") or a resource read (kind "resource").
 func auditToolCall(
 	kind, name string, userID uuid.UUID, info *auth.TokenInfo, input any, resultBytes int, err error, meta callMeta,
 ) {
-	auditStarted.Do(func() { go drainAuditQueue() })
+	auditStarted.Do(func() { go drainAuditQueue(auditQueue) })
 	entry := toolCallAudit{
 		userID: userID, tokenID: grantIDOf(info), message: toolCallMessage(kind, name, info, input, resultBytes, err),
 		details: callDetails(kind, name, input, resultBytes, err, meta),
@@ -77,8 +79,8 @@ func auditToolCall(
 	}
 }
 
-func drainAuditQueue() {
-	for entry := range auditQueue {
+func drainAuditQueue(queue <-chan toolCallAudit) {
+	for entry := range queue {
 		writeToolCallAudit(entry)
 	}
 }
@@ -93,10 +95,14 @@ func toolCallMessage(kind, name string, info *auth.TokenInfo, input any, resultB
 			}
 		}
 	}
-	parts = append(parts, "arguments sha256:"+argumentsDigest(input))
+	if names, ok := input.(argumentNames); !ok {
+		parts = append(parts, "arguments sha256:"+argumentsDigest(input))
+	} else if len(names) > 0 {
+		parts = append(parts, "arguments "+strings.Join(names, " "))
+	}
 	outcome := fmt.Sprintf("ok, %d bytes returned", resultBytes)
 	if err != nil {
-		outcome = "failed"
+		outcome = "failed (" + failureKind(err) + ")"
 		var api *apiError
 		switch {
 		case isScopeError(err):
@@ -109,7 +115,11 @@ func toolCallMessage(kind, name string, info *auth.TokenInfo, input any, resultB
 	if info != nil {
 		caller = callerFrom(info).describe()
 	}
-	return fmt.Sprintf("MCP %s %s by %s: %s; %s", kind, name, caller, strings.Join(parts, ", "), outcome)
+	said := outcome
+	if len(parts) > 0 {
+		said = strings.Join(parts, ", ") + "; " + outcome
+	}
+	return fmt.Sprintf("MCP %s %s by %s: %s", kind, name, caller, said)
 }
 
 // argumentsDigest identifies the arguments (to match calls) without them.
@@ -158,16 +168,26 @@ func callDetails(kind, name string, input any, resultBytes int, err error, meta 
 	return details
 }
 
-// clientName is the name the MCP client gave when it connected (its
-// clientInfo), "" when unknown.
-func clientName(session *mcp.ServerSession) string {
-	if session == nil {
-		return ""
+// clientName is the name the MCP client gives itself (its clientInfo). Before
+// protocol 2026-07-28 only initialize carries it, which a stateless server
+// doesn't remember: then it is the User-Agent up to its comment. Characters
+// that don't show are left out.
+func clientName(session *mcp.ServerSession, header http.Header) string {
+	name := ""
+	if session != nil {
+		if params := session.InitializeParams(); params != nil && params.ClientInfo != nil {
+			name = params.ClientInfo.Name
+		}
 	}
-	if params := session.InitializeParams(); params != nil && params.ClientInfo != nil {
-		return params.ClientInfo.Name
+	if strings.TrimSpace(name) == "" {
+		name, _, _ = strings.Cut(header.Get("User-Agent"), "(")
 	}
-	return ""
+	return strings.TrimSpace(strings.Map(func(r rune) rune {
+		if !unicode.IsPrint(r) {
+			return -1
+		}
+		return r
+	}, strings.ToValidUTF8(name, "")))
 }
 
 // grantIDOf is the token (or OAuth grant) an entry is listed under.

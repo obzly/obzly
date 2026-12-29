@@ -4,13 +4,13 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
-	"errors"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"obzly/internal/cache"
+	logs_queryjobs "obzly/internal/features/logs/queryjobs"
 	"obzly/internal/util/logger"
 
 	"github.com/google/uuid"
@@ -34,8 +34,8 @@ const (
 
 var (
 	shortQueryIDPattern = regexp.MustCompile(`^q_[A-Za-z0-9]{12}$`)
-	errQueryIDExpired   = errors.New("unknown or expired queryId - results are kept for a limited time; run the " +
-		"query again")
+	errQueryIDExpired   = &callError{kind: kindQueryID, message: "unknown or expired queryId - results are kept " +
+		"for a limited time; run the query again"}
 )
 
 // issueQueryID names a job's handle with a short id: the id the job already
@@ -84,7 +84,11 @@ func resolveQueryID(ctx context.Context, userID uuid.UUID, queryID string) (quer
 	}
 	ctx, cancel := context.WithTimeout(ctx, handleStoreTimeout)
 	defer cancel()
-	return loadHandle(ctx, userID, queryID)
+	handle, err := loadHandle(ctx, userID, queryID)
+	if err == nil {
+		noteJob(ctx, &logs_queryjobs.JobDTO{ID: handle.Job})
+	}
+	return handle, err
 }
 
 // encodeJobCursor is a cursor into a job's kept rows: its short queryId and
@@ -114,7 +118,8 @@ func loadHandle(ctx context.Context, userID uuid.UUID, queryID string) (queryHan
 		return queryHandle{}, errQueryIDExpired
 	}
 	if err != nil {
-		return queryHandle{}, errors.New("could not read this queryId right now - retry in a few seconds")
+		return queryHandle{}, &callError{kind: kindInternal,
+			message: "could not read this queryId right now - retry in a few seconds"}
 	}
 	var handle queryHandle
 	if json.Unmarshal([]byte(raw), &handle) != nil || !validHandle(handle) {

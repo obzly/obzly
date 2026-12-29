@@ -18,7 +18,7 @@ func (c *HealthcheckController) RegisterRoutes(router *gin.RouterGroup) {
 
 // CheckHealth
 // @Summary Check system health
-// @Description Check if the system is healthy by testing database connection
+// @Description For uptime monitors: 503 while Postgres doesn't answer within a second or the disk is over 95% full. The database's answer is shared for 3 seconds. Not for liveness probes, which would restart every replica during a database outage, nor for load balancers: use /system/live and /system/ready.
 // @Tags system/health
 // @Produce json
 // @Success 200 {object} HealthcheckResponse
@@ -42,7 +42,7 @@ func (c *HealthcheckController) CheckHealth(ctx *gin.Context) {
 
 // CheckReady
 // @Summary Check readiness to receive traffic
-// @Description Kubernetes readiness probe: 503 as soon as the process receives SIGTERM, so the load balancer stops sending it requests while it drains; otherwise the same database and disk checks as /system/health
+// @Description Kubernetes readiness probe: 503 as soon as the process receives SIGTERM, so the load balancer stops sending it requests while it drains; otherwise the disk check of /system/health. It doesn't check the database: all replicas share it, and ingest goes on without it for a while.
 // @Tags system/health
 // @Produce json
 // @Success 200 {object} HealthcheckResponse

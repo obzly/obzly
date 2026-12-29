@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
+	"github.com/valkey-io/valkey-go"
 )
 
 // Compressed and plain batches of one project, as after an upgrade: the brokers
@@ -136,22 +138,13 @@ func Test_PackPayload_OnlyWhenOpenAndSmaller(t *testing.T) {
 // soon as one that can't shows up (a rollback).
 func Test_CompressionGate_OpensOnlyOnceEveryWorkerReadsAndClosesForAnOldOne(t *testing.T) {
 	ctx := context.Background()
-	client := cache.GetCache()
-	scopes := []string{uuid.NewString(), uuid.NewString()}
-	register := func(key, worker string, at time.Time) {
-		require.NoError(t, client.Do(ctx, client.B().Zadd().Key(key).ScoreMember().
-			ScoreMember(float64(at.UnixMilli()), worker).Build()).Error())
-		require.NoError(t, client.Do(ctx, client.B().Expire().Key(key).Seconds(120).Build()).Error())
-	}
+	site := newGateSite()
+	scopes := site.scopes
 	heartbeat := func(at time.Time, scope string, worker string, reads bool) {
-		if reads {
-			register(readersKeyBase+scope, worker, at)
-		}
-		register(membersKeyBase+scope, worker, at)
+		site.heartbeat(t, at, scope, worker, reads)
 	}
 	apiReads := true
-	gate := NewCompressionGate(client, func(context.Context) (bool, error) { return apiReads, nil }, discardLog())
-	gate.scopes = scopes
+	gate := site.gate(func(context.Context) (bool, error) { return apiReads, nil })
 	now := time.Now().UTC()
 	check := func(at time.Time) bool {
 		gate.check(ctx, at)
@@ -194,7 +187,7 @@ func Test_CompressionGate_OpensOnlyOnceEveryWorkerReadsAndClosesForAnOldOne(t *t
 // Valkey not answering says nothing about the workers: the last answer holds
 // for as long as a worker's lease would, then batches go out plain.
 func Test_CompressionGate_ValkeyUnreachable_ClosesAfterALease(t *testing.T) {
-	gate := NewCompressionGate(cache.GetCache(), everyReplicaReads, discardLog())
+	gate := newGateSite().gate(everyReplicaReads)
 	now := time.Now().UTC()
 	gate.checkedAt, gate.since = now, now.Add(-time.Hour)
 	gate.open.Store(true)
@@ -205,6 +198,183 @@ func Test_CompressionGate_ValkeyUnreachable_ClosesAfterALease(t *testing.T) {
 	require.True(t, gate.open.Load())
 	gate.check(gone, now.Add(leaseTicks*gate.tick))
 	require.False(t, gate.open.Load())
+}
+
+// The autoscaler's new pods used to publish plain JSON for ten minutes each, on
+// a Site that had settled long ago.
+func Test_CompressionGate_NewReplicaOfASettledSite_CompressesAtOnce(t *testing.T) {
+	ctx := context.Background()
+	site := newGateSite()
+	now := time.Now().UTC()
+	site.heartbeatAll(t, now, "worker", true)
+
+	first := site.gate(everyReplicaReads)
+	first.check(ctx, now)
+	require.False(t, first.open.Load(), "nobody can say how long, as next to v1.3.9 replicas")
+	first.since = now.Add(-time.Hour)
+	first.check(ctx, now)
+	require.True(t, first.open.Load())
+
+	second := site.gate(everyReplicaReads)
+	second.check(ctx, now)
+	require.True(t, second.open.Load())
+	require.WithinDuration(t, first.since, second.since, 5*time.Second)
+
+	ttl, err := site.valkey.Do(ctx, site.valkey.B().Pttl().Key(site.settledKey).Build()).AsInt64()
+	require.NoError(t, err)
+	require.Positive(t, ttl)
+	require.LessOrEqual(t, ttl, (leaseTicks * second.tick).Milliseconds(),
+		"with INGEST_COMPRESSION=off or older versions everywhere nobody watches, so the time must run out")
+	site.forget(t, site.settledKey)
+	third := site.gate(everyReplicaReads)
+	third.check(ctx, now)
+	require.False(t, third.open.Load())
+}
+
+// A rollout that starts again, or a rollback: one replica seeing a reader that
+// can't is enough for every later replica to wait, also when one that hasn't
+// seen it yet reports the old time in between.
+func Test_CompressionGate_UnableReaderSeenByOneReplica_NewReplicasWaitAgain(t *testing.T) {
+	ctx := context.Background()
+	for name, unable := range map[string]func(*testing.T, *gateSite, time.Time) *CompressionGate{
+		"worker": func(t *testing.T, site *gateSite, now time.Time) *CompressionGate {
+			site.heartbeat(t, now, site.scopes[1], "old", false)
+			return site.gate(everyReplicaReads)
+		},
+		"api replica": func(_ *testing.T, site *gateSite, _ time.Time) *CompressionGate {
+			return site.gate(noReplicaReads)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			site := newGateSite()
+			now := time.Now().UTC()
+			site.heartbeatAll(t, now, "worker", true)
+			settled := site.gate(everyReplicaReads)
+			settled.since = now.Add(-time.Hour)
+			settled.check(ctx, now)
+			require.True(t, settled.open.Load())
+
+			witness := unable(t, site, now)
+			witness.check(ctx, now)
+			require.False(t, witness.open.Load())
+			settled.shareSettled(ctx, now)
+
+			for _, scope := range site.scopes {
+				site.forget(t, membersKeyBase+scope)
+			}
+			site.heartbeatAll(t, now, "worker", true)
+			later := site.gate(everyReplicaReads)
+			later.check(ctx, now)
+			require.False(t, later.open.Load())
+			require.WithinDuration(t, now, later.since, 5*time.Second)
+		})
+	}
+}
+
+// A replaced Valkey is empty until the workers register again: replicas that
+// compress go on, and pass on for how long they have watched. A new one waits
+// until they did.
+func Test_CompressionGate_ValkeyReplaced_StaysOpenAndSharesTheTimeAgain(t *testing.T) {
+	ctx := context.Background()
+	site := newGateSite()
+	now := time.Now().UTC()
+	settled := site.gate(everyReplicaReads)
+	settled.since = now.Add(-time.Hour)
+	site.heartbeatAll(t, now, "worker", true)
+	settled.check(ctx, now)
+	require.True(t, settled.open.Load())
+
+	site.forget(t, site.settledKey)
+	for _, scope := range site.scopes {
+		site.forget(t, membersKeyBase+scope)
+		site.forget(t, readersKeyBase+scope)
+	}
+	settled.check(ctx, now.Add(settled.tick))
+	require.True(t, settled.open.Load(), "no workers yet says nothing about them")
+	started := site.gate(everyReplicaReads)
+	started.check(ctx, now)
+	require.False(t, started.open.Load())
+
+	site.heartbeatAll(t, now, "worker", true)
+	started.check(ctx, now)
+	require.False(t, started.open.Load())
+	settled.check(ctx, now)
+	require.True(t, settled.open.Load())
+	started.check(ctx, now)
+	require.True(t, started.open.Load(), "its short time didn't replace the long one")
+
+	for _, scope := range site.scopes {
+		site.forget(t, membersKeyBase+scope)
+	}
+	settled.check(ctx, now.Add(leaseTicks*settled.tick))
+	require.False(t, settled.open.Load(), "none for a lease")
+}
+
+// No workers for one signal must not hide a reader that is known not to be able.
+func Test_CompressionGate_ValkeyReplacedDuringARollback_ClosesAtOnce(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	open := func(gate *CompressionGate) *CompressionGate {
+		gate.checkedAt, gate.since = now, now.Add(-time.Hour)
+		gate.open.Store(true)
+		return gate
+	}
+	site := newGateSite()
+	site.heartbeat(t, now, site.scopes[1], "old", false)
+	gate := open(site.gate(everyReplicaReads))
+	gate.check(ctx, now)
+	require.False(t, gate.open.Load(), "an old worker of the second signal")
+
+	gate = open(newGateSite().gate(noReplicaReads))
+	gate.check(ctx, now)
+	require.False(t, gate.open.Load(), "an old api replica")
+}
+
+// Replicas compare ages by Valkey's clock, never each other's times.
+func Test_CompressionGate_ReplicasWithDifferentClocks_ShareTheAge(t *testing.T) {
+	ctx := context.Background()
+	for _, apart := range []time.Duration{-time.Hour, time.Hour} {
+		site := newGateSite()
+		slow, fast := site.gate(everyReplicaReads), site.gate(everyReplicaReads)
+		now := time.Now().UTC()
+		slow.since = now.Add(-3 * time.Minute)
+		slow.shareSettled(ctx, now)
+		fast.since = now.Add(apart)
+		fast.shareSettled(ctx, now.Add(apart))
+		require.WithinDuration(t, now.Add(apart-3*time.Minute), fast.since, 5*time.Second)
+	}
+}
+
+// Replicas checking at once while an old worker comes: all close, and none
+// brings the old time back.
+func Test_CompressionGate_ManyReplicasWhileAnOldWorkerJoins_AllClose(t *testing.T) {
+	ctx := context.Background()
+	site := newGateSite()
+	now := time.Now().UTC()
+	site.heartbeatAll(t, now, "worker", true)
+	gates := make([]*CompressionGate, 8)
+	for i := range gates {
+		gates[i] = site.gate(everyReplicaReads)
+		gates[i].since = now.Add(-time.Hour)
+	}
+	var running sync.WaitGroup
+	for _, gate := range gates {
+		running.Go(func() {
+			for range 20 {
+				gate.check(ctx, now)
+			}
+		})
+	}
+	site.heartbeat(t, now, site.scopes[0], "old", false)
+	running.Wait()
+	for _, gate := range gates {
+		gate.check(ctx, now)
+		require.False(t, gate.open.Load())
+	}
+	later := site.gate(everyReplicaReads)
+	later.since = now
+	later.shareSettled(ctx, now)
+	require.WithinDuration(t, now, later.since, 10*time.Second)
 }
 
 // A real shard runner registers as a reader, or no gate would ever open.
@@ -222,6 +392,50 @@ func Test_ShardRunner_RegistersAsAReaderOfCompressedBatches(t *testing.T) {
 }
 
 func everyReplicaReads(context.Context) (bool, error) { return true, nil }
+
+func noReplicaReads(context.Context) (bool, error) { return false, nil }
+
+// gateSite is a Site's keys in the shared test Valkey, under names of its own.
+type gateSite struct {
+	valkey     valkey.Client
+	scopes     []string
+	settledKey string
+}
+
+func newGateSite() *gateSite {
+	return &gateSite{cache.GetCache(), []string{uuid.NewString(), uuid.NewString()}, settledKey + ":" + uuid.NewString()}
+}
+
+func (s *gateSite) gate(replicas func(context.Context) (bool, error)) *CompressionGate {
+	gate := NewCompressionGate(s.valkey, replicas, discardLog())
+	gate.scopes, gate.settledKey = s.scopes, s.settledKey
+	return gate
+}
+
+func (s *gateSite) heartbeatAll(t *testing.T, at time.Time, worker string, reads bool) {
+	t.Helper()
+	for _, scope := range s.scopes {
+		s.heartbeat(t, at, scope, worker, reads)
+	}
+}
+
+func (s *gateSite) heartbeat(t *testing.T, at time.Time, scope, worker string, reads bool) {
+	t.Helper()
+	keys := []string{membersKeyBase + scope}
+	if reads {
+		keys = []string{readersKeyBase + scope, membersKeyBase + scope}
+	}
+	for _, key := range keys {
+		require.NoError(t, s.valkey.Do(context.Background(), s.valkey.B().Zadd().Key(key).ScoreMember().
+			ScoreMember(float64(at.UnixMilli()), worker).Build()).Error())
+		require.NoError(t, s.valkey.Do(context.Background(), s.valkey.B().Expire().Key(key).Seconds(120).Build()).Error())
+	}
+}
+
+func (s *gateSite) forget(t *testing.T, key string) {
+	t.Helper()
+	require.NoError(t, s.valkey.Do(context.Background(), s.valkey.B().Del().Key(key).Build()).Error())
+}
 
 func BenchmarkPackPayload(b *testing.B) {
 	for _, rows := range []int{20, 400, 3000} {

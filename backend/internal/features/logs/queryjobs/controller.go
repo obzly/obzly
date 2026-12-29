@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strconv"
 
+	logs_core "obzly/internal/features/logs/core"
 	users_models "obzly/internal/features/users/models"
 
 	"github.com/gin-gonic/gin"
@@ -27,7 +28,7 @@ func (c *QueryJobController) RegisterRoutes(router *gin.RouterGroup) {
 
 // StartJob
 // @Summary Start a long-running log search, SQL query or insight
-// @Description Runs a search or a SQL query in the background (up to QUERY_JOB_TIMEOUT_SECONDS) and keeps up to 100,000 rows, at most QUERY_JOB_RESULT_MAX_MB, for QUERY_JOB_RESULT_TTL_MINUTES. The kinds patterns, pattern_trends, explain, volume, health_map, trace_summary, service_errors, service_map, promql and web_analytics run that route's query with request as its body (service_map: from, to; web_analytics: from, to, sources, host) and keep its answer as result (at most 16 MiB). Waits up to waitSeconds (at most 20) and returns the job: its rows' first page (limit) or its result when it finished, else its status and progress. The same request (same kind and dedupKey, or the same request without dedupKey) while the user's job for it is queued or running returns that job (reused), as does one done at most reuseSeconds ago. A job nobody read within QUERY_JOB_ORPHAN_SECONDS of its start is stopped. 429 when the user already has QUERY_JOBS_PER_USER queries queued or running, or their kept results reach QUERY_JOB_RESULTS_PER_USER_MB; 503 when this server's kept results reach QUERY_JOB_RESULTS_TOTAL_MB.
+// @Description Runs a search or a SQL query in the background (up to QUERY_JOB_TIMEOUT_SECONDS) and keeps up to 100,000 rows, at most QUERY_JOB_RESULT_MAX_MB, for QUERY_JOB_RESULT_TTL_MINUTES. The kinds patterns, pattern_trends, explain, volume, health_map, trace_summary, service_errors, service_map, promql and web_analytics run that route's query with request as its body (service_map: from, to; web_analytics: from, to, sources, host) and keep its answer as result (at most 16 MiB). Waits up to waitSeconds (at most 20) and returns the job: its rows' first page (limit) or its result when it finished, else its status and progress. The same request (same kind and dedupKey, or the same request without dedupKey) while the user's job for it is queued or running returns that job (reused), as does one done at most reuseSeconds ago. A job nobody read within QUERY_JOB_ORPHAN_SECONDS of its start is stopped. 429 when the user already has QUERY_JOBS_PER_USER queries queued or running (code TOO_MANY_QUERY_JOBS), or their kept results reach QUERY_JOB_RESULTS_PER_USER_MB (code QUERY_RESULT_QUOTA); 503 when this server is restarting (code SERVER_RESTARTING) or its kept results reach QUERY_JOB_RESULTS_TOTAL_MB.
 // @Tags logs-query
 // @Accept json
 // @Produce json
@@ -165,15 +166,20 @@ func (c *QueryJobController) userAndProject(ctx *gin.Context) (*users_models.Use
 func (c *QueryJobController) fail(ctx *gin.Context, err error) {
 	status := http.StatusInternalServerError
 	message := "Query job failed"
+	code := ""
 	switch {
 	case errors.Is(err, ErrNotFound):
 		status, message = http.StatusNotFound, err.Error()
 	case errors.Is(err, ErrForbidden):
 		status, message = http.StatusForbidden, err.Error()
-	case errors.Is(err, ErrStopping), errors.Is(err, ErrDiskQuota), errors.Is(err, errResultSaving):
+	case errors.Is(err, ErrStopping):
+		status, message, code = http.StatusServiceUnavailable, err.Error(), logs_core.ErrorServerRestarting
+	case errors.Is(err, ErrDiskQuota), errors.Is(err, errResultSaving):
 		status, message = http.StatusServiceUnavailable, err.Error()
-	case errors.Is(err, ErrTooManyJobs), errors.Is(err, ErrUserQuota):
-		status, message = http.StatusTooManyRequests, err.Error()
+	case errors.Is(err, ErrTooManyJobs):
+		status, message, code = http.StatusTooManyRequests, err.Error(), logs_core.ErrorTooManyQueryJobs
+	case errors.Is(err, ErrUserQuota):
+		status, message, code = http.StatusTooManyRequests, err.Error(), logs_core.ErrorQueryResultQuota
 	case errors.Is(err, ErrNotDone):
 		status, message = http.StatusConflict, err.Error()
 	case errors.Is(err, errResultGone):
@@ -181,11 +187,15 @@ func (c *QueryJobController) fail(ctx *gin.Context, err error) {
 	case errors.Is(err, ErrInvalidRequest), errors.Is(err, ErrNotRows), isInvalidQuery(err):
 		status, message = http.StatusBadRequest, err.Error()
 	default:
-		if text, code := describe(err, false, false); code != http.StatusInternalServerError {
-			status, message = code, text
+		if text, described := describe(err, false, false); described != http.StatusInternalServerError {
+			status, message = described, text
 		} else {
 			c.service.logger.Error("query job request failed", "error", err)
 		}
 	}
-	ctx.JSON(status, gin.H{"error": message})
+	body := gin.H{"error": message}
+	if code != "" {
+		body["code"] = code
+	}
+	ctx.JSON(status, body)
 }

@@ -312,7 +312,7 @@ metadata:
     alb.ingress.kubernetes.io/target-type: ip # the chart's Service is ClusterIP
     alb.ingress.kubernetes.io/listen-ports: '[{"HTTPS":443}]'
     alb.ingress.kubernetes.io/certificate-arn: <your certificate>
-    alb.ingress.kubernetes.io/healthcheck-path: /api/v1/system/health
+    alb.ingress.kubernetes.io/healthcheck-path: /api/v1/system/ready # not /system/health: it fails on every pod while Postgres is down
 spec:
   ingressClassName: alb
   # No defaultBackend and no rule without a host: other names must not reach Obzly.

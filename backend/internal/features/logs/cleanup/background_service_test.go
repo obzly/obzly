@@ -1,12 +1,20 @@
 package logs_cleanup
 
 import (
+	"bytes"
 	"fmt"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
 	logs_core "obzly/internal/features/logs/core"
+	projects_controllers "obzly/internal/features/projects/controllers"
 	projects_models "obzly/internal/features/projects/models"
+	projects_services "obzly/internal/features/projects/services"
+	projects_testing "obzly/internal/features/projects/testing"
+	users_enums "obzly/internal/features/users/enums"
+	users_testing "obzly/internal/features/users/testing"
 	"obzly/internal/storage"
 
 	"github.com/google/uuid"
@@ -56,6 +64,30 @@ func Test_EnforceProjectQuotas_RateLimitingOff_DeletesNothing(t *testing.T) {
 	stats, err := logs_core.GetLogCoreRepository().GetProjectLogStats(projectID)
 	require.NoError(t, err)
 	require.EqualValues(t, 4, stats.TotalLogs)
+}
+
+// It said "Retention cleanup completed" every minute for any project with a
+// retention setting: half of a Site's log.
+func Test_EnforceAllProjectsRetention_NothingDeleted_LogsNothing(t *testing.T) {
+	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
+	router := projects_testing.CreateTestRouter(projects_controllers.GetProjectController())
+	project := projects_testing.CreateTestProjectWithoutPlan("Retention "+uuid.NewString()[:8], owner, router)
+	projects_testing.UpdateProject(
+		project, &projects_models.Project{Name: project.Name, MaxLogsLifeDays: 7}, owner.Token, router)
+	storeSegments(t, project.ID, time.Now().UTC().Add(-time.Hour), "checkout")
+	var out bytes.Buffer
+	service := &LogCleanupBackgroundService{
+		projectService: projects_services.GetProjectService(),
+		logger:         slog.New(slog.NewTextHandler(&out, nil)),
+	}
+
+	require.NoError(t, service.enforceAllProjectsRetention())
+
+	// Other packages' tests share the database, so a pass may find their old
+	// segments: then it names how many went.
+	if strings.Contains(out.String(), "Retention cleanup completed") {
+		require.Regexp(t, `segmentsDeleted=[1-9]`, out.String())
+	}
 }
 
 // storeSegments writes one 2-row segment per service, an hour apart.

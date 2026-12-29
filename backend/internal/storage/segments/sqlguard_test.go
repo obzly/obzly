@@ -2,7 +2,9 @@ package segments_test
 
 import (
 	"database/sql"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"obzly/internal/storage/segments"
 
@@ -216,6 +218,40 @@ func Test_ParsesAsSingleSelect_UsesDuckDBParser(t *testing.T) {
 		"SELECT * FROM logs WHERE message = 'unterminated",
 	} {
 		assert.Error(t, segments.ParsesAsSingleSelect(db, statement), "expected %q to be rejected", statement)
+	}
+}
+
+// DuckDB counts characters, not bytes, so the caret must too.
+func Test_ParsesAsSingleSelect_SyntaxError_PointsAtItsPlace(t *testing.T) {
+	db, err := sql.Open("duckdb", "")
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	const quoteHint = " - put double quotes around a name that is an SQL keyword"
+
+	for statement, want := range map[string]string{
+		"SELECT level end FROM logs": `Parser Error: syntax error at or near "end" (line 1, column 14)` + quoteHint +
+			"\n\nLINE 1: SELECT level end FROM logs\n                     ^",
+		"SELECT 'é日本👩', level end FROM logs": `Parser Error: syntax error at or near "end" (line 1, column 22)` +
+			quoteHint + "\n\nLINE 1: SELECT 'é日本👩', level end FROM logs\n" + strings.Repeat(" ", 8+21) + "^",
+		"SELECT level\nFROM logs\n\tWHERE WHERE\nLIMIT 1": `Parser Error: syntax error at or near "WHERE" (line 3, column 8)` +
+			quoteHint + "\n\nLINE 3:  WHERE WHERE\n               ^",
+		"SELECT (1": "Parser Error: syntax error at end of input (line 1, column 10)\n\nLINE 1: SELECT (1\n                 ^",
+	} {
+		assert.EqualError(t, segments.ParsesAsSingleSelect(db, statement, "logs"), want)
+	}
+
+	long := "SELECT '" + strings.Repeat("日", 5000) + "' x y, '" + strings.Repeat("é", 5000) + "' FROM logs"
+	err = segments.ParsesAsSingleSelect(db, long, "logs")
+	require.ErrorContains(t, err, "日' x y, 'é")
+	assert.Less(t, utf8.RuneCountInString(err.Error()), 350)
+	assert.True(t, utf8.ValidString(err.Error()))
+	lines := strings.Split(err.Error(), "\n")
+	assert.Equal(t, 'y', []rune(lines[2])[len(lines[3])-1], "the caret is under the token")
+
+	for _, character := range []string{"a", "é"} {
+		err = segments.ParsesAsSingleSelect(db, "SELECT 1 x '"+strings.Repeat(character, 5000)+"'", "logs")
+		require.ErrorContains(t, err, "Parser Error: syntax error at or near")
+		assert.Less(t, utf8.RuneCountInString(err.Error()), 450, "a long token is cut too")
 	}
 }
 

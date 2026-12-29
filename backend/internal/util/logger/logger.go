@@ -6,7 +6,6 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"time"
 )
 
 var (
@@ -17,7 +16,7 @@ var (
 // GetLogger returns a singleton slog.Logger that logs to the console
 func GetLogger() *slog.Logger {
 	once.Do(func() {
-		loggerInstance = newLogger(output())
+		loggerInstance = New(output())
 
 		loggerInstance.Info("Text structured logger initialized")
 	})
@@ -25,16 +24,14 @@ func GetLogger() *slog.Logger {
 	return loggerInstance
 }
 
-func newLogger(out io.Writer) *slog.Logger {
+// New is the app's logger writing to out.
+func New(out io.Writer) *slog.Logger {
 	return slog.New(slog.NewTextHandler(out, &slog.HandlerOptions{
 		Level: slog.LevelInfo,
-		ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
-			switch a.Key {
-			case slog.TimeKey:
-				a.Value = slog.StringValue(time.Now().Format("2006/01/02 15:04:05"))
-				return a
-			case slog.LevelKey:
-				return slog.Attr{}
+		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+			// The text handler writes a time as RFC3339, in its own zone.
+			if a.Value.Kind() == slog.KindTime {
+				return slog.Time(a.Key, a.Value.Time().UTC())
 			}
 			return cleanAttr(a)
 		},

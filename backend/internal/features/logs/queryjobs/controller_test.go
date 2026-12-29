@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,6 +24,7 @@ import (
 	users_middleware "obzly/internal/features/users/middleware"
 	users_services "obzly/internal/features/users/services"
 	users_testing "obzly/internal/features/users/testing"
+	"obzly/internal/query"
 	"obzly/internal/storage/segments"
 	"obzly/internal/util/logger"
 	test_utils "obzly/internal/util/testing"
@@ -292,6 +294,19 @@ func Test_JobOverTheUsersLimit_QueuedJobsCount_IsRefused(t *testing.T) {
 		StartJobRequestDTO{Kind: KindSearch, Search: &logs_core.LogQueryRequestDTO{TimeRange: lastHour()}},
 		http.StatusTooManyRequests)
 	assert.Contains(t, string(response.Body), "queued or running")
+	assert.Contains(t, string(response.Body), `"code":"`+logs_core.ErrorTooManyQueryJobs+`"`)
+}
+
+func Test_Start_WhileTheServerRestarts_IsRefusedWithItsCode(t *testing.T) {
+	site := newSite(t)
+	owner, projectID := site.seededProject(t, 1)
+	site.replicas[0].service.StopAccepting()
+
+	response := test_utils.MakePostRequest(t, site.replicas[0].router, jobsPath(projectID), "Bearer "+owner.Token,
+		StartJobRequestDTO{Kind: KindSearch, Search: &logs_core.LogQueryRequestDTO{TimeRange: lastHour()}},
+		http.StatusServiceUnavailable)
+
+	assert.Contains(t, string(response.Body), `"code":"`+logs_core.ErrorServerRestarting+`"`)
 }
 
 func Test_Admit_ParallelStarts_NeverPassTheLimit(t *testing.T) {
@@ -368,9 +383,10 @@ func Test_Start_WhenTheUsersKeptResultsAreFull_IsRefused(t *testing.T) {
 	})
 	require.Equal(t, StatusDone, job.Status, job.Error)
 
-	test_utils.MakePostRequest(t, site.replicas[0].router, jobsPath(projectID), "Bearer "+owner.Token,
+	refused := test_utils.MakePostRequest(t, site.replicas[0].router, jobsPath(projectID), "Bearer "+owner.Token,
 		StartJobRequestDTO{Kind: KindSearch, Search: &logs_core.LogQueryRequestDTO{TimeRange: lastHour()}},
 		http.StatusTooManyRequests)
+	assert.Contains(t, string(refused.Body), `"code":"`+logs_core.ErrorQueryResultQuota+`"`)
 
 	test_utils.MakeDeleteRequest(t, site.replicas[0].router, jobsPath(projectID)+"/"+job.ID,
 		"Bearer "+owner.Token, http.StatusOK)
@@ -455,6 +471,111 @@ func Test_ExpireResults_DeletesOldObjectsAndLocalCopies(t *testing.T) {
 	assert.False(t, exists)
 	_, err = os.Stat(service.results.localPath(projectID, job.ID))
 	assert.True(t, os.IsNotExist(err))
+}
+
+// A mistake over the kept rows reads as in SQL mode: the kind, the column and
+// a hint, never the (here 3,000-character) value.
+func Test_SQLOverResult_ValueThatDoesNotConvert_IsNotQuoted(t *testing.T) {
+	site := newSite(t)
+	owner, projectID := site.seededProject(t, 2)
+	job := site.start(t, owner, projectID, StartJobRequestDTO{
+		Kind: KindSQL, WaitSeconds: 20,
+		SQL: &logs_core.ExecuteSQLQueryRequestDTO{
+			SQL: "SELECT repeat('secret', 500) AS note FROM logs", TimeRange: lastHour()},
+	})
+	require.Equal(t, StatusDone, job.Status, job.Error)
+
+	for statement, want := range map[string][]string{
+		"SELECT CAST(note AS INTEGER) FROM result": {
+			"invalid query: Conversion Error: Could not convert a value of column note to INT32", "TRY_CAST"},
+		"SELECT nte FROM result":      {"invalid query: Binder Error", `"note"`},
+		"SELECT note end FROM result": {"invalid query: Parser Error", "line 1, column 13"},
+	} {
+		var answer struct {
+			Error string `json:"error"`
+		}
+		test_utils.MakePostRequestAndUnmarshal(t, site.replicas[0].router, jobsPath(projectID)+"/"+job.ID+"/sql",
+			"Bearer "+owner.Token, ResultSQLRequestDTO{SQL: statement}, http.StatusBadRequest, &answer)
+		for _, part := range want {
+			assert.Contains(t, answer.Error, part)
+		}
+		assert.NotContains(t, answer.Error, "secret")
+		assert.NotContains(t, answer.Error, "fields")
+		assert.Less(t, len(answer.Error), 500)
+	}
+}
+
+// The driver's own errors were answered 500 "Query job failed".
+func Test_SQLOverResult_WhatTheDriverCannotDo_IsABadRequest(t *testing.T) {
+	site := newSite(t)
+	owner, projectID := site.seededProject(t, 2)
+	job := site.start(t, owner, projectID, StartJobRequestDTO{
+		Kind: KindSQL, WaitSeconds: 20,
+		SQL: &logs_core.ExecuteSQLQueryRequestDTO{SQL: "SELECT level, count(*) * 100.0 / 0 AS rate FROM logs GROUP BY 1",
+			TimeRange: lastHour()},
+	})
+	require.Equal(t, StatusDone, job.Status, job.Error)
+
+	answer := test_utils.MakePostRequest(t, site.replicas[0].router, jobsPath(projectID)+"/"+job.ID+"/sql",
+		"Bearer "+owner.Token, ResultSQLRequestDTO{SQL: "SELECT rate, 'nan'::DOUBLE FROM result LIMIT 1"}, http.StatusOK)
+	assert.Contains(t, string(answer.Body), "[null,null]", "JSON has no NaN or infinity")
+
+	for statement, want := range map[string]string{
+		"SELECT level FROM result WHERE level = ?": "parameters (?) aren't supported",
+		"SELECT 1::UHUGEINT FROM result":           "type UHUGEINT, which can't be returned: cast it to VARCHAR",
+	} {
+		refused := test_utils.MakePostRequest(t, site.replicas[0].router, jobsPath(projectID)+"/"+job.ID+"/sql",
+			"Bearer "+owner.Token, ResultSQLRequestDTO{SQL: statement}, http.StatusBadRequest)
+		assert.Contains(t, string(refused.Body), want)
+	}
+}
+
+func Test_SQLOverResult_StatementThatTakesTooLong_IsATimeoutNotAnInvalidQuery(t *testing.T) {
+	site := newSite(t)
+	owner, projectID := site.seededProject(t, 2)
+	job := site.start(t, owner, projectID, StartJobRequestDTO{
+		Kind: KindSearch, MaxRows: 2, WaitSeconds: 20,
+		Search: &logs_core.LogQueryRequestDTO{TimeRange: lastHour()},
+	})
+	require.Equal(t, StatusDone, job.Status, job.Error)
+	service := site.replicas[0].service
+	stored, err := service.store.load(t.Context(), job.ID)
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+
+	_, _, err = service.results.query(ctx, stored,
+		"SELECT sum(a.range * b.range % 7) FROM range(10000000) a, range(1000000) b, result")
+
+	require.Error(t, err)
+	recorder := httptest.NewRecorder()
+	ginCtx, _ := gin.CreateTestContext(recorder)
+	(&QueryJobController{service}).fail(ginCtx, err)
+	assert.Equal(t, http.StatusRequestTimeout, recorder.Code)
+	assert.Contains(t, recorder.Body.String(), "took too long")
+	assert.NotContains(t, recorder.Body.String(), "invalid query")
+}
+
+func Test_SQLJob_UnknownColumn_FailsAsABadRequest(t *testing.T) {
+	site := newSite(t)
+	owner, projectID := site.seededProject(t, 2)
+	job := site.start(t, owner, projectID, StartJobRequestDTO{
+		Kind: KindSQL, WaitSeconds: 20,
+		SQL: &logs_core.ExecuteSQLQueryRequestDTO{SQL: "SELECT service_name FROM logs", TimeRange: lastHour()},
+	})
+
+	assert.Equal(t, StatusFailed, job.Status)
+	assert.Equal(t, http.StatusBadRequest, job.ErrorStatus)
+	assert.Contains(t, job.Error, "json_extract_string(fields, '$.name')")
+}
+
+func Test_Describe_ScanBudgetRefusal_GivesItsAdviceOnce(t *testing.T) {
+	message, status := describe(&query.ScanBudgetError{Planned: 2 << 30, Budget: 1 << 30}, false, false)
+	require.Equal(t, http.StatusUnprocessableEntity, status)
+	assert.Equal(t, 1, strings.Count(message, "narrow the time range"))
+
+	message, _ = describe(&query.ScanBudgetError{Planned: 2, Budget: 1, Advice: "narrow the time range"}, false, false)
+	assert.NotContains(t, message, "filters")
 }
 
 // site is two replicas sharing Valkey and an in-memory object store.

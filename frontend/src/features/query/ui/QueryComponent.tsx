@@ -28,6 +28,7 @@ import {
 import type { UserProfile } from '../../../entity/users/model/UserProfile';
 import type { SqlChartKind } from '../../../shared/lib/sqlResultShape';
 import { visibleInterval } from '../../../shared/lib/useVisibleInterval';
+import { SqlErrorComponent } from '../../../shared/ui/SqlErrorComponent';
 import { Card, PageHeader } from '../../../shared/ui/v2';
 import { withHiddenLevels } from '../lib/logLevels';
 import { useLogsViewSettings } from '../lib/logsViewSettings';
@@ -609,7 +610,8 @@ export const QueryComponentComponent = ({
     } catch (error: unknown) {
       const errorMessage = error instanceof Error ? error.message : 'SQL query execution failed';
       setResultSummary(null);
-      message.error(errorMessage);
+      // Longer than a short message: it says where the mistake is and how to fix it.
+      message.error({ content: <SqlErrorComponent message={errorMessage} />, duration: 12 });
     } finally {
       setIsExecuting(false);
     }

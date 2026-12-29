@@ -28,11 +28,19 @@ var sensitiveQueryParams = map[string]struct{}{
 // slowRequest: a routine request this slow is logged at Info anyway.
 const slowRequest = time.Second
 
-// routinePrefixes are frequent requests (OTLP ingest, probes and health
-// checks) logged at Debug when they succeed in time: a busy Site's API pod
-// logged ~1,150 ingest calls a minute, rotating everything else out of its
-// log within minutes.
-var routinePrefixes = []string{"/v1/", "/api/v1/system/live", "/api/v1/system/ready", "/api/v1/system/health"}
+// routinePrefixes are frequent requests (OTLP ingest, direct or relayed, health
+// checks, and what probes and Sites poll a control plane for) logged at Debug
+// when they succeed in time: a busy Site's API pod logged ~1,150 ingest calls a
+// minute, rotating everything else out of its log within minutes.
+var routinePrefixes = []string{
+	"/v1/", "/ingest/",
+	"/api/v1/system/live", "/api/v1/system/ready", "/api/v1/system/health",
+	"/api/v1/synthetics/probe/", "/api/v1/shared-config/", "/api/v1/site-plans/",
+}
+
+// probeTasksPath is a long poll: an answer after 25 s is one with no task, not
+// a slow one.
+const probeTasksPath = "/api/v1/synthetics/probe/tasks"
 
 // routinePaths are routine as a whole path only: "/" is the load balancer's
 // health check, half of a control plane's log lines.
@@ -109,12 +117,21 @@ func requestLevel(path string, status int, took time.Duration) slog.Level {
 	switch {
 	case status >= http.StatusInternalServerError:
 		return slog.LevelWarn
-	case status < http.StatusBadRequest && took < slowRequest && (slices.Contains(routinePaths, path) ||
-		slices.ContainsFunc(routinePrefixes, func(prefix string) bool { return strings.HasPrefix(path, prefix) })):
+	case status < http.StatusBadRequest && (took < slowRequest || path == probeTasksPath) && isRoutine(path):
 		return slog.LevelDebug
 	default:
 		return slog.LevelInfo
 	}
+}
+
+// isRoutine: a path of routinePrefixes or routinePaths, except where a probe
+// gets a token for a cloud account: its request line is the only record of that.
+func isRoutine(path string) bool {
+	if strings.HasPrefix(path, "/api/v1/synthetics/probe/") && strings.HasSuffix(path, "token") {
+		return false
+	}
+	return slices.Contains(routinePaths, path) ||
+		slices.ContainsFunc(routinePrefixes, func(prefix string) bool { return strings.HasPrefix(path, prefix) })
 }
 
 // visitorLevel: anyone can send these requests, so refusals (4xx, and 503

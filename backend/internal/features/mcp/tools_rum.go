@@ -137,8 +137,8 @@ var (
 		"Real users page and puts its script in the website")
 	errRumRange = errors.New("range must be 1h, 24h, 7d or 30d")
 	// errRumSiteOutdated: the Site has no RUM routes.
-	errRumSiteOutdated = errors.New("this site doesn't have real user monitoring yet: its Obzly needs an upgrade " +
-		"to v1.3.7 or later")
+	errRumSiteOutdated = &callError{kind: "site_404", message: "this site doesn't have real user monitoring yet: " +
+		"its Obzly needs an upgrade to v1.3.7 or later"}
 
 	rumRanges      = map[string]string{"1h": "1h", "24h": "24h", "1d": "24h", "7d": "7d", "30d": "30d"}
 	rumFilterTypes = []string{"page", "browser", "device", "country", "release"}
@@ -707,7 +707,7 @@ func rumRouteError(err error) error {
 func rumNotFound(err error, message string) error {
 	var api *apiError
 	if errors.As(err, &api) && api.status == http.StatusNotFound {
-		return errors.New(message)
+		return &callError{kind: failureKind(err), message: message}
 	}
 	return err
 }

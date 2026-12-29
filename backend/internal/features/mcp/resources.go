@@ -7,12 +7,9 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 
 	users_models "obzly/internal/features/users/models"
-	"obzly/internal/util/logger"
 
-	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -102,45 +99,36 @@ func (t *toolSet) registerResources(server *mcp.Server) {
 func (t *toolSet) resourceHandler(name string, read resourceFunc) mcp.ResourceHandler {
 	return func(ctx context.Context, request *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 		uri := request.Params.URI
-		if request.Extra == nil || request.Extra.TokenInfo == nil {
+		ctx, call := callOf(ctx, request)
+		call.kind, call.name = callResource, name
+		if call.user == nil {
 			return nil, errors.New("not authenticated")
 		}
-		extra := request.Extra.TokenInfo.Extra
-		user, _ := extra[userExtraKey].(*users_models.User)
-		if user == nil {
-			return nil, errors.New("not authenticated")
-		}
-		tokenID, _ := extra[tokenIDExtraKey].(uuid.UUID)
-		clientID, _ := extra[clientIDExtraKey].(string)
-		if err := checkRateLimits(user.ID, tokenID); err != nil {
+		if err := call.limit(); err != nil {
 			return nil, err
 		}
 		site, parts, err := t.splitResourceURI(uri)
 		if err != nil {
+			call.record(argumentNames(nil), 0, errResourceURI)
 			return nil, mcp.ResourceNotFoundError(uri)
 		}
 
 		ctx, cancel := context.WithTimeout(ctx, toolTimeout)
 		defer cancel()
-		if satisfied, _ := extra[mfaExtraKey].(bool); satisfied {
+		if satisfied, _ := call.info.Extra[mfaExtraKey].(bool); satisfied {
 			ctx = context.WithValue(ctx, tokenMFAKey{}, true)
 		}
-		started := time.Now()
-		output, err := read(ctx, user, site, parts)
-		logger.GetLogger().Info("mcp resource read",
-			"resource", name, "userId", user.ID, "tokenId", tokenID, "clientId", clientID,
-			"ms", time.Since(started).Milliseconds(), "ok", err == nil)
+		output, err := read(ctx, call.user, site, parts)
 		args := map[string]any{"uri": uri, "site": site}
-		meta := callMeta{duration: time.Since(started), client: clientName(request.Session)}
 		if err != nil {
-			auditToolCall("resource", name, user.ID, request.Extra.TokenInfo, args, 0, err, meta)
+			call.record(args, 0, err)
 			if apiErr := (*apiError)(nil); errors.As(err, &apiErr) && apiErr.status == http.StatusNotFound {
 				return nil, mcp.ResourceNotFoundError(uri)
 			}
 			return nil, err
 		}
 		text := encodeResult(output)
-		auditToolCall("resource", name, user.ID, request.Extra.TokenInfo, args, len(text), nil, meta)
+		call.record(args, len(text), nil)
 		return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{
 			URI: uri, MIMEType: resourceMIME, Text: text,
 		}}}, nil

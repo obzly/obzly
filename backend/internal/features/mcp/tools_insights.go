@@ -254,9 +254,9 @@ func (t *toolSet) logPatternTrends(ctx context.Context, user *users_models.User,
 	if err != nil {
 		return nil, err
 	}
-	query, err := logs_core.ParseSearchQuery(args.Query)
+	query, err := parseSearch(ctx, args.Query)
 	if err != nil {
-		return nil, fmt.Errorf("invalid query: %w", err)
+		return nil, err
 	}
 	limit := clampLimit(args.Limit, 30, 50)
 	request := logs_core.PatternTrendsRequestDTO{Query: query, TimeRange: window, Limit: limit}
@@ -310,9 +310,9 @@ func (t *toolSet) explainLogs(ctx context.Context, user *users_models.User, args
 	if err != nil {
 		return nil, err
 	}
-	query, err := logs_core.ParseSearchQuery(args.Query)
+	query, err := parseSearch(ctx, args.Query)
 	if err != nil {
-		return nil, fmt.Errorf("invalid query: %w", err)
+		return nil, err
 	}
 	request := logs_core.ExplainRequestDTO{Query: query, Current: current, Baseline: baseline, MinCount: args.MinCount}
 	return t.runInsight(ctx, user, insightCall{
@@ -381,9 +381,9 @@ func (t *toolSet) logHealthMap(ctx context.Context, user *users_models.User, arg
 	if err != nil {
 		return nil, err
 	}
-	query, err := logs_core.ParseSearchQuery(args.Query)
+	query, err := parseSearch(ctx, args.Query)
 	if err != nil {
-		return nil, fmt.Errorf("invalid query: %w", err)
+		return nil, err
 	}
 	groupBy := strings.ToLower(orDefault(args.GroupBy, logs_core.HealthMapByService))
 	request := logs_core.HealthMapRequestDTO{Query: query, TimeRange: window, GroupBy: groupBy}

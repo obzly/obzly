@@ -44,14 +44,15 @@ func SetSQLStreaming(on bool) {
 	sqlStreaming.Store(on)
 }
 
-// streamedThreads caps a streamed sandbox's threads (0: DuckDB's default,
-// one per core) at one per streamedThreadBytes of its memory limit (0: none).
+// streamedThreads caps a streamed sandbox's threads (0: every CPU the process
+// may use) at one per streamedThreadBytes of its memory limit (0: none).
 func streamedThreads(limitBytes int64, threads int) int {
 	if limitBytes <= 0 {
 		return threads
 	}
 	if threads <= 0 {
-		threads = runtime.NumCPU()
+		// Not NumCPU: that is the machine's cores, not the pod's CPU limit.
+		threads = runtime.GOMAXPROCS(0)
 	}
 	return max(1, min(threads, int(limitBytes/streamedThreadBytes)))
 }

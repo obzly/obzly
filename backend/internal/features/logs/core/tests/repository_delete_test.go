@@ -60,7 +60,7 @@ func Test_DeleteOldLogs_WhenOldLogsExist_DeletesLogsOlderThanSpecifiedTime(t *te
 	beforeDeletionResult, err := repository.ExecuteQueryForProject(projectID, beforeDeletionQuery)
 	assert.NoError(t, err)
 
-	err = repository.DeleteOldLogs(projectID, cutoffTime)
+	_, err = repository.DeleteOldLogs(projectID, cutoffTime)
 	assert.NoError(t, err)
 
 	var hasRecentLogs func(result *logs_core.LogQueryResponseDTO) bool = func(result *logs_core.LogQueryResponseDTO) bool {
@@ -218,7 +218,7 @@ func Test_DeleteOldLogs_WithNoOldLogs_DoesNotFail(t *testing.T) {
 
 	// Nothing older than 48 hours to delete.
 	cutoffTime := currentTime.Add(-48 * time.Hour)
-	err := repository.DeleteOldLogs(projectID, cutoffTime)
+	_, err := repository.DeleteOldLogs(projectID, cutoffTime)
 	assert.NoError(t, err, "Deleting old logs when none exist should not fail")
 
 	verificationQuery := &logs_core.LogQueryRequestDTO{

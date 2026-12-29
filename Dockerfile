@@ -293,9 +293,10 @@ EXPOSE 4317
 # Don't publish it on a public load balancer.
 EXPOSE 9464
 
-# Health check
+# Health check. Not /system/health, which fails while Postgres is down: Swarm
+# would replace every replica, though ingest goes on without it for a while.
 HEALTHCHECK --interval=5s --timeout=5s --start-period=60s --retries=30 \
-    CMD curl -f "http://localhost:${HTTP_PORT:-4005}/api/v1/system/health" || exit 1
+    CMD curl -f "http://localhost:${HTTP_PORT:-4005}/api/v1/system/ready" || exit 1
 
 # Volume for the logs storage engine's local (hot-tier) Parquet segments —
 # see LOGS_DATA_DIR in docker-compose.yml.example.

@@ -235,12 +235,12 @@ export function platformEndpoints(options: PlatformEndpointsOptions): EndpointGr
         {
           label: 'Health',
           value: `${origin}/api/v1/system/health`,
-          note: 'For uptime monitors: 503 when the database fails or the disk is nearly full.',
+          note: 'For uptime monitors: 503 when the database does not answer or the disk is nearly full.',
         },
         {
           label: 'Ready',
           value: `${origin}/api/v1/system/ready`,
-          note: 'For load balancers: also 503 while this instance shuts down.',
+          note: 'For load balancers: 503 while this instance shuts down or its disk is nearly full.',
         },
         {
           label: 'Live',

@@ -1191,9 +1191,47 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
     were and send nothing twice. A first install on nodes in use also sends the logs their containers' files
     already hold (usually up to 10 MiB a container). To skip those, change `start_at` to `end` before the
     first apply. Once every collector is ready, change it back and apply again.
+  - **Collector warnings:** a newly generated config no longer logs a warning for every log line that starts
+    with `{` but isn't JSON (`error_mode: silent`). The logs that arrive are the same.
+  - **Compression:** from 10 minutes after the last pod is upgraded, pods added later compress batches at
+    once instead of after 10 minutes of their own.
+  - **Ingestion status:** the runs of a CronJob are one source, also when the collector sends only the Job's
+    name. Single runs stored before go a day after they were last seen; a CronJob that runs less often is
+    listed again from its next run. The list holds up to 200 sources of each state (sending, quiet, stopped)
+    instead of 200 in all, and the API's `totals` counts them all.
+  - **CPU of `api` and `all` pods:** large SQL queries now follow the pod's CPU limit instead of using a
+    thread for every core of the machine, which made uploads wait. From a 3 CPU limit on, searches and SQL
+    mode also leave one CPU to incoming data. Give `api` more CPU if SQL mode feels slow. SQL panels of
+    dashboards marked *Keep fast* are refreshed on one thread.
+  - **Memory limit larger than the machine:** such a pod now sizes itself for the machine (its memory less a
+    quarter, at most 4 GiB), warns at startup and shows it in Settings → Health. SQL queries on it get less
+    memory and spill or answer `429` earlier. Set the memory request equal to the limit.
   - **If you added tolerations by hand**, set **Tainted nodes** to match before you generate: applying a
     config without them removes the collectors from tainted nodes. `operator: Exists` without a key is
     **Run on every node, whatever its taints**.
+  - **`/api/v1/system/health` now fails (503) while Postgres doesn't answer.** Before, it never asked. Before
+    you upgrade, move everything that restarts Obzly or takes it out of traffic to another path, or a
+    database outage hits every replica at once:
+    - liveness probes, Swarm, autoheal: `/api/v1/system/live`;
+    - load balancers and readiness probes: `/api/v1/system/ready` (disk and shutdown, not the database).
+      On a `RUM_PUBLIC_HOSTS` name only `/system/health` answers, so check by the instance's address.
+
+    The Helm chart and the Kubernetes manifests already do this. The image's own health check and the
+    Compose examples now use `/system/ready`; change it in your copy of the Compose file. Keep uptime
+    monitors on `/system/health`. The control plane shows a Site whose database is down as degraded.
+  - **Obzly's own log lines** now have their level, and the time as RFC3339 in UTC:
+    `time=2026-01-02T03:04:05.006Z level=INFO msg=...` instead of `time="2026/01/02 03:04:05" msg=...`.
+    Change any parser you wrote for them. Routine requests of relayed ingest, probes and Sites are no
+    longer logged when they succeed in time, and "Retention cleanup completed" only shows when segments
+    were deleted (`segmentsDeleted` replaces `projectsCleaned`). The startup line about DuckDB memory is a
+    warning only when `QUERY_MEMORY_FRACTION` is 0 or above 0.75.
+  - **MCP:** search text that Obzly used to misread without saying so, such as `level = error` or
+    `level IN (error, fatal)`, is now refused with the right form; put double quotes around plain text that
+    looks like it. A slow query waits up to 45 seconds for clients that show progress. Failed calls are
+    logged and audited with a more exact reason, so filters on the failure kind `refused` need the new names
+    ([MCP_ACCESS.md](../MCP_ACCESS.md)).
+  - **SQL mode errors** show the place in the statement and a hint, and no longer quote stored values.
+    Not-a-number and infinite results, such as a rate over zero logs, are empty instead of failing the query.
 
 ## Order
 

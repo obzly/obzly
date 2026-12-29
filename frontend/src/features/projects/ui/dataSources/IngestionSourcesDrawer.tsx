@@ -13,6 +13,7 @@ import { DataSourceIcon } from './DataSourceIcon';
 import {
   type HealthFilter,
   byAttention,
+  cutNote,
   filterSources,
   healthCounts,
   totalRate,
@@ -57,7 +58,9 @@ export const IngestionSourcesDrawer = ({
   const [signal, setSignal] = useState<IngestionSignal | 'all'>('all');
   const [search, setSearch] = useState('');
 
-  const counts = useMemo(() => healthCounts(status.sources), [status.sources]);
+  const counts = useMemo(() => healthCounts(status), [status]);
+  const total = counts.sending + counts.quiet + counts.stopped;
+  const cut = cutNote(status);
   const rows = useMemo(
     () => filterSources(status.sources, health, signal, search, typeName).sort(byAttention),
     [status.sources, health, signal, search, typeName],
@@ -159,7 +162,7 @@ export const IngestionSourcesDrawer = ({
       open
       onClose={onClose}
       size={Math.min(1100, Math.round(window.innerWidth * 0.94))}
-      title={`Ingestion sources · ${counts.sending} of ${status.sources.length} sending`}
+      title={`Ingestion sources · ${counts.sending} of ${total} sending`}
     >
       <div className="flex flex-col gap-3">
         <div className="flex flex-wrap items-center gap-2">
@@ -167,7 +170,7 @@ export const IngestionSourcesDrawer = ({
             value={health}
             onChange={setHealth}
             options={[
-              { value: 'all', label: `All ${status.sources.length}` },
+              { value: 'all', label: `All ${total}` },
               { value: 'sending', label: `Sending ${counts.sending}` },
               { value: 'quiet', label: `Quiet ${counts.quiet}` },
               { value: 'stopped', label: `Stopped ${counts.stopped}` },
@@ -204,7 +207,7 @@ export const IngestionSourcesDrawer = ({
           Rate is records per minute over the last {status.rateWindowMinutes} minutes. Quiet:
           nothing for {status.quietAfterMinutes} minutes; stopped: nothing for{' '}
           {status.stoppedAfterHours} hours.
-          {status.truncated && ' Showing the most active sources only.'}
+          {cut && ` ${cut}`}
         </div>
       </div>
     </Drawer>

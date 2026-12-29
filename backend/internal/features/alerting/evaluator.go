@@ -9,6 +9,7 @@ import (
 	"hash/fnv"
 	"log/slog"
 	"math"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -149,9 +150,22 @@ func (e *Evaluator) claim(batch []*AlertRule) []*AlertRule {
 func (e *Evaluator) Evaluate(ctx context.Context, rule *AlertRule) error {
 	now := e.now()
 	queryCtx, cancel := context.WithTimeout(ctx, evalTimeout)
-	samples, queryErr := e.query(queryCtx, rule, now)
+	samples, queryErr := e.recovered(rule, func() ([]sample, error) { return e.query(queryCtx, rule, now) })
 	cancel()
 	return e.record(rule, samples, queryErr, now)
+}
+
+// recovered runs rule's query with a panic as an error: it would end the
+// worker, again each time the rule is due.
+func (e *Evaluator) recovered(rule *AlertRule, query func() ([]sample, error)) (samples []sample, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			e.log.Error("alert rule query panicked", "ruleId", rule.ID, "type", fmt.Sprintf("%T", recovered),
+				"stack", string(debug.Stack()))
+			err = errors.New("internal error while running the query")
+		}
+	}()
+	return query()
 }
 
 // record advances rule's states from samples read at now, or records
@@ -225,7 +239,7 @@ func (e *Evaluator) advance(tx *gorm.DB, rule *AlertRule, samples []sample, now 
 				state.LastNotifiedAt = nil // got worse: notify again
 			}
 		}
-		state.Labels, state.Value, state.UpdatedAt = labels, s.value, now
+		state.Labels, state.Value, state.UpdatedAt = labels, finite(s.value), now
 		if state.State == StatePending && !now.Before(state.ActiveAt.Add(time.Duration(rule.ForSeconds)*time.Second)) {
 			state.State, state.FiredAt = StateFiring, &now
 			fired++
@@ -346,7 +360,7 @@ func (e *Evaluator) query(ctx context.Context, rule *AlertRule, now time.Time) (
 		response, err := logs_core.GetLogCoreRepository().
 			ExecuteSQLQueryContext(ctx, rule.ProjectID, &logs_core.ExecuteSQLQueryRequestDTO{
 				SQL: rule.Query.SQL, TimeRange: &logs_core.TimeRangeDTO{From: &from, To: &now},
-				ScanBudget: config.GetEnv().QueryMaxScanBytes,
+				ScanBudget: config.GetEnv().QueryMaxScanBytes, KeepNonFinite: true,
 			})
 		if err != nil {
 			return nil, err
@@ -503,6 +517,12 @@ func fingerprint(labels Labels) string {
 		hash.Write([]byte(key + "\x00" + labels[key] + "\x00"))
 	}
 	return hex.EncodeToString(hash.Sum(nil))[:16]
+}
+
+// finite is value as JSON can hold it: a rate over nothing is infinite, and
+// one such alert would fail its notification and the list of alerts.
+func finite(value float64) float64 {
+	return max(-math.MaxFloat64, min(math.MaxFloat64, value))
 }
 
 func compare(op string, value, threshold float64) bool {

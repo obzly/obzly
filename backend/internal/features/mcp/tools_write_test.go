@@ -354,27 +354,27 @@ func Test_BuildPanel_ValidatesLikeADashboardSave(t *testing.T) {
 		"refused sql function":   {Title: "x", Type: "table", SQL: "SELECT * FROM read_csv('x')"},
 	}
 	for name, arg := range refused {
-		_, err := buildPanel(arg)
+		_, err := buildPanel(t.Context(), arg)
 		assert.Error(t, err, name)
 	}
 
-	logs, err := buildPanel(panelArg{Title: "Errors", Query: "level:error", GroupField: "service_name"})
+	logs, err := buildPanel(t.Context(), panelArg{Title: "Errors", Query: "level:error", GroupField: "service_name"})
 	require.NoError(t, err)
 	assert.Equal(t, "logs", string(logs.Source))
 	assert.NotNil(t, logs.Query)
 	assert.Empty(t, logs.ID, "the server assigns panel ids")
 	assert.Equal(t, 6, logs.GridPos.W)
 
-	metrics, err := buildPanel(panelArg{Title: "CPU", Type: "gauge", PromQL: "avg(cpu)", Max: new(1.0), Width: 20})
+	metrics, err := buildPanel(t.Context(), panelArg{Title: "CPU", Type: "gauge", PromQL: "avg(cpu)", Max: new(1.0), Width: 20})
 	require.NoError(t, err)
 	assert.Equal(t, "metrics", string(metrics.Source))
 	assert.Equal(t, 12, metrics.GridPos.W)
 
-	spans, err := buildPanel(panelArg{Title: "p95", Type: "stat", Service: "api", Metric: "p95_duration_ms"})
+	spans, err := buildPanel(t.Context(), panelArg{Title: "p95", Type: "stat", Service: "api", Metric: "p95_duration_ms"})
 	require.NoError(t, err)
 	assert.Equal(t, "spans", string(spans.Source))
 
-	sql, err := buildPanel(panelArg{Title: "Levels", Type: "donut", SQL: " SELECT level, count(*) FROM logs GROUP BY 1 "})
+	sql, err := buildPanel(t.Context(), panelArg{Title: "Levels", Type: "donut", SQL: " SELECT level, count(*) FROM logs GROUP BY 1 "})
 	require.NoError(t, err)
 	assert.Equal(t, "logs_sql", string(sql.Source))
 	assert.Equal(t, "SELECT level, count(*) FROM logs GROUP BY 1", sql.SQL)

@@ -72,7 +72,9 @@ type LogRepository interface {
 	GetProjectLogStats(projectID uuid.UUID) (*LogsStatsDTO, error)
 	GetSystemLogStats() (*LogsStatsDTO, error)
 	DeleteLogsByProject(projectID uuid.UUID) error
-	DeleteOldLogs(projectID uuid.UUID, olderThan time.Time) error
+	// DeleteOldLogs deletes a project's segments whose newest row is older than
+	// olderThan and returns how many it deleted.
+	DeleteOldLogs(projectID uuid.UUID, olderThan time.Time) (int, error)
 	// EnforceQuotas deletes a project's oldest segments over maxLogs rows and
 	// maxSizeMB (0 is unlimited) and returns how many it deleted. deleting,
 	// unless nil, gets each segment's times before they go; its error keeps them.

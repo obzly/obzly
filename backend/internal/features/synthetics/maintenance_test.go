@@ -3,6 +3,7 @@ package synthetics_test
 import (
 	"net/http"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,11 +21,13 @@ func Test_MaintenanceAPI_AdminsManage_MembersRead_StaleVersionRefused(t *testing
 	router, admin, member := maintenanceSetup(t)
 	destination := createDestination(t, router, admin, "results")
 	checkout := createCheck(t, router, admin, httpCheckRequest("Checkout", destination.ID))
+	weekday := time.Now().UTC().AddDate(0, 0, 3).Weekday() // never in progress while the test runs
 	request := synthetics.MaintenanceRequest{
 		Name: "Weekly DB patching", Reason: "RDS minor version patching", Enabled: true,
 		Scope: synthetics.MaintenanceScope{MonitorIDs: []uuid.UUID{checkout.ID}},
 		Schedule: spec.MaintenanceSchedule{
-			Kind: spec.ScheduleWeekly, Weekdays: []string{"tue"}, StartTime: "01:00", DurationMinutes: 60,
+			Kind: spec.ScheduleWeekly, Weekdays: []string{strings.ToLower(weekday.String()[:3])},
+			StartTime: "01:00", DurationMinutes: 60,
 		},
 	}
 
@@ -32,7 +35,7 @@ func Test_MaintenanceAPI_AdminsManage_MembersRead_StaleVersionRefused(t *testing
 	created := createWindow(t, router, admin, request)
 	require.Equal(t, synthetics.MaintenanceUpcoming, created.State)
 	require.NotNil(t, created.Next)
-	require.Equal(t, time.Tuesday, created.Next.Start.Weekday())
+	require.Equal(t, weekday, created.Next.Start.Weekday())
 	require.NotEmpty(t, created.Schedule.StartDate, "a recurring window starts today unless told otherwise")
 	require.Equal(t, []uuid.UUID{checkout.ID}, created.MonitorIDs)
 

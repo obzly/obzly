@@ -57,6 +57,9 @@ and nothing else of Obzly:
    backend, a `*` rule, a catch-all server), a stranger can ask for Obzly's own name and reach
    sign-in. Answer every other name at the load balancer. Limiting it to the paths above as well is a
    good second lock.
+   Its own health check should ask for `/api/v1/system/ready` by the instance's address, not with the
+   RUM host name (a `404` there). `/api/v1/system/health` also fails while Postgres is down, on every
+   instance at once.
 3. Pass the `Host` header on unchanged, or send the original in `X-Forwarded-Host`.
 4. Set `TRUSTED_PROXIES` to the load balancer's CIDRs. Otherwise all visitors look like one address,
    share its rate limit, and have no country.

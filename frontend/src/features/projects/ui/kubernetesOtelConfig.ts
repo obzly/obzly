@@ -456,10 +456,10 @@ ${blankLinesFilterYaml('      ')}
       # ERROR/WARN/... token. Only level names count: "level=GOLD" or a JSON
       # "severity": "HIGH" is the app's data, not a log level. Obzly normalizes
       # the aliases (notice, WARNING, crit, ...). Lines with no level stay
-      # info. Tested on
-      # otelcol-contrib 0.162.0 and 0.166.0.
+      # info. silent: ignore logs a warning for every line that starts with {
+      # but isn't JSON. Tested on otelcol-contrib 0.162.0 and 0.166.0.
       transform/severity:
-        error_mode: ignore
+        error_mode: silent
         log_statements:
           - context: log
             conditions:

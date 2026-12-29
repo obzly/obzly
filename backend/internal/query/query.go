@@ -9,6 +9,7 @@
 package query
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -51,6 +52,8 @@ var (
 // ScanBudgetError is a query refused before reading anything.
 type ScanBudgetError struct {
 	Planned, Budget int64
+	// Advice replaces "narrow the time range or add filters" when set.
+	Advice string
 }
 
 const (
@@ -926,7 +929,8 @@ func mix64(x uint64) uint64 {
 
 func (e *ScanBudgetError) Error() string {
 	return fmt.Sprintf("this query would read %s of stored data, over the %s limit per query: "+
-		"narrow the time range or add filters", formatBytes(e.Planned), formatBytes(e.Budget))
+		"%s", formatBytes(e.Planned), formatBytes(e.Budget),
+		cmp.Or(e.Advice, "narrow the time range or add filters"))
 }
 
 func (e *ScanBudgetError) Is(target error) bool {

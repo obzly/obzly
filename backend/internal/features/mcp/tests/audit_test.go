@@ -2,7 +2,10 @@ package mcp_server_tests
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -55,4 +58,45 @@ func Test_MCP_ReadToolCalls_AreAuditedWithoutTheirArguments(t *testing.T) {
 		assert.NotContains(t, message, secret)
 		assert.NotContains(t, message, "SELECT")
 	}
+}
+
+// Before protocol 2026-07-28 a call doesn't carry the client's name, and the
+// server is stateless: its User-Agent stands in.
+func Test_MCP_ClientName_IsAuditedOnEveryProtocol(t *testing.T) {
+	router := createRouter()
+	server := httptest.NewServer(router)
+	defer server.Close()
+	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
+	token := createToken(t, router, owner)
+	call := func(userAgent string) {
+		request, err := http.NewRequest(http.MethodPost, server.URL+"/mcp", strings.NewReader(
+			`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"whoami","arguments":{}}}`))
+		require.NoError(t, err)
+		request.Header = http.Header{"Authorization": {"Bearer " + token}, "Content-Type": {"application/json"},
+			"Accept": {"application/json, text/event-stream"}, "Mcp-Protocol-Version": {"2025-06-18"},
+			"User-Agent": {userAgent}}
+		response, err := http.DefaultClient.Do(request)
+		require.NoError(t, err)
+		defer func() { _ = response.Body.Close() }()
+		require.Equal(t, http.StatusOK, response.StatusCode)
+	}
+
+	callText(t, connect(t, server.URL, token), "whoami", nil)
+	call("Contoso Agent/1.2 (+https://contoso.example.com; ops@contoso.example.com)")
+	call("agent\xff\u202e\u200b/" + strings.Repeat("x", 300))
+
+	var entries []audit_logs.AuditLog
+	require.Eventually(t, func() bool {
+		entries = nil
+		return storage.GetDb().Where("user_id = ? AND message LIKE ?", owner.UserID, "MCP tool whoami %").
+			Order("created_at").Find(&entries).Error == nil && len(entries) == 3
+	}, 5*time.Second, 50*time.Millisecond)
+	var clients []string
+	for _, entry := range entries {
+		var details audit_logs.MCPCallDetails
+		require.NotNil(t, entry.Details)
+		require.NoError(t, json.Unmarshal([]byte(*entry.Details), &details))
+		clients = append(clients, details.Client)
+	}
+	assert.Equal(t, []string{"test", "Contoso Agent/1.2", "agent/" + strings.Repeat("x", 94) + "…"}, clients)
 }

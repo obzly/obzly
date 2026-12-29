@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -67,6 +70,48 @@ func Test_WorkerSearchMemoryLimit_IsASixteenthOfThePodWithinFloorAndCap(t *testi
 	require.Equal(t, "268MB", workerSearchMemoryLimit(4*gib))
 	require.Equal(t, "512MB", workerSearchMemoryLimit(16*gib), "cap")
 	require.Equal(t, "512MB", workerSearchMemoryLimit(0), "no container limit: the cap")
+}
+
+// Caps are ceilings: with the chart's sizes every api and worker pod warned at
+// each start while using a tenth of its memory.
+func Test_ReportDuckDBBudget_CapsOverTheContainer_WarnsOnlyWithoutAGateThatLeavesGoRoom(t *testing.T) {
+	const gb = int64(1_000_000_000)
+	over := segments.NewMemoryBudget([]segments.BudgetItem{{Kind: "querier_logs", Count: 4, LimitBytes: gb}}, 2*gb)
+	fits := segments.NewMemoryBudget([]segments.BudgetItem{{Kind: "querier_logs", Count: 1, LimitBytes: gb}}, 2*gb)
+	cases := []struct {
+		name     string
+		budget   segments.MemoryBudget
+		fraction float64
+		level    string
+	}{
+		{"default gate", over, config.DefaultQueryMemoryFraction, "INFO"},
+		{"gate off", over, 0, "WARN"},
+		{"gate leaves Go under a quarter", over, 0.9, "WARN"},
+		{"caps fit, gate off", fits, 0, "INFO"},
+	}
+	for _, tc := range cases {
+		var out bytes.Buffer
+		reportDuckDBBudget(slog.New(slog.NewTextHandler(&out, nil)), tc.budget, tc.fraction)
+
+		require.Contains(t, out.String(), "level="+tc.level, tc.name)
+		require.Contains(t, out.String(), "querier_logs", tc.name)
+	}
+}
+
+func Test_SearchThreads_LeaveACPUForIngestFromThreeOn(t *testing.T) {
+	previous := runtime.GOMAXPROCS(0)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+	for _, tc := range []struct {
+		cpus int
+		mode config.ServiceMode
+		want int
+	}{
+		{1, config.ServiceModeAPI, 1}, {2, config.ServiceModeAPI, 2}, {3, config.ServiceModeAPI, 2}, {4, config.ServiceModeAPI, 3},
+		{4, config.ServiceModeAll, 3}, {4, config.ServiceModeWorker, workerQuerierThreads},
+	} {
+		runtime.GOMAXPROCS(tc.cpus)
+		require.Equal(t, tc.want, searchThreads(tc.mode), "%s with %d CPUs", tc.mode, tc.cpus)
+	}
 }
 
 // openWorkerStorage opens the logs-schema, spans and metrics stores and their

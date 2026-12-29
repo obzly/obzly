@@ -9,7 +9,7 @@ import (
 // DuckDB's errors about a value quote it, and about a statement quote the
 // statement: what a project's logs hold and what its users search for. They
 // reach the log through a dozen callers, also as text from another replica,
-// so they are cut here. Whoever ran the query still gets the whole error.
+// so they are cut here.
 var (
 	// statementExcerpt follows any kind of error found while planning a query;
 	// from another replica its line breaks are spaces.
@@ -31,8 +31,8 @@ var (
 
 const leftOut = "[left out: may quote stored data or the query]"
 
-// withoutQueryText is text without what a failed query's error quotes.
-func withoutQueryText(text string) string {
+// WithoutQueryText is text without what a failed query's error quotes.
+func WithoutQueryText(text string) string {
 	if !strings.Contains(text, " Error: ") {
 		return text
 	}
@@ -42,14 +42,14 @@ func withoutQueryText(text string) string {
 	return statementErrors.ReplaceAllString(text, "${1}"+leftOut)
 }
 
-// cleanAttr is attr with withoutQueryText applied to a text or an error.
+// cleanAttr is attr with WithoutQueryText applied to a text or an error.
 func cleanAttr(attr slog.Attr) slog.Attr {
 	switch attr.Value.Kind() {
 	case slog.KindString:
-		attr.Value = slog.StringValue(withoutQueryText(attr.Value.String()))
+		attr.Value = slog.StringValue(WithoutQueryText(attr.Value.String()))
 	case slog.KindAny:
 		if err, ok := attr.Value.Any().(error); ok && err != nil {
-			attr.Value = slog.StringValue(withoutQueryText(errorText(err)))
+			attr.Value = slog.StringValue(WithoutQueryText(errorText(err)))
 		}
 	default:
 	}

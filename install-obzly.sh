@@ -402,7 +402,7 @@ $ROLE_ENV_EXTRA
       valkey:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:\$\${HTTP_PORT:-4005}/api/v1/system/health"]
+      test: ["CMD-SHELL", "curl -f http://localhost:\$\${HTTP_PORT:-4005}/api/v1/system/ready"]
       interval: 5s
       timeout: 5s
       retries: 30

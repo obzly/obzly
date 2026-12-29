@@ -16,11 +16,11 @@ import (
 
 // Slow insight tools run as query jobs of a document kind: the Site runs the
 // same call as the tool's REST route under the job's deadline and keeps its
-// JSON answer. The tool waits up to 20 s like search_logs, else returns a
+// JSON answer. The tool waits like search_logs (awaitJob), else returns a
 // queryId; get_query_result renders the answer as the tool would have.
 
 // jobNote ends the description of a tool that runs as a query job.
-const jobNote = " Still running after 20 s: returns status running with a queryId - call get_query_result " +
+const jobNote = " Still running after 20-45 s: returns status running with a queryId - call get_query_result " +
 	"with it after retryAfterSeconds instead of calling this again."
 
 // insightCall is one slow tool call as a query job.
@@ -107,9 +107,9 @@ func (t *toolSet) callInsightRoute(
 func documentAnswer(handle queryHandle, queryID string, job *logs_queryjobs.JobDTO) (any, error) {
 	switch job.Status {
 	case logs_queryjobs.StatusFailed:
-		return nil, &apiError{status: job.ErrorStatus, message: job.Error}
+		return nil, jobError(job)
 	case logs_queryjobs.StatusCancelled:
-		return nil, errors.New("this query was cancelled; start it again if you still need it")
+		return nil, errQueryCancelled
 	case logs_queryjobs.StatusDone:
 		render := insightRenderers[handle.Tool]
 		if render == nil {
@@ -146,7 +146,7 @@ func argsOf[T any](handle queryHandle) T {
 func decodeResult[T any](result json.RawMessage) (T, error) {
 	var response T
 	if err := json.Unmarshal(result, &response); err != nil {
-		return response, errors.New("failed to decode the query's result")
+		return response, &callError{kind: kindInternal, message: "failed to decode the query's result"}
 	}
 	return response, nil
 }

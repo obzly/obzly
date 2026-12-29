@@ -76,6 +76,19 @@ func Test_Evaluate_WhenHealthy_EveryCheckIsOKWithoutAHint(t *testing.T) {
 	}
 }
 
+func Test_MemoryCheck_ReplicaRunningOutNextToOneOverItsMachine_KeepsBothHints(t *testing.T) {
+	f := healthyFacts()
+	f.replicas[0].Stats.MemoryUsedBytes = f.replicas[0].Stats.MemoryLimitBytes * 97 / 100
+	f.replicas[1].Stats.ContainerLimitBytes = 8_000_000_000
+	f.replicas[1].Stats.MachineMemoryBytes = 4_000_000_000
+
+	check := memoryCheck(f)
+
+	assert.Equal(t, StatusWarning, check.Status)
+	assert.Contains(t, check.Hint, "Raise the memory limit")
+	assert.Contains(t, check.Hint, "lower the limit")
+}
+
 func Test_Evaluate_OnAControlPlane_ChecksOnlyItsOwnProcesses(t *testing.T) {
 	f := &facts{now: testNow, controlPlane: true, replicas: []Replica{{
 		Instance: "cp-0", ServiceMode: "control-plane", ReportedAt: testNow,
@@ -122,6 +135,11 @@ func Test_Evaluate_EachProblem_IsReportedByItsCheck(t *testing.T) {
 		{"X-Forwarded-For from an untrusted proxy", "proxies", StatusWarning, "7 requests", func(f *facts) {
 			f.replicas[0].Stats.Recent.UntrustedForwarded = 7
 		}},
+		{"limit over the machine's memory", "memory", StatusWarning,
+			"30% used at most; api-0 may use 8.0 GB but its machine has 4.0 GB", func(f *facts) {
+				f.replicas[0].Stats.ContainerLimitBytes = 8_000_000_000
+				f.replicas[0].Stats.MachineMemoryBytes = 4_000_000_000
+			}},
 		{"rows lost", "ingest", StatusCritical, "12 rows lost", func(f *facts) {
 			f.replicas[1].Stats.Recent.RowsLost = 12
 		}},
@@ -260,6 +278,13 @@ func Test_Evaluate_OnlyLastingProblems_Alert(t *testing.T) {
 			for i := range f.replicas {
 				f.replicas[i].Crashes = Times{testNow.Add(-10 * time.Minute)}
 			}
+		}},
+		{"limit over the machine's memory", "memory", StatusWarning, true, func(f *facts) {
+			f.replicas[0].Stats.MachineMemoryBytes = 4_000_000_000
+		}},
+		{"memory nearly used up on such a machine", "memory", StatusWarning, false, func(f *facts) {
+			f.replicas[0].Stats.MachineMemoryBytes = 4_000_000_000
+			f.replicas[0].Stats.MemoryUsedBytes = 97
 		}},
 		{"no worker", "replicas", StatusCritical, false, func(f *facts) { f.replicas = f.replicas[:1] }},
 		{"a Valkey blip", "valkey", StatusWarning, true, func(f *facts) {

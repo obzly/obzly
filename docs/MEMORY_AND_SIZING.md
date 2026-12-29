@@ -19,7 +19,19 @@ A replica's memory is Go's heap plus a set of DuckDB databases ("handles"). Each
 
 The caps add up to more than the container, deliberately: handles rarely fill their caps at the same
 time, and capping each one lower would make every query spill and slow down. At startup each replica
-logs `DuckDB memory budget` with every cap and warns when the sum is over the container limit.
+logs `DuckDB memory budget` with every cap. It is a warning only when the sum is over the container
+limit and the memory gate (below) is off or set above `0.75`.
+
+**A limit larger than the machine.** When the container's memory limit is more than the machine has,
+the replica sizes everything here for the machine instead: its memory less a quarter, at most 4 GiB,
+for the system and other pods (a 4 GiB machine counts as 3 GiB). It warns at startup, and Settings →
+Health shows it under Memory.
+
+**CPU.** On `api` and `all` replicas each search handle and each SQL-mode query runs on as many
+threads as the CPU limit allows, less one from 3 CPU on, which leaves a CPU for the data the replica
+receives: two threads with the chart's 2 CPU, three with 4 CPU. Without a CPU limit it is the machine's
+cores less one. The SQL panels of a *Keep fast* pass always run on one thread. Give `api` more CPU
+when SQL mode is slow.
 
 The handle that can multiply is SQL mode's: each query opens a new DuckDB. Before 1.3.5 it
 **copied the whole time window into it** before running the statement, so its memory followed the
@@ -55,8 +67,9 @@ were OOM-killed on every restart with 5.6 GB pending).
 
 **Errors that say what to do.** A SQL-mode query that needs more memory than it can get even
 spilling answers `422 QUERY_NEEDS_MORE_MEMORY` ("narrow the time range"). A mistake in the SQL
-itself (an unknown column, a syntax error) answers `400` with DuckDB's message. Neither is a `500`
-any more.
+itself (an unknown column, a syntax error, a failed cast) answers `400` with the place in the statement
+and how to fix it, never with the stored value. Neither is a `500` any more. A window over
+`QUERY_MAX_SCAN_GB` answers `422` with a start time that would fit.
 
 **Measured in the lab** (4 GiB `api` pod, a project ingesting 3,600 lines per second, 30-minute
 SQL windows over cold segments):
@@ -76,8 +89,8 @@ stream straight into the cache file.
 
 - **The gate covers SQL mode, not everything.** Search handles are bounded by their own caps, which
   are larger than an even share. A replica can still run out of memory when several search handles
-  fill their caps at once beside Go; it is much less likely, and the startup budget warning tells you
-  how far over the container the caps are.
+  fill their caps at once beside Go; it is much less likely, and the startup budget line tells you
+  how far over the container the caps are. Settings → Health warns when a replica really uses 90%.
 - **Reduced SQL queries are slower.** Under memory pressure a SQL query runs with less memory and
   spills to the data volume. All handles of a replica spill at most `SPILL_DISK_BUDGET` (default
   `12GB`) together, and a query that needs more fails: watch `obzly_spill_disk_used_bytes` against
@@ -89,7 +102,8 @@ stream straight into the cache file.
   container's working set (`container_memory_working_set_bytes`), not `container_memory_usage_bytes`.
 - **Requests below limits overcommit the node.** When pods' requests are far below their limits, a
   node can run out of memory while every pod is under its limit, and the kernel kills one anyway (the
-  lab's k3s node did this at 8 GB).
+  lab's k3s node did this at 8 GB). With requests equal to limits a pod only lands on a node that has
+  the memory.
 - **The AI usage pages and web analytics use the same sandbox,** admitted by the same gate (web
   analytics on the `worker`, against the worker's memory). Under contention they also answer `429`.
 - **The newest rows are decoded in Go.** A query reaching the last minutes also reads the batches
@@ -101,8 +115,8 @@ stream straight into the cache file.
 
 ## Recommended pod sizes
 
-The chart's defaults suit a small Site. Size up when the startup budget warning is far over the
-limit, when `obzly_query_memory_admissions_total{outcome="reduced"}` or `"refused"` grows, or
+The chart's defaults suit a small Site. Size up when Settings → Health warns about a replica's
+memory, when `obzly_query_memory_admissions_total{outcome="reduced"}` or `"refused"` grows, or
 when a pod is OOM-killed.
 
 | Tier | Chart default (limit) | Frequent SQL mode or large windows | Notes |

@@ -21,7 +21,7 @@ func (c *Controller) RegisterRoutes(router *gin.RouterGroup) {
 
 // GetIngestionStatus
 // @Summary List the sources sending to a project
-// @Description Each source (identified by obzly_source, else Kubernetes workload, else service and host) with its signals, last seen, recent rate and health. Sources seen in the last 7 days; refreshed about every 30 seconds.
+// @Description Each source (identified by obzly_source, else Kubernetes workload, else service and host) with its signals, last seen, recent rate and health. Sources seen in the last 7 days, at most 200 of each health state (totals counts them all); refreshed about every 30 seconds.
 // @Tags ingestion
 // @Produce json
 // @Security BearerAuth

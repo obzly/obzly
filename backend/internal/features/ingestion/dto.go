@@ -12,9 +12,12 @@ const (
 // IngestionStatusDTO is each source sending to a project.
 type IngestionStatusDTO struct {
 	Sources []SourceStatusDTO `json:"sources"`
-	// Truncated: more sources than the response holds; the quietest are left out.
-	Truncated   bool      `json:"truncated"`
-	GeneratedAt time.Time `json:"generatedAt"`
+	// Truncated: Sources is cut. It holds up to 200 of each health state: the
+	// busiest, then the ones seen last.
+	Truncated bool `json:"truncated"`
+	// Totals: how many sources there are, listed or not.
+	Totals      HealthCountsDTO `json:"totals"`
+	GeneratedAt time.Time       `json:"generatedAt"`
 	// QuietAfterMinutes: a signal with nothing for this long is quiet.
 	QuietAfterMinutes int `json:"quietAfterMinutes"`
 	// StoppedAfterHours: a signal with nothing for this long is stopped.
@@ -24,6 +27,13 @@ type IngestionStatusDTO struct {
 	// Refused: records refused in the last RefusedWindowHours, most first.
 	Refused            []RefusedDTO `json:"refused"`
 	RefusedWindowHours int          `json:"refusedWindowHours"`
+}
+
+// HealthCountsDTO is a number of sources per health state.
+type HealthCountsDTO struct {
+	Sending int64 `json:"sending"`
+	Quiet   int64 `json:"quiet"`
+	Stopped int64 `json:"stopped"`
 }
 
 // RefusedDTO is what receivers refused for one signal and reason. Counts are

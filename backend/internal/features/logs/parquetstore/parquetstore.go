@@ -405,12 +405,12 @@ func (s *LogParquetStore) DeleteLogsByProject(projectID uuid.UUID) error {
 	return nil
 }
 
-func (s *LogParquetStore) DeleteOldLogs(projectID uuid.UUID, olderThan time.Time) error {
-	_, err := s.compactor.DeleteSegmentsOlderThan(projectID, olderThan)
+func (s *LogParquetStore) DeleteOldLogs(projectID uuid.UUID, olderThan time.Time) (int, error) {
+	deleted, err := s.compactor.DeleteSegmentsOlderThan(projectID, olderThan)
 	if err != nil {
-		return fmt.Errorf("failed to delete old logs: %w", err)
+		return deleted, fmt.Errorf("failed to delete old logs: %w", err)
 	}
-	return s.pruneSources(projectID, olderThan)
+	return deleted, s.pruneSources(projectID, olderThan)
 }
 
 // EnforceQuotas deletes a project's oldest segments over its row-count and

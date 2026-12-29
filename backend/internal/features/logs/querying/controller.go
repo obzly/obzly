@@ -750,7 +750,8 @@ func (c *LogQueryController) errorResponse(err error) (int, gin.H) {
 		return http.StatusTooManyRequests, gin.H{"error": err.Error(), "code": logs_core.ErrorTooManyConcurrentQueries}
 	}
 
-	if strings.Contains(err.Error(), "insufficient permissions") {
+	// At the start only: an invalid query's error quotes the statement.
+	if strings.HasPrefix(err.Error(), "insufficient permissions") {
 		return http.StatusForbidden, gin.H{"error": err.Error()}
 	}
 

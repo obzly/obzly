@@ -139,12 +139,12 @@ func scopeMiddleware(next mcp.MethodHandler) mcp.MethodHandler {
 		switch typed := req.(type) {
 		case *mcp.CallToolRequest:
 			if toolset := toolsetOfTool(typed.Params.Name); !grant.enables(toolset) {
-				return grant.refuseTool(typed, toolset), nil
+				return grant.refuseTool(ctx, typed, toolset), nil
 			}
 		case *mcp.ReadResourceRequest:
 			if toolset := toolsetOfResourceURI(typed.Params.URI); !grant.enables(toolset) {
-				return nil, fmt.Errorf("%s needs the %s toolset, which %s", typed.Params.URI, toolset,
-					grant.toolsetNote(toolset))
+				return nil, &scopeError{fmt.Sprintf("%q needs the %s toolset, which %s", typed.Params.URI, toolset,
+					grant.toolsetNote(toolset))}
 			}
 		}
 
@@ -242,7 +242,7 @@ func scopedResponse(ctx context.Context, central bool, method, path string) func
 				} `json:"asset"`
 			}
 			if err := json.Unmarshal(raw, &response); err != nil {
-				return nil, fmt.Errorf("failed to decode response: %w", err)
+				return nil, internalErrorf("failed to decode response: %w", err)
 			}
 			if !grant.allowsProject(response.Asset.ProjectID) {
 				return nil, &scopeError{"this asset belongs to a project outside this token's scope"}
@@ -276,19 +276,19 @@ func (g *tokenGrant) toolsetNote(toolset string) string {
 	return "this token doesn't have - the user can add it to the token under Profile, AI assistant access"
 }
 
-func (g *tokenGrant) refuseTool(request *mcp.CallToolRequest, toolset string) *mcp.CallToolResult {
+func (g *tokenGrant) refuseTool(
+	ctx context.Context, request *mcp.CallToolRequest, toolset string,
+) *mcp.CallToolResult {
 	name := request.Params.Name
 	err := &scopeError{fmt.Sprintf("%s is in the %s toolset, which %s", name, toolset, g.toolsetNote(toolset))}
 	// Rate limited like any call, so refused calls can't flood the audit log.
-	if user := userFrom(request); user != nil {
-		tokenID, _ := request.Extra.TokenInfo.Extra[tokenIDExtraKey].(uuid.UUID)
-		if limitErr := checkRateLimits(user.ID, tokenID); limitErr != nil {
-			return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: limitErr.Error()}}}
+	if _, call := callOf(ctx, request); call.user != nil {
+		if limitErr := call.limit(); limitErr != nil {
+			return errorResult(limitErr)
 		}
-		auditToolCall("tool", name, user.ID, request.Extra.TokenInfo, request.Params.Arguments, 0, err,
-			callMeta{client: clientName(request.Session)})
+		call.record(request.Params.Arguments, 0, err)
 	}
-	return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: err.Error()}}}
+	return errorResult(err)
 }
 
 // projectsOfCall is every project a call names: in its path (a {project}
@@ -336,11 +336,11 @@ func filterItems(raw json.RawMessage, key string, keep func(map[string]any) bool
 	var object map[string]any
 	if key == "" {
 		if err := json.Unmarshal(raw, &items); err != nil {
-			return nil, fmt.Errorf("failed to decode response: %w", err)
+			return nil, internalErrorf("failed to decode response: %w", err)
 		}
 	} else {
 		if err := json.Unmarshal(raw, &object); err != nil {
-			return nil, fmt.Errorf("failed to decode response: %w", err)
+			return nil, internalErrorf("failed to decode response: %w", err)
 		}
 		encoded, _ := json.Marshal(object[key])
 		_ = json.Unmarshal(encoded, &items)
@@ -367,10 +367,10 @@ func decodeScoped(raw json.RawMessage, filter func(json.RawMessage) (any, error)
 	}
 	encoded, err := json.Marshal(filtered)
 	if err != nil {
-		return fmt.Errorf("failed to decode response: %w", err)
+		return internalErrorf("failed to decode response: %w", err)
 	}
 	if err := json.Unmarshal(encoded, out); err != nil {
-		return fmt.Errorf("failed to decode response: %w", err)
+		return internalErrorf("failed to decode response: %w", err)
 	}
 	return nil
 }

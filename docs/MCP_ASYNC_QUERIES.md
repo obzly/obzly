@@ -33,8 +33,8 @@ which are jobs too (see "Insight jobs"): `log_patterns`, `log_pattern_trends`, `
 `log_volume`, `log_health_map`, `trace_summary`, `service_errors`, `service_map`, `query_metrics` and
 `web_analytics_report`.
 
-- **Quick queries:** each call starts the query and waits up to 20 s. A query that finishes in time
-  answers exactly as today.
+- **Quick queries:** each call starts the query and waits up to 20 s (45 s for a client that shows
+  progress, see below). A query that finishes in time answers exactly as today.
 - **Slower queries:** the call returns a handle instead of failing:
 
   ```json
@@ -51,8 +51,8 @@ Three new read-only tools:
 
 | Tool | What it does |
 | --- | --- |
-| `get_query_result(queryId, cursor?, limit?)` | Waits up to 20 s for the query to finish. Then returns one of: <br>• its status and progress, if it is still running; <br>• a page of rows with a `nextCursor`, once a search or SQL query is done; <br>• any other tool's result, as that tool returns it; <br>• the error, if it failed. <br>Pages read the stored result, not the logs. |
-| `query_result_sql(queryId, sql)` | Runs a read-only DuckDB `SELECT` over the finished result as table `result`: counts, group-bys, top-N, joins with `generate_series`. Results are capped like `query_logs_sql`. |
+| `get_query_result(queryId, cursor?, limit?)` | Waits up to 20 s (45 s with progress) for the query to finish. Then returns one of: <br>• its status and progress, if it is still running; <br>• a page of rows with a `nextCursor`, once a search or SQL query is done; <br>• any other tool's result, as that tool returns it; <br>• the error, if it failed. <br>Pages read the stored result, not the logs. |
+| `query_result_sql(queryId, sql)` | Runs a read-only DuckDB `SELECT` over the finished result as table `result`: counts, group-bys, top-N, joins with `generate_series`. Results are capped like `query_logs_sql`. It sees only the kept rows: totals of a result that was cut need a new `query_logs_sql`. |
 | `cancel_query(queryId)` | Stops a running query and deletes its result. |
 
 Large results are the point of these tools, so a query started through MCP may collect more rows
@@ -76,10 +76,12 @@ The first form, `q_` plus base64url JSON of the handle, is still read for one re
 when Valkey can't keep a handle.
 
 **Progress:** a client that sends a `progressToken` with the call gets `notifications/progress`
-while the tool waits: the 20 s wait is split into polls of 4 s, each followed by one notification
+while the tool waits: the wait is split into polls of 4 s, each after one notification
 ("running (searching), 3120 rows found, searched through 2026-12-01T14:00:00Z"). Such a call is
 answered as an SSE stream, since a JSON response can't carry notifications; every other call stays
-a single JSON response.
+a single JSON response. Its messages show that the call is alive, so it waits up to 45 s in all, still
+under the common 60 s client limit. If a poll fails on the Site's side (5xx, for example while it
+restarts), the answer is the last known state with the queryId, not the error.
 
 ## Search no longer fails on its total count
 
@@ -155,6 +157,11 @@ within 120 s of its start". An answer delivered, or any poll, marks the job read
 - **Parallel calls:** the 3 log query slots per user stay fail-fast for the browser. On the MCP path
   a call refused for a slot (`TOO_MANY_CONCURRENT_QUERIES`) is retried for up to 10 s, then fails
   with "retry in a few seconds, or run these tools one at a time". Jobs don't use these slots.
+- **Refused starts:** a start refused because the user has `QUERY_JOBS_PER_USER` jobs queued or running
+  (`TOO_MANY_QUERY_JOBS`) is retried for up to 10 s too. On a control plane, one refused by a Site
+  server that is restarting (`SERVER_RESTARTING`) is retried for up to 5 s, to reach another replica.
+  Full kept results (`QUERY_RESULT_QUOTA`) are answered at once. Nothing is recorded for a refused
+  start, so repeating it is safe; an older Site sends no code and is never asked twice.
 
 ## On the Site: query jobs
 
@@ -293,7 +300,8 @@ own columns: search rows as `timestamp, level, message, fields…`, SQL rows as 
     `pg_settings` are refused, as in SQL mode.
 - **Rate limits:** polls count against the existing MCP per-user rate limit.
   - `retryAfterSeconds` grows as 2, 5, 10, then 15 s.
-  - Because `get_query_result` waits up to 20 s itself, a 3-minute query takes about 9 calls.
+  - Because `get_query_result` waits up to 20 s itself (45 s with progress), a 3-minute query takes about 9
+    calls (4 with progress).
 - **Audit:** every MCP tool call and resource read writes an audit log entry (the user's own audit
   log and the global one): tool, token or app, site and project, a SHA-256 digest of the arguments
   (never their values), the result's size and the outcome.
@@ -318,7 +326,7 @@ again.
   - `logs/queryjobs`: service, controller, Valkey state, result store and cleanup task.
   - Querier hooks: search into a result writer with progress; SQL into a file. The count fix.
 - **MCP:**
-  - `search_logs` and `query_logs_sql` start jobs and wait up to 20 s.
+  - `search_logs` and `query_logs_sql` start jobs and wait for them (20 s, 45 s with progress).
   - The three new tools, with their output schemas.
   - The tool descriptions explain polling, and that a timed-out query must be narrowed rather than
     repeated.

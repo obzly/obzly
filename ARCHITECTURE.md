@@ -213,6 +213,12 @@ replacement of the structured builder, which stays available as an "Advanced fil
      materialized under its own timeout, within `QUERY_MAX_SCAN_GB`, and only for a range with a start
      (`timeRange.from` is required in SQL mode).
 
+  Mistakes in the SQL answer with the place in the statement and a hint, the same text for the web UI and
+  the MCP tools (`logs_querier.UserSQLError`, also for SQL over a kept result). DuckDB's text about a
+  value is rebuilt from fixed phrases and names the statement holds, so a stored value never shows. An
+  unknown column, table or function is found by binding against an empty `logs` before segments are
+  listed, and a window over `QUERY_MAX_SCAN_GB` is refused before the newest rows are fetched.
+
   Response shape is deliberately generic (`{columns, rows}`), not the fixed log-row DTO — a user's own
   SELECT can project anything.
 - **Histogram on the dashboards panel-query API, facets on their own sampled endpoints.** The
@@ -777,7 +783,7 @@ New subsystem, not tied to one signal:
   is one handle's cap.
 - **Query errors in the log (v1.3.8).** DuckDB quotes the value a cast failed on, or the statement. The
   logger cuts both (`util/logger/queryerrors.go`), wherever an error is logged and also when it arrives as
-  text from an executor; whoever ran the query still gets the whole message.
+  text from an executor. Whoever ran a SQL-mode query gets the message without the stored value.
 - **Every mergeable panel reads by hour (v1.3.3).** Before, only time-bucketed counts read finished
   hours from the partition cache. Stats, top Ns and donuts (no buckets) now read hourly partitions and
   merge them by group (`aggregateWholeByPartition`), and sum, min, max and avg are partitioned too (a
@@ -792,7 +798,8 @@ New subsystem, not tied to one signal:
   5-minute result-cache step (`WarmSharedOnce`). Since v1.3.8 a pass stops after half a step, runs a
   query once however many panels ask for it, and starts with the quickest: how long each takes is kept
   in Valkey (`warmCosts`), and one that doesn't fit in what is left is skipped. One that fails or is
-  cut off waits 10 minutes, twice as long after each further failure, up to 6 hours. Before, two
+  cut off waits 10 minutes, twice as long after each further failure, up to 6 hours. Since v1.3.10 its
+  SQL panels run on one thread (span and metric panels share the queriers' databases). Before v1.3.8, two
   copies of a WAF dashboard kept one API pod busy all day, with results that had expired when they came.
 - **Grafana and OpenObserve import is best-effort, by design, not by omission.** Both importers
   (`import_grafana.go`, `import_openobserve.go`) translate title, panel titles/types, and grid position
@@ -1411,9 +1418,14 @@ embedded in `api` replicas in HA.
 - Live Tail moves to core NATS: ingest publishes to `tail.<project>` only when a tail is open.
 - `api` shutdown: readiness false on SIGTERM, a drain delay before `srv.Shutdown`, a deadline on gRPC
   `GracefulStop`. After JetStream an `api` pod holds nothing beyond in-flight requests.
-  **Built (14-A):** `GET /api/v1/system/ready` returns 503 from the moment SIGTERM arrives, otherwise
-  the `/system/health` checks; `GET /api/v1/system/live` checks nothing, so a database outage no
-  longer restarts every replica; `/system/health` is unchanged for Docker and downdetector users.
+  **Built (14-A):** `GET /api/v1/system/ready` returns 503 from the moment SIGTERM arrives or while the
+  disk is over 95% full; `GET /api/v1/system/live` checks nothing, so a database outage no longer
+  restarts every replica. `/system/health` (uptime monitors, the control plane's Site status) checks
+  the disk and, since v1.3.10, really asks Postgres: 1 s timeout, one question at a time, the answer
+  shared for 3 s. Before, its query was never sent. Readiness leaves Postgres out on purpose: all
+  replicas share it, so an outage would empty the load balancer, while ingest goes on for keys and
+  projects in Valkey's cache (10 minutes) through the ingest buffer. Docker's HEALTHCHECK uses
+  `/system/ready` for the same reason.
   `SHUTDOWN_DRAIN_SECONDS` (default 0, 15 in the multi-replica manifests) keeps serving before
   `srv.Shutdown`; `GracefulStop` gets a 10 s deadline, then `Stop`. The Kubernetes manifests point
   readiness and liveness at the new endpoints (startup stays on `/system/health`) and set
@@ -1454,6 +1466,10 @@ embedded in `api` replicas in HA.
   compressed batch as undecodable and older `api` replicas can't show its rows, so each publisher waits
   until every live worker (the membership the shard leases use) and every replica reporting to Site health
   has been able to read them for 10 minutes (`CompressionGate`), and stops when one that can't shows up.
+  Since v1.3.10 the publishers share in Valkey since when that is so (`obzly:ingest:zstd-settled-since`, by
+  Valkey's clock), so a pod the autoscaler adds compresses at once. Whoever sees a reader that can't sets
+  the time to now, and the key expires after 30 s without a publisher watching. An empty worker list, as
+  after Valkey was replaced, counts as no answer: publishers go on for up to 30 s.
   `INGEST_COMPRESSION=off` turns it off, which a rollback below v1.3.9 needs first.
 - **`api` and `worker` replicas use the broker in their own zone (v1.3.9, `zone.go`).** The brokers' Service has
   `trafficDistribution: PreferClose`, so a new connection reaches the broker in the client's zone. A client
@@ -2306,7 +2322,11 @@ gate lets one in-memory sort or several streaming merges run at a time) and the 
 one (384 MB); a worker's four search handles get 1/16 of the pod each (256-512 MB, 2 threads), and those of the RUM
 and kept AI content streams, which it doesn't search, 64 MB each. Each
 replica logs the sum of the caps plus 25% for Go at startup (about 4.1 GB on a 4 GiB worker), warning
-when it is over the container limit; and a seed Grafana dashboard, `deploy/observability/grafana/obzly-overview.json`,
+when it is over the container limit and, since v1.3.10, the memory gate leaves Go no room either (caps
+are ceilings: most pods are over). "The container limit" is `segments.ContainerMemoryLimit` everywhere:
+since v1.3.10 the machine's memory less a quarter (at most 4 GiB) when the cgroup limit is larger than
+the machine. On `api`/`all` replicas search handles and SQL sandboxes get `GOMAXPROCS` threads, less one
+from three CPUs on (`searchThreads`), so ingest keeps a CPU. Also a seed Grafana dashboard, `deploy/observability/grafana/obzly-overview.json`,
 checked by the same test. Self-tracing is part 3, below. Still to do for item 7: the JetStream/broker
 metrics once item 1 exists (the Valkey queue stands in for consumer lag until then).
 
@@ -2431,7 +2451,8 @@ design, project-scoped), `alert_states` (per rule and label fingerprint), `notif
 - **Site health (v1.3.1, `features/system/health`):** every replica with database access upserts a
   row in `system_replicas` every 30 s: disk, memory, Postgres connections, the last 10 minutes'
   query, ingest and object storage errors and lost rows from its own Prometheus collectors, its
-  last compaction passes, and (the replica sampling the brokers) the ingest streams. It deletes
+  last compaction passes, and (the replica sampling the brokers) the ingest streams. A memory limit
+  over the machine's memory shows as a warning that doesn't alert (v1.3.10). It deletes
   the row as the last step of a clean shutdown, so a row found at startup means the last run was
   killed, and one not updated for 3 minutes that the replica is gone (dropped after 20). Checks over
   these rows and the catalog (stuck uploads, the integrity audit, the metric label index, failed
@@ -3146,17 +3167,23 @@ SDK), so any replica can answer any request. It is read-only by design.
   checks, validation, concurrency limits and error mapping are the REST endpoints' own.
 - **Multi-site** falls out of the same path: on a control plane a tool's call goes to
   `/sites/{site}/api/v1/...`, so the existing proxy does the grant check, path policy and
-  per-user Site token exchange. `list_sites` lists the caller's Sites.
+  per-user Site token exchange. `list_sites` lists the caller's Sites. A read tool called without
+  `site` gets the only Site its token may use (looked up at most once a minute); with several, the
+  error names them. Write tools always need it.
 - **Guardrails**: per-user rate limit (burst 30, then 1/s), 175 s per call (above a search's
   170 s deadline, below the 180 s proxy timeout), row caps (50 default, 200 max), long messages
-  cut at 2 KB, results cut at 120 KB, one log line per call.
+  cut at 2 KB, results cut at 120 KB. Every call, also one refused before its tool runs, gets one
+  log line and audit entry with its failure kind (`docs/MCP_ACCESS.md`), never with argument values;
+  rate-limited ones once per token and minute, and a write's preview or a declined write none. A panic in a tool or resource ends that call only.
 - **Log hunting**: `search_logs` returns each log's `id` and full timestamp, and `log_context`
   takes them to return the logs before and after it from its workload (`same` to choose the
   fields, e.g. `["k8s_pod_name"]` for one replica, `["*"]` for the whole project) - what led up to
   an error.
 - **Search syntax**: `logs_core.ParseSearchQuery` is the Go port of the search bar parser, so
   agents write `level:error service_name:api "timeout"`. Matching is case-sensitive, as in the UI,
-  except `level`.
+  except `level`. The MCP tools first refuse unquoted forms the parser would read as something else
+  (`level:(a OR b)`, `IN (...)`, `&&`, `=~`, `level = error`) and name the right one
+  (`mcp/search_syntax.go`); the parser stays in step with the web page.
 - **OAuth 2.1** for browser sign-in (claude.ai, Claude Desktop). Obzly is its own authorization
   server:
   - Discovery: 401s from `/mcp` point to `/.well-known/oauth-protected-resource/mcp` (RFC 9728),

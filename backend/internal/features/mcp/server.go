@@ -26,6 +26,7 @@ const maxFailureReason = 160
 
 var (
 	quotedText = regexp.MustCompile(`"[^"]*"|'[^']*'|` + "`[^`]*`")
+	goQuoted   = regexp.MustCompile(`"(?:[^"\\]|\\.)*"`)
 	longNumber = regexp.MustCompile(`[0-9]{4,}`)
 )
 
@@ -59,8 +60,8 @@ const (
 	instructionsIntro = `Obzly is an observability platform: logs, traces, metrics, alerts, infrastructure, synthetics, ` +
 		`web analytics, real user monitoring (RUM), AI usage and cloud cost and posture, kept per project on one or more sites.`
 	instructionsScope = `Site and project: call list_sites first. On a multi-site control plane every project tool ` +
-		`needs site (an id from list_sites; for the synthetics tools it is an optional filter); on a single install ` +
-		`omit it. Then list_projects: project takes a project id or its exact name. Start broad (summaries, ` +
+		`needs site (an id from list_sites, filled in when you can use only one; for the synthetics tools it is an ` +
+		`optional filter); on a single install omit it. Then list_projects: project takes a project id or its exact name. Start broad (summaries, ` +
 		`patterns, counts) before reading raw logs or spans.`
 	instructionsWindows = `Time windows: default the last hour unless a tool says otherwise. Pass since (15m, 6h, ` +
 		`7d) or from/to (RFC3339, or YYYY-MM-DD for whole UTC days). Windows are capped: 31 days for logs and ` +
@@ -73,7 +74,7 @@ const (
 		`for logs instead of repeating the call.`
 	// instructionsJobs is the long-running query flow (tools_jobs.go).
 	instructionsJobs = `Long-running queries: searches, SQL, patterns, volumes, trace summaries, service maps and ` +
-		`metric queries wait up to 20 s; one still running returns status running and a short queryId. Call ` +
+		`metric queries wait up to 20 s (45 s when your client asks for progress); one still running returns status running and a short queryId. Call ` +
 		`get_query_result with it after retryAfterSeconds instead of starting the query again (repeating it ` +
 		`returns the same query anyway), page its kept rows with nextCursor or ask more of them with ` +
 		`query_result_sql, and cancel_query one you no longer need.`
@@ -161,8 +162,8 @@ func buildServer(engine http.Handler, controlPlane bool, version string, write b
 			Tools: &mcp.ToolCapabilities{}, Resources: &mcp.ResourceCapabilities{}, Prompts: &mcp.PromptCapabilities{},
 		}},
 	)
-	server.AddReceivingMiddleware(scopeMiddleware)
 	tools := &toolSet{exec: &apiExecutor{engine: engine, controlPlane: controlPlane}, version: version}
+	server.AddReceivingMiddleware(callMiddleware, scopeMiddleware, tools.siteMiddleware)
 	tools.register(server)
 	if write {
 		tools.registerWrite(server)
@@ -222,16 +223,14 @@ func wrap[In any](
 	name string,
 	fn func(context.Context, *users_models.User, In) (any, error),
 ) mcp.ToolHandlerFor[In, any] {
+	rememberTool[In](name, false)
 	return func(ctx context.Context, request *mcp.CallToolRequest, input In) (*mcp.CallToolResult, any, error) {
-		user := userFrom(request)
-		if user == nil {
+		ctx, call := callOf(ctx, request)
+		call.kind, call.name = callTool, name
+		if call.user == nil {
 			return nil, nil, errors.New("not authenticated")
 		}
-
-		extra := request.Extra.TokenInfo.Extra
-		tokenID, _ := extra[tokenIDExtraKey].(uuid.UUID)
-		clientID, _ := extra[clientIDExtraKey].(string)
-		if err := checkRateLimits(user.ID, tokenID); err != nil {
+		if err := call.limit(); err != nil {
 			return nil, nil, err
 		}
 
@@ -243,46 +242,44 @@ func wrap[In any](
 			defer context.AfterFunc(requestCtx, cancel)()
 		}
 		ctx = withProgress(ctx, request)
-		if satisfied, _ := extra[mfaExtraKey].(bool); satisfied {
+		call.progress = progressOf(ctx) != nil
+		if satisfied, _ := call.info.Extra[mfaExtraKey].(bool); satisfied {
 			ctx = context.WithValue(ctx, tokenMFAKey{}, true)
 		}
 
-		started := time.Now()
-		output, err := fn(ctx, user, input)
-		attrs := []any{"tool", name, "userId", user.ID, "tokenId", tokenID, "clientId", clientID,
-			"ms", time.Since(started).Milliseconds(), "ok", err == nil}
+		output, err := fn(ctx, call.user, input)
 		if err != nil {
-			attrs = append(attrs, "failure", failureKind(err), "reason", failureReason(err))
-		}
-		logger.GetLogger().Info("mcp tool call", attrs...)
-		meta := callMeta{duration: time.Since(started), client: clientName(request.Session)}
-		if err != nil {
-			auditToolCall("tool", name, user.ID, request.Extra.TokenInfo, input, 0, err, meta)
+			call.record(input, 0, err)
 			return nil, nil, markUntrustedError(err)
 		}
 
 		// The same (trimmed) JSON goes out as text and as structuredContent,
 		// which the SDK checks against the tool's output schema.
-		text := encodeResult(output)
-		auditToolCall("tool", name, user.ID, request.Extra.TokenInfo, input, len(text), nil, meta)
+		text := encodeResult(call.addNotes(output))
+		call.record(input, len(text), nil)
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}, json.RawMessage(text), nil
 	}
 }
 
-// failureKind is why a tool call failed, as a class: a Site's answer
-// (site_<status>), the client leaving, the tool's time limit, or the tool
-// turning the call down (bad arguments, limits).
+// failureKind is why a call failed, as a class: the client leaving, the tool's
+// time limit, the kind the error carries, a Site's answer (site_<status>), or
+// an argument the tool turned down.
 func failureKind(err error) string {
 	var api *apiError
+	var call *callError
 	switch {
 	case errors.Is(err, context.Canceled):
 		return "canceled"
 	case errors.Is(err, context.DeadlineExceeded):
 		return "timeout"
+	case isScopeError(err):
+		return kindScope
+	case errors.As(err, &call) && call.kind != "":
+		return call.kind
 	case errors.As(err, &api):
 		return fmt.Sprintf("site_%d", api.status)
 	default:
-		return "refused"
+		return kindBadArguments
 	}
 }
 
@@ -290,7 +287,17 @@ func failureKind(err error) string {
 // numbers left out, and cut short: an error can quote what the user asked
 // for (a value, SQL) or what the logs hold.
 func failureReason(err error) string {
-	reason := quotedText.ReplaceAllString(err.Error(), "…")
+	// First, as it cuts a SQL error at its first quote: DuckDB quotes without
+	// escaping, so a quoted name's own quotes would end the quoted part early.
+	reason := logger.WithoutQueryText(err.Error())
+	// Other messages quote with %q: whole quotes first, so an escaped quote
+	// or an apostrophe in a value can't end one early.
+	reason = goQuoted.ReplaceAllString(reason, "…")
+	reason = quotedText.ReplaceAllString(reason, "…")
+	// A quote still there lost its other half in the first cut.
+	if before, _, found := strings.Cut(reason, `"`); found {
+		reason = before + "…"
+	}
 	reason = longNumber.ReplaceAllString(reason, "N")
 	if len(reason) > maxFailureReason {
 		reason = strings.ToValidUTF8(reason[:maxFailureReason], "") + "…"
@@ -312,19 +319,12 @@ func checkRateLimits(userID, tokenID uuid.UUID) error {
 		limit, err := rateLimiter.CheckRateLimit(check.id, rateLimitPerSecond, check.burst)
 		if err != nil {
 			logger.GetLogger().Warn("mcp rate limit check failed", "userId", userID, "error", err)
-			return errors.New("rate limit unavailable - retry shortly")
+			return &callError{kind: kindInternal, message: "rate limit unavailable - retry shortly"}
 		}
 		if !limit.Allowed {
-			return fmt.Errorf("rate limit reached - retry in %ds", max(limit.RetryAfterSec, 1))
+			return &callError{kind: kindRateLimited,
+				message: fmt.Sprintf("rate limit reached - retry in %ds", max(limit.RetryAfterSec, 1))}
 		}
 	}
 	return nil
-}
-
-func userFrom(request *mcp.CallToolRequest) *users_models.User {
-	if request == nil || request.Extra == nil || request.Extra.TokenInfo == nil {
-		return nil
-	}
-	user, _ := request.Extra.TokenInfo.Extra[userExtraKey].(*users_models.User)
-	return user
 }

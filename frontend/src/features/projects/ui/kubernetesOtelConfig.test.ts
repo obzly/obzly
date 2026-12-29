@@ -244,6 +244,11 @@ describe('buildKubernetesOtelConfig', () => {
     );
   });
 
+  it('Test_KubernetesManifest_SeverityGuesses_LogNoWarningPerLine', () => {
+    // With "ignore" the collector logs a warning for each line that starts with { but isn't JSON.
+    expect(manifest).toContain('      transform/severity:\n        error_mode: silent\n');
+  });
+
   it('Test_KubernetesManifest_SeverityGuesses_OnlyTakeLevelNames', () => {
     const levelPattern =
       '"(?i)^(trace|debug|verbose|info|information|notice|warn|warning|error|err|crit|critical|alert|emerg|emergency|fatal|panic)$"';

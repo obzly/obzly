@@ -25,9 +25,8 @@ type toolMeta struct {
 
 const (
 	cursorFieldNote = "Next page: pass back as cursor with the same other arguments. Absent on the last page."
-	paged           = " Paging: when the result has nextCursor, call again with cursor=nextCursor and the same other " +
-		"arguments for the next page."
-	notPaged = " No paging: narrow the filters instead."
+	paged           = " Paged: call again with cursor=nextCursor and the same other arguments."
+	notPaged        = " No paging: narrow the filters instead."
 )
 
 // resultMetaProperties are on every result schema: what fitResult (or a

@@ -2,6 +2,7 @@ package ingestion
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"testing"
@@ -223,6 +224,36 @@ func Test_GetIngestionStatus_SourceSeenAgainWithinTheStep_KeepsItsRowAndStaysSen
 	assert.WithinDuration(t, now.Add(-time.Minute), lastSeen(), time.Second)
 }
 
+// Quiet sources used to fill the rows read and the list, so a stopped one was
+// never shown and nothing was "stopped".
+func Test_GetIngestionStatus_ManyQuietSources_StillListsTheStoppedAndSaysWhatWasCut(t *testing.T) {
+	now := time.Now().UTC()
+	router, project, ownerToken := newStatusRouter(t, func() time.Time { return now })
+	seed := func(at time.Time, name string, sources int) {
+		tracker := newTestTracker(func() time.Time { return at })
+		logs := make([]*logs_core.LogItem, sources)
+		for i := range logs {
+			logs[i] = logItem(map[string]any{"service_name": fmt.Sprintf("%s-%d", name, i)})
+		}
+		tracker.ObserveLogs(project.ID, logs)
+		require.NoError(t, tracker.Flush(context.Background()))
+	}
+	seed(now, "api", 1)
+	seed(now.Add(-time.Hour), "batch", maxSourcesRead+50)
+	seed(now.Add(-48*time.Hour), "billing", 2)
+
+	var status IngestionStatusDTO
+	test_utils.MakeGetRequestAndUnmarshal(t, router, statusURL(project.ID), "Bearer "+ownerToken,
+		http.StatusOK, &status)
+	listed := map[string]int{}
+	for _, source := range status.Sources {
+		listed[source.Health]++
+	}
+	assert.Equal(t, map[string]int{HealthSending: 1, HealthQuiet: maxSources, HealthStopped: 2}, listed)
+	assert.True(t, status.Truncated)
+	assert.Equal(t, HealthCountsDTO{Sending: 1, Quiet: maxSourcesRead + 50, Stopped: 2}, status.Totals)
+}
+
 func Test_GetIngestionStatus_WhenNothingWasSent_ReturnsNoSources(t *testing.T) {
 	router, project, ownerToken := newStatusRouter(t, func() time.Time { return time.Now().UTC() })
 
@@ -362,4 +393,34 @@ func Test_PruneIfDue_TwoReplicasInOneInterval_OnlyTheFirstPrunes(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, ran, "pruned this interval already")
 	assert.Len(t, sources(), 1)
+}
+
+// Rows of single runs, as replicas before v1.3.10 wrote them, would read as
+// stopped for a week, more than a thousand of them.
+func Test_Prune_RunsStoredAsTheirOwnSource_GoAfterADayAndOtherJobsStay(t *testing.T) {
+	now := time.Now().UTC()
+	_, project, _ := newStatusRouter(t, func() time.Time { return now })
+	store := func(kind, workload string, age time.Duration) {
+		tracker := newTestTracker(func() time.Time { return now.Add(-age) })
+		tracker.record(project.ID, SignalMetrics, batch{workload: {
+			identity:   sourceIdentity{workload, IdentifiedByWorkload},
+			attributes: map[string]string{"workload_kind": kind, "workload": workload},
+			count:      1,
+		}})
+		require.NoError(t, tracker.Flush(context.Background()))
+	}
+	minute := now.Unix() / 60
+	store(kindJob, fmt.Sprintf("backup-%d", minute-60*30), 30*time.Hour)
+	store(kindJob, fmt.Sprintf("backup-%d", minute-60), time.Hour)
+	store(kindJob, "migrate-20261229", 30*time.Hour)
+	store(kindJob, "migrate", 30*time.Hour)
+	store(kindCronJob, "backup", 30*time.Hour)
+	store("deployment", fmt.Sprintf("web-%d", minute), 30*time.Hour)
+
+	require.NoError(t, repo.prune(context.Background(), now))
+	var left []string
+	require.NoError(t, storage.GetDb().Raw(`SELECT attributes->>'workload' FROM ingestion_sources WHERE project_id = ?`,
+		project.ID).Scan(&left).Error)
+	assert.ElementsMatch(t, []string{fmt.Sprintf("backup-%d", minute-60), "migrate-20261229", "migrate", "backup",
+		fmt.Sprintf("web-%d", minute)}, left)
 }

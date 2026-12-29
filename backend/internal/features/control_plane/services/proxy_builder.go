@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"mime"
 	"net/http"
 	"net/http/httputil"
@@ -14,6 +13,7 @@ import (
 	"time"
 
 	control_plane_models "obzly/internal/features/control_plane/models"
+	"obzly/internal/util/logger"
 )
 
 // statusClientClosedRequest (nginx's 499) is logged for a proxied request
@@ -99,11 +99,11 @@ func BuildReverseProxy(site *control_plane_models.Site, token, clientIP string) 
 			if r.Context().Err() != nil {
 				// The browser left (a new time range, another page): not
 				// the Site failing, so not a 502, which hid real ones.
-				slog.Default().Debug("site proxy request canceled by the client", "site", site.ID)
+				logger.GetLogger().Debug("site proxy request canceled by the client", "site", site.ID)
 				w.WriteHeader(statusClientClosedRequest)
 				return
 			}
-			slog.Default().Warn("site proxy request failed", "site", site.ID, "error", err)
+			logger.GetLogger().Warn("site proxy request failed", "site", site.ID, "error", err)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadGateway)
 			_, _ = w.Write([]byte(`{"error":"site unreachable"}`))

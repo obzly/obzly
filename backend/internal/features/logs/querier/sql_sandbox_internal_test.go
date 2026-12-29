@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"math"
+	"runtime"
 	"testing"
 	"time"
 
@@ -277,4 +278,36 @@ func Test_StreamedThreads_OnePer128MBOfTheLimit(t *testing.T) {
 	assert.Equal(t, 4, streamedThreads(1<<30, 4))
 	assert.Equal(t, 1, streamedThreads(64<<20, 0))
 	assert.Equal(t, 6, streamedThreads(0, 6), "no limit, no cap")
+}
+
+// NumCPU is the machine's cores: a pod limited to 2 CPUs ran 8 threads.
+func Test_StreamedThreads_WhenUnset_FollowGOMAXPROCS(t *testing.T) {
+	previous := runtime.GOMAXPROCS(2)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+
+	assert.Equal(t, 2, streamedThreads(8<<30, 0))
+}
+
+// A Keep fast pass asks for one thread; the querier's own cap is for the rest.
+func Test_ExecuteSQLQuery_ThreadsOfTheRequest_ReplaceTheQueriers(t *testing.T) {
+	now := time.Now().UTC()
+	projectID, _ := seedLocalLogs(t, now, 3)
+	q, err := NewLogQuerier(WithThreads(3), WithMemoryLimit("1GB"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = q.Close() })
+	t.Cleanup(func() { SetSQLStreaming(true) })
+
+	for _, streamed := range []bool{true, false} {
+		SetSQLStreaming(streamed)
+		for requested, want := range map[int]int{0: 3, 1: 1} {
+			shape := userSQLShape(projectID, &logs_core.ExecuteSQLQueryRequestDTO{Threads: requested}, nil)
+			sandbox, err := q.openLogsSandbox(context.Background(), projectID, now.Add(-time.Hour),
+				now.Add(time.Hour), shape, 0)
+			require.NoError(t, err)
+			var threads int
+			require.NoError(t, sandbox.db.QueryRow("SELECT current_setting('threads')").Scan(&threads))
+			assert.Equal(t, want, threads, "streamed=%v requested=%d", streamed, requested)
+			sandbox.close()
+		}
+	}
 }

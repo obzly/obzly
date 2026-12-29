@@ -252,7 +252,7 @@ func panelQuery(panel map[string]any) (*logs_core.QueryNode, error) {
 	}
 	var query logs_core.QueryNode
 	if err := json.Unmarshal(encoded, &query); err != nil {
-		return nil, errors.New("this saved search's query can't be read")
+		return nil, &callError{kind: kindInternal, message: "this saved search's query can't be read"}
 	}
 	return &query, nil
 }

@@ -50,7 +50,8 @@ type LogQuerier struct {
 	coordinator *query.Coordinator
 	queryDir    string
 	memoryLimit string
-	// threads caps the querier's DuckDB threads (0: DuckDB's default).
+	// threads caps the querier's DuckDB threads and its SQL sandboxes' (0:
+	// DuckDB's default).
 	threads int
 	handle  *segments.Handle
 	// tail adds rows still pending in JetStream (nil without the broker).

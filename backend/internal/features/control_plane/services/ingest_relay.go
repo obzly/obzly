@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -23,6 +22,7 @@ import (
 	control_plane_models "obzly/internal/features/control_plane/models"
 	"obzly/internal/features/ingestrelay"
 	"obzly/internal/telemetry"
+	"obzly/internal/util/logger"
 	"obzly/internal/util/rate_limit"
 )
 
@@ -234,7 +234,7 @@ func (s *IngestRelayService) Forward(
 				telemetry.IngestRelayRequests.WithLabelValues(site.ID, "413").Inc()
 				return
 			}
-			slog.Default().Warn("ingest relay request failed", "site", site.ID, "error", err)
+			logger.GetLogger().Warn("ingest relay request failed", "site", site.ID, "error", err)
 			writeRelayError(w, http.StatusServiceUnavailable, "the Site is unreachable, retry later", 5)
 			telemetry.IngestRelayRequests.WithLabelValues(site.ID, "503").Inc()
 		},
@@ -262,7 +262,7 @@ type replayedBody struct {
 func WriteRelayError(w http.ResponseWriter, siteID string, err error) {
 	var rejected *RelayRejection
 	if !errors.As(err, &rejected) {
-		slog.Default().Warn("ingest relay failed", "site", siteID, "error", err)
+		logger.GetLogger().Warn("ingest relay failed", "site", siteID, "error", err)
 		rejected = &RelayRejection{
 			Status: http.StatusServiceUnavailable, Message: "relay unavailable, retry later", RetryAfter: 5,
 		}

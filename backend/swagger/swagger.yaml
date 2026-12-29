@@ -1949,9 +1949,11 @@ definitions:
         type: string
       durationMs:
         description: |-
-          DurationMs, Client (the MCP client's own name, e.g. claude-code) and
-          Failure (canceled, timeout, site_<status>, refused) are recorded since
-          v1.3.4; older entries lack them.
+          DurationMs, Client (the MCP client's own name, e.g. claude-code, or the
+          start of its User-Agent) and Failure are recorded since v1.3.4; older
+          entries lack them. Failure is
+          canceled, timeout, site_<status> or a kind in mcp/calls.go; older
+          entries say refused for most of those kinds.
         type: integer
       failure:
         type: string
@@ -3296,6 +3298,15 @@ definitions:
     x-enum-varnames:
     - PlatformLinux
     - PlatformWindows
+  ingestion.HealthCountsDTO:
+    properties:
+      quiet:
+        type: integer
+      sending:
+        type: integer
+      stopped:
+        type: integer
+    type: object
   ingestion.IngestionStatusDTO:
     properties:
       generatedAt:
@@ -3321,9 +3332,14 @@ definitions:
       stoppedAfterHours:
         description: 'StoppedAfterHours: a signal with nothing for this long is stopped.'
         type: integer
+      totals:
+        allOf:
+        - $ref: '#/definitions/ingestion.HealthCountsDTO'
+        description: 'Totals: how many sources there are, listed or not.'
       truncated:
-        description: 'Truncated: more sources than the response holds; the quietest
-          are left out.'
+        description: |-
+          Truncated: Sources is cut. It holds up to 200 of each health state: the
+          busiest, then the ones seen last.
         type: boolean
     type: object
   ingestion.RefusalDetailDTO:
@@ -9131,6 +9147,11 @@ definitions:
           CompactionSharded: this worker compacts only the projects whose ingest shard it
           owns, so no other worker's pass stands in for its own.
         type: boolean
+      containerLimitBytes:
+        description: |-
+          The container's limit and the machine's memory, only when the limit is the larger:
+          MemoryLimitBytes then follows the machine.
+        type: integer
       dbConnections:
         description: Postgres connections in use, of at most DBConnectionsMax.
         type: integer
@@ -9151,10 +9172,12 @@ definitions:
           FailedMinutes are the Unix minutes of the last counterWindow in which each failure*
           happened: a blip fills one or two, a lasting problem most of them.
         type: object
+      machineMemoryBytes:
+        type: integer
       memoryLimitBytes:
         type: integer
       memoryUsedBytes:
-        description: 'Resident memory against the container''s limit (0: none).'
+        description: 'Resident memory against what the container may use (0: no limit).'
         type: integer
       readsCompressed:
         description: 'ReadsCompressed: it reads compressed ingest batches (v1.3.9).'
@@ -13598,8 +13621,9 @@ paths:
         job for it is queued or running returns that job (reused), as does one done
         at most reuseSeconds ago. A job nobody read within QUERY_JOB_ORPHAN_SECONDS
         of its start is stopped. 429 when the user already has QUERY_JOBS_PER_USER
-        queries queued or running, or their kept results reach QUERY_JOB_RESULTS_PER_USER_MB;
-        503 when this server''s kept results reach QUERY_JOB_RESULTS_TOTAL_MB.'
+        queries queued or running (code TOO_MANY_QUERY_JOBS), or their kept results
+        reach QUERY_JOB_RESULTS_PER_USER_MB (code QUERY_RESULT_QUOTA); 503 when this
+        server is restarting (code SERVER_RESTARTING) or its kept results reach QUERY_JOB_RESULTS_TOTAL_MB.'
       parameters:
       - description: Project ID
         in: path
@@ -17999,7 +18023,8 @@ paths:
     get:
       description: Each source (identified by obzly_source, else Kubernetes workload,
         else service and host) with its signals, last seen, recent rate and health.
-        Sources seen in the last 7 days; refreshed about every 30 seconds.
+        Sources seen in the last 7 days, at most 200 of each health state (totals
+        counts them all); refreshed about every 30 seconds.
       parameters:
       - description: Project ID (UUID format)
         in: path
@@ -24077,7 +24102,10 @@ paths:
       - system
   /system/health:
     get:
-      description: Check if the system is healthy by testing database connection
+      description: 'For uptime monitors: 503 while Postgres doesn''t answer within
+        a second or the disk is over 95% full. The database''s answer is shared for
+        3 seconds. Not for liveness probes, which would restart every replica during
+        a database outage, nor for load balancers: use /system/live and /system/ready.'
       produces:
       - application/json
       responses:
@@ -24139,7 +24167,8 @@ paths:
     get:
       description: 'Kubernetes readiness probe: 503 as soon as the process receives
         SIGTERM, so the load balancer stops sending it requests while it drains; otherwise
-        the same database and disk checks as /system/health'
+        the disk check of /system/health. It doesn''t check the database: all replicas
+        share it, and ingest goes on without it for a while.'
       produces:
       - application/json
       responses:

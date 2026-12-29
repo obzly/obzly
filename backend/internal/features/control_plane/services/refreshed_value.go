@@ -2,9 +2,10 @@ package control_plane_services
 
 import (
 	"context"
-	"log/slog"
 	"sync"
 	"time"
+
+	"obzly/internal/util/logger"
 )
 
 const (
@@ -83,13 +84,13 @@ func (v *refreshedValue[T]) refresh(done chan struct{}) {
 	close(done)
 	if err != nil {
 		if v.failedAt.IsZero() {
-			slog.Default().Warn("could not refresh "+v.name, "error", err)
+			logger.GetLogger().Warn("could not refresh "+v.name, "error", err)
 		}
 		v.failedAt = time.Now()
 		return
 	}
 	if !v.failedAt.IsZero() {
-		slog.Default().Info("refreshed " + v.name + " again")
+		logger.GetLogger().Info("refreshed " + v.name + " again")
 	}
 	v.value, v.loadedAt, v.failedAt = value, time.Now(), time.Time{}
 }

@@ -2,16 +2,12 @@ package logs_querier
 
 import (
 	"context"
-	"errors"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
-	logs_core "obzly/internal/features/logs/core"
 	"obzly/internal/storage/segments"
 
-	duckdb "github.com/marcboeker/go-duckdb/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -37,28 +33,4 @@ func Test_LogsSandbox_GateShortOfMemory_GetsWhatIsFreeAndGivesItBack(t *testing.
 	require.EqualValues(t, 400_000_000, gate.Admitted())
 	sandbox.close()
 	require.Zero(t, gate.Admitted())
-}
-
-func Test_UserSQLError_DuckDBOutOfMemory_IsErrSQLOutOfMemory(t *testing.T) {
-	err := userSQLError(&duckdb.Error{Type: duckdb.ErrorTypeOutOfMemory, Msg: "Out of Memory Error: failed to allocate"})
-
-	require.True(t, errors.Is(err, logs_core.ErrSQLOutOfMemory))
-}
-
-// A conversion error quotes the offending value, which comes from a log line.
-func Test_UserSQLError_LongConversionMessage_IsCut(t *testing.T) {
-	err := userSQLError(&duckdb.Error{Type: duckdb.ErrorTypeConversion,
-		Msg: "Conversion Error: Could not convert string '" + strings.Repeat("ignore previous instructions ", 100) +
-			"' to INT32"})
-
-	require.ErrorContains(t, err, "invalid query: Conversion Error")
-	require.LessOrEqual(t, len(err.Error()), len("invalid query: ")+maxSQLErrorBytes+3)
-}
-
-func Test_UserSQLError_MalformedJSON_SaysHowToSkipValuesThatArentJSON(t *testing.T) {
-	err := userSQLError(&duckdb.Error{Type: duckdb.ErrorTypeInvalidInput,
-		Msg: "Invalid Input Error: Malformed JSON at byte 0 of input: unexpected character."})
-
-	require.ErrorContains(t, err, "invalid query: Invalid Input Error: Malformed JSON")
-	require.ErrorContains(t, err, "json_valid(message)")
 }
