@@ -1216,9 +1216,10 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
     instead of 200 in all, and the API's `totals` counts them all.
   - **CPU of `api` and `all` pods:** large queries (searches, SQL mode, traces, metrics) now follow the pod's
     CPU limit instead of using a thread for every core of the machine, which made uploads wait. From a 3 CPU
-    limit on they also leave one CPU to incoming data. Give `api` more CPU if queries feel slow. If you set
-    `GOMAXPROCS` yourself below the CPUs a pod may use, queries now keep to it: remove it. SQL panels of
-    dashboards marked *Keep fast* are refreshed on one thread.
+    limit on they also leave one CPU to incoming data. Quick text searches took about 20% longer
+    with 4 CPUs in our tests, large SQL queries about half as long. Give `api` more CPU if queries feel slow.
+    If you set `GOMAXPROCS` yourself below the CPUs a pod may use, queries now keep to it: remove it. SQL panels
+    of dashboards marked *Keep fast* are refreshed on one thread.
   - **Memory limit larger than the machine:** such a pod now sizes itself for the machine (its memory less a
     quarter, at most 4 GiB), warns at startup and shows it in Settings → Health. SQL queries on it get less
     memory and spill or answer `429` earlier. Set the memory request equal to the limit.
@@ -1248,9 +1249,10 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
     ([MCP_ACCESS.md](../MCP_ACCESS.md)).
   - **SQL mode errors** show the place in the statement and a hint, and no longer quote stored values.
     Not-a-number and infinite results, such as a rate over zero logs, are empty instead of failing the query.
-  - **Very large values in SQL** are refused: an expression may make at most 1,000,000 characters or list
-    entries out of numbers written in the query (`repeat('a', 1500000000)`). DuckDB computes those before the
-    time limit applies. This counts for saved panels and alert rules too; values from your logs aren't limited.
+  - **Very large values in SQL** are refused: numbers written in a query may ask for one text of at most
+    1,000,000 characters (`repeat('a', 1500000000)`), and for at most 10,000,000 characters and list entries in
+    all. DuckDB computes those before the time limit applies. This counts for saved panels and alert rules too;
+    sizes that come from your logs aren't limited.
   - **Trace and span ids** sent as OTLP/HTTP with JSON are stored as sent. Before, they were stored as other,
     longer ids. Logs and traces stored before the upgrade keep those. Protobuf and gRPC were right.
   - **Alert rules on installs with separate `worker` pods** (not new): a log or metric rule reads what is

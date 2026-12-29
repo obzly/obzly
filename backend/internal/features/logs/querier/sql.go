@@ -209,11 +209,9 @@ func (q *LogQuerier) runUserSQL(run userSQLRun, shape tableShape) (*logsSandbox,
 }
 
 // bindsWithAllColumns binds (never runs) statement against an empty "logs"
-// holding every column, on a locked handle of its own. Without the rewriter,
-// which would compute the constant expressions here, unstoppably, before the
-// run does.
+// holding every column, on a locked handle of its own.
 func bindsWithAllColumns(statement string) error {
-	db, err := emptyLogsHandle("SET disabled_optimizers = 'expression_rewriter'")
+	db, err := emptyLogsHandle()
 	if err != nil {
 		return err
 	}
@@ -244,8 +242,8 @@ func resultColumnsWithAllColumns(statement string) ([]string, error) {
 }
 
 // emptyLogsHandle is a locked DuckDB handle whose "logs" is empty and holds
-// every column. settings run before it is locked.
-func emptyLogsHandle(settings ...string) (*sql.DB, error) {
+// every column.
+func emptyLogsHandle() (*sql.DB, error) {
 	db, err := sql.Open("duckdb", "")
 	if err != nil {
 		return nil, err
@@ -263,8 +261,8 @@ func emptyLogsHandle(settings ...string) (*sql.DB, error) {
 	for _, column := range rawColumnTypes {
 		columns = append(columns, column.name+" "+column.sqlType)
 	}
-	setups := append(settings, "CREATE TEMP TABLE logs ("+strings.Join(columns, ", ")+")")
-	for _, setup := range append(setups, segments.SandboxStatements...) {
+	for _, setup := range append([]string{"CREATE TEMP TABLE logs (" + strings.Join(columns, ", ") + ")"},
+		segments.SandboxStatements...) {
 		if _, err := db.Exec(setup); err != nil {
 			_ = db.Close()
 			return nil, err
