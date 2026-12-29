@@ -16,6 +16,13 @@ import (
 // cgroupLimitFiles: cgroup v2, then v1. A v1 "no limit" is a huge number.
 var cgroupLimitFiles = []string{"/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"}
 
+// memInfoFile has the machine's memory: in a container, the node's.
+var memInfoFile = "/proc/meminfo"
+
+// maxMachineReserve caps the quarter of a machine's memory left to the system
+// and other pods when ContainerMemoryLimit falls back to it.
+const maxMachineReserve = 4 << 30
+
 // unlimitedCgroupBytes: v1 reports no limit as about 2^63.
 const unlimitedCgroupBytes = 1 << 60
 
@@ -78,6 +85,8 @@ const DefaultMaxSpillSize = "8GB"
 const spillDirPrefix = "h-"
 
 var (
+	memTotalPattern = regexp.MustCompile(`(?m)^MemTotal:\s+(\d+) kB$`)
+
 	sizePattern = regexp.MustCompile(`^([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]*)$`)
 	sizeUnits   = map[string]int64{
 		"": 1, "b": 1, "byte": 1, "bytes": 1,
@@ -161,7 +170,7 @@ func ContainerShare(containerBytes int64, fraction float64, floorBytes, ceilingB
 }
 
 // SetHandleLimits caps db at limit ("" leaves DuckDB's default) and threads
-// (0 leaves DuckDB's default: every core of the node, not the pod's share),
+// (0 leaves DuckDB's default: the CPU limit, or every core without one),
 // without a spill directory: for handles that never hold much.
 func SetHandleLimits(db *sql.DB, limit string, threads int) error {
 	var settings []string
@@ -199,9 +208,43 @@ func MemoryLimitBytes(limit string) int64 {
 	return int64(value * float64(multiplier))
 }
 
-// ContainerMemoryLimit is this container's cgroup memory limit in bytes, 0
-// without one.
+// ContainerMemoryLimit is what this container may use in bytes, 0 without a
+// cgroup memory limit. A limit over the machine's memory protects nothing: the
+// machine runs out first and the pod is evicted, so then it is the machine's
+// memory less a reserve.
 func ContainerMemoryLimit() int64 {
+	limit, machine, over := LimitOverMachine()
+	if !over {
+		return limit
+	}
+	return machine - min(machine/4, maxMachineReserve)
+}
+
+// LimitOverMachine is the container's cgroup memory limit (0: none) and the
+// machine's memory (0: unknown) in bytes, and whether the limit is the larger.
+func LimitOverMachine() (limit, machine int64, over bool) {
+	limit, machine = cgroupMemoryLimit(), machineMemory()
+	return limit, machine, machine > 0 && limit > machine
+}
+
+// machineMemory is the machine's memory in bytes, 0 when unknown (not Linux).
+func machineMemory() int64 {
+	raw, err := os.ReadFile(memInfoFile)
+	if err != nil {
+		return 0
+	}
+	match := memTotalPattern.FindSubmatch(raw)
+	if match == nil {
+		return 0
+	}
+	kib, err := strconv.ParseInt(string(match[1]), 10, 64)
+	if err != nil {
+		return 0
+	}
+	return kib << 10
+}
+
+func cgroupMemoryLimit() int64 {
 	for _, path := range cgroupLimitFiles {
 		raw, err := os.ReadFile(path)
 		if err != nil {

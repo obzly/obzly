@@ -97,15 +97,14 @@ spec:
               mountPath: /obzly-data
             - name: tmp
               mountPath: /tmp
-          # Mirrors the Dockerfile's own HEALTHCHECK budget (60s start
-          # period, 5s interval, 30 retries) - migrations run on every
-          # startup and need to complete before the app is reachable.
+          # 10 minutes, like the Helm chart - migrations run on every startup
+          # and need to complete before the app is reachable.
           startupProbe:
             httpGet:
               path: /api/v1/system/health
               port: http
             periodSeconds: 5
-            failureThreshold: 42
+            failureThreshold: 120
           readinessProbe:
             httpGet:
               path: /api/v1/system/ready

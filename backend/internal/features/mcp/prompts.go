@@ -89,7 +89,7 @@ var promptSpecs = []promptSpec{
 		render: func(args map[string]string) string {
 			return fmt.Sprintf(`Investigate the incident (correlated session %q) in project %q%s.
 
-1. get_correlation_session (project, sessionId, includeImpact=true): the trigger, window (windowStart to windowEnd) and linked logs, spans and metrics.
+1. get_correlation_session (project, sessionId, includeImpact=true): the trigger, window (windowStart to windowEnd) and linked logs and spans. When the session has a monitorId it is a synthetic monitor that failed: use monitor_status for its locations and failure reasons in place of steps 2 to 4.
 2. incident_impact (project, sessionId): error logs and error spans per service - the blast radius, most affected first.
 3. For the most affected services over the session window: service_errors and trace_summary (service); list_traces (service, errorsOnly) and get_trace on one or two failing traces to find the failing hop.
 4. search_logs (level=error AND service_name=<service>) over the window, and log_context on the first error: what happened just before.

@@ -24,11 +24,14 @@ func Test_EnforceRUMRetention_KeepsFourteenDaysOrThePlansShorterOnes(t *testing.
 	t.Cleanup(func() { orgplan.Set(previous) })
 
 	orgplan.Set(orgplan.Limits{MaxLogsLifeDays: 90})
-	require.NoError(t, GetLogCleanupBackgroundService().enforceRUMRetention(now))
+	deleted, err := GetLogCleanupBackgroundService().enforceRUMRetention(now)
+	require.NoError(t, err)
+	require.Positive(t, deleted)
 	require.EqualValues(t, 2, rumRows(t, projectID), "14 days, even when the plan allows more")
 
 	orgplan.Set(orgplan.Limits{MaxLogsLifeDays: 7})
-	require.NoError(t, GetLogCleanupBackgroundService().enforceRUMRetention(now))
+	_, err = GetLogCleanupBackgroundService().enforceRUMRetention(now)
+	require.NoError(t, err)
 	require.EqualValues(t, 1, rumRows(t, projectID), "a shorter plan wins")
 
 	stats, err := logs_core.GetLogCoreRepository().GetProjectLogStats(projectID)
@@ -42,7 +45,12 @@ func Test_EnforceLogRetention_LeavesRUMEventsToTheirOwnRetention(t *testing.T) {
 	storeRUM(t, projectID, now.AddDate(0, 0, -5))
 	storeSegments(t, projectID, now.AddDate(0, 0, -5), "checkout")
 
-	require.NoError(t, GetLogCleanupBackgroundService().enforceLogRetention(projectID, 1))
+	deleted, err := GetLogCleanupBackgroundService().enforceLogRetention(projectID, 1)
+	require.NoError(t, err)
+	require.Equal(t, 1, deleted)
+	deleted, err = GetLogCleanupBackgroundService().enforceLogRetention(projectID, 1)
+	require.NoError(t, err)
+	require.Zero(t, deleted)
 
 	stats, err := logs_core.GetLogCoreRepository().GetProjectLogStats(projectID)
 	require.NoError(t, err)
@@ -100,7 +108,8 @@ func Test_EnforceRUMRetention_OfAProjectThatNoLongerExists_DeletesItsOldEvents(t
 	require.NoError(t, storage.GetDb().Table("projects").Where("id = ?", projectID).Count(&projects).Error)
 	require.Zero(t, projects)
 
-	require.NoError(t, GetLogCleanupBackgroundService().enforceRUMRetention(now))
+	_, err := GetLogCleanupBackgroundService().enforceRUMRetention(now)
+	require.NoError(t, err)
 
 	require.EqualValues(t, 1, rumRows(t, projectID))
 }

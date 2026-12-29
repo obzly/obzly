@@ -212,6 +212,19 @@ replacement of the structured builder, which stays available as an "Advanced fil
   4. A query timeout and a row cap, both defensive rather than the primary control. The table is
      materialized under its own timeout, within `QUERY_MAX_SCAN_GB`, and only for a range with a start
      (`timeRange.from` is required in SQL mode).
+  5. `segments.checkMadeSizes` refuses a statement that is sure to make one text of over 1,000,000 characters,
+     or 20,000,000 characters and list entries in all, by the numbers written in it. DuckDB computes constants
+     while it prepares a statement, and any expression for up to 2,048 rows at a time, and checks neither the
+     timeout nor its memory limit meanwhile. Turning constant folding off (`disabled_optimizers`) only moves
+     that work to the run, once per block of rows. A size that isn't certain (it depends on a column, a
+     lambda's parameter, a condition or another function) passes: estimating those refuses harmless queries.
+     A hard bound needs a process of its own.
+
+  Mistakes in the SQL answer with the place in the statement and a hint, the same text for the web UI and
+  the MCP tools (`logs_querier.UserSQLError`, also for SQL over a kept result). DuckDB's text about a
+  value is rebuilt from fixed phrases and names the statement holds, so a stored value never shows. An
+  unknown column, table or function is found by binding against an empty `logs` before segments are
+  listed, and a window over `QUERY_MAX_SCAN_GB` is refused before the newest rows are fetched.
 
   Response shape is deliberately generic (`{columns, rows}`), not the fixed log-row DTO — a user's own
   SELECT can project anything.
@@ -654,7 +667,20 @@ tackling that — see Phase 6's implementation notes below.
   same-service, overlapping-time-window signals (logs/spans) that contain a genuine anomaly
   (ERROR log, non-OK span status, or a shared trace_id) into persisted `incident_sessions`, using the
   Service Map's graph to prune which cross-service pairs are even worth comparing — without that
-  pruning, cross-service correlation would be an O(services²) comparison as service count grows. No
+  pruning, cross-service correlation would be an O(services²) comparison as service count grows.
+  Since v1.3.10 **a session is one incident that grows**: a group whose services the session already
+  has, and that begins within its quiet period (15 minutes), extends it (`ExtendSession`) instead of
+  becoming another one. A synthetic monitor's failed runs (the probe's error logs, matched by
+  `check_id`) are an incident of the monitor, apart from every service's, with a quiet period of twice
+  its interval plus 5 minutes (15 minutes to 6 hours); `quiet_seconds` keeps the longest one asked for,
+  and the API returns it as `quietSeconds`, so the UI knows until when an incident is ongoing.
+  Each run also reads the 15 minutes before its watermark again for signals that arrived late, and
+  drops those already stored (by log id, or trace and span id; Postgres matches them, as an error storm
+  stores millions in 15 minutes). When that look-back holds more than the
+  5,000 signals one read returns, the monitors' failed runs and the last 3 minutes are read separately,
+  so stored errors can't hide a late signal. A run begins at most 1,000 incidents per project and moves
+  the watermark only up to the first group left for the next run: a sender chooses its monitor and
+  service names, and mustn't hold up the other projects. No
   metric-threshold trigger: checked for an existing alerting/threshold concept in `metrics/` to reuse
   and found none, so the trigger set was narrowed rather than building one net-new for this MVP.
 - **Real test-isolation bug found and fixed while proving the worker's bounded-scan-cost safeguard**
@@ -765,7 +791,7 @@ New subsystem, not tied to one signal:
   is one handle's cap.
 - **Query errors in the log (v1.3.8).** DuckDB quotes the value a cast failed on, or the statement. The
   logger cuts both (`util/logger/queryerrors.go`), wherever an error is logged and also when it arrives as
-  text from an executor; whoever ran the query still gets the whole message.
+  text from an executor. Whoever ran a SQL-mode query gets the message without the stored value.
 - **Every mergeable panel reads by hour (v1.3.3).** Before, only time-bucketed counts read finished
   hours from the partition cache. Stats, top Ns and donuts (no buckets) now read hourly partitions and
   merge them by group (`aggregateWholeByPartition`), and sum, min, max and avg are partitioned too (a
@@ -780,7 +806,8 @@ New subsystem, not tied to one signal:
   5-minute result-cache step (`WarmSharedOnce`). Since v1.3.8 a pass stops after half a step, runs a
   query once however many panels ask for it, and starts with the quickest: how long each takes is kept
   in Valkey (`warmCosts`), and one that doesn't fit in what is left is skipped. One that fails or is
-  cut off waits 10 minutes, twice as long after each further failure, up to 6 hours. Before, two
+  cut off waits 10 minutes, twice as long after each further failure, up to 6 hours. Since v1.3.10 its
+  SQL panels run on one thread (span and metric panels share the queriers' databases). Before v1.3.8, two
   copies of a WAF dashboard kept one API pod busy all day, with results that had expired when they came.
 - **Grafana and OpenObserve import is best-effort, by design, not by omission.** Both importers
   (`import_grafana.go`, `import_openobserve.go`) translate title, panel titles/types, and grid position
@@ -1399,9 +1426,14 @@ embedded in `api` replicas in HA.
 - Live Tail moves to core NATS: ingest publishes to `tail.<project>` only when a tail is open.
 - `api` shutdown: readiness false on SIGTERM, a drain delay before `srv.Shutdown`, a deadline on gRPC
   `GracefulStop`. After JetStream an `api` pod holds nothing beyond in-flight requests.
-  **Built (14-A):** `GET /api/v1/system/ready` returns 503 from the moment SIGTERM arrives, otherwise
-  the `/system/health` checks; `GET /api/v1/system/live` checks nothing, so a database outage no
-  longer restarts every replica; `/system/health` is unchanged for Docker and downdetector users.
+  **Built (14-A):** `GET /api/v1/system/ready` returns 503 from the moment SIGTERM arrives or while the
+  disk is over 95% full; `GET /api/v1/system/live` checks nothing, so a database outage no longer
+  restarts every replica. `/system/health` (uptime monitors, the control plane's Site status) checks
+  the disk and, since v1.3.10, really asks Postgres: 1 s timeout, one question at a time, the answer
+  shared for 3 s. Before, its query was never sent. Readiness leaves Postgres out on purpose: all
+  replicas share it, so an outage would empty the load balancer, while ingest goes on for keys and
+  projects in Valkey's cache (10 minutes) through the ingest buffer. Docker's HEALTHCHECK uses
+  `/system/ready` for the same reason.
   `SHUTDOWN_DRAIN_SECONDS` (default 0, 15 in the multi-replica manifests) keeps serving before
   `srv.Shutdown`; `GracefulStop` gets a 10 s deadline, then `Stop`. The Kubernetes manifests point
   readiness and liveness at the new endpoints (startup stays on `/system/health`) and set
@@ -1442,6 +1474,10 @@ embedded in `api` replicas in HA.
   compressed batch as undecodable and older `api` replicas can't show its rows, so each publisher waits
   until every live worker (the membership the shard leases use) and every replica reporting to Site health
   has been able to read them for 10 minutes (`CompressionGate`), and stops when one that can't shows up.
+  Since v1.3.10 the publishers share in Valkey since when that is so (`obzly:ingest:zstd-settled-since`, by
+  Valkey's clock), so a pod the autoscaler adds compresses at once. Whoever sees a reader that can't sets
+  the time to now, and the key expires after 30 s without a publisher watching. An empty worker list, as
+  after Valkey was replaced, counts as no answer: publishers go on for up to 30 s.
   `INGEST_COMPRESSION=off` turns it off, which a rollback below v1.3.9 needs first.
 - **`api` and `worker` replicas use the broker in their own zone (v1.3.9, `zone.go`).** The brokers' Service has
   `trafficDistribution: PreferClose`, so a new connection reaches the broker in the client's zone. A client
@@ -1635,7 +1671,9 @@ embedded in `api` replicas in HA.
   0.3 s, and hour-first, one-day files fix it at the source.) The compactor's DuckDB
   handle is limited to 1 GB, 1 thread and `preserve_insertion_order = false`, and its merges cap
   Parquet row groups at 64 MB (`ROW_GROUP_SIZE_BYTES`, which DuckDB allows only with insertion
-  order off, so writer flushes don't use it); one pass merges at most 512 MB of input per project,
+  order off, so writer flushes don't use it; a sort on several threads ignores it, so since v1.3.10
+  `rowGroupRows` also sets that sort's `ROW_GROUP_SIZE` from the average raw row, for the row groups of
+  all threads together to fit in 64 MB: 2,048 to 262,144 rows); one pass merges at most 512 MB of input per project,
   so a backlog is worked off over several passes. **Why (2026-10-01):** the first version had no
   raw cap and sorted every merge with DuckDB's default limit (80% of RAM): on the test Site a
   ~3,000-file backlog of old L0 made the worker sort millions of rows per merge, take ~7 GB, push the
@@ -2283,14 +2321,20 @@ Rules and alerts for every SLO that has a metric today ship in
 `deploy/observability/prometheus/obzly-rules.yaml`, validated by a Go test against the metric
 definitions. **Part 2:** `obzly_duckdb_memory_bytes` / `obzly_duckdb_temporary_storage_bytes` per
 handle kind (writer, querier per stream, compactor, token filter, tail merger, footer reader) from
-`duckdb_memory()` at scrape time (a handle that misses the scrape timeout reports its last reading),
+`duckdb_memory()` and, for the spill, the files `duckdb_temporary_files()` lists (the former never
+gives back what a statement that ran out of memory had spilled) at scrape time (a handle that misses
+the scrape timeout reports its last reading),
 beside `obzly_duckdb_memory_limit_bytes` — every handle now has an explicit `memory_limit` (DuckDB's
 default is 80% of RAM each). All writers share one database (384 MB), all compactors one (1 GB, where a
 gate lets one in-memory sort or several streaming merges run at a time) and the token and trace filter builders
 one (384 MB); a worker's four search handles get 1/16 of the pod each (256-512 MB, 2 threads), and those of the RUM
 and kept AI content streams, which it doesn't search, 64 MB each. Each
 replica logs the sum of the caps plus 25% for Go at startup (about 4.1 GB on a 4 GiB worker), warning
-when it is over the container limit; and a seed Grafana dashboard, `deploy/observability/grafana/obzly-overview.json`,
+when it is over the container limit and, since v1.3.10, the memory gate leaves Go no room either (caps
+are ceilings: most pods are over). "The container limit" is `segments.ContainerMemoryLimit` everywhere:
+since v1.3.10 the machine's memory less a quarter (at most 4 GiB) when the cgroup limit is larger than
+the machine. On `api`/`all` replicas search handles and SQL sandboxes get `GOMAXPROCS` threads, less one
+from three CPUs on (`searchThreads`), so ingest keeps a CPU. Also a seed Grafana dashboard, `deploy/observability/grafana/obzly-overview.json`,
 checked by the same test. Self-tracing is part 3, below. Still to do for item 7: the JetStream/broker
 metrics once item 1 exists (the Valkey queue stands in for consumer lag until then).
 
@@ -2390,10 +2434,17 @@ design, project-scoped), `alert_states` (per rule and label fingerprint), `notif
   `templates`, applied by the Site in the channel transaction. PagerDuty severity follows the
   rule's; Slack uses an attachment coloured by severity/status. Incident notifications:
   `incident_notification_settings` per project and `incident_notifications`, one row per incident
-  into which the correlation scanner folds its sessions (shared service, within 15 minutes);
+  into which the correlation scanner folds what each run adds to its sessions (the same session, the
+  same monitor, or a shared service, within the quiet period). What a run stores stays in the session's
+  `pending_*` columns until the transaction that counts it, so a worker that stops in between loses no
+  opening;
   crossing min signals or min services queues the opening (top services from the session impact
-  query, once), 15 quiet minutes end it (`EndQuietIncidents`, end queued once by a guarded
-  `UPDATE ... WHERE ended_at IS NULL`); both go through the outbox with labels
+  query, once), and `quiet_seconds` without a signal end it (15 minutes, up to 6 hours for a monitor
+  that runs rarely; `EndQuietIncidents`, end queued once by a guarded
+  `UPDATE ... WHERE ended_at IS NULL`). A project whose scan is behind
+  ends its incidents as of the time it was scanned to, or an outage read more slowly than it happens
+  would end and open again on every pass. An incident's notifications go to a channel one after
+  another (`claimOutbox`), so an outage read after it was over isn't resolved before it fires. Both go through the outbox with labels
   `alertname=Incident`, `obzly_kind=incident`, `severity`.
 - Measured: rule to notification 15.2 s with the real loops (target < 60 s). Not yet:
   org-scoped channels (item 9).
@@ -2410,7 +2461,8 @@ design, project-scoped), `alert_states` (per rule and label fingerprint), `notif
 - **Site health (v1.3.1, `features/system/health`):** every replica with database access upserts a
   row in `system_replicas` every 30 s: disk, memory, Postgres connections, the last 10 minutes'
   query, ingest and object storage errors and lost rows from its own Prometheus collectors, its
-  last compaction passes, and (the replica sampling the brokers) the ingest streams. It deletes
+  last compaction passes, and (the replica sampling the brokers) the ingest streams. A memory limit
+  over the machine's memory shows as a warning that doesn't alert (v1.3.10). It deletes
   the row as the last step of a clean shutdown, so a row found at startup means the last run was
   killed, and one not updated for 3 minutes that the replica is gone (dropped after 20). Checks over
   these rows and the catalog (stuck uploads, the integrity audit, the metric label index, failed
@@ -3125,17 +3177,23 @@ SDK), so any replica can answer any request. It is read-only by design.
   checks, validation, concurrency limits and error mapping are the REST endpoints' own.
 - **Multi-site** falls out of the same path: on a control plane a tool's call goes to
   `/sites/{site}/api/v1/...`, so the existing proxy does the grant check, path policy and
-  per-user Site token exchange. `list_sites` lists the caller's Sites.
+  per-user Site token exchange. `list_sites` lists the caller's Sites. A read tool called without
+  `site` gets the only Site its token may use (looked up at most once a minute); with several, the
+  error names them. Write tools always need it.
 - **Guardrails**: per-user rate limit (burst 30, then 1/s), 175 s per call (above a search's
   170 s deadline, below the 180 s proxy timeout), row caps (50 default, 200 max), long messages
-  cut at 2 KB, results cut at 120 KB, one log line per call.
+  cut at 2 KB, results cut at 120 KB. Every call, also one refused before its tool runs, gets one
+  log line and audit entry with its failure kind (`docs/MCP_ACCESS.md`), never with argument values;
+  rate-limited ones once per token and minute, and a write's preview or a declined write none. A panic in a tool or resource ends that call only.
 - **Log hunting**: `search_logs` returns each log's `id` and full timestamp, and `log_context`
   takes them to return the logs before and after it from its workload (`same` to choose the
   fields, e.g. `["k8s_pod_name"]` for one replica, `["*"]` for the whole project) - what led up to
   an error.
 - **Search syntax**: `logs_core.ParseSearchQuery` is the Go port of the search bar parser, so
   agents write `level:error service_name:api "timeout"`. Matching is case-sensitive, as in the UI,
-  except `level`.
+  except `level`. The MCP tools first refuse unquoted forms the parser would read as something else
+  (`level:(a OR b)`, `IN (...)`, `&&`, `=~`, `level = error`) and name the right one
+  (`mcp/search_syntax.go`); the parser stays in step with the web page.
 - **OAuth 2.1** for browser sign-in (claude.ai, Claude Desktop). Obzly is its own authorization
   server:
   - Discovery: 401s from `/mcp` point to `/.well-known/oauth-protected-resource/mcp` (RFC 9728),

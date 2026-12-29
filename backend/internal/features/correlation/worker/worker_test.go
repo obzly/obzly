@@ -1,6 +1,7 @@
 package correlation_worker_test
 
 import (
+	"context"
 	"os"
 	"testing"
 	"time"
@@ -168,7 +169,7 @@ func Test_CorrelateProject_CrossServiceTraceLink_MergesConnectedServices(t *test
 	require.Equal(t, "backend", merged.ServiceName, "primaryService picks the lexicographically-first service name")
 
 	detail, err := correlation_core.GetIncidentSessionRepository().
-		GetSessionDetail(projectID, uuid.MustParse(merged.ID))
+		GetSessionDetail(context.Background(), projectID, uuid.MustParse(merged.ID))
 	require.NoError(t, err)
 
 	var hasLog, hasSpan bool
@@ -237,7 +238,7 @@ func Test_CorrelateProject_NonOverlappingBuckets_CreatesSeparateSessions(t *test
 		t,
 		bursty,
 		2,
-		"two error logs 25 minutes apart fall in different 5-minute grouping windows and must not be merged into one session",
+		"two error logs 25 minutes apart are over the quiet period apart and must not be merged into one session",
 	)
 	for _, s := range bursty {
 		require.WithinDuration(

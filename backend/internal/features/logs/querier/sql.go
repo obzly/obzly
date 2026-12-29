@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -21,22 +23,6 @@ import (
 	"github.com/google/uuid"
 	duckdb "github.com/marcboeker/go-duckdb/v2"
 )
-
-// userSQLErrorTypes: DuckDB errors that come from the user's statement, not
-// from us.
-var userSQLErrorTypes = map[duckdb.ErrorType]bool{
-	duckdb.ErrorTypeBinder: true, duckdb.ErrorTypeParser: true, duckdb.ErrorTypeSyntax: true,
-	duckdb.ErrorTypeCatalog: true, duckdb.ErrorTypeConversion: true, duckdb.ErrorTypeInvalidInput: true,
-	duckdb.ErrorTypeOutOfRange: true, duckdb.ErrorTypeMismatchType: true, duckdb.ErrorTypeDivideByZero: true,
-	duckdb.ErrorTypeInvalidType: true, duckdb.ErrorTypeNotImplemented: true, duckdb.ErrorTypePermission: true,
-	duckdb.ErrorTypeParameterNotResolved: true, duckdb.ErrorTypeParameterNotAllowed: true,
-}
-
-// malformedJSONHint follows DuckDB's "Malformed JSON" error: a JSON
-// function was given a value that isn't JSON, most often a plain-text
-// message.
-const malformedJSONHint = " (a value given to a JSON function isn't JSON - message is often plain text: " +
-	"keep those rows out with json_valid(message), or read it as TRY_CAST(message AS JSON))"
 
 // maxSQLResultRows caps rows read and returned by ExecuteSQLQuery: a guard
 // against a query without its own LIMIT. SQL mode is not for bulk export.
@@ -52,9 +38,6 @@ const MaxSQLResultBytes = 16 << 20
 const MaxSQLValueBytes = 1 << 20
 
 const sqlValueCutNote = "... (cut: value over 1 MB)"
-
-// maxSQLErrorBytes caps the DuckDB message an invalid query answers with.
-const maxSQLErrorBytes = 500
 
 // sqlQueryTimeout bounds one user-submitted (untrusted) SQL statement unless
 // the request sets its own (logs_core.InteractiveSQLStatementTimeout).
@@ -128,27 +111,20 @@ func (q *LogQuerier) ExecuteSQLQueryContext(
 	}
 	prepareCtx, cancelPrepare := context.WithTimeout(parent, prepareTimeout)
 	defer cancelPrepare()
-	shape := tableShape{userColumns: columns, projected: columns != nil, streamed: sqlStreaming.Load()}
-	if request.Filter != nil {
-		filterSQL, filterArgs := newWhereBuilder(projectID).Build(request.Filter)
-		hints := hintsFor(request.Filter)
-		shape.rawFilter, shape.rawFilterArgs, shape.hints = filterSQL, filterArgs, &hints
-	}
+	shape := userSQLShape(projectID, request, columns)
 	statementTimeout := sqlQueryTimeout
 	if request.StatementTimeout > 0 {
 		statementTimeout = request.StatementTimeout
 	}
-	maxRows := maxSQLResultRows
+	read := resultRead{maxRows: maxSQLResultRows, maxBytes: MaxSQLResultBytes, keepNonFinite: request.KeepNonFinite}
 	if request.MaxRows > 0 {
-		maxRows = request.MaxRows
+		read.maxRows = request.MaxRows
 	}
-	maxBytes := int64(MaxSQLResultBytes)
 	if request.MaxBytes > 0 {
-		maxBytes = request.MaxBytes
+		read.maxBytes = request.MaxBytes
 	}
 	// A grouped count/sum/min/max/avg runs on the queriers, by fragment.
-	response, err := q.executeDecomposedSQL(prepareCtx, projectID, request, statement, columns, shape, from, to,
-		maxRows, maxBytes)
+	response, err := q.executeDecomposedSQL(prepareCtx, projectID, request, statement, columns, shape, from, to, read)
 	if err == nil {
 		response.ExecutedInMs = time.Since(startTime).String()
 		return response, nil
@@ -173,9 +149,9 @@ func (q *LogQuerier) ExecuteSQLQueryContext(
 			columnTypes = append(columnTypes, columnType.DatabaseTypeName())
 		}
 	}
-	columns, resultRows, truncated, err := scanSQLRows(rows, maxRows, maxBytes)
+	columns, resultRows, truncated, err := scanSQLRows(rows, read)
 	if err != nil {
-		return nil, userSQLError(err)
+		return nil, UserSQLError(statement, err, true)
 	}
 
 	return &logs_core.SQLQueryResponseDTO{
@@ -224,12 +200,12 @@ func (q *LogQuerier) runUserSQL(run userSQLRun, shape tableShape) (*logsSandbox,
 	}
 	if shape.projected && errors.As(err, &duckErr) && duckErr.Type == duckdb.ErrorTypeBinder {
 		if bindErr := bindsWithAllColumns(run.statement); bindErr != nil {
-			return nil, nil, nil, userSQLError(bindErr)
+			return nil, nil, nil, UserSQLError(run.statement, bindErr, true)
 		}
 		shape.projected = false
 		return q.runUserSQL(run, shape)
 	}
-	return nil, nil, nil, userSQLError(err)
+	return nil, nil, nil, UserSQLError(run.statement, err, true)
 }
 
 // bindsWithAllColumns binds (never runs) statement against an empty "logs"
@@ -346,7 +322,7 @@ func (q *LogQuerier) ExecuteScopedSQL(
 			return nil, fmt.Errorf("query execution failed: %w", err)
 		}
 		// Server-built statements: no byte budget (Web analytics reads 200,000 rows).
-		columns, resultRows, truncated, err := scanSQLRows(rows, maxRows, 0)
+		columns, resultRows, truncated, err := scanSQLRows(rows, resultRead{maxRows: maxRows})
 		_ = rows.Close()
 		if err != nil {
 			return nil, err
@@ -383,6 +359,8 @@ type tableShape struct {
 	// (userSQLColumns); none still loads timestamp, for count(*).
 	userColumns []string
 	projected   bool
+	// userSQL: a refused window names a start that fits.
+	userSQL bool
 	// streamed makes "logs" a view over the files (sqlStreaming), when it
 	// is the raw scan itself and its arguments can be written as literals.
 	streamed bool
@@ -487,10 +465,12 @@ func (q *LogQuerier) openLogsSandbox(
 	if err != nil {
 		return nil, fmt.Errorf("failed to list segments for project: %w", err)
 	}
-	var planned int64
-	for _, record := range records {
-		planned += record.SizeBytes
+	if shape.userSQL {
+		if err := q.checkSQLScanBudget(records, to, scanBudget); err != nil {
+			return nil, err
+		}
 	}
+	planned := plannedBytes(records)
 	if scanBudget > 0 && planned > scanBudget {
 		return nil, &query.ScanBudgetError{Planned: planned, Budget: scanBudget}
 	}
@@ -706,16 +686,36 @@ func createShapedTable(ctx context.Context, sandboxDB *sql.DB, rawSQL string, ra
 	return err
 }
 
+// userSQLShape is the "logs" table of a user's statement that reads columns (nil: all).
+func userSQLShape(projectID uuid.UUID, request *logs_core.ExecuteSQLQueryRequestDTO, columns []string) tableShape {
+	shape := tableShape{userColumns: columns, projected: columns != nil, userSQL: true,
+		streamed: sqlStreaming.Load(), threads: request.Threads}
+	if request.Filter != nil {
+		filterSQL, filterArgs := newWhereBuilder(projectID).Build(request.Filter)
+		hints := hintsFor(request.Filter)
+		shape.rawFilter, shape.rawFilterArgs, shape.hints = filterSQL, filterArgs, &hints
+	}
+	return shape
+}
+
 // ScanResultRows reads up to maxRows rows, and at most maxBytes of values
 // (0: no byte budget), as JSON-safe values (time as RFC3339Nano, bytes as
 // strings); truncated is true when more were left.
 func ScanResultRows(
 	rows *sql.Rows, maxRows int, maxBytes int64,
 ) (columns []string, values [][]any, truncated bool, err error) {
-	return scanSQLRows(rows, maxRows, maxBytes)
+	return scanSQLRows(rows, resultRead{maxRows: maxRows, maxBytes: maxBytes})
 }
 
-func scanSQLRows(rows *sql.Rows, maxRows int, maxBytes int64) ([]string, [][]any, bool, error) {
+// resultRead is how much of a result to read (maxBytes 0: no byte budget), and
+// whether NaN and infinity stay (ExecuteSQLQueryRequestDTO.KeepNonFinite).
+type resultRead struct {
+	maxRows       int
+	maxBytes      int64
+	keepNonFinite bool
+}
+
+func scanSQLRows(rows *sql.Rows, read resultRead) ([]string, [][]any, bool, error) {
 	columns, err := rows.Columns()
 	if err != nil {
 		return nil, nil, false, fmt.Errorf("failed to read result columns: %w", err)
@@ -732,8 +732,15 @@ func scanSQLRows(rows *sql.Rows, maxRows int, maxBytes int64) ([]string, [][]any
 	resultRows := make([][]any, 0)
 	truncated := false
 	var totalBytes int64
-	for rows.Next() {
-		if len(resultRows) >= maxRows {
+	for {
+		more, err := nextRow(rows)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		if !more {
+			break
+		}
+		if len(resultRows) >= read.maxRows {
 			truncated = true
 			break
 		}
@@ -756,13 +763,21 @@ func scanSQLRows(rows *sql.Rows, maxRows int, maxBytes int64) ([]string, [][]any
 					continue
 				}
 			}
-			if maxBytes > 0 {
+			if read.maxBytes > 0 {
 				v = capValue(v)
 			}
-			values[i] = jsonSafeValue(v)
+			switch v.(type) {
+			case float64, float32:
+				if !read.keepNonFinite {
+					v = finiteValue(v)
+				}
+			default:
+				v = jsonSafeValue(v)
+			}
+			values[i] = v
 			rowBytes += valueBytes(values[i])
 		}
-		if maxBytes > 0 && totalBytes+rowBytes > maxBytes {
+		if read.maxBytes > 0 && totalBytes+rowBytes > read.maxBytes {
 			truncated = true
 			break
 		}
@@ -774,6 +789,22 @@ func scanSQLRows(rows *sql.Rows, maxRows int, maxBytes int64) ([]string, [][]any
 	}
 
 	return columns, resultRows, truncated, nil
+}
+
+// nextRow is rows.Next, with the driver's panic on a MAP key it can't use (a
+// BLOB, a UUID, a JSON object or list) as the refusal it gives for others. The
+// column's type doesn't always tell: JSON reads as VARCHAR in it.
+func nextRow(rows *sql.Rows) (more bool, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			runtimeErr, ok := recovered.(runtime.Error)
+			if !ok || !strings.Contains(runtimeErr.Error(), "hash of unhashable type") {
+				panic(recovered)
+			}
+			err = errMapKeyType
+		}
+	}()
+	return rows.Next(), nil
 }
 
 // capValue cuts a text value past MaxSQLValueBytes, and replaces a nested
@@ -840,7 +871,8 @@ func cutUTF8(s string, limit int) string {
 }
 
 // jsonSafeValue converts a DuckDB driver value for encoding/json: time.Time as
-// RFC3339Nano, []byte as a string, DECIMAL as a number.
+// RFC3339Nano, []byte as a string, DECIMAL as a number, and NaN and infinity
+// (a division by zero), which JSON doesn't have, as null.
 func jsonSafeValue(v any) any {
 	switch typed := v.(type) {
 	case time.Time:
@@ -851,30 +883,67 @@ func jsonSafeValue(v any) any {
 	case duckdb.Decimal:
 		return json.Number(typed.String())
 	default:
-		return v
+		return finiteValue(v)
 	}
 }
 
-// userSQLError tells a mistake in the user's SQL ("invalid query", 400) and a
-// query that ran out of memory (422) from a failure of ours (500): a typo
-// answered 500 "Failed to execute query".
-func userSQLError(err error) error {
-	var duckErr *duckdb.Error
-	if errors.As(err, &duckErr) && userSQLErrorTypes[duckErr.Type] {
-		// A conversion error quotes the value, which is log content: keep it short.
-		message := duckErr.Msg
-		if len(message) > maxSQLErrorBytes {
-			message = cutUTF8(message, maxSQLErrorBytes) + "..."
+// finiteValue replaces NaN and infinity by nil, in nested values too. A MAP's
+// keys become text, as JSON has no others.
+func finiteValue(v any) any {
+	switch typed := v.(type) {
+	case float64:
+		if math.IsNaN(typed) || math.IsInf(typed, 0) {
+			return nil
 		}
-		if strings.Contains(duckErr.Msg, "Malformed JSON") {
-			message += malformedJSONHint
+	case float32:
+		if finiteValue(float64(typed)) == nil {
+			return nil
 		}
-		return fmt.Errorf("invalid query: %s", message)
+	case []any:
+		for i, item := range typed {
+			typed[i] = finiteValue(item)
+		}
+	case map[string]any:
+		for key, item := range typed {
+			typed[key] = finiteValue(item)
+		}
+	case duckdb.Map:
+		texts := make(map[string]any, len(typed))
+		for key, item := range typed {
+			if text, ok := key.(string); ok {
+				texts[text] = finiteValue(item)
+			}
+		}
+		// JSON values: the number 200 and the text "200" are two keys.
+		for key, item := range typed {
+			if _, ok := key.(string); ok {
+				continue
+			}
+			text := mapKeyText(key)
+			for _, taken := texts[text]; taken; _, taken = texts[text] {
+				text += " (not text)"
+			}
+			texts[text] = finiteValue(item)
+		}
+		return texts
+	case duckdb.Union:
+		typed.Value = finiteValue(typed.Value)
+		return typed
 	}
-	if wrapped := outOfMemoryError(err); wrapped != err {
-		return wrapped
+	return v
+}
+
+func mapKeyText(key any) string {
+	switch typed := key.(type) {
+	case nil:
+		return "null"
+	case time.Time:
+		return typed.UTC().Format(time.RFC3339Nano)
+	case duckdb.Decimal:
+		return typed.String()
+	default:
+		return fmt.Sprint(key)
 	}
-	return fmt.Errorf("query execution failed: %w", err)
 }
 
 // outOfMemoryError marks err as logs_core.ErrSQLOutOfMemory when DuckDB ran

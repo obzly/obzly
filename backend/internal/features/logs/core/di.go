@@ -282,8 +282,8 @@ func (unavailableRepository) DeleteLogsByProject(uuid.UUID) error {
 	return errRepositoryUnavailable
 }
 
-func (unavailableRepository) DeleteOldLogs(uuid.UUID, time.Time) error {
-	return errRepositoryUnavailable
+func (unavailableRepository) DeleteOldLogs(uuid.UUID, time.Time) (int, error) {
+	return 0, errRepositoryUnavailable
 }
 
 func (unavailableRepository) EnforceQuotas(

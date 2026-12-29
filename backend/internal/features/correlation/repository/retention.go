@@ -32,16 +32,24 @@ func StartRetention(ctx context.Context) {
 	})
 }
 
-// DeleteSessionsBefore deletes the project's sessions that started before
+// DeleteSessionsBefore deletes the project's sessions that ended before
 // cutoff, their signals first, so no single statement cascades through a
-// large backlog. It returns how many sessions went.
+// large backlog, and the signals from before cutoff of sessions that went on
+// after it: an incident can last longer than the retention. It returns how
+// many sessions went.
 func (r *IncidentSessionRepository) DeleteSessionsBefore(
 	ctx context.Context, projectID uuid.UUID, cutoff time.Time,
 ) (int64, error) {
 	if _, err := retention.DeleteBatched(ctx, "incident_session_signals",
-		`session_id IN (SELECT id FROM incident_sessions WHERE project_id = ? AND window_start < ?)`,
+		`session_id IN (SELECT id FROM incident_sessions WHERE project_id = ? AND window_end < ?)`,
 		projectID, cutoff); err != nil {
 		return 0, err
 	}
-	return retention.DeleteBatched(ctx, "incident_sessions", "project_id = ? AND window_start < ?", projectID, cutoff)
+	if _, err := retention.DeleteBatched(ctx, "incident_session_signals",
+		`occurred_at < ? AND session_id IN (
+			SELECT id FROM incident_sessions WHERE project_id = ? AND window_start < ? AND window_end >= ?)`,
+		cutoff, projectID, cutoff, cutoff); err != nil {
+		return 0, err
+	}
+	return retention.DeleteBatched(ctx, "incident_sessions", "project_id = ? AND window_end < ?", projectID, cutoff)
 }

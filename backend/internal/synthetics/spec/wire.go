@@ -150,8 +150,11 @@ type RunResult struct {
 	Location  string    `json:"location"`
 	Probe     string    `json:"probe"`
 	StartedAt time.Time `json:"startedAt"`
-	Status    string    `json:"status"`
-	Error     string    `json:"error,omitempty"`
+	// IntervalSeconds: how often a scheduled check runs, so incidents know how
+	// long to wait for its next run; 0 for an editor Test.
+	IntervalSeconds int    `json:"intervalSeconds,omitempty"`
+	Status          string `json:"status"`
+	Error           string `json:"error,omitempty"`
 	// Reason is why a run that wasn't green failed or warned (spec.Reason*).
 	Reason string `json:"reason,omitempty"`
 	// Attempts counts the tries this run took, when more than one; Retried

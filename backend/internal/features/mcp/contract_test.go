@@ -398,6 +398,21 @@ func Test_GetCorrelationSession_HasTheSameShapeWithAndWithoutImpact(t *testing.T
 	}
 	assert.NotContains(t, plain, "impact")
 	assert.Contains(t, withImpact, "impact")
+	assert.NotContains(t, plain, "signalCount", "an older Site sends none")
+}
+
+func Test_GetCorrelationSession_WhenTheSiteCountsSignals_PassesTheCountOn(t *testing.T) {
+	site := newSiteFake(t, func(*http.Request, map[string]any) any {
+		return map[string]any{"session": map[string]any{"id": "s", "monitorId": "mon-1"}, "signals": []any{},
+			"signalCount": 1234}
+	})
+
+	out, err := site.tools(false).getCorrelationSession(context.Background(), testUser(),
+		correlationGetArgs{projectArgs: projectArgs{Project: uuid.NewString()}, SessionID: uuid.NewString()})
+
+	require.NoError(t, err)
+	assert.EqualValues(t, 1234, out.(map[string]any)["signalCount"])
+	assert.Equal(t, "mon-1", out.(map[string]any)["session"].(map[string]any)["monitorId"])
 }
 
 func Test_ProjectID_IsAcceptedForProject(t *testing.T) {

@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"obzly/internal/storage/segments"
 )
 
 // Minimum events before an error ratio means anything.
@@ -326,10 +328,31 @@ func diskCheck(f *facts) Check {
 	}, "disk", 0.85, 0.95, func(s ReplicaStats) (uint64, uint64) { return s.DiskUsedBytes, s.DiskTotalBytes })
 }
 
+// memoryCheck also shows replicas whose limit is over their machine's memory, without
+// alerting: a setting to fix, not an outage.
 func memoryCheck(f *facts) Check {
-	return f.fullestReplica(Check{
+	check := f.fullestReplica(Check{
 		ID: "memory", Title: "Memory", Hint: "Raise the memory limit before the replica is killed for using it all.",
 	}, "memory", 0.9, 0, func(s ReplicaStats) (uint64, uint64) { return s.MemoryUsedBytes, s.MemoryLimitBytes })
+	found := []string{check.Detail}
+	for _, replica := range f.live() {
+		if machine := replica.Stats.MachineMemoryBytes; machine > 0 {
+			found = append(found, fmt.Sprintf("%s may use %s but its machine has %s", replica.Instance,
+				segments.FormatBytes(int64(replica.Stats.ContainerLimitBytes)), segments.FormatBytes(int64(machine))))
+		}
+	}
+	if len(found) == 1 {
+		return check
+	}
+	advice := "Set the memory request equal to the limit, so the replica only runs on a machine that has it, or " +
+		"lower the limit: a machine that runs out of memory evicts it."
+	if check.Status == StatusOK {
+		check.Hint = advice
+	} else {
+		check.Hint += " " + advice
+	}
+	check.escalateIf(StatusWarning, false)
+	return check.finish(found, "")
 }
 
 func compactionCheck(f *facts) Check {

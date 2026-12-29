@@ -9,6 +9,7 @@ import type {
   PanelTable,
 } from '../../../entity/dashboards/model/AggregationResponse';
 import { useTheme } from '../../../shared/theme';
+import { SqlErrorComponent } from '../../../shared/ui/SqlErrorComponent';
 import { Sparkline } from '../../../shared/ui/v2';
 import type { TimeRange } from '../../query';
 import { mergeBuckets } from '../lib/mergeBuckets';
@@ -266,8 +267,8 @@ export const PanelChartComponent = ({
 
   if (error) {
     return (
-      <div className="flex h-full items-center justify-center px-2 text-center text-sm text-red-500">
-        {error}
+      <div className="flex h-full items-center justify-center overflow-auto px-2 text-center text-sm text-red-500">
+        <SqlErrorComponent message={error} />
       </div>
     );
   }

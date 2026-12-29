@@ -25,9 +25,8 @@ type toolMeta struct {
 
 const (
 	cursorFieldNote = "Next page: pass back as cursor with the same other arguments. Absent on the last page."
-	paged           = " Paging: when the result has nextCursor, call again with cursor=nextCursor and the same other " +
-		"arguments for the next page."
-	notPaged = " No paging: narrow the filters instead."
+	paged           = " Paged: call again with cursor=nextCursor and the same other arguments."
+	notPaged        = " No paging: narrow the filters instead."
 )
 
 // resultMetaProperties are on every result schema: what fitResult (or a
@@ -163,9 +162,10 @@ var toolMetas = map[string]toolMeta{
 		"sessions": listField("Sessions: id, service, window, trigger, uiUrl"), "returned": typed("integer", ""),
 	})},
 	"get_correlation_session": {"Get correlated session", output(jsonSchema{
-		"session": anyValue("The session's summary"), "signals": listField("Linked logs, spans and metrics"),
-		"impact": anyValue("With includeImpact: incident_impact's result, or why it isn't available"),
-		"uiUrl":  uiURL,
+		"session": anyValue("The session's summary"), "signals": listField("Linked logs and spans"),
+		"signalCount": anyValue("How many signals the session has"),
+		"impact":      anyValue("With includeImpact: incident_impact's result, or why it isn't available"),
+		"uiUrl":       uiURL,
 	})},
 	"list_saved_queries": {"List saved queries", pagedOutput(jsonSchema{
 		"savedQueries": listField("id (for run_saved_query), name (dashboard / panel), kind, its query, sql or " +

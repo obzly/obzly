@@ -3,7 +3,10 @@ package ingestion
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"regexp"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // How a source was identified, first match wins (SourceStatusDTO.IdentifiedBy).
@@ -48,14 +51,31 @@ const (
 	rankExplicit = 5
 )
 
+// Stored workload kinds with a rule of their own.
+const (
+	kindCronJob = "cronjob"
+	kindJob     = "job"
+)
+
+// A CronJob names its Jobs <cronjob>-<minutes since 1970 of the scheduled time>.
+// Only such a number from about the last year counts (a monthly CronJob keeps
+// its last Jobs for months), so other Jobs ending in digits, a date like
+// 20261229 included, stay their own source.
+const (
+	runMaxAge   = 366 * 24 * time.Hour
+	runMaxAhead = 24 * time.Hour
+)
+
+var cronJobRun = regexp.MustCompile(`^(.+)-([0-9]{8})$`)
+
 // workloadFields in match order: a CronJob's runs are Jobs with a new name
 // each time, so the CronJob is the stable identity.
 var workloadFields = []struct{ field, kind string }{
 	{"k8s_deployment_name", "deployment"},
 	{"k8s_statefulset_name", "statefulset"},
 	{"k8s_daemonset_name", "daemonset"},
-	{"k8s_cronjob_name", "cronjob"},
-	{"k8s_job_name", "job"},
+	{"k8s_cronjob_name", kindCronJob},
+	{"k8s_job_name", kindJob},
 }
 
 // serviceNameKinds: the service.name the generated collector configs stamp
@@ -150,12 +170,10 @@ func identify(get attributeGetter) sourceIdentity {
 		return sourceIdentity{"source\n" + source, IdentifiedByExplicit}
 	}
 	if namespace := get(attrNamespace); namespace != "" {
-		for _, workload := range workloadFields {
-			if name := get(workload.field); name != "" {
-				return sourceIdentity{
-					"k8s\n" + get(attrCluster) + "\n" + namespace + "\n" + workload.kind + "\n" + name,
-					IdentifiedByWorkload,
-				}
+		if kind, name := workloadOf(get); name != "" {
+			return sourceIdentity{
+				"k8s\n" + get(attrCluster) + "\n" + namespace + "\n" + kind + "\n" + name,
+				IdentifiedByWorkload,
 			}
 		}
 	}
@@ -189,12 +207,9 @@ func identityAttributes(get attributeGetter, by string) map[string]string {
 	case IdentifiedByExplicit, IdentifiedByWorkload:
 		set(attrCluster, get(attrCluster))
 		set(attrNamespace, get(attrNamespace))
-		for _, workload := range workloadFields {
-			if name := get(workload.field); name != "" {
-				set(attrWorkloadKind, workload.kind)
-				set(attrWorkload, name)
-				break
-			}
+		if kind, name := workloadOf(get); name != "" {
+			set(attrWorkloadKind, kind)
+			set(attrWorkload, name)
 		}
 		set(attrServiceName, get(attrServiceName))
 		set(attrServiceNamespace, get(attrServiceNamespace))
@@ -255,6 +270,44 @@ func detectKind(get attributeGetter, scopeName, metricName string) kindHint {
 		consider(kindHint{"docker", rankPlatform})
 	}
 	return best
+}
+
+// workloadOf is the Kubernetes workload that sent a record, "" when unknown.
+// The k8s_job_* metrics and some collectors name only the Job of a CronJob's
+// run; that is the CronJob too, or each run would be a new source.
+func workloadOf(get attributeGetter) (kind, name string) {
+	for _, workload := range workloadFields {
+		name := get(workload.field)
+		if name == "" {
+			continue
+		}
+		if workload.kind == kindJob {
+			if cronJob := cronJobOf(name, time.Now().UTC()); cronJob != "" {
+				return kindCronJob, cronJob
+			}
+		}
+		return workload.kind, name
+	}
+	return "", ""
+}
+
+// cronJobOf is the CronJob whose run a Job is by its name, "" for other Jobs.
+func cronJobOf(job string, now time.Time) string {
+	run := cronJobRun.FindStringSubmatch(job)
+	if run == nil {
+		return ""
+	}
+	minutes, err := strconv.ParseInt(run[2], 10, 64)
+	oldest, newest := runMinutes(now)
+	if err != nil || minutes < oldest || minutes > newest {
+		return ""
+	}
+	return run[1]
+}
+
+// runMinutes are the first and last schedule numbers that count as a run.
+func runMinutes(now time.Time) (oldest, newest int64) {
+	return now.Add(-runMaxAge).Unix() / 60, now.Add(runMaxAhead).Unix() / 60
 }
 
 // sourceKey is the stored, stable id of an identity key.

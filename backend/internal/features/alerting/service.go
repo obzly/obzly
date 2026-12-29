@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"slices"
 	"strings"
@@ -191,8 +192,11 @@ func (s *Service) PreviewRule(
 	}
 	preview := make([]PreviewSeries, 0, len(samples))
 	for _, sample := range samples {
+		if math.IsNaN(sample.value) {
+			continue // never past a threshold, and JSON has no NaN
+		}
 		preview = append(preview, PreviewSeries{
-			Labels: sample.labels, Value: sample.value,
+			Labels: sample.labels, Value: finite(sample.value),
 			Firing: compare(rule.Comparison, sample.value, rule.Threshold),
 		})
 	}

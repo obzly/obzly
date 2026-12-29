@@ -55,7 +55,8 @@ func Test_Tail_PendingSpansAreQueryable_AndCountedOnceAfterAWorkerWritesThem(t *
 		require.LessOrEqual(t, traceSpans(t, store, projectID), 3, "written spans are never counted twice")
 		time.Sleep(50 * time.Millisecond)
 	}
-	require.Zero(t, ingesttest.StreamMessages(t, client, broker.SignalSpans))
+	require.Eventually(t, func() bool { return ingesttest.StreamMessages(t, client, broker.SignalSpans) == 0 },
+		15*time.Second, 100*time.Millisecond, "the worker acknowledged the written spans")
 	require.Equal(t, 3, traceSpans(t, store, projectID))
 }
 

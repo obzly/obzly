@@ -707,7 +707,7 @@ func (t *toolSet) destinationStatus(
 	window *logs_core.TimeRangeDTO,
 ) ([]map[string]any, error) {
 	if _, err := uuid.Parse(projectID); err != nil {
-		return nil, errors.New("monitor destination has no valid project")
+		return nil, internalErrorf("monitor destination has no valid project")
 	}
 	ids := make([]string, 0, len(monitors))
 	minInterval := 0
@@ -715,7 +715,7 @@ func (t *toolSet) destinationStatus(
 	for _, m := range monitors {
 		ids = append(ids, m.ID)
 		if _, err := uuid.Parse(m.ID); err != nil {
-			return nil, fmt.Errorf("invalid monitor id %q", m.ID)
+			return nil, internalErrorf("invalid monitor id %q", m.ID)
 		}
 		if minInterval == 0 || m.IntervalSeconds < minInterval {
 			minInterval = m.IntervalSeconds

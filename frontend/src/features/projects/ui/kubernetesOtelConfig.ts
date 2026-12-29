@@ -54,7 +54,63 @@ export interface KubernetesOtelConfigOptions {
   // Most node disk each signal (logs, traces, metrics) may use while Obzly
   // can't take data.
   diskQueueGiB?: number;
+  // Tainted nodes the DaemonSet also runs on. Default: the ones Karpenter is
+  // removing, which changes nothing without Karpenter.
+  taintedNodes?: TaintedNodes;
+  // Adds a PriorityClass, so that a full node evicts other pods to make room for
+  // its collector. Those are the customer's own pods, hence opt-in. Default off.
+  priorityClass?: boolean;
 }
+
+export type TaintedNodes = 'none' | 'removing' | 'all';
+
+// Karpenter taints a node before it empties it. A collector pod replaced after
+// that (a rollout, a crash of the pod) can't come back, and the logs the node's
+// last pods write are lost. Karpenter doesn't evict pods that tolerate the
+// taint: they run until the machine stops, and the removal takes no longer.
+const TOLERATIONS_YAML: Record<TaintedNodes, string> = {
+  none: '',
+  removing: `      tolerations:
+        # Stays on a node Karpenter is removing until the machine stops.
+        - key: karpenter.sh/disrupted
+          operator: Exists
+          effect: NoSchedule
+`,
+  all: `      tolerations:
+        # Runs on every node, whatever its taints.
+        - operator: Exists
+      # Except where it can't: a pod that never starts there would hold up every
+      # update of the others.
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/os
+                    operator: In
+                    values: [linux]
+                  - key: eks.amazonaws.com/compute-type
+                    operator: NotIn
+                    values: [fargate]
+                  - key: type
+                    operator: NotIn
+                    values: [virtual-kubelet]
+`,
+};
+
+// Above every pod without a priority class (0), far below Kubernetes' own
+// system-* classes (2000000000), which some clusters only allow in kube-system.
+// A PriorityClass's value can't be changed once it exists.
+const PRIORITY_CLASS_YAML = `apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: obzly-otel-collector
+value: 1000000
+globalDefault: false
+preemptionPolicy: PreemptLowerPriority
+description: "Obzly's collectors: one has to run on every node, also on a full one."
+---
+`;
 
 // Both workloads: memory_limiter first in every pipeline, sized from the
 // container's 512Mi limit.
@@ -63,6 +119,10 @@ const MEMORY_LIMITER_YAML = `      memory_limiter:
         limit_percentage: 80
         spike_limit_percentage: 25
 `;
+
+// The cluster agent's queue. Decoded metrics take several times this in memory,
+// and memory_limiter must keep room for new ones.
+const CLUSTER_AGENT_QUEUE_BYTES = 32 * 1024 ** 2;
 
 // Restarts a hung collector and keeps a starting one out of the Service.
 // Opening a long disk queue takes a while, hence the startup probe's 5 minutes.
@@ -135,6 +195,8 @@ export function buildKubernetesOtelConfig({
   clusterAgent = true,
   limitUtilization = false,
   diskQueueGiB = DEFAULT_DISK_QUEUE_GIB,
+  taintedNodes = 'removing',
+  priorityClass = false,
 }: KubernetesOtelConfigOptions): string {
   const trimmedClusterName = clusterName?.trim() ?? '';
   // A YAML double-quoted scalar needs its backslashes and quotes escaped.
@@ -308,12 +370,15 @@ data:
 ${queueStorageYaml('      ', '/var/lib/otelcol/file_storage/queue-kubernetes')}
 
     receivers:
-      # Tails every container's log files on this node; start_at applies only
-      # to files with no saved offset yet.
+      # Tails every container's log files on this node, from their beginning: on
+      # a new node the apps start before the collector does. After that it goes
+      # on from the saved offsets. So the first run on a node already in use also
+      # sends the lines its log files hold at that moment (usually up to 10 MiB
+      # a container).
       file_log:
         include: [${logInclude}]
         exclude: [${logExclude}]
-        start_at: end
+        start_at: beginning
         storage: file_storage
 ${readerRetryYaml('        ')}
         include_file_path: true
@@ -391,10 +456,10 @@ ${blankLinesFilterYaml('      ')}
       # ERROR/WARN/... token. Only level names count: "level=GOLD" or a JSON
       # "severity": "HIGH" is the app's data, not a log level. Obzly normalizes
       # the aliases (notice, WARNING, crit, ...). Lines with no level stay
-      # info. Tested on
-      # otelcol-contrib 0.162.0 and 0.166.0.
+      # info. silent: ignore logs a warning for every line that starts with {
+      # but isn't JSON. Tested on otelcol-contrib 0.162.0 and 0.166.0.
       transform/severity:
-        error_mode: ignore
+        error_mode: silent
         log_statements:
           - context: log
             conditions:
@@ -557,7 +622,7 @@ spec:
       port: 4318
       targetPort: 4318
 ---
-apiVersion: apps/v1
+${priorityClass ? PRIORITY_CLASS_YAML : ''}apiVersion: apps/v1
 kind: DaemonSet
 metadata:
   name: obzly-otel-collector
@@ -578,7 +643,7 @@ spec:
         obzly.com/config-hash: "${CONFIG_HASH}"
     spec:
       serviceAccountName: obzly-otel-collector
-${hostNetworkSpec}      initContainers:
+${priorityClass ? '      priorityClassName: obzly-otel-collector\n' : ''}${TOLERATIONS_YAML[taintedNodes]}${hostNetworkSpec}      initContainers:
         # The hostPath directory is created root-owned; the collector runs
         # as 10001.
         - name: file-storage-permissions
@@ -714,6 +779,14 @@ ${clusterNameProcessorYAML}${filterProcessorYAML}
         endpoint: "${baseUrl}"
         headers:
           X-API-Key: "\${env:OBZLY_API_KEY}"
+        # While Obzly is busy or unreachable, metrics wait in memory: the agent
+        # isn't tied to a node, so it has no disk to keep them on. Lost if the pod
+        # restarts. With the queue full (queue_size, in bytes), new ones are dropped.
+        sending_queue:
+          sizer: bytes
+          queue_size: ${CLUSTER_AGENT_QUEUE_BYTES}
+        retry_on_failure:
+          max_elapsed_time: 0s
 
     service:
       extensions: [health_check]

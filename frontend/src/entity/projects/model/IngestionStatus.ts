@@ -100,8 +100,11 @@ export interface RefusalDetail {
 }
 
 export interface IngestionStatus {
+  /** At most 200 of each health state when truncated. */
   sources: IngestionSource[];
   truncated: boolean;
+  /** Sources per health state, listed or not; absent from Sites before v1.3.10. */
+  totals?: Record<IngestionHealth, number>;
   generatedAt: string;
   quietAfterMinutes: number;
   stoppedAfterHours: number;

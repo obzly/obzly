@@ -224,7 +224,7 @@ func (s *Service) auditLockout(user *users_models.User, level int64, window time
 				"an admin can clear it in Users once the owner confirms it was them",
 			user.Email, window, level,
 		)
-		logger.GetLogger().Warn("Repeated MFA lockouts", "user", user.ID, "level", level, "window", window)
+		logger.GetLogger().Warn("Repeated MFA lockouts", "user", user.ID, "lockouts", level, "window", window)
 	}
 	if s.auditLogWriter != nil {
 		s.auditLogWriter.WriteAuditLog(message, &user.ID, nil)

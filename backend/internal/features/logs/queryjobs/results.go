@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -403,17 +405,28 @@ func (r *resultStore) query(ctx context.Context, job *Job, statement string) (*P
 
 	queryCtx, cancel := context.WithTimeout(ctx, resultSQLTimeout)
 	defer cancel()
+	hasFields := slices.Contains(job.Columns, "fields")
 	rows, err := db.QueryContext(queryCtx, statement)
 	if err != nil {
-		return nil, false, fmt.Errorf("invalid query: %w", err)
+		return nil, false, resultSQLError(queryCtx, statement, err, hasFields)
 	}
 	defer func() { _ = rows.Close() }()
 	columns, values, truncated, err := logs_querier.ScanResultRows(rows, resultSQLMaxRows,
 		logs_querier.MaxSQLResultBytes)
 	if err != nil {
-		return nil, false, fmt.Errorf("invalid query: %w", err)
+		return nil, false, resultSQLError(queryCtx, statement, err, hasFields)
 	}
 	return &PageDTO{Columns: columns, Rows: values}, truncated, nil
+}
+
+// resultSQLError is logs_querier.UserSQLError, with the statement's own
+// timeout told as one.
+func resultSQLError(ctx context.Context, statement string, err error, hasFields bool) error {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return &kindError{http.StatusRequestTimeout,
+			"the statement over the kept rows took too long; simplify it or read fewer rows"}
+	}
+	return logs_querier.UserSQLError(statement, err, hasFields)
 }
 
 // size is the bytes of the job's local result file.

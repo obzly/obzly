@@ -115,7 +115,8 @@ export const IncidentNotificationsModal = ({ projectId, canManage, onClose }: Pr
             disabled={disabled}
             onChange={(event) => set({ notifyEnd: event.target.checked })}
           >
-            Also notify when it ends (no new errors in its services for 15 minutes)
+            Also notify when it ends (no new failures for 15 minutes, or longer for a monitor that
+            runs less often: twice its interval plus 5 minutes)
           </Checkbox>
 
           <div className="flex flex-col gap-1">
@@ -143,8 +144,7 @@ export const IncidentNotificationsModal = ({ projectId, canManage, onClose }: Pr
               services
             </div>
             <span className="text-xs text-gray-500 dark:text-gray-400">
-              Sessions that keep arriving for the same services count as one incident, notified
-              once.
+              An incident stays open while its service or monitor keeps failing, and notifies once.
             </span>
           </div>
 

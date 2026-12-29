@@ -109,7 +109,15 @@ There is also **one log line per run** (`service.name=obzly-probe`): level `info
 - the certificate subject, SANs, issuer, expiry, protocol and cipher;
 - the error text, and the failure reason as the field `reason` (below);
 - for a run that was tried again, the field `attempts` and each failed try (time, reason, error,
-  status code).
+  status code);
+- how often the monitor runs, as the field `interval_seconds` (probes from v1.3.10).
+
+**Incidents.** Failed runs show up on the destination project's Incidents page as an incident of the
+monitor, named after it. The incident goes on while the monitor keeps failing, from any location, and
+ends when no run failed for twice the interval plus 5 minutes (at least 15 minutes, at most 6 hours).
+Without `interval_seconds` (older probes) that is always 15 minutes, so a monitor that runs less often
+gets an incident per failed run. A run is stamped with its start and sent after it ends; one that
+arrives up to 15 minutes late still joins its incident.
 
 **Failure reasons.** A run that isn't green records why, as one of: `dns`, `dns_timeout`,
 `connection_refused`, `connection_reset`, `unreachable`, `connect_timeout`, `tls`, `tls_timeout`,

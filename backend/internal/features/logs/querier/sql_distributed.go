@@ -1,6 +1,7 @@
 package logs_querier
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -681,7 +682,8 @@ func deserializeSQL(db *sql.DB, node map[string]any) (string, error) {
 // executeDecomposedSQL runs a decomposed statement over the window: its
 // fragments on the queriers (each reads its segments' rows of the project and
 // window, filtered, as "logs"), their partial aggregates merged in a sandbox.
-// errNotDecomposable when it can't run that way (the caller sandboxes it).
+// errNotDecomposable when it can't run that way (the caller sandboxes it). A
+// statement naming what doesn't exist is refused here, before anything is read.
 func (q *LogQuerier) executeDecomposedSQL(
 	ctx context.Context,
 	projectID uuid.UUID,
@@ -690,18 +692,17 @@ func (q *LogQuerier) executeDecomposedSQL(
 	columns []string,
 	shape tableShape,
 	from, to time.Time,
-	maxRows int,
-	maxBytes int64,
+	read resultRead,
 ) (*logs_core.SQLQueryResponseDTO, error) {
 	started := time.Now()
 	if !sqlDistributed.Load() || q.coordinator.RemoteExecutors() == 0 {
-		return nil, errNotDecomposable
+		return nil, cmp.Or(checkBinds(statement), errNotDecomposable)
 	}
-	// It must bind as written (a statement DuckDB refuses is the sandbox's
-	// to explain), and its columns keep their names.
+	// It must bind as written, and its columns keep their names. Another
+	// error can come from running on no rows: the sandbox tells.
 	names, err := resultColumnsWithAllColumns(statement)
 	if err != nil {
-		return nil, errNotDecomposable
+		return nil, cmp.Or(checkBinds(statement), errNotDecomposable)
 	}
 	decomposed, err := decomposeSQL(q.db, statement, names)
 	if err != nil {
@@ -715,6 +716,9 @@ func (q *LogQuerier) executeDecomposedSQL(
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to list segments for project: %w", err)
+	}
+	if err := q.checkSQLScanBudget(records, to, request.ScanBudget); err != nil {
+		return nil, err
 	}
 	tail, ordered := q.searchInputs(ctx, projectID, records, from, to, false)
 
@@ -743,7 +747,7 @@ func (q *LogQuerier) executeDecomposedSQL(
 		FragmentSQL: "WITH logs AS (" + source + ") " + decomposed.fragment, FragmentArgs: args,
 		ScanBudget: request.ScanBudget, Tokens: skips.tokens, TraceIDs: skips.traceIDs,
 		Merge: func(ctx context.Context, results []string) error {
-			response, err = q.mergeDecomposed(ctx, decomposed.final, results, maxRows, maxBytes)
+			response, err = q.mergeDecomposed(ctx, decomposed.final, results, read)
 			return err
 		},
 	}, nil)
@@ -771,7 +775,7 @@ func (q *LogQuerier) executeDecomposedSQL(
 // mergeDecomposed runs final over the fragment results on a sandboxed handle
 // of its own (only those files readable, configuration locked).
 func (q *LogQuerier) mergeDecomposed(
-	ctx context.Context, final string, results []string, maxRows int, maxBytes int64,
+	ctx context.Context, final string, results []string, read resultRead,
 ) (*logs_core.SQLQueryResponseDTO, error) {
 	admitted, release, err := segments.QueryMemoryGate().Admit(ctx, mergeSandboxMemory)
 	if err != nil {
@@ -818,7 +822,7 @@ func (q *LogQuerier) mergeDecomposed(
 			columnTypes = append(columnTypes, columnType.DatabaseTypeName())
 		}
 	}
-	columns, resultRows, truncated, err := scanSQLRows(rows, maxRows, maxBytes)
+	columns, resultRows, truncated, err := scanSQLRows(rows, read)
 	if err != nil {
 		return nil, err
 	}

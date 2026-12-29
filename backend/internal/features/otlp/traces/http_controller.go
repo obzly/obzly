@@ -46,6 +46,7 @@ func (c *HTTPController) Export(ctx *gin.Context) {
 			ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid OTLP JSON payload"})
 			return
 		}
+		readJSONIDs(&request)
 	} else {
 		if err := proto.Unmarshal(body, &request); err != nil {
 			ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid OTLP protobuf payload"})
@@ -68,6 +69,28 @@ func (c *HTTPController) Export(ctx *gin.Context) {
 	}
 
 	c.writeResponse(ctx, http.StatusOK, response, isJSON)
+}
+
+// readJSONIDs: see otlp.JSONTraceID.
+func readJSONIDs(request *collectortracev1.ExportTraceServiceRequest) {
+	for _, resource := range request.GetResourceSpans() {
+		for _, scope := range resource.GetScopeSpans() {
+			for _, span := range scope.GetSpans() {
+				if span == nil {
+					continue
+				}
+				span.TraceId = otlp.JSONTraceID(span.GetTraceId())
+				span.SpanId = otlp.JSONSpanID(span.GetSpanId())
+				span.ParentSpanId = otlp.JSONSpanID(span.GetParentSpanId())
+				for _, link := range span.GetLinks() {
+					if link != nil {
+						link.TraceId = otlp.JSONTraceID(link.GetTraceId())
+						link.SpanId = otlp.JSONSpanID(link.GetSpanId())
+					}
+				}
+			}
+		}
+	}
 }
 
 func (c *HTTPController) writeError(ctx *gin.Context, err error, isJSON bool) {

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
 
 import { awsAlbDataSource } from './awsAlbDataSource';
+import { awsBedrockDataSource } from './awsBedrockDataSource';
 import { awsCloudTrailDataSource } from './awsCloudTrailDataSource';
 import { awsCloudWatchDataSource } from './awsCloudWatchDataSource';
 import { awsFirehoseDataSource } from './awsFirehoseDataSource';
@@ -250,6 +251,18 @@ describe('AWS data sources', () => {
     expect(decoder('json-array')).toMatchObject({ array_mode: true, parse_ints: true });
     // Firehose stores CloudWatch's gzip data under names without .gz.
     expect(decoder('cloudwatch')).toEqual({ format: 'cloudwatch', decompression: 'gzip' });
+  });
+
+  it('Test_AwsProcessors_ThatGuessWhatALineHolds_LogNoWarningPerLine', () => {
+    for (const [format, processor] of [
+      ['lines', 'transform/lines'],
+      ['json', 'transform/json'],
+    ]) {
+      const { config } = build(awsS3FilesDataSource, { ...FROM_S3, format });
+      expect(config.processors[processor].error_mode, format).toBe('silent');
+    }
+    const { config } = build(awsBedrockDataSource, { invocationLogGroup: 'contoso-bedrock' });
+    expect(config.processors['transform/bedrock_invocations'].error_mode).toBe('silent');
   });
 
   it('Test_AwsServiceName_OnlyCloudWatchLogsNameTheirOwn', () => {

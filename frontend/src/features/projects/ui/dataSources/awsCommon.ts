@@ -153,8 +153,9 @@ export interface AwsLogFormat {
 
 const LINES_PROCESSOR = {
   processor: 'transform/lines',
-  processorYaml: `  transform/lines:
-    error_mode: ignore
+  processorYaml: `  # silent: ignore logs a warning for every line whose time can't be read.
+  transform/lines:
+    error_mode: silent
     log_statements:
 ${LINE_TIME_STATEMENTS}`,
 };
@@ -177,8 +178,9 @@ export function jsonFormat(array: boolean): AwsLogFormat {
     # Keeps long ids exact.
     parse_ints: true`,
     processor: 'transform/json',
-    processorYaml: `  transform/json:
-    error_mode: ignore
+    processorYaml: `  # silent: ignore logs a warning for every log whose time can't be read.
+  transform/json:
+    error_mode: silent
     log_statements:
       - set(log.body, String(log.body)) where IsMap(log.body)
 ${LINE_TIME_STATEMENTS}`,

@@ -247,7 +247,7 @@ func (c *Compactor) MergeSegmentsWhere(
 		query = "SELECT * FROM (" + query + ") WHERE " + where
 		args = append(append([]any{}, args...), whereArgs...)
 	}
-	if err := c.copyToSegment(query, args, outputPath, sorts); err != nil {
+	if err := c.copyToSegment(query, args, outputPath, sorts, averageRowBytes(totalRawBytes, totalRows)); err != nil {
 		return nil, fmt.Errorf("failed to merge %d segments from %s: %w", len(records), records[0].ID, err)
 	}
 
@@ -297,7 +297,8 @@ func (c *Compactor) RewriteLegacySegment(record *SegmentRecord, sourcePath, data
 	if err != nil {
 		return nil, err
 	}
-	if err := c.copyToSegment(query, args, outputPath, true); err != nil {
+	rowBytes := averageRowBytes(record.RawSizeBytes, record.RowCount)
+	if err := c.copyToSegment(query, args, outputPath, true, rowBytes); err != nil {
 		return nil, fmt.Errorf("failed to rewrite segment: %w", err)
 	}
 
@@ -336,10 +337,12 @@ func (c *Compactor) DeleteSegmentFiles(records []*SegmentRecord) error {
 // renames it into place, as Writer.writeSegment does: a crash mid-COPY
 // leaves only a ".parquet.tmp" (swept by CleanupStaleTempFiles), never a
 // truncated file under a segment's name. A failed merge is retried
-// (MaxCompactionAttempts), so the temp file is removed on failure.
-func (c *Compactor) copyToSegment(query string, args []any, outputPath string, sorts bool) error {
+// (MaxCompactionAttempts), so the temp file is removed on failure. rowBytes is
+// the average raw row, 0 when unknown: it sizes the row groups of a sort.
+func (c *Compactor) copyToSegment(query string, args []any, outputPath string, sorts bool, rowBytes int64) error {
 	tempPath := outputPath + ".tmp"
-	if err := c.execGated(sorts, compactionCopySQL(query, tempPath), args...); err != nil {
+	statement := func(threads int) string { return sizedCompactionCopySQL(query, tempPath, threads, rowBytes) }
+	if err := c.execGatedOn(sorts, statement, args...); err != nil {
 		_ = os.Remove(tempPath)
 		return err
 	}
@@ -357,7 +360,7 @@ func (c *Compactor) CopyQuery(query string, args []any, path string) error {
 		return err
 	}
 	own := strings.TrimSuffix(path, ".parquet") + "_" + uuid.NewString()[:8] + ".parquet"
-	if err := c.copyToSegment(query, args, own, false); err != nil {
+	if err := c.copyToSegment(query, args, own, false, 0); err != nil {
 		return err
 	}
 	if err := os.Rename(own, path); err != nil {
@@ -423,13 +426,28 @@ func (c *Compactor) withoutRepeatedIDs(stream, fromExpr string, args []any) (str
 		column + `") = 1)`, nil
 }
 
-// execGated runs a COPY that reads or writes whole segments once the gate
-// admits it (see sortingWeight). A sorting one that runs out of memory runs
-// again on one thread: on several, DuckDB writes ordered rows in batches that
-// ignore ROW_GROUP_SIZE_BYTES, holding a few whole row groups of 262,144 rows.
-// Rows with few values in common (visitors' events, logs with an id each) took
-// that past the limit every time; one thread needs a fraction of it.
+// averageRowBytes is 0 (unknown) for segments recorded without a raw size.
+func averageRowBytes(rawBytes, rows int64) int64 {
+	if rows <= 0 {
+		return 0
+	}
+	return rawBytes / rows
+}
+
+// execGated is execGatedOn for a statement that is the same on any threads.
 func (c *Compactor) execGated(sorts bool, statement string, args ...any) error {
+	return c.execGatedOn(sorts, func(int) string { return statement }, args...)
+}
+
+// execGatedOn runs a COPY that reads or writes whole segments once the gate
+// admits it (see sortingWeight); statement returns it for the threads it runs
+// on. On several, DuckDB writes ordered rows in batches that ignore
+// ROW_GROUP_SIZE_BYTES, holding a few whole row groups: with full ones of
+// 262,144 rows, merges of ~1 KB logs ran out of memory every time, so
+// copyToSegment sizes them by the average row (rowGroupRows). A sorting
+// statement that still runs out (callers that don't know their rows, rows far
+// from the average) runs again on one thread, which needs a fraction of it.
+func (c *Compactor) execGatedOn(sorts bool, statement func(threads int) string, args ...any) error {
 	weight := int64(streamingWeight)
 	if sorts {
 		weight = sortingWeight
@@ -439,13 +457,13 @@ func (c *Compactor) execGated(sorts bool, statement string, args ...any) error {
 	}
 	defer c.gate.Release(weight)
 	if threads := compactionThreads(); sorts && threads != compactorBaseThreads {
-		err := c.execOnThreads(threads, statement, args...)
+		err := c.execOnThreads(threads, statement(threads), args...)
 		if !isOutOfMemory(err) {
 			return err
 		}
 		logger.GetLogger().Info("compaction ran out of memory, trying again on one thread", "threads", threads)
 	}
-	_, err := c.db.Exec(statement, args...)
+	_, err := c.db.Exec(statement(compactorBaseThreads), args...)
 	return err
 }
 

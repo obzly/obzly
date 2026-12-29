@@ -2,6 +2,8 @@ package alerting
 
 import (
 	"context"
+	"encoding/json"
+	"log/slog"
 	"math/big"
 	"testing"
 	"time"
@@ -157,4 +159,85 @@ func Test_Evaluate_LogsSQLRuleThatFails_RecordsTheError(t *testing.T) {
 	stored, err := f.repo.rule(f.projectID, rule.ID)
 	require.NoError(t, err)
 	assert.Contains(t, stored.LastError, "no_such_column")
+}
+
+// With no logs in the window an error rate is 0/0: no longer past the
+// threshold, so the alert resolves as it does for any quiet service.
+func Test_Evaluate_LogsSQLRate_ResolvesWhenTrafficStops(t *testing.T) {
+	f := newFixture(t, "https://example.com/hook", newSender())
+	require.NoError(t, logs_core.GetLogCoreRepository().StoreLogsBatch(map[uuid.UUID][]*logs_core.LogItem{
+		f.projectID: {{
+			ID: uuid.New(), ProjectID: f.projectID, Timestamp: time.Now().UTC().Add(-time.Minute),
+			Level: logs_core.LogLevelError, Message: "boom",
+		}},
+	}))
+	require.NoError(t, logs_core.GetLogCoreRepository().ForceFlush())
+	f.clock = time.Now().UTC()
+	rule := f.rule(t, "", 0, 0)
+	rule.Source, rule.WindowSeconds, rule.Comparison, rule.Threshold = SourceLogsSQL, 300, ">", 5
+	rule.Query = RuleQuery{
+		SQL: "SELECT count(*) FILTER (WHERE level = 'error') * 100.0 / count(*) AS error_rate FROM logs",
+	}
+	require.NoError(t, f.repo.saveRule(rule))
+	require.NoError(t, f.evaluator.Evaluate(context.Background(), rule))
+	states, err := f.repo.states(rule.ID)
+	require.NoError(t, err)
+	require.Len(t, states, 1)
+	require.Equal(t, StateFiring, states[0].State)
+
+	f.clock = f.clock.Add(time.Hour)
+	require.NoError(t, f.evaluator.Evaluate(context.Background(), rule))
+
+	stored, err := f.repo.rule(f.projectID, rule.ID)
+	require.NoError(t, err)
+	assert.Empty(t, stored.LastError)
+	states, err = f.repo.states(rule.ID)
+	require.NoError(t, err)
+	for _, state := range states {
+		assert.NotEqual(t, StateFiring, state.State)
+	}
+}
+
+// An infinite rate fires, with a value its notification and the list of
+// alerts can carry.
+func Test_Evaluate_LogsSQLInfiniteValue_FiresWithAValueJSONHolds(t *testing.T) {
+	f := newFixture(t, "https://example.com/hook", newSender())
+	rule := f.rule(t, "", 0, 0)
+	rule.Source, rule.Comparison, rule.Threshold = SourceLogsSQL, ">", 5
+	rule.Query = RuleQuery{SQL: "SELECT (count(*) + 1) * 100.0 / 0 AS value FROM logs"}
+	require.NoError(t, f.repo.saveRule(rule))
+
+	require.NoError(t, f.evaluator.Evaluate(context.Background(), rule))
+
+	states, err := f.repo.states(rule.ID)
+	require.NoError(t, err)
+	require.Len(t, states, 1)
+	assert.Equal(t, StateFiring, states[0].State)
+	_, err = json.Marshal(states[0])
+	require.NoError(t, err)
+	require.Len(t, f.outbox(t), 1)
+}
+
+// The driver panics on such a MAP; the rule must record an error instead of
+// ending the worker.
+func Test_Evaluate_LogsSQLMapWithObjectKeys_RecordsTheError(t *testing.T) {
+	f := newFixture(t, "https://example.com/hook", newSender())
+	rule := f.rule(t, "", 0, 0)
+	rule.Source = SourceLogsSQL
+	rule.Query = RuleQuery{SQL: `SELECT count(*) AS value, MAP {'{"a": 1}'::JSON: 1} AS m FROM logs`}
+	require.NoError(t, f.repo.saveRule(rule))
+
+	require.NoError(t, f.evaluator.Evaluate(context.Background(), rule))
+
+	stored, err := f.repo.rule(f.projectID, rule.ID)
+	require.NoError(t, err)
+	assert.Contains(t, stored.LastError, "MAP with keys that aren't plain values")
+}
+
+func Test_Recovered_WhenTheQueryPanics_ReturnsAnError(t *testing.T) {
+	evaluator := &Evaluator{log: slog.New(slog.DiscardHandler)}
+
+	_, err := evaluator.recovered(&AlertRule{ID: uuid.New()}, func() ([]sample, error) { panic("boom") })
+
+	require.ErrorContains(t, err, "internal error")
 }

@@ -59,7 +59,7 @@ var duckDB = &duckDBCollector{
 	),
 	temporary: prometheus.NewDesc(
 		namespace+"_duckdb_temporary_storage_bytes",
-		"Bytes DuckDB has spilled to temporary storage, summed over the handles of one kind.",
+		"Size of DuckDB's temporary (spill) files on disk now, summed over the handles of one kind.",
 		[]string{"handle"}, nil,
 	),
 	limit: prometheus.NewDesc(
@@ -167,11 +167,15 @@ func (h *duckDBHandle) reading(db *sql.DB) (used, spilled float64, ok bool) {
 	return h.used, h.spilled, h.read
 }
 
+// duckDBMemory reads the spilled bytes from the files themselves:
+// duckdb_memory()'s temporary_storage_bytes never gives back what a statement
+// that ran out of memory had spilled, so it grew past the size of the volume.
 func duckDBMemory(db *sql.DB) (used, spilled float64, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), duckDBScrapeTimeout)
 	defer cancel()
 	err = db.QueryRowContext(ctx,
-		`SELECT coalesce(sum(memory_usage_bytes), 0), coalesce(sum(temporary_storage_bytes), 0) FROM duckdb_memory()`,
+		`SELECT (SELECT coalesce(sum(memory_usage_bytes), 0) FROM duckdb_memory()),
+			(SELECT coalesce(sum(size), 0) FROM duckdb_temporary_files())`,
 	).Scan(&used, &spilled)
 	return used, spilled, err
 }

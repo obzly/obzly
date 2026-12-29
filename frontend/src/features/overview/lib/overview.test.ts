@@ -5,7 +5,9 @@ import type { InventorySummary } from '../../../entity/inventory';
 import type { TraceSummaryResponse } from '../../../entity/traces';
 import {
   errorRate,
+  formatMinutes,
   formatRate,
+  incidentsInWindow,
   infraRows,
   logVolume,
   overviewWindow,
@@ -124,6 +126,15 @@ describe('formatRate', () => {
   });
 });
 
+describe('formatMinutes', () => {
+  it('switches to days past 48 hours', () => {
+    expect(formatMinutes(undefined)).toBe('n/a');
+    expect(formatMinutes(12)).toBe('12 min');
+    expect(formatMinutes(47 * 60)).toBe('47.0 h');
+    expect(formatMinutes(84 * 60)).toBe('3.5 d');
+  });
+});
+
 describe('errorRate', () => {
   it('is unknown without requests, never 0', () => {
     expect(errorRate(0, 0)).toBeUndefined();
@@ -208,6 +219,36 @@ describe('summarizeIncidents', () => {
     expect(summary.total).toBe(3);
     expect(summary.medianMinutes).toBe(60);
     expect(summary.topService).toBe('checkout');
+  });
+
+  it('keeps a slow monitor ongoing between its runs, also in a shorter window', () => {
+    const iso = (ms: number) => new Date(ms).toISOString();
+    const end = iso(NOW - 70 * MINUTE);
+    const hourly = { ...session(iso(NOW - 5 * HOUR), end), monitorId: 'm1', quietSeconds: 7500 };
+    const ended = session(iso(NOW - 5 * HOUR), end);
+    const lastHour = { from: NOW - HOUR, to: NOW };
+    expect(incidentsInWindow([hourly, ended], lastHour)).toEqual([hourly]);
+    expect(summarizeIncidents([hourly, ended], NOW).counts).toEqual({
+      ongoing: 1,
+      recent: 1,
+      earlier: 0,
+    });
+  });
+
+  it('counts two monitors with one name apart', () => {
+    const iso = (ms: number) => new Date(ms).toISOString();
+    const at = [iso(NOW - HOUR), iso(NOW)] as const;
+    const monitor = (monitorId: string, name: string) => ({ ...session(...at, name), monitorId });
+    const summary = summarizeIncidents(
+      [
+        monitor('m1', 'Contoso home page'),
+        monitor('m2', 'Contoso home page'),
+        session(...at, 'payments'),
+        session(...at, 'payments'),
+      ],
+      NOW,
+    );
+    expect(summary.topService).toBe('payments');
   });
 
   it('has no median without sessions', () => {

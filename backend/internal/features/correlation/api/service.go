@@ -23,8 +23,14 @@ import (
 const maxSessionListLookback = 30 * 24 * time.Hour
 
 const (
+	// maxImpactWindow: impact counts at most a session's last 24 hours, as an
+	// incident can last days.
+	maxImpactWindow = 24 * time.Hour
+	// maxImpactSignals: the newest signals a session's services are found by,
+	// when the session doesn't name them itself.
+	maxImpactSignals = 2000
 	// maxImpactSignalRefs bounds the id lists the impact queries bind; a
-	// session's services show up within its first signals anyway.
+	// session's services show up within these anyway.
 	maxImpactSignalRefs = 1000
 	maxImpactServices   = 50
 	// impactWindowPadding widens the window past Postgres's microsecond
@@ -61,6 +67,7 @@ func (s *CorrelationService) ListSessions(
 }
 
 func (s *CorrelationService) GetSessionDetail(
+	ctx context.Context,
 	projectID, sessionID uuid.UUID,
 	user *users_models.User,
 ) (*correlation_core.SessionDetailDTO, error) {
@@ -69,7 +76,7 @@ func (s *CorrelationService) GetSessionDetail(
 	}
 
 	detail, err := correlation_core.GetIncidentSessionRepository().
-		GetSessionDetail(projectID, sessionID)
+		GetSessionDetail(ctx, projectID, sessionID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load incident session detail: %w", err)
 	}
@@ -77,9 +84,10 @@ func (s *CorrelationService) GetSessionDetail(
 }
 
 // GetSessionImpact ranks the session's services by error logs plus error
-// spans within its window. The services are the session's own service plus
-// the owners of its signals. Three bounded queries over the window: log
-// signal owners, error spans per service, error logs per service (logs_1m).
+// spans within its window's last 24 hours. The services are those the session
+// names; rows from before v1.3.10 name one, and the owners of their signals
+// are added. Bounded queries over the window: error spans per service, error
+// logs per service (logs_1m) and, for old rows, log signal owners.
 func (s *CorrelationService) GetSessionImpact(
 	projectID, sessionID uuid.UUID,
 	user *users_models.User,
@@ -93,16 +101,33 @@ func (s *CorrelationService) GetSessionImpact(
 // ComputeSessionImpact is GetSessionImpact without the access check, for
 // incident notifications.
 func ComputeSessionImpact(projectID, sessionID uuid.UUID) (*correlation_core.SessionImpactDTO, error) {
-	session, signals, err := correlation_core.GetIncidentSessionRepository().GetSessionSignals(projectID, sessionID)
+	session, err := correlation_core.GetIncidentSessionRepository().GetSession(projectID, sessionID)
 	if err != nil {
 		return nil, err
 	}
+	if session.MonitorID != "" {
+		return monitorImpact(session), nil
+	}
 
-	from := session.WindowStart.Add(-impactWindowPadding)
+	windowStart := session.WindowStart
+	if earliest := session.WindowEnd.Add(-maxImpactWindow); windowStart.Before(earliest) {
+		windowStart = earliest
+	}
+	from := windowStart.Add(-impactWindowPadding)
 	to := session.WindowEnd.Add(impactWindowPadding)
-	spanIDs, logIDs := signalIDs(signals)
 
 	services := map[string]bool{session.ServiceName: true}
+	for _, service := range session.Services {
+		services[service] = true
+	}
+	var spanIDs, logIDs []string
+	if len(session.Services) == 0 {
+		signals, err := correlation_core.GetIncidentSessionRepository().NewestSignals(sessionID, maxImpactSignals)
+		if err != nil {
+			return nil, err
+		}
+		spanIDs, logIDs = signalIDs(signals)
+	}
 	logOwners, err := logSignalServices(projectID, logIDs, from, to)
 	if err != nil {
 		return nil, err
@@ -148,7 +173,7 @@ func ComputeSessionImpact(projectID, sessionID uuid.UUID) (*correlation_core.Ses
 
 	return &correlation_core.SessionImpactDTO{
 		SessionID:   session.ID.String(),
-		WindowStart: session.WindowStart,
+		WindowStart: windowStart,
 		WindowEnd:   session.WindowEnd,
 		Services:    rows,
 	}, nil
@@ -163,6 +188,20 @@ func (s *CorrelationService) requireAccess(projectID uuid.UUID, user *users_mode
 		return errors.New("insufficient permissions to query project correlation sessions")
 	}
 	return nil
+}
+
+// monitorImpact is a synthetic monitor's incident: the monitor and its failed
+// runs, over the whole incident. Its logs all have the probe's service name,
+// so a count by service would add every other monitor's failures.
+func monitorImpact(session *correlation_core.IncidentSession) *correlation_core.SessionImpactDTO {
+	return &correlation_core.SessionImpactDTO{
+		SessionID:   session.ID.String(),
+		WindowStart: session.WindowStart,
+		WindowEnd:   session.WindowEnd,
+		Services: []correlation_core.ServiceImpactDTO{{
+			ServiceName: session.ServiceName, ErrorLogs: session.ErrorLogs, Total: session.ErrorLogs,
+		}},
+	}
 }
 
 // clampTimeRange is servicemap.clampTimeRange with maxSessionListLookback.

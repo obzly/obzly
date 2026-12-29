@@ -191,6 +191,17 @@ func Test_Logs_RetriedRun_CarriesReasonAttemptsAndTheFailedTry(t *testing.T) {
 	require.Nil(t, attributeValue(records[1].Attributes, "attempts"))
 }
 
+// Incidents wait for a monitor's next run by it.
+func Test_Logs_WhenTheRunWasScheduled_CarriesItsInterval(t *testing.T) {
+	records := Logs(nil, []spec.RunResult{
+		{Check: "Checkout", IntervalSeconds: 1800}, {Check: "Checkout"},
+	}).ResourceLogs[0].ScopeLogs[0].LogRecords
+
+	require.Equal(t, int64(1800), attributeValue(records[0].Attributes, "interval_seconds").GetIntValue())
+	require.Contains(t, attribute(records[0].Attributes, RunAttribute), `"intervalSeconds":1800`)
+	require.Nil(t, attributeValue(records[1].Attributes, "interval_seconds"))
+}
+
 func Test_StatusError_4xxOtherThan408And429_IsNotRetryable(t *testing.T) {
 	for status, retryable := range map[int]bool{
 		400: false, 401: false, 403: false, 404: false, 413: false,

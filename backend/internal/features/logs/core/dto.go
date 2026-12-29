@@ -58,6 +58,12 @@ type ExecuteSQLQueryRequestDTO struct {
 	MaxRows      int           `json:"-"`
 	// MaxBytes replaces the querier's MaxSQLResultBytes (a query job's budget).
 	MaxBytes int64 `json:"-"`
+	// Threads caps the statement's DuckDB sandbox (0: the querier's cap):
+	// background work leaves the CPUs to users and ingest.
+	Threads int `json:"-"`
+	// KeepNonFinite returns a NaN or infinite number as it is, for a caller that
+	// computes with it; otherwise it is nil, as JSON has neither.
+	KeepNonFinite bool `json:"-"`
 	// Filter keeps only the logs it matches in the "logs" table, and skips
 	// segments that can't hold any (a dashboard SQL panel's pre-filter).
 	Filter *QueryNode `json:"-"`

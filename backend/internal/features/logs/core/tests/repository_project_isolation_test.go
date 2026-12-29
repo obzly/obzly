@@ -491,7 +491,7 @@ func Test_DeleteOldLogs_OnlyDeletesFromSpecifiedProject(t *testing.T) {
 	}
 
 	cutoffTime := baseTime.Add(-1 * time.Hour)
-	deleteErr := repository.DeleteOldLogs(project1, cutoffTime)
+	_, deleteErr := repository.DeleteOldLogs(project1, cutoffTime)
 	assert.NoError(t, deleteErr)
 
 	flushErr := repository.ForceFlush()

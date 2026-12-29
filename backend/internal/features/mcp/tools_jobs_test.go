@@ -100,6 +100,36 @@ func Test_SearchLogs_Compact_GetQueryResultPagesAreCompact(t *testing.T) {
 	assert.Equal(t, 2, done["returned"])
 }
 
+// A result cut at the kept rows gives wrong totals when they are aggregated.
+func Test_QueryLogsSQL_NoteOnMoreRows_SaysWhereTotalsComeFrom(t *testing.T) {
+	for _, cut := range []bool{true, false} {
+		engine := jsonEngine(t, func(*http.Request) any {
+			return logs_queryjobs.JobDTO{ID: "job-1", Kind: "sql", Status: "done", Rows: 10_000, Truncated: cut,
+				ExpiresAt: inAnHour(), Page: &logs_queryjobs.PageDTO{Columns: []string{"level"}, Rows: [][]any{{"error"}}}}
+		})
+		tools := &toolSet{exec: &apiExecutor{engine: engine}}
+		first, err := tools.queryLogsSQL(context.Background(), testUser(), logsSQLArgs{
+			projectArgs: aProject(), SQL: "SELECT level FROM logs"})
+		require.NoError(t, err)
+		page, err := tools.getQueryResult(context.Background(), testUser(), getQueryResultArgs{queryIDArgs: queryIDArgs{
+			QueryID: encodeQueryID(queryHandle{Project: uuid.NewString(), Job: "job-1", Kind: "sql"})}})
+		require.NoError(t, err)
+
+		for _, result := range []any{first, page} {
+			note := result.(map[string]any)["note"]
+			assert.Contains(t, note, "call get_query_result with this queryId and cursor=nextCursor")
+			if cut {
+				assert.Contains(t, note, "more rows than the 10000 kept, and query_result_sql sees only the kept rows")
+				assert.Contains(t, note, "for totals, run a new query_logs_sql")
+				assert.NotContains(t, note, "aggregate them")
+			} else {
+				assert.Contains(t, note, "or aggregate them with query_result_sql")
+				assert.NotContains(t, note, "totals")
+			}
+		}
+	}
+}
+
 func Test_GetQueryResult_FailedQuery_IsAToolErrorWithItsReason(t *testing.T) {
 	engine := jsonEngine(t, func(*http.Request) any {
 		return logs_queryjobs.JobDTO{ID: "job-1", Status: "failed", ErrorStatus: 408,

@@ -386,7 +386,8 @@ func Test_ExecuteSQLQuery_ValueOverOneMB_IsCut(t *testing.T) {
 	})
 
 	response, err := querier.ExecuteSQLQuery(projectID, &logs_core.ExecuteSQLQueryRequestDTO{
-		SQL:       "SELECT repeat('y', 3000000) AS wide, [repeat('z', 2000000)] AS list",
+		SQL: "SELECT string_agg(repeat('y', 1000000), '') AS wide, [string_agg(repeat('z', 1000000), '')] AS list " +
+			"FROM range(3)",
 		TimeRange: timeRangeCoveringLast24h(),
 	})
 	require.NoError(t, err)

@@ -65,5 +65,6 @@ describe('templates', () => {
     }
     expect(TEMPLATE_VARIABLES.map((v) => v.label)).toContain('.Emoji');
     expect(TEMPLATE_VARIABLES.map((v) => v.label)).toContain('.Link');
+    expect(TEMPLATE_VARIABLES.map((v) => v.label)).toContain('.Incident.Monitor');
   });
 });

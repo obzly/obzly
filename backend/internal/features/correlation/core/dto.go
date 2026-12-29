@@ -16,11 +16,23 @@ type ListSessionsRequestDTO struct {
 
 // SessionSummaryDTO is IncidentSession's API shape.
 type SessionSummaryDTO struct {
-	ID             string    `json:"id"`
-	ProjectID      string    `json:"projectId"`
-	ServiceName    string    `json:"serviceName"`
-	WindowStart    time.Time `json:"windowStart"`
-	WindowEnd      time.Time `json:"windowEnd"`
+	ID        string `json:"id"`
+	ProjectID string `json:"projectId"`
+	// ServiceName is the incident's first service, or the monitor's name.
+	ServiceName string `json:"serviceName"`
+	// MonitorID is set when the incident is a synthetic monitor's.
+	MonitorID string `json:"monitorId,omitempty"`
+	// Services is every service of the incident, sorted.
+	Services []string `json:"services,omitempty"`
+	// ErrorLogs and ErrorSpans count the incident's signals; a monitor's
+	// failed runs are its error logs.
+	ErrorLogs   int64     `json:"errorLogs"`
+	ErrorSpans  int64     `json:"errorSpans"`
+	WindowStart time.Time `json:"windowStart"`
+	WindowEnd   time.Time `json:"windowEnd"`
+	// QuietSeconds: the incident is still open this long after windowEnd.
+	// Sites before v1.3.10 send none.
+	QuietSeconds   int       `json:"quietSeconds"`
 	TriggerType    string    `json:"triggerType"`
 	TriggerSummary string    `json:"triggerSummary,omitempty"`
 	CreatedAt      time.Time `json:"createdAt"`
@@ -47,7 +59,8 @@ type SpanSignalContentDTO struct {
 }
 
 // SignalDetailDTO is one re-hydrated signal. Available is false when its row
-// is gone (e.g. retention), so one missing row doesn't fail the response.
+// is gone (e.g. retention) or wasn't found in time, so one missing row doesn't
+// fail the response.
 type SignalDetailDTO struct {
 	SignalType SignalType `json:"signalType"`
 	OccurredAt time.Time  `json:"occurredAt"`
@@ -57,10 +70,12 @@ type SignalDetailDTO struct {
 	Span *SpanSignalContentDTO `json:"span,omitempty"`
 }
 
-// SessionDetailDTO is a session with its re-hydrated signals.
+// SessionDetailDTO is a session with its re-hydrated signals: the first 100
+// and the latest 200, oldest first. SignalCount is how many are stored.
 type SessionDetailDTO struct {
-	Session SessionSummaryDTO `json:"session"`
-	Signals []SignalDetailDTO `json:"signals"`
+	Session     SessionSummaryDTO `json:"session"`
+	Signals     []SignalDetailDTO `json:"signals"`
+	SignalCount int64             `json:"signalCount"`
 }
 
 func (s *IncidentSession) ToSummaryDTO() SessionSummaryDTO {
@@ -68,8 +83,13 @@ func (s *IncidentSession) ToSummaryDTO() SessionSummaryDTO {
 		ID:             s.ID.String(),
 		ProjectID:      s.ProjectID.String(),
 		ServiceName:    s.ServiceName,
+		MonitorID:      s.MonitorID,
+		Services:       s.Services,
+		ErrorLogs:      s.ErrorLogs,
+		ErrorSpans:     s.ErrorSpans,
 		WindowStart:    s.WindowStart,
 		WindowEnd:      s.WindowEnd,
+		QuietSeconds:   int(s.Quiet / time.Second),
 		TriggerType:    string(s.TriggerType),
 		TriggerSummary: s.TriggerSummary,
 		CreatedAt:      s.CreatedAt,
@@ -86,7 +106,8 @@ type ServiceImpactDTO struct {
 }
 
 // SessionImpactDTO ranks a session's services by error signals (most
-// first) within [WindowStart, WindowEnd].
+// first) within [WindowStart, WindowEnd]: the window counted, at most the
+// session's last 24 hours.
 type SessionImpactDTO struct {
 	SessionID   string             `json:"sessionId"`
 	WindowStart time.Time          `json:"windowStart"`

@@ -109,7 +109,7 @@ services:
       cp-valkey:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:$${HTTP_PORT:-4005}/api/v1/system/health"]
+      test: ["CMD-SHELL", "curl -f http://localhost:$${HTTP_PORT:-4005}/api/v1/system/ready"]
       interval: 5s
       timeout: 5s
       retries: 30
@@ -193,7 +193,7 @@ services:
       site-a-valkey:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:$${HTTP_PORT:-4005}/api/v1/system/health"]
+      test: ["CMD-SHELL", "curl -f http://localhost:$${HTTP_PORT:-4005}/api/v1/system/ready"]
       interval: 5s
       timeout: 5s
       retries: 30

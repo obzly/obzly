@@ -20,7 +20,6 @@ import (
 	audit_logs "obzly/internal/features/audit_logs"
 	dashboards_models "obzly/internal/features/dashboards/models"
 	dashboards_services "obzly/internal/features/dashboards/services"
-	logs_core "obzly/internal/features/logs/core"
 	users_models "obzly/internal/features/users/models"
 	"obzly/internal/util/logger"
 
@@ -87,11 +86,12 @@ const (
 )
 
 var (
-	errNoWriteScope = errors.New("this token is read-only: write tools need a token or app connection " +
-		"created with write access (mcp:write)")
-	errWriteNeedsMFA = errors.New("write tools need a token created by a session that passed two-factor " +
-		"authentication - create a new token (or reconnect the app) after turning it on")
-	labelNamePattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+	errNoWriteScope = &scopeError{"this token is read-only: write tools need a token or app connection " +
+		"created with write access (mcp:write)"}
+	errWriteNeedsMFA = &scopeError{"write tools need a token created by a session that passed two-factor " +
+		"authentication - create a new token (or reconnect the app) after turning it on"}
+	errConfirmUnavailable = &callError{kind: kindInternal, message: "write confirmation unavailable - retry shortly"}
+	labelNamePattern      = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 	// broadRegexProbes: a matcher regex matching all of these matches anything.
 	broadRegexProbes = []string{"", "x", "0", "obzly-mcp-probe-7f3a9c", "Some Value With Spaces"}
 )
@@ -302,22 +302,28 @@ func checkSiteCall(ctx context.Context, method, path string) error {
 // wrapWrite adapts a write tool: checks scope and MFA, applies the rate limits,
 // gets the user's confirmation, runs the write and audits it.
 func wrapWrite[In confirmable](name string, plan writeFunc[In]) mcp.ToolHandlerFor[In, any] {
+	rememberTool[In](name, true)
 	return func(ctx context.Context, request *mcp.CallToolRequest, input In) (*mcp.CallToolResult, any, error) {
-		user := userFrom(request)
+		ctx, call := callOf(ctx, request)
+		call.kind, call.name = callWrite, name
+		user, info := call.user, call.info
 		if user == nil {
 			return nil, nil, errors.New("not authenticated")
 		}
-		info := request.Extra.TokenInfo
-		if !tokenCanWrite(info) {
-			return nil, nil, errNoWriteScope
-		}
-		if satisfied, _ := info.Extra[mfaExtraKey].(bool); !satisfied {
-			return nil, nil, errWriteNeedsMFA
-		}
-		caller := callerFrom(info)
-		if err := checkRateLimits(user.ID, caller.tokenID); err != nil {
+		if err := call.limit(); err != nil {
 			return nil, nil, err
 		}
+		refuse := func(err error) (*mcp.CallToolResult, any, error) {
+			call.record(input, 0, err)
+			return nil, nil, err
+		}
+		if !tokenCanWrite(info) {
+			return refuse(errNoWriteScope)
+		}
+		if satisfied, _ := info.Extra[mfaExtraKey].(bool); !satisfied {
+			return refuse(errWriteNeedsMFA)
+		}
+		caller := callerFrom(info)
 
 		ctx, cancel := context.WithTimeout(ctx, toolTimeout)
 		defer cancel()
@@ -326,7 +332,7 @@ func wrapWrite[In confirmable](name string, plan writeFunc[In]) mcp.ToolHandlerF
 
 		planned, err := plan(ctx, user, caller, input)
 		if err != nil {
-			return nil, nil, err
+			return refuse(err)
 		}
 		args := auditArgs(input)
 		state := confirmState(name, user.ID, caller.tokenID, args)
@@ -337,7 +343,7 @@ func wrapWrite[In confirmable](name string, plan writeFunc[In]) mcp.ToolHandlerF
 			redeemed, err := confirmTokens.redeem(input.token(), state)
 			if err != nil {
 				logger.GetLogger().Warn("mcp write confirmation check failed", "userId", user.ID, "error", err)
-				return nil, nil, errors.New("write confirmation unavailable - retry shortly")
+				return refuse(errConfirmUnavailable)
 			}
 			if redeemed {
 				decision = confirmGranted
@@ -358,7 +364,7 @@ func wrapWrite[In confirmable](name string, plan writeFunc[In]) mcp.ToolHandlerF
 			token, err := confirmTokens.issue(state)
 			if err != nil {
 				logger.GetLogger().Warn("mcp write confirmation token failed", "userId", user.ID, "error", err)
-				return nil, nil, errors.New("write confirmation unavailable - retry shortly")
+				return refuse(errConfirmUnavailable)
 			}
 			return writeResult(markUntrusted(map[string]any{
 				"preview": true, "changed": false, "wouldDo": planned.summary, "details": planned.details,
@@ -369,14 +375,13 @@ func wrapWrite[In confirmable](name string, plan writeFunc[In]) mcp.ToolHandlerF
 		}
 
 		if err := checkWriteLimit(user.ID); err != nil {
+			call.recordLimited(err)
 			return nil, nil, err
 		}
-		started := time.Now()
-		output, err := planned.apply(ctx)
-		writeAuditLog(name, user, caller, planned.summary, args, err, grantIDOf(info))
-		logger.GetLogger().Info("mcp write tool call",
-			"tool", name, "userId", user.ID, "tokenId", caller.tokenID, "clientId", caller.clientID,
-			"ms", time.Since(started).Milliseconds(), "ok", err == nil)
+		// Guarded here too: the change may have been made, so its entry must say which.
+		output, err := guarded(name, func() (any, error) { return planned.apply(ctx) })
+		writeAuditLog(call, caller, planned.summary, args, err)
+		call.log(argumentNames(nil), err)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -519,7 +524,7 @@ func (t *toolSet) planCreateDashboard(
 	titles := make([]string, 0, len(args.Panels))
 	x, y, rowHeight := 0, 0, 0
 	for i, arg := range args.Panels {
-		panel, err := buildPanel(arg)
+		panel, err := buildPanel(ctx, arg)
 		if err != nil {
 			return nil, fmt.Errorf("panel %d: %w", i+1, err)
 		}
@@ -562,7 +567,7 @@ func (t *toolSet) planAddPanel(
 	if err != nil {
 		return nil, errors.New("dashboardId must be a dashboard id from list_dashboards")
 	}
-	panel, err := buildPanel(args.Panel)
+	panel, err := buildPanel(ctx, args.Panel)
 	if err != nil {
 		return nil, err
 	}
@@ -613,7 +618,7 @@ func (t *toolSet) resolveWriteProject(
 ) (string, string, error) {
 	wanted := args.project()
 	if wanted == "" {
-		return "", "", errors.New("project is required - call list_projects")
+		return "", "", errProjectMissing
 	}
 	var response struct {
 		Projects []struct {
@@ -661,11 +666,11 @@ func checkWriteLimit(userID uuid.UUID) error {
 	allowed, retryAfter, err := writeRateLimiter.allowWrite(userID)
 	if err != nil {
 		logger.GetLogger().Warn("mcp write limit check failed", "userId", userID, "error", err)
-		return errors.New("write limit unavailable - retry shortly")
+		return &callError{kind: kindInternal, message: "write limit unavailable - retry shortly"}
 	}
 	if !allowed {
-		return fmt.Errorf("write limit reached (%d writes per %s) - retry in %ds", writeLimitPerWindow,
-			writeLimitWindow, max(int(retryAfter.Seconds()), 1))
+		return &callError{kind: kindRateLimited, message: fmt.Sprintf("write limit reached (%d writes per %s) - "+
+			"retry in %ds", writeLimitPerWindow, writeLimitWindow, max(int(retryAfter.Seconds()), 1))}
 	}
 	return nil
 }
@@ -803,9 +808,7 @@ func auditArgs(input any) string {
 
 // writeAuditLog records a write that ran, on the server serving /mcp (the
 // Site's own entry for the change is written by the endpoint).
-func writeAuditLog(
-	tool string, user *users_models.User, caller writeCaller, summary, args string, err error, grantID *uuid.UUID,
-) {
+func writeAuditLog(call *mcpCall, caller writeCaller, summary, args string, err error) {
 	outcome := "done"
 	if err != nil {
 		outcome = "failed: " + err.Error()
@@ -814,13 +817,11 @@ func writeAuditLog(
 	if cut {
 		shownArgs += " (cut)"
 	}
-	message := fmt.Sprintf("MCP write %s by %s, %s: %s. Arguments: %s", tool, caller.describe(), outcome, summary,
+	message := fmt.Sprintf("MCP write %s by %s, %s: %s. Arguments: %s", call.name, caller.describe(), outcome, summary,
 		shownArgs)
-	details := audit_logs.MCPCallDetails{Kind: "write", Name: tool, Outcome: "ok"}
-	if err != nil {
-		details.Outcome = "failed"
-	}
-	audit_logs.GetAuditLogService().WriteMCPActivity(message, user.ID, grantID, details)
+	details := callDetails(callWrite, call.name, nil, 0, err,
+		callMeta{duration: time.Since(call.started), client: call.client})
+	audit_logs.GetAuditLogService().WriteMCPActivity(message, call.user.ID, grantIDOf(call.info), details)
 }
 
 // writeResult renders a result as text and as structuredContent, like wrap.
@@ -925,7 +926,7 @@ func describeSilenceMatchers(matchers []map[string]any) string {
 
 // buildPanel turns a panel argument into a dashboard panel, validated the
 // way a dashboard save validates it.
-func buildPanel(arg panelArg) (dashboards_models.Panel, error) {
+func buildPanel(ctx context.Context, arg panelArg) (dashboards_models.Panel, error) {
 	title := strings.TrimSpace(arg.Title)
 	if title == "" || len(title) > maxPanelTitle {
 		return dashboards_models.Panel{}, fmt.Errorf("a panel title is required (at most %d bytes)", maxPanelTitle)
@@ -981,9 +982,9 @@ func buildPanel(arg panelArg) (dashboards_models.Panel, error) {
 			return dashboards_models.Panel{}, errors.New("a logs panel takes query and groupField, not service, " +
 				"operation, metric or promql")
 		}
-		query, err := logs_core.ParseSearchQuery(arg.Query)
+		query, err := parseSearch(ctx, arg.Query)
 		if err != nil {
-			return dashboards_models.Panel{}, fmt.Errorf("invalid query: %w", err)
+			return dashboards_models.Panel{}, err
 		}
 		panel.Query = query
 	case dashboards_models.PanelSourceSpans:

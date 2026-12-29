@@ -129,7 +129,8 @@ func DeleteContent(projectID uuid.UUID) error {
 	if !ok {
 		return nil
 	}
-	return repository.DeleteOldLogs(projectID, time.Now().UTC().Add(time.Minute))
+	_, err := repository.DeleteOldLogs(projectID, time.Now().UTC().Add(time.Minute))
+	return err
 }
 
 // Save validates and stores a project's settings.

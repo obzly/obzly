@@ -1,7 +1,9 @@
 package ingestion
 
 import (
+	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 )
@@ -40,6 +42,32 @@ func Test_Identify_CronJobRunsAndPodsOfOneWorkload_ShareOneSource(t *testing.T) 
 	otherHost := identify(getter(map[string]string{"service_name": "api", "host_name": "vm-2"}))
 	host := identify(getter(map[string]string{"service_name": "api", "host_name": "vm-1"}))
 	assert.NotEqual(t, host.key, otherHost.key, "service + host: one source per host")
+}
+
+// A CronJob that runs every minute filled the list with a source per run: its
+// k8s_job_* metrics name only the Job.
+func Test_Identify_JobWithoutItsCronJobsName_CountsAsTheCronJobOnlyForAScheduleNumber(t *testing.T) {
+	ofJob := func(name string) sourceIdentity {
+		return identify(getter(map[string]string{"k8s_namespace_name": "ops", "k8s_job_name": name}))
+	}
+	minute := time.Now().UTC().Unix() / 60
+	run := fmt.Sprintf("backup-%d", minute)
+	named := identify(getter(map[string]string{"k8s_namespace_name": "ops", "k8s_cronjob_name": "backup",
+		"k8s_job_name": run}))
+	assert.Equal(t, named, ofJob(run))
+	assert.Equal(t, named, ofJob(fmt.Sprintf("backup-%d", minute-60*24*90)), "a run kept for months")
+	attributes := identityAttributes(getter(map[string]string{"k8s_namespace_name": "ops", "k8s_job_name": run}),
+		IdentifiedByWorkload)
+	assert.Equal(t, "cronjob", attributes["workload_kind"])
+	assert.Equal(t, "backup", attributes["workload"])
+
+	seen := map[string]string{named.key: run}
+	for _, job := range []string{"migrate-1", "migrate-2", "migrate-20261229", "migrate-20261230", "build-88123456",
+		"build-88123457", fmt.Sprintf("load-%d0", minute), fmt.Sprintf("load%d", minute), fmt.Sprint(minute)} {
+		identity := ofJob(job)
+		assert.Empty(t, seen[identity.key], job)
+		seen[identity.key] = job
+	}
 }
 
 func Test_DetectKind_FromWhatGeneratedConfigsAndSDKsSet(t *testing.T) {

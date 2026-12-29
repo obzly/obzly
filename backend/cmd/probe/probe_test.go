@@ -287,6 +287,7 @@ func Test_Loop_StoppedMidRun_TheRunFinishesAndItsResultIsKept(t *testing.T) {
 	defer agent.sender.mu.Unlock()
 	require.Len(t, agent.sender.pending["d"].results, 1)
 	require.Equal(t, spec.StatusUp, agent.sender.pending["d"].results[0].Status)
+	require.Equal(t, spec.MinIntervalSeconds, agent.sender.pending["d"].results[0].IntervalSeconds)
 }
 
 func testSender(site *httptest.Server) *sender {

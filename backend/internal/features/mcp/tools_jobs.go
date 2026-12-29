@@ -34,6 +34,9 @@ import (
 
 const (
 	jobWaitSeconds = 20
+	// progressWaitSeconds: a client that asked for progress sees that the call
+	// is alive, so it waits longer - still under the common 60 s client limit.
+	progressWaitSeconds = 45
 	// maxJobRows is the most rows a job keeps for paging and query_result_sql.
 	maxJobRows = logs_queryjobs.MaxRows
 	// sqlJobRows is how many rows a query_logs_sql job keeps.
@@ -86,7 +89,12 @@ type queryResultSQLArgs struct {
 // jobIDPattern is the Site's job id (logs_queryjobs).
 var jobIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
-var errQueryIDInvalid = errors.New("invalid queryId - pass it exactly as the tool returned it")
+var (
+	errQueryIDInvalid = &callError{kind: kindQueryID,
+		message: "invalid queryId - pass it exactly as the tool returned it"}
+	errQueryCancelled = &callError{kind: kindQueryID,
+		message: "this query was cancelled; start it again if you still need it"}
+)
 
 func init() {
 	allowSiteCalls(http.MethodPost, "/logs/query/jobs/{project}", "/logs/query/jobs/{project}/{job}/sql")
@@ -97,7 +105,7 @@ func init() {
 func (t *toolSet) registerJobs(server *mcp.Server, add func(name, description string) *mcp.Tool) {
 	mcp.AddTool(server, add("get_query_result",
 		"Status or result of a long-running query, by the queryId a tool returned with status running. Waits up "+
-			"to 20 s for the query to finish. While it runs: status, progress and retryAfterSeconds - call again "+
+			"to 20-45 s for the query to finish. While it runs: status, progress and retryAfterSeconds - call again "+
 			"then, don't start the same query again. Once done: a search_logs or query_logs_sql query's page of rows "+
 			"and nextCursor for the next page (pass it as cursor with the same queryId); any other tool's result as "+
 			"that tool returns it. Results are kept for 30 minutes."+untrustedNote),
@@ -183,7 +191,7 @@ func (t *toolSet) cancelQuery(ctx context.Context, user *users_models.User, args
 	return map[string]any{"queryId": args.QueryID, "status": logs_queryjobs.StatusCancelled}, nil
 }
 
-// startJob starts a query job and waits up to jobWaitSeconds for it, with
+// startJob starts a query job and waits for it (see awaitJob), with
 // the first limit rows (or its result) when it finished. An identical query
 // already running is returned instead of a second one (request.DedupKey).
 func (t *toolSet) startJob(
@@ -199,6 +207,7 @@ func (t *toolSet) startJob(
 		request, &job); err != nil {
 		return nil, err
 	}
+	noteJob(ctx, &job)
 	return t.awaitJob(ctx, user, site, projectID, &job, started, request.WaitSeconds, 0, request.Limit)
 }
 
@@ -231,11 +240,14 @@ func (t *toolSet) getJob(
 		"/logs/query/jobs/"+projectID+"/"+jobID, query, nil, &job); err != nil {
 		return nil, err
 	}
+	noteJob(ctx, &job)
 	return &job, nil
 }
 
-// awaitJob goes on waiting for a job, up to jobWaitSeconds in all, when the
-// caller wants progress: in short polls, each followed by a notification.
+// awaitJob goes on waiting for a job, up to progressWaitSeconds since started,
+// when the caller wants progress: in short polls, each after a notification.
+// When a poll fails on the Site's side the job may well go on, so its last known
+// state is the answer: an error would lose the queryId.
 func (t *toolSet) awaitJob(
 	ctx context.Context,
 	user *users_models.User,
@@ -244,16 +256,31 @@ func (t *toolSet) awaitJob(
 	started time.Time,
 	waited, offset, limit int,
 ) (*logs_queryjobs.JobDTO, error) {
-	for progressOf(ctx) != nil && !jobFinished(job) && waited < jobWaitSeconds {
+	for progressOf(ctx) != nil && !jobFinished(job) {
+		// Whichever is more: a start may have waited for a free query place.
+		waited = max(waited, int(time.Since(started).Seconds()))
+		if waited >= progressWaitSeconds {
+			break
+		}
 		reportJobProgress(ctx, job, started)
-		step := min(progressStepSeconds, jobWaitSeconds-waited)
+		step := min(progressStepSeconds, progressWaitSeconds-waited)
 		next, err := t.getJob(ctx, user, site, projectID, job.ID, step, offset, limit)
+		if siteFailed(err) {
+			break
+		}
 		if err != nil {
 			return nil, err
 		}
 		job, waited = next, waited+step
 	}
 	return job, nil
+}
+
+// siteFailed: the Site couldn't be reached or failed (5xx), which says nothing
+// about the job; asking again tells.
+func siteFailed(err error) bool {
+	var api *apiError
+	return errors.As(err, &api) && api.status >= http.StatusInternalServerError
 }
 
 // newestMissingNote: partial without searchedThrough (logs_core.LogQueryResponseDTO).
@@ -270,9 +297,9 @@ func (t *toolSet) jobAnswer(
 ) (map[string]any, error) {
 	switch job.Status {
 	case logs_queryjobs.StatusFailed:
-		return nil, &apiError{status: job.ErrorStatus, message: job.Error}
+		return nil, jobError(job)
 	case logs_queryjobs.StatusCancelled:
-		return nil, errors.New("this query was cancelled; start it again if you still need it")
+		return nil, errQueryCancelled
 	case logs_queryjobs.StatusDone:
 	default:
 		return runningAnswer(queryID, job), nil
@@ -307,8 +334,11 @@ func (t *toolSet) jobAnswer(
 		result["columns"], result["rows"], result["returned"] = page.Columns, rows[:kept], kept
 		if next := page.Offset + kept; next < job.Rows {
 			result["nextCursor"] = cursorFor(next)
-			notes = append(notes, "More rows: call again with cursor=nextCursor, or aggregate them with "+
-				"query_result_sql.")
+			more := "More rows: call get_query_result with this queryId and cursor=nextCursor"
+			if !job.Truncated {
+				more += ", or aggregate them with query_result_sql"
+			}
+			notes = append(notes, more+".")
 		}
 	}
 	if job.Truncated {
@@ -321,8 +351,9 @@ func (t *toolSet) jobAnswer(
 			notes = append(notes, "The query reached its time limit; logs older than searchedThrough were not "+
 				"read - narrow the window to search them.")
 		} else {
-			notes = append(notes, fmt.Sprintf("The query returned more rows than the %d kept: add a LIMIT or "+
-				"aggregate in SQL.", job.Rows))
+			notes = append(notes, fmt.Sprintf("The query returned more rows than the %d kept, and "+
+				"query_result_sql sees only the kept rows: for totals, run a new query_logs_sql with the "+
+				"aggregate in its SQL.", job.Rows))
 		}
 	}
 	if job.SearchedThrough != nil && job.Truncated && job.ContinueCursor == "" {
@@ -337,6 +368,16 @@ func (t *toolSet) jobAnswer(
 		result["note"] = strings.Join(notes, " ")
 	}
 	return result, nil
+}
+
+// jobError is a failed job's error. One the Site gives no reason for names the
+// job, which the Site's own log has the reason under.
+func jobError(job *logs_queryjobs.JobDTO) error {
+	message := job.Error
+	if job.ErrorStatus == http.StatusInternalServerError || job.ErrorStatus == http.StatusServiceUnavailable {
+		message += " (reference: job " + job.ID + ")"
+	}
+	return &apiError{status: job.ErrorStatus, message: message}
 }
 
 func runningAnswer(queryID string, job *logs_queryjobs.JobDTO) map[string]any {
@@ -483,7 +524,8 @@ func jobFinished(job *logs_queryjobs.JobDTO) bool {
 func notDoneHint(err error) error {
 	var api *apiError
 	if errors.As(err, &api) && api.status == http.StatusConflict {
-		return errors.New("this query hasn't finished - call get_query_result until status is done, then try again")
+		return &callError{kind: kindQueryID,
+			message: "this query hasn't finished - call get_query_result until status is done, then try again"}
 	}
 	return err
 }

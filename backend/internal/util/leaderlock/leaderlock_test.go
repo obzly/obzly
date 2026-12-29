@@ -191,6 +191,55 @@ func Test_RunExclusiveBlocking_SecondCallerWaitsThenRunsAfterFirstReleases(t *te
 	}
 }
 
+// Regression: the lock wasn't renewed, so a second pod ran the migrations
+// beside one that took longer than the ttl.
+func Test_RunExclusiveBlocking_WhenFnOutlastsTheTTL_KeepsTheLock(t *testing.T) {
+	client, name, ttl := cache.GetCache(), uniqueName(t), 600*time.Millisecond
+	started, finished := make(chan struct{}), make(chan error, 1)
+	var running atomic.Bool
+	go func() {
+		finished <- leaderlock.RunExclusiveBlocking(context.Background(), client, name, ttl, time.Second, ttl/30,
+			func(context.Context) error {
+				running.Store(true)
+				close(started)
+				time.Sleep(3 * ttl)
+				running.Store(false)
+				return nil
+			})
+	}()
+	<-started
+
+	err := leaderlock.RunExclusiveBlocking(context.Background(), client, name, ttl, 20*ttl, ttl/30,
+		func(context.Context) error {
+			require.False(t, running.Load(), "the first still runs")
+			return nil
+		})
+
+	require.NoError(t, err)
+	require.NoError(t, <-finished)
+}
+
+// Regression: after an outage of Valkey the lock wasn't renewed any more,
+// though fn still ran.
+func Test_RunExclusiveBlocking_WhenTheLockWasLostForAWhile_TakesItAgain(t *testing.T) {
+	ctx, client, name, ttl := context.Background(), cache.GetCache(), uniqueName(t), 300*time.Millisecond
+	key := leaderlock.Key(name)
+	held := func() string {
+		owner, _ := client.Do(ctx, client.B().Get().Key(key).Build()).ToString()
+		return owner
+	}
+
+	err := leaderlock.RunExclusiveBlocking(ctx, client, name, ttl, time.Second, ttl/30, func(context.Context) error {
+		owner := held()
+		require.NoError(t, client.Do(ctx, client.B().Set().Key(key).Value("another").Px(ttl).Build()).Error())
+		require.Eventually(t, func() bool { return held() == owner }, 10*ttl, ttl/10)
+		return nil
+	})
+
+	require.NoError(t, err)
+	require.Empty(t, held())
+}
+
 func Test_RunExclusiveBlocking_TimesOutIfLockNeverFrees(t *testing.T) {
 	client := cache.GetCache()
 	name := uniqueName(t)

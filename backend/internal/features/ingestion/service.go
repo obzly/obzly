@@ -20,7 +20,8 @@ const (
 	quietAfter   = 5 * time.Minute
 	stoppedAfter = 24 * time.Hour
 	rateWindow   = 15 * time.Minute
-	maxSources   = 200
+	// maxSources of each health state are listed.
+	maxSources = 200
 	// statusCacheTTL: the page refreshes every 30 s; a status this fresh is
 	// served from memory.
 	statusCacheTTL = 30 * time.Second
@@ -71,7 +72,7 @@ func (s *Service) GetStatus(
 }
 
 func (s *Service) build(ctx context.Context, projectID uuid.UUID, now time.Time) (*IngestionStatusDTO, error) {
-	rows, err := s.repo.listSources(ctx, projectID, now.Add(-sourceRetention))
+	rows, err := s.repo.listSources(ctx, projectID, now.Add(-sourceRetention), now)
 	if err != nil {
 		return nil, err
 	}
@@ -98,11 +99,13 @@ func (s *Service) build(ctx context.Context, projectID uuid.UUID, now time.Time)
 	// (a pod's logs lack the service name its spans carry); the newest wins.
 	attributes := map[string]map[string]string{}
 	ranks := map[string]int{}
+	var totals HealthCountsDTO
 	var order []string
 	for _, row := range rows {
 		source, ok := bySource[row.SourceKey]
 		if !ok {
-			source = &SourceStatusDTO{ID: row.SourceKey, IdentifiedBy: row.IdentifiedBy}
+			source = &SourceStatusDTO{ID: row.SourceKey, IdentifiedBy: row.IdentifiedBy, Health: row.Health}
+			totals.set(row.Health, row.HealthTotal)
 			bySource[row.SourceKey] = source
 			attributes[row.SourceKey] = map[string]string{}
 			order = append(order, row.SourceKey)
@@ -130,7 +133,7 @@ func (s *Service) build(ctx context.Context, projectID uuid.UUID, now time.Time)
 	}
 
 	sources := make([]SourceStatusDTO, 0, len(order))
-	totals := map[string]float64{}
+	rates := map[string]float64{}
 	for _, key := range order {
 		source := bySource[key]
 		describe(source, attributes[key])
@@ -144,9 +147,8 @@ func (s *Service) build(ctx context.Context, projectID uuid.UUID, now time.Time)
 			if signal.LastSeen.After(source.LastSeen) {
 				source.LastSeen = signal.LastSeen
 			}
-			totals[key] += signal.PerMinute
+			rates[key] += signal.PerMinute
 		}
-		source.Health = healthAt(source.LastSeen, now)
 		sources = append(sources, *source)
 	}
 	sort.SliceStable(sources, func(i, j int) bool {
@@ -154,24 +156,21 @@ func (s *Service) build(ctx context.Context, projectID uuid.UUID, now time.Time)
 		if healthOrder[a.Health] != healthOrder[b.Health] {
 			return healthOrder[a.Health] < healthOrder[b.Health]
 		}
-		if totals[a.ID] != totals[b.ID] {
-			return totals[a.ID] > totals[b.ID]
+		if rates[a.ID] != rates[b.ID] {
+			return rates[a.ID] > rates[b.ID]
 		}
 		if !a.LastSeen.Equal(b.LastSeen) {
 			return a.LastSeen.After(b.LastSeen)
 		}
 		return a.Name < b.Name
 	})
-	truncated := len(rows) >= maxSourceRows
-	if len(sources) > maxSources {
-		sources = sources[:maxSources]
-		truncated = true
-	}
+	sources = firstOfEachHealth(sources, maxSources)
 	refused := refusedDTOs(refusals)
 	withRefusedSources(refused, refusalSources)
 	return &IngestionStatusDTO{
 		Sources:            sources,
-		Truncated:          truncated,
+		Truncated:          totals.Sending+totals.Quiet+totals.Stopped > int64(len(sources)),
+		Totals:             totals,
 		GeneratedAt:        now,
 		QuietAfterMinutes:  int(quietAfter / time.Minute),
 		StoppedAfterHours:  int(stoppedAfter / time.Hour),
@@ -206,6 +205,30 @@ func (c *statusCache) put(projectID uuid.UUID, status *IngestionStatusDTO) {
 		}
 	}
 	c.entries[projectID] = status
+}
+
+// firstOfEachHealth keeps the first limit sources of each health state.
+func firstOfEachHealth(sources []SourceStatusDTO, limit int) []SourceStatusDTO {
+	kept := make([]SourceStatusDTO, 0, len(sources))
+	listed := map[string]int{}
+	for _, source := range sources {
+		if listed[source.Health] < limit {
+			listed[source.Health]++
+			kept = append(kept, source)
+		}
+	}
+	return kept
+}
+
+func (c *HealthCountsDTO) set(health string, total int64) {
+	switch health {
+	case HealthSending:
+		c.Sending = total
+	case HealthQuiet:
+		c.Quiet = total
+	case HealthStopped:
+		c.Stopped = total
+	}
 }
 
 // describe sets a source's location and display name from its attributes.

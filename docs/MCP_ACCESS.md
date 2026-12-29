@@ -96,9 +96,30 @@ same over the API.
 
 Every tool call, resource read and write made over MCP is recorded in the audit log of the server
 serving `/mcp` (the control plane on a multi-site install): the tool, site, project, the token or
-connected app, the outcome (`ok`, `failed` with the HTTP status, or `refused` by the scope) and the
-size of the result. Arguments are never stored, only a SHA-256 digest of them, since a search or
-SQL statement can quote sensitive text.
+connected app, the outcome (`ok`, `failed`, or `refused` by the scope) and the size of the result.
+Arguments are never stored, only a SHA-256 digest of them, since a search or SQL statement can quote
+sensitive text (a write that ran is the exception: its entry has the change and its arguments).
+
+A failed or refused call also has its kind, in the audit log, the app log and AI usage:
+
+| Kind | Meaning |
+| --- | --- |
+| `bad_arguments` | Arguments (or a tool name) that don't exist or don't fit |
+| `missing_site`, `missing_project` | The call named no site or project |
+| `query_id` | An unknown, expired, cancelled or unfinished query |
+| `scope` | Outside the token's sites, projects, toolsets or write access |
+| `rate_limited` | Over the call limit; at most one entry per token and minute on each replica |
+| `too_large` | The result was too large to return |
+| `timeout`, `canceled` | The tool's time limit passed, or the client left |
+| `site_<status>` | The Site answered with this HTTP status |
+| `internal` | A bug or a failing dependency; the answer to a crashed tool has a reference to look up in the app log |
+
+A call refused before its tool ran is recorded with the names of its known arguments only.
+
+Entries and the app log also have the client's name, as the client gives it (`clientInfo`, for
+example `claude-code`). Clients on a protocol older than 2026-07-28 send it only when they connect,
+not with a call: for those it is the start of the `User-Agent` header, up to the first `(`. Both are
+cut at 100 bytes and are not proof of which app called.
 
 - **You** see your own tokens' and connected apps' activity under Profile → AI assistant access:
   calls and failures over the last 30 days, the last call, and **Recent calls** (the newest 50

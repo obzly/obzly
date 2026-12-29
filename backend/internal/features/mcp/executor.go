@@ -41,12 +41,18 @@ const internalSessionTTL = 2 * time.Minute
 const maxResponseBytes = 32 << 20
 
 // errResponseTooLarge: the REST response passed maxResponseBytes.
-var errResponseTooLarge = errors.New("the result is too large to return - narrow the window or add filters")
+var errResponseTooLarge error = &callError{kind: kindTooLarge,
+	message: "the result is too large to return - narrow the window or add filters"}
 
 // querySlotWait is how long a call waits for one of the user's log query
-// slots, which the browser shares and refuses at once when all are taken:
-// agents call tools in parallel (a variable so tests can shorten it).
+// slots, which the browser shares and refuses at once when all are taken, or
+// for one of their query jobs to end: agents call tools in parallel (a
+// variable so tests can shorten it).
 var querySlotWait = 10 * time.Second
+
+// restartWait is how long a start refused by a restarting Site server is
+// repeated, to reach another one (a variable so tests can shorten it).
+var restartWait = 5 * time.Second
 
 // querySlotsBusyMessage replaces the Site's "(3/3)" once the wait is over.
 var querySlotsBusyMessage = "your log queries are all in use (the Logs page in your browser counts too) - retry in " +
@@ -131,14 +137,14 @@ func (e *apiExecutor) siteCall(
 	if err := checkSiteCall(ctx, method, path); err != nil {
 		return err
 	}
+	if e.controlPlane && site == "" {
+		return missingSiteError(ctx)
+	}
 	if err := checkCallScope(ctx, e.controlPlane, site, method, path, query, body); err != nil {
 		return err
 	}
 	prefix := "/api/v1"
 	if e.controlPlane {
-		if site == "" {
-			return errors.New(`"site" is required on this server - call list_sites to see the ones you can use`)
-		}
 		if !siteIDPattern.MatchString(site) {
 			return fmt.Errorf("invalid site id %q", site)
 		}
@@ -194,8 +200,16 @@ func (a *callAllowlist) check(method, path string) error {
 	if a.matches(method, path) {
 		return nil
 	}
-	logger.GetLogger().Error("mcp tool call refused by the endpoint allowlist", "method", method, "path", path)
-	return fmt.Errorf("%w (%s %s)", errCallNotAllowed, method, path)
+	logger.GetLogger().Error("mcp tool call refused by the endpoint allowlist", "method", method,
+		"path", pathStart(path, 2))
+	return internalErrorf("%w (%s %q)", errCallNotAllowed, method, path)
+}
+
+// pathStart is a path's first segments, for the log: later ones can hold an
+// argument (a trace id).
+func pathStart(path string, segments int) string {
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	return strings.Join(parts[:min(len(parts), segments)], "/")
 }
 
 // matches tests the decoded path, so an escaped "/" or ".." in an id can't
@@ -233,13 +247,13 @@ func (e *apiExecutor) call(
 			NotASignIn:  true,
 		})
 	if err != nil {
-		return fmt.Errorf("failed to authorize the call: %w", err)
+		return internalErrorf("failed to authorize the call: %w", err)
 	}
 
 	var encoded []byte
 	if body != nil {
 		if encoded, err = json.Marshal(body); err != nil {
-			return fmt.Errorf("failed to encode request: %w", err)
+			return internalErrorf("failed to encode request: %w", err)
 		}
 	}
 	target := path
@@ -248,20 +262,26 @@ func (e *apiExecutor) call(
 	}
 
 	var recorder *cappedRecorder
-	waitUntil := time.Now().Add(querySlotWait)
+	started := time.Now()
 	for pause := 250 * time.Millisecond; ; pause = min(2*pause, time.Second) {
 		if recorder, err = e.serveOnce(ctx, session.Token, method, target, encoded); err != nil {
 			return err
 		}
-		if !outOfQuerySlots(recorder) {
+		refusal := refusalOf(recorder)
+		wait := e.waitFor(refusal.Code)
+		if wait == 0 {
 			break
 		}
-		if !time.Now().Add(pause).Before(waitUntil) {
-			return &apiError{status: http.StatusTooManyRequests, message: querySlotsBusyMessage}
+		message := refusal.Error
+		if refusal.Code == logs_core.ErrorTooManyConcurrentQueries {
+			message = querySlotsBusyMessage
+		}
+		if time.Since(started)+pause >= wait {
+			return &apiError{status: recorder.Code, message: message}
 		}
 		select {
 		case <-ctx.Done():
-			return &apiError{status: http.StatusTooManyRequests, message: querySlotsBusyMessage}
+			return &callError{message: message, cause: ctx.Err()}
 		case <-time.After(pause):
 		}
 	}
@@ -272,7 +292,7 @@ func (e *apiExecutor) call(
 			if errors.Is(err, errResponseTooLarge) {
 				return err
 			}
-			return fmt.Errorf("failed to read response: %w", err)
+			return internalErrorf("failed to read response: %w", err)
 		}
 	}
 
@@ -283,7 +303,7 @@ func (e *apiExecutor) call(
 		return nil
 	}
 	if err := json.Unmarshal(payload, out); err != nil {
-		return fmt.Errorf("failed to decode response: %w", err)
+		return internalErrorf("failed to decode response: %w", err)
 	}
 	return nil
 }
@@ -300,7 +320,7 @@ func (e *apiExecutor) serveOnce(
 	}
 	req, err := http.NewRequestWithContext(ctx, method, target, reader)
 	if err != nil {
-		return nil, fmt.Errorf("failed to build request: %w", err)
+		return nil, internalErrorf("failed to build request: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	if body != nil {
@@ -319,23 +339,41 @@ func (e *apiExecutor) serveOnce(
 	return recorder, nil
 }
 
-// outOfQuerySlots: the Site refused the call because the user's log query
-// slots were all taken, not for any reason waiting can't fix.
-func outOfQuerySlots(recorder *cappedRecorder) bool {
-	if recorder.Code != http.StatusTooManyRequests {
-		return false
+// waitFor is how long to repeat a call the Site refused with code: only for
+// refusals made before anything ran, that pass by themselves. A single install
+// would answer from the same restarting process again.
+func (e *apiExecutor) waitFor(code string) time.Duration {
+	switch {
+	case code == logs_core.ErrorTooManyConcurrentQueries, code == logs_core.ErrorTooManyQueryJobs:
+		return querySlotWait
+	case code == logs_core.ErrorServerRestarting && e.controlPlane:
+		return restartWait
+	}
+	return 0
+}
+
+// siteRefusal is the body of a call the Site refused; older Sites send no code.
+type siteRefusal struct {
+	Code  string `json:"code"`
+	Error string `json:"error"`
+}
+
+func refusalOf(recorder *cappedRecorder) siteRefusal {
+	var refusal siteRefusal
+	if recorder.Code != http.StatusTooManyRequests && recorder.Code != http.StatusServiceUnavailable {
+		return refusal
 	}
 	payload := recorder.Body.Bytes()
 	if strings.EqualFold(recorder.Header().Get("Content-Encoding"), "gzip") {
 		var err error
 		if payload, err = gunzip(payload, maxResponseBytes); err != nil {
-			return false
+			return refusal
 		}
 	}
-	var body struct {
-		Code string `json:"code"`
+	if json.Unmarshal(payload, &refusal) != nil {
+		return siteRefusal{}
 	}
-	return json.Unmarshal(payload, &body) == nil && body.Code == logs_core.ErrorTooManyConcurrentQueries
+	return refusal
 }
 
 // serve runs the handler and stops waiting when ctx ends (tool timeout,
@@ -350,16 +388,17 @@ func (e *apiExecutor) serve(ctx context.Context, recorder http.ResponseWriter, r
 	select {
 	case recovered := <-done:
 		if recovered != nil {
-			logger.GetLogger().Error("mcp tool call panicked", "path", req.URL.Path, "panic", recovered)
-			return errors.New("internal error while running the query")
+			callLogger().Error("mcp tool call panicked", "path", pathStart(req.URL.Path, 5),
+				"panic", panicText(recovered))
+			return &callError{kind: kindInternal, message: "internal error while running the query"}
 		}
 		return nil
 	case <-ctx.Done():
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return fmt.Errorf("the query did not finish within %s and was stopped - narrow the window or add "+
-				"filters", toolTimeout)
+			return &callError{cause: ctx.Err(), message: fmt.Sprintf("the query did not finish within %s and was "+
+				"stopped - narrow the window or add filters", toolTimeout)}
 		}
-		return errors.New("the call was cancelled")
+		return &callError{cause: ctx.Err(), message: "the call was cancelled"}
 	}
 }
 

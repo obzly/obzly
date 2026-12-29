@@ -1172,6 +1172,92 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
   - **Watch** `obzly_jetstream_stream_oldest_batch_age_seconds`: up to `INGEST_L0_MAX_AGE` is normal. The
     `ObzlyIngestBufferBehind` alert in `deploy/observability/prometheus` warns at 45 minutes; raise it if
     you raised `INGEST_L0_MAX_AGE`.
+- **v1.3.10** - collector options for Karpenter and full nodes, an Endpoints page, and one incident per outage.
+  - **Migrations:** two, additive (incident columns, then indexes). The indexes are built without locking, so
+    the previous version keeps working while the pods roll. The first new pod waits for them: about a second
+    per million stored incident signals, more on a small database. Count them first:
+
+    ```sql
+    SELECT reltuples::bigint FROM pg_class WHERE relname = 'incident_session_signals';
+    ```
+
+    Above 50 million, build the large one by hand before you upgrade, or the startup probe may stop the pod
+    before it is done; the migration keeps an index that is there. Let it finish before the upgrade:
+
+    ```sql
+    CREATE INDEX CONCURRENTLY idx_incident_session_signals_session_occurred
+        ON incident_session_signals (session_id, occurred_at);
+    ```
+
+    Don't upgrade while `pg_dump` or another long transaction runs: building an index waits for it.
+    Incidents pages may show an error once or twice until all `api` pods are replaced.
+  - **Incidents:** an outage is now one incident that grows, not one per minute, and a failing synthetic
+    monitor's incident is named after the monitor instead of `obzly-probe`. Older incidents stay as they
+    were. Upgrade the probes too: they now send how often a monitor runs, which keeps the incident of
+    one that runs less than every 15 minutes together. `INCIDENT_SESSION_RETENTION_DAYS` now counts from
+    an incident's end, not its start.
+  - **Collectors** keep working unchanged. To get the cluster agent's longer retries or the new options,
+    generate the Kubernetes config again in Data sources and apply it.
+  - **Karpenter:** a newly generated config also runs the collector on nodes Karpenter is removing, until
+    the machine stops. Before, a collector that restarted there could not come back, and the last logs of
+    that node were lost. Without Karpenter nothing changes.
+  - **New nodes:** a newly generated config also sends what pods log before the collector starts on their
+    node. Before, about the first 15 seconds were lost. Nodes that already run the collector go on where they
+    were and send nothing twice. A first install on nodes in use also sends the logs their containers' files
+    already hold (usually up to 10 MiB a container). To skip those, change `start_at` to `end` before the
+    first apply. Once every collector is ready, change it back and apply again.
+  - **Collector warnings:** a newly generated config no longer logs a warning for every log line that starts
+    with `{` but isn't JSON (`error_mode: silent`). The logs that arrive are the same.
+  - **Compression:** from 10 minutes after the last pod is upgraded, pods added later compress batches at
+    once instead of after 10 minutes of their own.
+  - **Ingestion status:** the runs of a CronJob are one source, also when the collector sends only the Job's
+    name. Single runs stored before go a day after they were last seen; a CronJob that runs less often is
+    listed again from its next run. The list holds up to 200 sources of each state (sending, quiet, stopped)
+    instead of 200 in all, and the API's `totals` counts them all.
+  - **CPU of `api` and `all` pods:** large queries (searches, SQL mode, traces, metrics) now follow the pod's
+    CPU limit instead of using a thread for every core of the machine, which made uploads wait. From a 3 CPU
+    limit on they also leave one CPU to incoming data. Quick text searches took about 20% longer
+    with 4 CPUs in our tests, large SQL queries about half as long. Give `api` more CPU if queries feel slow.
+    If you set `GOMAXPROCS` yourself below the CPUs a pod may use, queries now keep to it: remove it. SQL panels
+    of dashboards marked *Keep fast* are refreshed on one thread.
+  - **Memory limit larger than the machine:** such a pod now sizes itself for the machine (its memory less a
+    quarter, at most 4 GiB), warns at startup and shows it in Settings → Health. SQL queries on it get less
+    memory and spill or answer `429` earlier. Set the memory request equal to the limit.
+  - **If you added tolerations by hand**, set **Tainted nodes** to match before you generate: applying a
+    config without them removes the collectors from tainted nodes. `operator: Exists` without a key is
+    **Run on every node, whatever its taints**.
+  - **`/api/v1/system/health` now fails (503) while Postgres doesn't answer.** Before, it never asked. Before
+    you upgrade, move everything that restarts Obzly or takes it out of traffic to another path, or a
+    database outage hits every replica at once:
+    - liveness probes, Swarm, autoheal: `/api/v1/system/live`;
+    - load balancers and readiness probes: `/api/v1/system/ready` (disk and shutdown, not the database).
+      On a `RUM_PUBLIC_HOSTS` name only `/system/health` answers, so check by the instance's address.
+
+    The Helm chart and the Kubernetes manifests already do this. The image's own health check and the
+    Compose examples now use `/system/ready`; change it in your copy of the Compose file. Keep uptime
+    monitors on `/system/health`. The control plane shows a Site whose database is down as degraded.
+  - **Obzly's own log lines** now have their level, and the time as RFC3339 in UTC:
+    `time=2026-01-02T03:04:05.006Z level=INFO msg=...` instead of `time="2026/01/02 03:04:05" msg=...`.
+    Change any parser you wrote for them. Routine requests of relayed ingest, probes and Sites are no
+    longer logged when they succeed in time, and "Retention cleanup completed" only shows when segments
+    were deleted (`segmentsDeleted` replaces `projectsCleaned`). The startup line about DuckDB memory is a
+    warning only when `QUERY_MEMORY_FRACTION` is 0 or above 0.75.
+  - **MCP:** search text that Obzly used to misread without saying so, such as `level = error` or
+    `level IN (error, fatal)`, is now refused with the right form; put double quotes around plain text that
+    looks like it. A slow query waits up to 45 seconds for clients that show progress. Failed calls are
+    logged and audited with a more exact reason, so filters on the failure kind `refused` need the new names
+    ([MCP_ACCESS.md](../MCP_ACCESS.md)).
+  - **SQL mode errors** show the place in the statement and a hint, and no longer quote stored values.
+    Not-a-number and infinite results, such as a rate over zero logs, are empty instead of failing the query.
+  - **Very large values in SQL** are refused: numbers written in a query may ask for one text of at most
+    1,000,000 characters (`repeat('a', 1500000000)`), and for at most 20,000,000 characters and list entries in
+    all. DuckDB computes those before the time limit applies. This counts for saved panels and alert rules too;
+    sizes that come from your logs aren't limited.
+  - **Trace and span ids** sent as OTLP/HTTP with JSON are stored as sent. Before, they were stored as other,
+    longer ids. Logs and traces stored before the upgrade keep those. Protobuf and gRPC were right.
+  - **Alert rules on installs with separate `worker` pods** (not new): a log or metric rule reads what is
+    already stored, and a quiet project's data can take `INGEST_L0_MAX_AGE` (10 minutes) to get there. Give
+    such rules a window of 15 minutes or more.
 
 ## Order
 

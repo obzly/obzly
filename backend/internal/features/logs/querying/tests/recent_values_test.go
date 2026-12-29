@@ -100,7 +100,8 @@ func Test_DeleteLogs_PrunesLogSourceIndex(t *testing.T) {
 	require.Equal(t, int64(2), countSources(t, project.ID))
 
 	repository := logs_core.GetLogCoreRepository()
-	require.NoError(t, repository.DeleteOldLogs(project.ID, now.Add(-time.Hour)))
+	_, err := repository.DeleteOldLogs(project.ID, now.Add(-time.Hour))
+	require.NoError(t, err)
 	assert.Equal(t, int64(1), countSources(t, project.ID), "the source last seen 5 h ago goes with its logs")
 
 	require.NoError(t, repository.DeleteLogsByProject(project.ID))

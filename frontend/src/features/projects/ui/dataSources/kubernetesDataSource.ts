@@ -1,4 +1,4 @@
-import { buildKubernetesOtelConfig } from '../kubernetesOtelConfig';
+import { type TaintedNodes, buildKubernetesOtelConfig } from '../kubernetesOtelConfig';
 import { DEFAULT_DISK_QUEUE_GIB } from './otelCollectorCommon';
 import type { DataSourceDefinition } from './types';
 
@@ -73,6 +73,31 @@ export const kubernetesDataSource: DataSourceDefinition = {
           : undefined,
     },
     {
+      key: 'taintedNodes',
+      label: 'Tainted nodes',
+      defaultValue: 'removing',
+      options: [
+        { value: 'none', label: 'Skip tainted nodes' },
+        { value: 'removing', label: 'Only nodes Karpenter is removing' },
+        { value: 'all', label: 'Run on every node, whatever its taints' },
+      ],
+      helpText:
+        'With Karpenter, a collector that restarts on a node being removed cannot come back, and ' +
+        'the last logs there are lost. The second option prevents that: the collector keeps ' +
+        'running until the machine stops. Without Karpenter it changes nothing. The third also covers control plane, GPU ' +
+        'and other dedicated nodes, but not Windows, Fargate or virtual nodes.',
+    },
+    {
+      key: 'priorityClass',
+      label: 'Make room on full nodes',
+      type: 'checkbox',
+      defaultValue: 'no',
+      helpText:
+        'Gives the collectors a higher priority (a PriorityClass), so Kubernetes evicts other ' +
+        'pods from a full node to start its collector. Those can be your own apps. Without it, a ' +
+        'collector waits until there is room, and the node sends nothing.',
+    },
+    {
       key: 'clusterAgent',
       label: 'Cluster agent',
       type: 'checkbox',
@@ -119,11 +144,15 @@ export const kubernetesDataSource: DataSourceDefinition = {
       clusterAgent: fieldValues.clusterAgent !== 'no',
       limitUtilization: fieldValues.limitUtilization === 'yes',
       diskQueueGiB: diskQueueGiB(fieldValues.diskQueueGiB),
+      taintedNodes: fieldValues.taintedNodes as TaintedNodes | undefined,
+      priorityClass: fieldValues.priorityClass === 'yes',
     }),
     instructions:
       `Apply with: kubectl apply -f obzly-otel-collector.yaml. Point in-cluster apps at ` +
       `obzly-otel-collector.${fieldValues.namespace.trim() || 'obzly-otel'}.svc.cluster.local:4317 ` +
       `for OTLP gRPC (or :4318 for HTTP). That in-cluster OTLP endpoint has no authentication: ` +
-      `any pod can send to it, so restrict it with a NetworkPolicy if that matters.`,
+      `any pod can send to it, so restrict it with a NetworkPolicy if that matters. On a first ` +
+      `install, the logs already in each container's log files (usually up to 10 MiB a ` +
+      `container) are sent too.`,
   }),
 };

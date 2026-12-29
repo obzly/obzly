@@ -109,12 +109,12 @@ identity ([Helm setup for each](../deploy/helm/obzly/README.md#object-storage)):
 | `JETSTREAM_REPLICAS` | `3` with routes, else `1` | Ingest stream replicas |
 | `INGEST_STREAM_MAX_BYTES` | 10 GiB | Each signal's buffer; when full, ingest answers `429` / `RESOURCE_EXHAUSTED`. The three must fit the broker volume. Compressed batches (`INGEST_COMPRESSION`) take about a fifth of the space, so the same buffer lasts several times longer; don't shrink it for that, plain JSON is published again whenever an older replica joins |
 | `INGEST_L0_TARGET_BYTES` | 64 MiB | A worker writes a project's first-level segment once this much is buffered... |
-| `INGEST_L0_MAX_AGE` | `10m` (at least `5m`; `1h` before 1.3.5) | ...or once the oldest batch is this old. Buffered rows are searchable meanwhile. Longer means fewer, larger first-level files for quiet projects, but rows held longer in worker memory and as unacked batches on the brokers |
+| `INGEST_L0_MAX_AGE` | `10m` (at least `5m`; `1h` before 1.3.5) | ...or once the oldest batch is this old. Buffered rows are searchable meanwhile. Longer means fewer, larger first-level files for quiet projects, but rows held longer in worker memory and as unacked batches on the brokers. With separate `worker` pods, alert rules read stored rows only: give them a window longer than this |
 | `INGEST_BUFFER_MAX_BYTES` | an eighth of the worker's memory limit (at least 128 MB; 1 GB without a limit) | All batches one worker holds unwritten, over every project and signal; past it the project holding the most is written first. Negative: no cap |
 | `INGEST_MAX_ACK_PENDING` | `50000` (at least `1000`) | Unacked batches per shard consumer; a worker writes a shard's largest project buffer once half of them are held, so the cap never stalls a shard. `-1`: no cap (before 1.3.5) |
 | `INGEST_CONSUMER_REPLICAS` | `0` (follow `JETSTREAM_REPLICAS`) | Replicas of each shard consumer's state. Leave it empty: NATS takes no other count than the streams', and since 1.3.9 a replica with a different one refuses to start. Before, its worker consumed nothing and the buffer filled up |
 | `INGEST_COMPACT_JSON_MESSAGES` | `true` (`false` before 1.3.5) | Stores a JSON message (object or array) as sent instead of re-indented with sorted keys: about a quarter fewer message bytes in storage and on the brokers, and less CPU on the api replicas (workers re-indent it to take its pattern). The log detail view and log context show it indented, and its pattern hash is the indented form's, so patterns, pattern sampling rules and pattern alerts are unchanged. Stored text follows the sender's spacing and key order, so a `message contains` filter that copied the indented form (`"status": 500`) may no longer match new logs from a sender that writes `"status":500`. `false`: re-indent as before |
-| `INGEST_COMPRESSION` | `auto` | `auto`: receivers compress batches (zstd) before publishing them, about a fifth of the size for typical logs, on every hop: to the brokers, between them, to the workers and to the api replicas that are searched. It starts once every worker and api replica has been able to read compressed batches for 10 minutes and stops within seconds when an older one joins (`obzly_ingest_compression_active`, `obzly_ingest_published_bytes_total`). `off`: publish plain JSON. **Before going back to a version older than 1.3.9**, set `off` on every pod and wait at least 15 minutes, until `obzly_jetstream_stream_oldest_batch_age_seconds` is lower, for every stream, than the time since the change: older workers drop compressed batches they still find in the buffer. Not used with the in-process broker |
+| `INGEST_COMPRESSION` | `auto` | `auto`: receivers compress batches (zstd) before publishing them, about a fifth of the size for typical logs, on every hop: to the brokers, between them, to the workers and to the api replicas that are searched. It starts once every worker and api replica has been able to read compressed batches for 10 minutes (pods added later start at once, since v1.3.10) and stops within seconds when an older one joins (`obzly_ingest_compression_active`, `obzly_ingest_published_bytes_total`). `off`: publish plain JSON. **Before going back to a version older than 1.3.9**, set `off` on every pod and wait at least 15 minutes, until `obzly_jetstream_stream_oldest_batch_age_seconds` is lower, for every stream, than the time since the change: older workers drop compressed batches they still find in the buffer. Not used with the in-process broker |
 | `INGEST_LANES` | `auto` | `auto`: a project busier than half a worker gets more lanes (its batches spread over up to `INGEST_MAX_LANES` shards, so several workers write it) and fewer once it quietens ([design](INGEST_LANES.md)); needs `INGEST_SHARD_BALANCE=load`. `off`: every project on one shard |
 | `INGEST_MAX_LANES` | `8` | Most lanes one project gets per signal (1 to 64) |
 | `INGEST_METRIC_SAMPLES_PER_SECOND` | `200000` | Per-project rate limit on metric samples (OTLP and remote write), bursts of 5x; over it OTLP answers `429` / `RESOURCE_EXHAUSTED` and remote write `503`, with `Retry-After`. Negative turns it off. Logs use each project's own logs-per-second limit |
@@ -174,7 +174,7 @@ identity ([Helm setup for each](../deploy/helm/obzly/README.md#object-storage)):
 | `ALERT_EVAL_SHARDS` | `1` | Rule evaluation split this many ways, each under its own leader lock |
 | `INVENTORY_RETENTION_DAYS` | `30` | Infrastructure inventory: an asset not seen for this many days is dropped (terminated pods and containers after 24 hours, deleted workloads after 7 days; a Job or CronJob run's pod once it succeeds, or a day after it failed) |
 | `SYNTHETICS_SCREENSHOT_RETENTION_DAYS` | `14` | Browser monitors' screenshots older than this are deleted, hourly; a project also keeps at most its newest 2000 of failed runs and 2000 of passed ones (1 to 365) |
-| `INCIDENT_SESSION_RETENTION_DAYS` | `90` | Correlated sessions (incidents) whose window started longer ago than this are deleted once a day with their signals; the logs and spans they point at follow their own retention. `0` keeps them (0 to 36500) |
+| `INCIDENT_SESSION_RETENTION_DAYS` | `90` | Correlated sessions (incidents) that ended longer ago than this are deleted once a day with their signals; one that began earlier but went on keeps its signals from within this time; the logs and spans they point at follow their own retention. `0` keeps them (0 to 36500) |
 | `CLOUD_COST_RETENTION_DAYS` | `1900` | Cloud cost daily rows older than this are deleted once a day; the default covers the longest range Cost Explorer offers. `0` keeps them (0 to 36500) |
 | `COST_ANOMALY_RETENTION_DAYS` | `90` | Cost anomalies older than this are deleted once a day; the Anomalies page shows the last 90 days. `0` keeps them (0 to 36500) |
 | `POSTURE_RESOLVED_RETENTION_DAYS` | `90` | Posture findings resolved longer ago than this are deleted once a day with their history; open and suppressed findings stay. Posture Trends counts opened and resolved findings from them, so periods older than this undercount; raise it (or `0`, keep) to keep long trends exact (0 to 36500) |
@@ -235,7 +235,8 @@ Both are set up in **Obzly settings**, not the environment:
   `.Severity`, `.Rule.Name`, `.Rule.Description` (the rule's runbook), `.Summary`, `.Value`,
   `.Comparison`, `.Threshold`, `.Labels`/`.SortedLabels`, `.StartsAt`, `.Duration`,
   `.Project.Name`, `.Site.Name`, `.Source`, `.Link` and, on incident notifications, `.Incident`
-  (services, signal counts, top impacted services). Every value is escaped for its channel
+  (services, signal counts, top impacted services; `.Incident.Monitor` is the monitor's name when a
+  synthetic monitor failed, else empty). Every value is escaped for its channel
   (Slack's `& < >`, JSON for webhooks, control characters dropped for email and PagerDuty), so
   text from telemetry can't add a mention or link or break the JSON. Emoji: Critical firing
   📣❗🔥, High 📣❗🚨, Medium 📣 🔔⚠️, Low 🔔🔔👀, resolved ✅️, tests 🧪. A template that fails at
@@ -248,10 +249,14 @@ Both are set up in **Obzly settings**, not the environment:
   Without either it is empty (the built-in templates then leave the link out).
 - **Incident notifications** (Incidents › gear icon, project owners and admins): notify chosen
   channels when an incident opens, and optionally when it ends, once it holds at least N error
-  signals or N services (default 3 or 2), at a chosen severity (default High). The correlation
-  scanner folds the sessions it keeps creating for the same services into one incident (a session
-  sharing a service within 15 minutes joins it), so each incident notifies once when it opens and
-  once when it ends (15 minutes without a new session). They go through the same outbox (retries,
+  signals or N services (default 3 or 2), at a chosen severity (default High). An incident goes on
+  while its services keep logging errors or failing spans, and sessions that share a service within 15
+  minutes count as one, so each incident notifies once when it opens and once when it ends (15
+  minutes without a new signal). A failing synthetic monitor is an incident of its own, named after the
+  monitor, with its failed runs as signals; it ends after twice the monitor's interval plus 5 minutes
+  (15 minutes to 6 hours) without a failed run. While Obzly is still catching up on a project's
+  errors, their endings come later by as much. Signals that arrive after the ending notification
+  open the incident again once they reach the thresholds. They go through the same outbox (retries,
   circuit breaker) and carry the labels `alertname=Incident`, `obzly_kind=incident` and
   `severity`, so a silence matching those mutes them; silences on other labels (a service's
   alerts) don't, as an incident spans services.

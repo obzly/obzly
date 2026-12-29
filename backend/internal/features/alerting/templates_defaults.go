@@ -18,10 +18,14 @@ const (
 {{.Summary}}
 {{- end}}
 {{if .Incident}}
+{{- if .Incident.Monitor}}
+Monitor: {{.Incident.Monitor}}
+{{- else}}
 Services: {{join ", " .Incident.Services}}
 Signals: {{.Incident.SignalCount}} ({{.Incident.ErrorLogs}} error logs, {{.Incident.ErrorSpans}} error spans)
 {{- range .Incident.TopServices}}
 - {{.Name}}: {{.Total}} errors
+{{- end}}
 {{- end}}
 {{else if .Alerts}}
 {{range .Alerts}}- {{range $i, $l := .SortedLabels}}{{if $i}}, {{end}}{{$l.Name}}={{$l.Value}}{{end}}: {{.Value}}{{if .Duration}} ({{.Duration}}){{end}}
@@ -51,9 +55,13 @@ Open in Obzly: {{.Link}}
 {{.Summary}}
 {{- end}}
 {{- if .Incident}}
+{{- if .Incident.Monitor}}
+Monitor: {{.Incident.Monitor}}
+{{- else}}
 Services: {{join ", " .Incident.Services}} · {{.Incident.SignalCount}} signals
 {{- range .Incident.TopServices}}
 • {{.Name}}: {{.Total}} errors
+{{- end}}
 {{- end}}
 {{- else if .Alerts}}
 {{- range .Alerts}}

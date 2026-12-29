@@ -15,8 +15,9 @@ import type { DataSourceDefinition } from './types';
 
 // Model invocation logs carry the whole request and response; only their metadata
 // (model, caller, tokens, latency) is kept, whatever the project's content setting.
-const INVOCATION_PROCESSORS_YAML = `  transform/bedrock_invocations:
-    error_mode: ignore
+const INVOCATION_PROCESSORS_YAML = `  # silent: ignore logs a warning for every line that starts with { but isn't JSON.
+  transform/bedrock_invocations:
+    error_mode: silent
     log_statements:
       - 'merge_maps(log.cache, ParseJSON(log.body), "upsert") where IsMatch(log.body, "^\\\\s*\\\\{")'
       - delete_key(log.cache["input"], "inputBodyJson") where log.cache["input"] != nil

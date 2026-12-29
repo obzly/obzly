@@ -223,6 +223,9 @@ func Logs(resource *resourcev1.Resource, results []spec.RunResult) *collectorlog
 			doubleAttribute("duration_ms", result.DurationMs),
 			stringAttribute(RunAttribute, string(encoded)),
 		)
+		if result.IntervalSeconds > 0 {
+			attributes = append(attributes, intAttribute("interval_seconds", int64(result.IntervalSeconds)))
+		}
 		if result.HTTPStatus > 0 {
 			attributes = append(attributes, intAttribute("http_status", int64(result.HTTPStatus)))
 		}

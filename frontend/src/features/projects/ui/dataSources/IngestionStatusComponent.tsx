@@ -81,6 +81,7 @@ const healthNote = (
   health: IngestionHealth,
   status: IngestionStatus,
   attention: IngestionSource[],
+  count: number,
 ): string => {
   if (health === 'sending') return `data in the last ${status.quietAfterMinutes} min`;
   const lost = attention.filter((source) => source.health === health);
@@ -88,7 +89,7 @@ const healthNote = (
     return health === 'quiet'
       ? `none silent for ${status.quietAfterMinutes} min`
       : `none silent for ${status.stoppedAfterHours} h`;
-  return lost.length === 1 ? lost[0].name : `${lost[0].name} +${lost.length - 1} more`;
+  return count <= 1 ? lost[0].name : `${lost[0].name} +${(count - 1).toLocaleString()} more`;
 };
 
 const typeName = (source: IngestionSource) =>
@@ -156,7 +157,8 @@ export const IngestionStatusComponent = ({ projectId, onAddSource }: Props): JSX
   }, [projectId]);
 
   const sources = useMemo(() => status?.sources ?? [], [status]);
-  const counts = useMemo(() => healthCounts(sources), [sources]);
+  const counts = useMemo(() => healthCounts(status ?? { sources: [] }), [status]);
+  const total = counts.sending + counts.quiet + counts.stopped;
   const attention = useMemo(() => needingAttention(sources), [sources]);
   const open = (health: HealthFilter) => setDrawer(health);
 
@@ -220,9 +222,9 @@ export const IngestionStatusComponent = ({ projectId, onAddSource }: Props): JSX
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
           <Widget
             label="Sources"
-            value={sources.length}
-            note={`${Math.round((counts.sending / sources.length) * 100)}% sending`}
-            ariaLabel={`${sources.length} sources; show all`}
+            value={total}
+            note={`${Math.round((counts.sending / total) * 100)}% sending`}
+            ariaLabel={`${total} sources; show all`}
             onClick={() => open('all')}
           >
             <span
@@ -234,7 +236,7 @@ export const IngestionStatusComponent = ({ projectId, onAddSource }: Props): JSX
                   <span
                     key={health}
                     style={{
-                      width: `${(counts[health] / sources.length) * 100}%`,
+                      width: `${(counts[health] / total) * 100}%`,
                       background: HEALTH_COLOR[health],
                     }}
                   />
@@ -251,7 +253,7 @@ export const IngestionStatusComponent = ({ projectId, onAddSource }: Props): JSX
               valueColor={
                 health !== 'sending' && counts[health] > 0 ? HEALTH_COLOR[health] : undefined
               }
-              note={healthNote(health, status, attention)}
+              note={healthNote(health, status, attention, counts[health])}
               ariaLabel={`${counts[health]} ${HEALTH_LABEL[health].toLowerCase()}; show them`}
               onClick={() => open(health)}
             />

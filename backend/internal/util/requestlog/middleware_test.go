@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"obzly/internal/util/requestlog"
 
@@ -83,6 +85,17 @@ func Test_Middleware_LogsRoutineRequestsAtDebugUnlessTheyFail(t *testing.T) {
 	router.GET("/api/v1/projects", func(ctx *gin.Context) { ctx.Status(http.StatusOK) })
 	router.GET("/", func(ctx *gin.Context) { ctx.Status(http.StatusOK) })
 	router.GET("/assets/app.js", func(ctx *gin.Context) { ctx.Status(http.StatusOK) })
+	router.POST("/ingest/:siteId/v1/:signal", func(ctx *gin.Context) {
+		if ctx.Param("signal") == "traces" {
+			ctx.Status(http.StatusUnauthorized)
+		}
+	})
+	for _, path := range []string{
+		"/api/v1/synthetics/probe/config", "/api/v1/shared-config/:siteId", "/api/v1/site-plans/:siteId", "/api/v1/shared-config-key",
+		"/api/v1/synthetics/probe/cloud/:id/token", "/api/v1/synthetics/probe/tasks/:id/cloud-token",
+	} {
+		router.GET(path, func(ctx *gin.Context) { ctx.Status(http.StatusOK) })
+	}
 
 	for _, request := range []struct{ method, path, level string }{
 		{http.MethodPost, "/v1/logs", "level=DEBUG"},
@@ -90,11 +103,50 @@ func Test_Middleware_LogsRoutineRequestsAtDebugUnlessTheyFail(t *testing.T) {
 		{http.MethodGet, "/assets/app.js", "level=INFO"},
 		{http.MethodPost, "/v1/traces", "level=WARN"},
 		{http.MethodGet, "/api/v1/projects", "level=INFO"},
+		{http.MethodPost, "/ingest/site-1/v1/logs", "level=DEBUG"},
+		{http.MethodPost, "/ingest/site-1/v1/traces", "level=INFO"},
+		{http.MethodGet, "/api/v1/synthetics/probe/config", "level=DEBUG"},
+		{http.MethodGet, "/api/v1/synthetics/probe/cloud/c-1/token", "level=INFO"},
+		{http.MethodGet, "/api/v1/synthetics/probe/tasks/t-1/cloud-token", "level=INFO"},
+		{http.MethodGet, "/api/v1/shared-config/site-1", "level=DEBUG"},
+		{http.MethodGet, "/api/v1/site-plans/site-1", "level=DEBUG"},
+		{http.MethodGet, "/api/v1/shared-config-key", "level=INFO"},
 	} {
 		logBuf.Reset()
 		req, _ := http.NewRequest(request.method, request.path, nil)
 		router.ServeHTTP(httptest.NewRecorder(), req)
 		assert.Contains(t, logBuf.String(), request.level, request.path)
+	}
+}
+
+// The probes' long poll always takes its 25 s: that is not slow, a failed one
+// is still logged, and other routine requests still count as slow after 1 s.
+func Test_Middleware_LongPollIsNotLoggedAsSlow(t *testing.T) {
+	const tasksPath = "/api/v1/synthetics/probe/tasks"
+	for _, test := range []struct {
+		path, level string
+		status      int
+	}{
+		{tasksPath, "level=DEBUG", http.StatusNoContent},
+		{tasksPath, "level=INFO", http.StatusTooManyRequests},
+		{tasksPath, "level=WARN", http.StatusServiceUnavailable},
+		{"/api/v1/synthetics/probe/config", "level=INFO", http.StatusOK},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			var logBuf bytes.Buffer
+			gin.SetMode(gin.TestMode)
+			router := gin.New()
+			router.Use(requestlog.Middleware(
+				slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))))
+			router.GET(test.path, func(ctx *gin.Context) {
+				time.Sleep(25 * time.Second)
+				ctx.Status(test.status)
+			})
+
+			router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, test.path, nil))
+
+			assert.Contains(t, logBuf.String(), test.level, "%s %d", test.path, test.status)
+		})
 	}
 }
 
@@ -129,7 +181,7 @@ func Test_Middleware_VisitorDataPaths_LogNoAddressAndNoQuery(t *testing.T) {
 		{"/rum/v1", "level=DEBUG", http.StatusNotFound, true},
 		{"/rum/v10/x", "level=INFO", http.StatusNotFound, false},
 		{"/ingest/site-1/rum/v1/x", "level=INFO", http.StatusNotFound, false},
-		{"/ingest/site-1/v1/logs", "level=INFO", http.StatusOK, false},
+		{"/ingest/site-1/v1/logs", "level=DEBUG", http.StatusOK, false},
 		{"/v1/rumba", "level=INFO", http.StatusNotFound, false},
 	} {
 		logBuf.Reset()

@@ -19,8 +19,8 @@ const (
 	sourceRetention = 7 * 24 * time.Hour
 	// minuteRetention: per-minute counts are only read for the rate window.
 	minuteRetention = time.Hour
-	// maxSourceRows bounds one status read (sources x signals).
-	maxSourceRows = 1000
+	// maxSourcesRead bounds one status read, for each health state.
+	maxSourcesRead = 1000
 	// lastSeenStep: a write moves a source's last_seen only once it is this
 	// much newer, instead of rewriting every active source's row each flush.
 	// Well under quietAfter, so a sending source never reads as quiet.
@@ -38,6 +38,9 @@ type sourceRow struct {
 	Attributes     []byte
 	FirstSeen      time.Time
 	LastSeen       time.Time
+	// Health of the source over its signals, and how many sources share it.
+	Health      string
+	HealthTotal int64
 }
 
 type minuteRow struct {
@@ -138,33 +141,62 @@ func (r *repository) write(ctx context.Context, projectID uuid.UUID, entries map
 
 // prune drops counts past minuteRetention, sources unseen for
 // sourceRetention and refusals past refusalRetention, a batch at a time.
+// Replicas before v1.3.10 stored each run of a CronJob as a source of its own;
+// those go once they would read as stopped, as the CronJob has its own row.
 func (r *repository) prune(ctx context.Context, now time.Time) error {
+	oldestRun, newestRun := runMinutes(now)
 	for _, old := range []struct {
 		table, where string
-		before       time.Time
+		args         []any
 	}{
-		{"ingestion_source_minutes", "minute < ?", now.Add(-minuteRetention)},
-		{"ingestion_sources", "last_seen < ?", now.Add(-sourceRetention)},
-		{"ingestion_refusals", "hour < ?", now.Add(-refusalRetention)},
-		{"ingestion_refusal_sources", "hour < ?", now.Add(-refusalRetention)},
+		{"ingestion_source_minutes", "minute < ?", []any{now.Add(-minuteRetention)}},
+		{"ingestion_sources", "last_seen < ?", []any{now.Add(-sourceRetention)}},
+		{"ingestion_sources", `last_seen < ? AND identified_by = ? AND attributes->>'workload_kind' = ?
+			AND substring(attributes->>'workload' FROM '-([0-9]{8})$')::bigint BETWEEN ? AND ?`,
+			[]any{now.Add(-stoppedAfter), IdentifiedByWorkload, kindJob, oldestRun, newestRun}},
+		{"ingestion_refusals", "hour < ?", []any{now.Add(-refusalRetention)}},
+		{"ingestion_refusal_sources", "hour < ?", []any{now.Add(-refusalRetention)}},
 	} {
-		if _, err := retention.DeleteBatched(ctx, old.table, old.where, old.before); err != nil {
+		if _, err := retention.DeleteBatched(ctx, old.table, old.where, old.args...); err != nil {
 			return fmt.Errorf("failed to prune ingestion status: %w", err)
 		}
 	}
 	return nil
 }
 
-// listSources reads a project's sources seen since since, newest first, via
-// idx_ingestion_sources_last_seen.
-func (r *repository) listSources(ctx context.Context, projectID uuid.UUID, since time.Time) ([]sourceRow, error) {
+// listSources reads a project's sources seen since since, newest first: of each
+// health state the maxSourcesRead seen last, so many quiet ones can't push out
+// the stopped.
+func (r *repository) listSources(
+	ctx context.Context,
+	projectID uuid.UUID,
+	since, now time.Time,
+) ([]sourceRow, error) {
 	var rows []sourceRow
 	err := storage.GetDb().WithContext(ctx).Raw(`
-		SELECT source_key, signal, identified_by, data_source, data_source_rank, attributes, first_seen, last_seen
-		FROM ingestion_sources
-		WHERE project_id = ? AND last_seen >= ?
-		ORDER BY last_seen DESC
-		LIMIT ?`, projectID, since, maxSourceRows).Scan(&rows).Error
+		WITH seen AS (
+			SELECT source_key, max(last_seen) AS last_seen
+			FROM ingestion_sources
+			WHERE project_id = @project AND last_seen >= @since
+			GROUP BY source_key
+		), judged AS (
+			SELECT source_key, last_seen, CASE WHEN last_seen > @quietSince THEN @sending
+				WHEN last_seen > @stoppedSince THEN @quiet ELSE @stopped END AS health
+			FROM seen
+		), ranked AS (
+			SELECT source_key, health, count(*) OVER (PARTITION BY health) AS health_total,
+				row_number() OVER (PARTITION BY health ORDER BY last_seen DESC, source_key) AS place
+			FROM judged
+		)
+		SELECT s.source_key, s.signal, s.identified_by, s.data_source, s.data_source_rank, s.attributes,
+			s.first_seen, s.last_seen, ranked.health, ranked.health_total
+		FROM ranked JOIN ingestion_sources s ON s.project_id = @project AND s.source_key = ranked.source_key
+		WHERE ranked.place <= @limit AND s.last_seen >= @since
+		ORDER BY s.last_seen DESC`, map[string]any{
+		"project": projectID, "since": since, "limit": maxSourcesRead,
+		"quietSince": now.Add(-quietAfter), "stoppedSince": now.Add(-stoppedAfter),
+		"sending": HealthSending, "quiet": HealthQuiet, "stopped": HealthStopped,
+	}).Scan(&rows).Error
 	if err != nil {
 		return nil, fmt.Errorf("failed to read ingestion sources: %w", err)
 	}

@@ -184,6 +184,15 @@ shows its own inventory in the same tab.
   and Kubernetes versions.
 - Fill `k8s.cluster.name` from the EKS detector when the user leaves it empty.
 - `file_storage` for file offsets (held fix 6) lands in the same change.
+- Since v1.3.10:
+  - **Tainted nodes** (a field in Data sources → Kubernetes) sets the DaemonSet's tolerations: none,
+    only nodes Karpenter is removing (`karpenter.sh/disrupted:NoSchedule`, the default), or every
+    Linux node except Fargate and virtual ones.
+  - **Make room on full nodes** adds a PriorityClass (`obzly-otel-collector`, value 1000000), so a
+    full node evicts lower-priority pods to start its collector. Off by default.
+  - The cluster agent keeps up to 32 MiB of metrics in memory while Obzly is unreachable and
+    retries until they are in, instead of dropping each after 5 minutes. That is about 200 readings
+    of 900 data points: over an hour in a small cluster, some 10 minutes in one with 1,000 pods.
 - Clusters on the old manifest still appear, without phase, replicas or restarts, and show
   "re-apply the latest manifest for pod phase, restarts and replicas".
 

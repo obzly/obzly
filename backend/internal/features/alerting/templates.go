@@ -166,7 +166,9 @@ type templateLabel struct {
 }
 
 type templateIncident struct {
-	ID           string
+	ID string
+	// Monitor is the synthetic monitor's name when the incident is one's.
+	Monitor      string
 	Services     []string
 	ServiceCount int
 	SignalCount  int
@@ -414,6 +416,9 @@ func buildData(n Notification, rc renderContext, esc func(string) string) templa
 		}
 		for _, service := range n.Incident.Services {
 			incident.Services = append(incident.Services, esc(service))
+		}
+		if n.Incident.MonitorID != "" && len(incident.Services) > 0 {
+			incident.Monitor = incident.Services[0]
 		}
 		for _, impact := range n.Incident.TopServices {
 			incident.TopServices = append(incident.TopServices, templateImpact{

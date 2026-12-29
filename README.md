@@ -81,7 +81,8 @@ One place for all three signals, correlated by the same project/API key:
 - **Dashboards**: build your own (a log SQL result can be saved as a panel), start from a preset
   (AWS WAF among them), export one to another project or Obzly with its queries, or import the layout
   of a Grafana or OpenObserve dashboard JSON
-- **Incidents**: error logs, failed spans and their shared traces grouped into incident sessions
+- **Incidents**: error logs, failed spans and their shared traces grouped into one incident per outage;
+  a failing synthetic monitor is an incident of its own
 - **AI Observability**: Claude Code usage per project - cost, tokens, cache use and sessions;
   LLM apps instrumented with OpenTelemetry `gen_ai.*` (calls, tokens, latency, errors, estimated
   cost); and budgets per project, user or model that alert before spend runs away
@@ -392,7 +393,9 @@ Getting started with Obzly is simple and takes just a few minutes:
 2. **Create your first project**: Click "New Project" and copy the generated project ID. Each
    project gets its own isolated space with separate API keys.
 3. **Send data**: Use the **Data Sources** page for a generated OTel Collector config, or point any
-   OTLP exporter/SDK directly at Obzly's OTLP endpoint.
+   OTLP exporter/SDK directly at Obzly's OTLP endpoint. **Project settings → Endpoints** lists every
+   address of a project (OTLP, remote write, Grafana, websites, MCP) with the key it needs;
+   **Obzly settings → Endpoints** those of the deployment (probes, SSO, SCIM, health checks).
 4. **Start viewing**: Watch logs, traces, and metrics stream in real time. Search by text, filter
    by fields, and query within specific time ranges.
 5. **Manage your setup**: Add team members, control access to projects, set API key limits, and

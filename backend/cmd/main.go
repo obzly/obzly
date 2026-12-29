@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -169,6 +170,7 @@ func main() {
 
 	// First, so a worker replica and a slow startup are observable too.
 	startMetricsServer(log)
+	warnLimitOverMachine(log)
 	// Before any DuckDB handle opens.
 	segments.SetMaxSpillSize(config.GetEnv().QuerierSpillMaxSize)
 	segments.SetSpillBudget(config.GetEnv().SpillDiskBudget)
@@ -1683,7 +1685,7 @@ func setUpLogsStorage(log *slog.Logger) {
 	// oversized one should fail, not kill the worker.
 	opts = append(opts,
 		logs_parquetstore.WithQuerierMemoryLimit(searchMemoryLimit()),
-		logs_parquetstore.WithQuerierThreads(searchThreads()),
+		logs_parquetstore.WithQuerierThreads(searchThreads(config.GetEnv().ServiceMode)),
 	)
 
 	repository, err := logs_parquetstore.New(dataDir, opts...)
@@ -1885,12 +1887,31 @@ func goMemoryLimit(containerBytes, duckDBBytes int64) int64 {
 	return max(containerBytes/4, containerBytes*9/10-duckDBBytes)
 }
 
+// warnLimitOverMachine says once at startup that the container's memory limit
+// is more than the machine has, so the sizes logged after it follow the machine.
+func warnLimitOverMachine(log *slog.Logger) {
+	limit, machine, over := segments.LimitOverMachine()
+	if !over {
+		return
+	}
+	log.Warn("The container's memory limit is more than the machine has: this replica sizes itself for the "+
+		"machine instead, and can still be evicted when other pods need the memory. Set the memory request "+
+		"equal to the limit, or lower the limit", "containerLimit", segments.FormatBytes(limit),
+		"machineMemory", segments.FormatBytes(machine), "using", segments.FormatBytes(segments.ContainerMemoryLimit()))
+}
+
 // logDuckDBBudget logs once what this replica's DuckDB handles may use if
-// all fill their caps at once (plus Go's share), and warns when that is over
-// the container's memory limit. Call it after every long-lived handle is open.
+// all fill their caps at once (plus Go's share). Caps are ceilings and add up
+// to more than most containers, so that alone is no warning (Site health
+// watches what is used); it is one when the memory gate doesn't hold SQL
+// queries back either. Call it after every long-lived handle is open.
 func logDuckDBBudget(log *slog.Logger) {
 	budget := duckDBBudget(telemetry.DuckDBHandles(), searchMemoryLimit(), segments.ContainerMemoryLimit())
+	reportDuckDBBudget(log, budget, config.GetEnv().QueryMemoryFraction)
+}
 
+// reportDuckDBBudget: fraction is QUERY_MEMORY_FRACTION.
+func reportDuckDBBudget(log *slog.Logger, budget segments.MemoryBudget, fraction float64) {
 	attrs := []any{
 		"duckdb", segments.FormatBytes(budget.DuckDBBytes), "go", segments.FormatBytes(budget.GoBytes),
 		"total", segments.FormatBytes(budget.TotalBytes), "uncappedHandles", budget.Uncapped,
@@ -1899,13 +1920,19 @@ func logDuckDBBudget(log *slog.Logger) {
 	if budget.ContainerBytes > 0 {
 		attrs = append(attrs, "containerLimit", segments.FormatBytes(budget.ContainerBytes))
 	}
-	if budget.Exceeds() {
-		log.Warn("DuckDB memory caps plus Go's share add up to more than the container memory limit: "+
-			"enough handles filling their caps at once OOM-kills this replica; watch its working set "+
-			"and raise the limit if it gets close", attrs...)
+	if budget.Exceeds() && !gateLeavesRoomForGo(fraction) {
+		log.Warn("SQL queries can take the memory this replica needs: QUERY_MEMORY_FRACTION is 0 (off) or leaves "+
+			"Go under a quarter of the container, and the DuckDB memory caps add up to more than its limit",
+			append(attrs, "fraction", fraction)...)
 		return
 	}
 	log.Info("DuckDB memory budget", attrs...)
+}
+
+// gateLeavesRoomForGo: the memory gate is on, and what it admits leaves Go the
+// least goMemoryLimit gives it.
+func gateLeavesRoomForGo(fraction float64) bool {
+	return fraction > 0 && fraction <= 0.75
 }
 
 // duckDBBudget is the budget of the registered handles plus those opened on
@@ -1952,13 +1979,20 @@ func rareSearchOptions(stream string, mode config.ServiceMode) []logs_parquetsto
 	return opts
 }
 
-// searchThreads caps a search handle's threads on a worker; 0 (DuckDB's
-// default) elsewhere, where searches are interactive.
-func searchThreads() int {
-	if config.GetEnv().ServiceMode == config.ServiceModeWorker {
+// searchThreads caps a search handle's (and its SQL sandboxes') threads:
+// workerQuerierThreads on a worker, else the CPUs this process may use
+// (GOMAXPROCS follows the pod's CPU limit), less one from three on, as these
+// replicas also receive data: SQL on every core of the machine made uploads
+// wait. On two CPUs one thread less helped them little and slowed queries.
+func searchThreads(mode config.ServiceMode) int {
+	if mode == config.ServiceModeWorker {
 		return workerQuerierThreads
 	}
-	return 0
+	cpus := runtime.GOMAXPROCS(0)
+	if cpus <= 2 {
+		return cpus
+	}
+	return cpus - 1
 }
 
 func testLogsStorageConnection(log *slog.Logger) {
@@ -2003,7 +2037,7 @@ func setUpSpansStorage(log *slog.Logger) {
 
 	opts = append(opts,
 		spans_parquetstore.WithQuerierMemoryLimit(searchMemoryLimit()),
-		spans_parquetstore.WithQuerierThreads(searchThreads()),
+		spans_parquetstore.WithQuerierThreads(searchThreads(config.GetEnv().ServiceMode)),
 	)
 
 	repository, err := spans_parquetstore.New(dataDir, opts...)
@@ -2058,7 +2092,7 @@ func setUpMetricsStorage(log *slog.Logger) {
 
 	opts = append(opts,
 		metrics_parquetstore.WithQuerierMemoryLimit(searchMemoryLimit()),
-		metrics_parquetstore.WithQuerierThreads(searchThreads()),
+		metrics_parquetstore.WithQuerierThreads(searchThreads(config.GetEnv().ServiceMode)),
 	)
 
 	repository, err := metrics_parquetstore.New(dataDir, opts...)
@@ -2124,7 +2158,7 @@ func runMigrations(log *slog.Logger) {
 
 	err := leaderlock.RunExclusiveBlocking(
 		context.Background(), cache.GetCache(), "db-migrations",
-		2*time.Minute, 3*time.Minute, 500*time.Millisecond,
+		2*time.Minute, 10*time.Minute, 500*time.Millisecond,
 		func(ctx context.Context) error {
 			cmd := exec.CommandContext(ctx, "goose", "up")
 			cmd.Env = append(

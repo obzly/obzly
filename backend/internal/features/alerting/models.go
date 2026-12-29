@@ -325,10 +325,13 @@ type Notification struct {
 	Alerts []GroupedAlert `json:"alerts,omitempty"`
 }
 
-// IncidentDetails is what an incident notification says about it.
+// IncidentDetails is what an incident notification says about it. For a
+// synthetic monitor's incident MonitorID is set, Services is the monitor's
+// name and ErrorLogs its failed runs.
 type IncidentDetails struct {
 	// ID is the incident's first session, which the link opens.
 	ID          uuid.UUID         `json:"id"`
+	MonitorID   string            `json:"monitorId,omitempty"`
 	Services    []string          `json:"services"`
 	SignalCount int               `json:"signalCount"`
 	ErrorLogs   int               `json:"errorLogs"`

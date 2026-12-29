@@ -117,8 +117,8 @@ func (t *toolSet) registerInsights(server *mcp.Server, add func(name, descriptio
 			"failing."+jobNote+untrustedNote),
 		wrap("service_errors", untrusted(t.serviceErrors)))
 	mcp.AddTool(server, add("incident_impact",
-		"For one correlated session (incident), error logs and error spans per service inside its window, most "+
-			"first. Use it after list_correlation_sessions/get_correlation_session to see the blast radius."+untrustedNote),
+		"For one correlated session (incident), error logs and error spans per service inside its window (its last "+
+			"24 h at most), most first. Use it after list_correlation_sessions/get_correlation_session to see the blast radius."+untrustedNote),
 		wrap("incident_impact", untrusted(t.incidentImpact)))
 	mcp.AddTool(server, add("log_pattern_trends",
 		"Message patterns over a window from per-minute counts: the biggest plus every new, spiking or dropping "+
@@ -254,9 +254,9 @@ func (t *toolSet) logPatternTrends(ctx context.Context, user *users_models.User,
 	if err != nil {
 		return nil, err
 	}
-	query, err := logs_core.ParseSearchQuery(args.Query)
+	query, err := parseSearch(ctx, args.Query)
 	if err != nil {
-		return nil, fmt.Errorf("invalid query: %w", err)
+		return nil, err
 	}
 	limit := clampLimit(args.Limit, 30, 50)
 	request := logs_core.PatternTrendsRequestDTO{Query: query, TimeRange: window, Limit: limit}
@@ -310,9 +310,9 @@ func (t *toolSet) explainLogs(ctx context.Context, user *users_models.User, args
 	if err != nil {
 		return nil, err
 	}
-	query, err := logs_core.ParseSearchQuery(args.Query)
+	query, err := parseSearch(ctx, args.Query)
 	if err != nil {
-		return nil, fmt.Errorf("invalid query: %w", err)
+		return nil, err
 	}
 	request := logs_core.ExplainRequestDTO{Query: query, Current: current, Baseline: baseline, MinCount: args.MinCount}
 	return t.runInsight(ctx, user, insightCall{
@@ -381,9 +381,9 @@ func (t *toolSet) logHealthMap(ctx context.Context, user *users_models.User, arg
 	if err != nil {
 		return nil, err
 	}
-	query, err := logs_core.ParseSearchQuery(args.Query)
+	query, err := parseSearch(ctx, args.Query)
 	if err != nil {
-		return nil, fmt.Errorf("invalid query: %w", err)
+		return nil, err
 	}
 	groupBy := strings.ToLower(orDefault(args.GroupBy, logs_core.HealthMapByService))
 	request := logs_core.HealthMapRequestDTO{Query: query, TimeRange: window, GroupBy: groupBy}

@@ -1000,7 +1000,7 @@ func describe(err error, stopping, expired bool) (string, int) {
 	case errors.Is(err, errDocumentTooLarge):
 		return err.Error(), 422
 	case errors.As(err, &budget):
-		return budget.Error() + "; narrow the time range or add filters", 422
+		return budget.Error(), 422
 	case errors.Is(err, segments.ErrScratchFull):
 		message, _ := query.BudgetRefusal(err)
 		return message, 422

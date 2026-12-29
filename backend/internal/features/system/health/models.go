@@ -89,9 +89,13 @@ type ReplicaStats struct {
 	// The volume holding LOGS_DATA_DIR.
 	DiskUsedBytes  uint64 `json:"diskUsedBytes"`
 	DiskTotalBytes uint64 `json:"diskTotalBytes"`
-	// Resident memory against the container's limit (0: none).
+	// Resident memory against what the container may use (0: no limit).
 	MemoryUsedBytes  uint64 `json:"memoryUsedBytes"`
 	MemoryLimitBytes uint64 `json:"memoryLimitBytes"`
+	// The container's limit and the machine's memory, only when the limit is the larger:
+	// MemoryLimitBytes then follows the machine.
+	ContainerLimitBytes uint64 `json:"containerLimitBytes,omitempty"`
+	MachineMemoryBytes  uint64 `json:"machineMemoryBytes,omitempty"`
 	// Postgres connections in use, of at most DBConnectionsMax.
 	DBConnections    int `json:"dbConnections"`
 	DBConnectionsMax int `json:"dbConnectionsMax"`

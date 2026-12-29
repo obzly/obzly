@@ -38,6 +38,7 @@ import (
 	"maps"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -135,16 +136,22 @@ func ValidateSingleStatementSelect(sqlText string) (string, error) {
 
 // ParsesAsSingleSelect has DuckDB's own parser confirm statement is exactly
 // one SELECT that reads no relation but tables (case-insensitive) and its
-// own CTEs, and calls no blocked function. json_serialize_sql only parses;
+// own CTEs, calls no blocked function and makes no huge value
+// (checkMadeSizes). json_serialize_sql only parses;
 // nothing runs.
 func ParsesAsSingleSelect(db *sql.DB, statement string, tables ...string) error {
 	var serialized string
 	if err := db.QueryRow("SELECT json_serialize_sql(?::VARCHAR)::VARCHAR", statement).Scan(&serialized); err != nil {
 		return fmt.Errorf("failed to parse query: %w", err)
 	}
+	if serialized == "" {
+		// DuckDB cuts a long token by bytes; one cut inside a character leaves no JSON.
+		return parseError(statement, "syntax error at or near a long text", "")
+	}
 	var parsed struct {
 		Error        bool              `json:"error"`
 		ErrorMessage string            `json:"error_message"`
+		Position     string            `json:"position"`
 		Statements   []json.RawMessage `json:"statements"`
 	}
 	if err := json.Unmarshal([]byte(serialized), &parsed); err != nil {
@@ -154,7 +161,7 @@ func ParsesAsSingleSelect(db *sql.DB, statement string, tables ...string) error 
 		if strings.Contains(parsed.ErrorMessage, "Only SELECT") {
 			return errNotSelect
 		}
-		return fmt.Errorf("query does not parse: %s", parsed.ErrorMessage)
+		return parseError(statement, parsed.ErrorMessage, parsed.Position)
 	}
 	if len(parsed.Statements) != 1 {
 		return errNotSelect
@@ -166,7 +173,66 @@ func ParsesAsSingleSelect(db *sql.DB, statement string, tables ...string) error 
 	if err := checkReferences(tree, tables); err != nil {
 		return err
 	}
+	if err := checkMadeSizes(tree); err != nil {
+		return err
+	}
 	return checkWindowClauses(db, statement, append(slices.Clone(tables), allCTENames(tree)...))
+}
+
+const (
+	// maxParserMessage caps DuckDB's parser message, which quotes a token of any length.
+	maxParserMessage = 200
+	// excerptBefore and excerptAfter are the characters of the statement shown
+	// around a syntax error.
+	excerptBefore = 50
+	excerptAfter  = 30
+)
+
+// parseError is DuckDB's parser message as its other errors read, with where
+// in statement it points. "Parser Error" also has the logger cut what follows.
+// position (characters from the start) may be missing.
+func parseError(statement, message, position string) error {
+	if runes := []rune(message); len(runes) > maxParserMessage {
+		message = string(runes[:maxParserMessage]) + "..."
+	}
+	text, hint := "Parser Error: "+message, ""
+	if strings.Contains(message, "syntax error at or near") {
+		hint = " - put double quotes around a name that is an SQL keyword"
+	}
+	runes := []rune(statement)
+	at, err := strconv.Atoi(position)
+	if err != nil || at < 0 || at > len(runes) {
+		return errors.New(text + hint)
+	}
+
+	lineStart, lineEnd, line := 0, len(runes), 1
+	for i, r := range runes {
+		if r != '\n' {
+			continue
+		}
+		if i >= at {
+			lineEnd = i
+			break
+		}
+		lineStart, line = i+1, line+1
+	}
+	start, end := max(lineStart, at-excerptBefore), min(lineEnd, at+excerptAfter)
+	prefix, before, after := fmt.Sprintf("LINE %d: ", line), "", ""
+	if start > lineStart {
+		before = "..."
+	}
+	if end < lineEnd {
+		after = "..."
+	}
+	// A tab would move the caret.
+	shown := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, string(runes[start:end]))
+	return fmt.Errorf("%s (line %d, column %d)%s\n\n%s%s\n%s^", text, line, at-lineStart+1, hint,
+		prefix, before+shown+after, strings.Repeat(" ", len(prefix)+len(before)+at-start))
 }
 
 // SandboxStatements lock a DuckDB handle that runs user SQL, once its
@@ -327,7 +393,8 @@ func checkWindowClauses(db *sql.DB, statement string, visible []string) error {
 			return fmt.Errorf("failed to parse query: %w", err)
 		}
 		if parsed.Error || len(parsed.Statements) != 1 {
-			return fmt.Errorf("query has a WINDOW clause that does not parse on its own: %s", parsed.ErrorMessage)
+			return fmt.Errorf("query has a WINDOW clause that does not parse on its own: %w",
+				parseError("", parsed.ErrorMessage, ""))
 		}
 		var tree any
 		if err := json.Unmarshal(parsed.Statements[0], &tree); err != nil {

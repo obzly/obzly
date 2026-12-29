@@ -1,6 +1,8 @@
 // Pure helpers behind the project Overview. Every figure is computed from what an API returned;
 // anything it didn't return stays undefined, so the page shows "n/a", never 0.
 import type { Session } from '../../../entity/correlation';
+// The file, not the index: the index loads the API module, which needs a browser.
+import { isOngoing, mainSubject } from '../../../entity/correlation/model/incident';
 import type { AggregationBucket } from '../../../entity/dashboards';
 import type { AssetHealth, AssetKind, InventorySummary } from '../../../entity/inventory';
 import type { ServiceErrorsResponse, TraceSummaryResponse } from '../../../entity/traces';
@@ -228,33 +230,31 @@ export const serviceErrorRows = (response: ServiceErrorsResponse, top = 6): Serv
 
 export type IncidentGroup = 'ongoing' | 'recent' | 'earlier';
 
-/** A session still collecting signals: its last one is this recent. */
-export const ONGOING_MS = 15 * MINUTE;
-
 export interface IncidentSummary {
   total: number;
   counts: Record<IncidentGroup, number>;
   /** Median minutes from first to last signal; undefined without sessions. */
   medianMinutes?: number;
-  /** The service with the most sessions. */
+  /** The service or monitor with the most sessions. */
   topService?: string;
 }
 
 /**
  * Incident sessions have no acknowledge/resolve state, so they're grouped by how recently their
- * last signal arrived: ongoing (still collecting), the last 24 hours, or earlier.
+ * last signal arrived: ongoing (within their quiet period), the last 24 hours, or earlier.
  */
 export const summarizeIncidents = (sessions: Session[], now = Date.now()): IncidentSummary => {
   const counts: Record<IncidentGroup, number> = { ongoing: 0, recent: 0, earlier: 0 };
   const durations: number[] = [];
-  const services = new Map<string, number>();
+  const subjects = new Map<string, { name: string; count: number }>();
   for (const session of sessions) {
     const end = Date.parse(session.windowEnd);
     const age = now - end;
-    counts[age <= ONGOING_MS ? 'ongoing' : age <= DAY ? 'recent' : 'earlier'] += 1;
+    counts[isOngoing(session, now) ? 'ongoing' : age <= DAY ? 'recent' : 'earlier'] += 1;
     durations.push((end - Date.parse(session.windowStart)) / MINUTE);
     if (session.serviceName) {
-      services.set(session.serviceName, (services.get(session.serviceName) ?? 0) + 1);
+      const { key, name } = mainSubject(session);
+      subjects.set(key, { name, count: (subjects.get(key)?.count ?? 0) + 1 });
     }
   }
   durations.sort((a, b) => a - b);
@@ -264,11 +264,21 @@ export const summarizeIncidents = (sessions: Session[], now = Date.now()): Incid
       ? durations[middle]
       : (durations[middle - 1] + durations[middle]) / 2
     : undefined;
-  const topService = [...services.entries()].sort(
-    (a, b) => b[1] - a[1] || a[0].localeCompare(b[0]),
-  )[0]?.[0];
+  const topService = [...subjects.values()].sort(
+    (a, b) => b.count - a.count || a.name.localeCompare(b.name),
+  )[0]?.name;
   return { total: sessions.length, counts, medianMinutes, topService };
 };
+
+/**
+ * The window's incidents. An ongoing one belongs even when its last failure is older than a short
+ * window, as an hourly monitor's can be.
+ */
+export const incidentsInWindow = (
+  sessions: Session[],
+  { from, to }: Pick<OverviewWindow, 'from' | 'to'>,
+): Session[] =>
+  sessions.filter((session) => Date.parse(session.windowEnd) >= from || isOngoing(session, to));
 
 /** Sessions per bucket over the window, for the incidents tile's trend. */
 export const sessionsPerBucket = (sessions: Session[], window: OverviewWindow): number[] => {
@@ -285,7 +295,8 @@ export const formatMinutes = (minutes?: number): string => {
   if (minutes === undefined) return 'n/a';
   if (minutes < 1) return 'under a minute';
   if (minutes < 90) return `${Math.round(minutes)} min`;
-  return `${(minutes / 60).toFixed(1)} h`;
+  if (minutes < 48 * 60) return `${(minutes / 60).toFixed(1)} h`;
+  return `${(minutes / (24 * 60)).toFixed(1)} d`;
 };
 
 export interface InfraRow {

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"math"
 	"net/http"
 	"net/netip"
@@ -20,6 +19,7 @@ import (
 	"obzly/internal/features/ingestrelay"
 	rum_core "obzly/internal/features/rum/core"
 	"obzly/internal/telemetry"
+	"obzly/internal/util/logger"
 	"obzly/internal/util/rate_limit"
 	"obzly/internal/util/uploadslots"
 )
@@ -232,7 +232,7 @@ func (s *RumRelayService) Receive(w http.ResponseWriter, r *http.Request, siteID
 	answer, cost, err := s.forward(ctx, site, app, key, origin, r.UserAgent(), networkOf(visitor), body)
 	if err != nil {
 		// Debug: its volume is up to strangers, and refreshing the registry warns.
-		slog.Default().Debug("rum relay request failed", "site", site.id, "error", err)
+		logger.GetLogger().Debug("rum relay request failed", "site", site.id, "error", err)
 		return rumAnswer(site.id, "site_unavailable", http.StatusServiceUnavailable, rumRetryBusy)
 	}
 	s.charge(app, address, cost)
@@ -339,7 +339,7 @@ func (s *RumRelayService) loadSites(context.Context) (map[string]*rumSite, error
 		}
 		target, err := url.Parse(row.ApiURL)
 		if err != nil {
-			slog.Default().Warn("invalid site api url", "site", row.ID, "error", err)
+			logger.GetLogger().Warn("invalid site api url", "site", row.ID, "error", err)
 			continue
 		}
 		site := &rumSite{

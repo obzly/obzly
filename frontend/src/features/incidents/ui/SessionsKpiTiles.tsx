@@ -9,7 +9,8 @@ import React, { type ReactNode } from 'react';
 import type { Session } from '../../../entity/correlation';
 import { KpiTile } from '../../../shared/ui/v2';
 import type { TimeRange } from '../../query';
-import { triggerTypeLabel } from './sessionFormat';
+import { countSubjects, openPerBucket } from '../lib/sessions';
+import { formatDuration, triggerTypeLabel } from './sessionFormat';
 
 interface Props {
   sessions: Session[];
@@ -29,40 +30,17 @@ const IconTile = ({ color, children }: { color: string; children: ReactNode }) =
   </span>
 );
 
-// Sessions per slice of the searched range, by creation time.
-const countPerBucket = (sessions: Session[], range: TimeRange): number[] => {
-  const from = range.from.valueOf();
-  const span = Math.max(range.to.valueOf() - from, 1);
-  const counts = new Array<number>(TREND_BUCKETS).fill(0);
-  for (const session of sessions) {
-    const index = Math.floor(
-      ((new Date(session.createdAt).getTime() - from) / span) * TREND_BUCKETS,
-    );
-    counts[Math.min(Math.max(index, 0), TREND_BUCKETS - 1)] += 1;
-  }
-  return counts;
-};
-
-const formatDuration = (ms: number): string => {
-  const seconds = Math.round(ms / 1000);
-  if (seconds < 60) return `${seconds} s`;
-  const minutes = Math.round(seconds / 60);
-  if (minutes < 60) return `${minutes} min`;
-  const hours = Math.floor(minutes / 60);
-  const rest = minutes % 60;
-  return rest ? `${hours} h ${rest} min` : `${hours} h`;
-};
-
 /** Headline numbers computed from the sessions the list already loaded; nothing extra is fetched. */
 export const SessionsKpiTiles = ({ sessions, range, limit }: Props): React.JSX.Element => {
-  const byService = new Map<string, number>();
   const byTrigger = new Map<string, number>();
   for (const session of sessions) {
-    byService.set(session.serviceName, (byService.get(session.serviceName) ?? 0) + 1);
     byTrigger.set(session.triggerType, (byTrigger.get(session.triggerType) ?? 0) + 1);
   }
 
-  const topService = [...byService.entries()].sort((a, b) => b[1] - a[1])[0];
+  const subjects = countSubjects(sessions);
+  const top = subjects[0];
+  const trend = (counted: Session[]) =>
+    openPerBucket(counted, range.from.valueOf(), range.to.valueOf(), TREND_BUCKETS);
   const errorLogSessions = sessions.filter((s) => s.triggerType === 'error_log');
   const otherTriggers = [...byTrigger.entries()]
     .filter(([type]) => type !== 'error_log')
@@ -85,7 +63,7 @@ export const SessionsKpiTiles = ({ sessions, range, limit }: Props): React.JSX.E
         label="Sessions"
         value={atLimit ? `${sessions.length}+` : sessions.length}
         note={atLimit ? `the list stops at ${limit}` : 'in the selected range'}
-        trend={countPerBucket(sessions, range)}
+        trend={trend(sessions)}
         color="var(--v2-red)"
         icon={
           <IconTile color="var(--v2-red)">
@@ -94,12 +72,12 @@ export const SessionsKpiTiles = ({ sessions, range, limit }: Props): React.JSX.E
         }
       />
       <KpiTile
-        label="Services affected"
-        value={byService.size}
+        label="Services and monitors"
+        value={subjects.length}
         note={
-          topService
-            ? topService[1] > 1
-              ? `${topService[0]} appears in ${topService[1]} sessions`
+          top
+            ? top.count > 1
+              ? `${top.name} appears in ${top.count} sessions`
               : 'one session each'
             : 'no sessions'
         }
@@ -114,7 +92,7 @@ export const SessionsKpiTiles = ({ sessions, range, limit }: Props): React.JSX.E
         label="Error log triggers"
         value={errorLogSessions.length}
         note={otherTriggers || 'no other trigger types'}
-        trend={countPerBucket(errorLogSessions, range)}
+        trend={trend(errorLogSessions)}
         color="var(--v2-blue)"
         icon={
           <IconTile color="var(--v2-blue)">

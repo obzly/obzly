@@ -31,6 +31,10 @@ func Test_LoggedQueryErrors_DoNotQuoteStoredData(t *testing.T) {
 		"a statement that doesn't parse": {
 			`invalid query: Parser Error: syntax error at or near "secret"`, "Parser Error: syntax error at or near",
 		},
+		"a statement that doesn't parse, with its place": {
+			"invalid query: Parser Error: syntax error at or near \"secret\" (line 1, column 8) - put double quotes " +
+				"around a name\n\nLINE 1: SELECT secret\n               ^", "Parser Error: syntax error at or near",
+		},
 		"an unknown table": {`Catalog Error: Table with name secret does not exist!`, "Catalog Error"},
 		"an unreadable file, with the statement": {
 			"IO Error: No files found that match \"/data/b.parquet\"\n\nLINE 1: SELECT id FROM logs WHERE m = 'secret'\n" +
@@ -48,7 +52,7 @@ func Test_LoggedQueryErrors_DoNotQuoteStoredData(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			var out bytes.Buffer
-			log := newLogger(&out)
+			log := New(&out)
 			log.Warn("query failed", "error", fmt.Errorf("wrapped: %w", errors.New(test.text)))
 			log.With("error", errors.New(test.text)).Error("failed: "+test.text, "reason", test.text)
 			assert.NotContains(t, out.String(), "secret")
@@ -65,17 +69,17 @@ func Test_LoggedErrors_OfTheSystem_StayWhole(t *testing.T) {
 		"No magic bytes found at end of file '/obzly-data/x.parquet'",
 	} {
 		var out bytes.Buffer
-		newLogger(&out).Error("failed", "error", errors.New(text), "count", 3)
+		New(&out).Error("failed", "error", errors.New(text), "count", 3)
 		assert.Contains(t, out.String(), text)
 		assert.Contains(t, out.String(), "count=3")
 	}
 	var out bytes.Buffer
-	newLogger(&out).Error("failed", "error",
+	New(&out).Error("failed", "error",
 		errors.New("Invalid Input Error: File '/obzly-data/x.parquet' too small to be a Parquet file"))
 	assert.Contains(t, out.String(), "/obzly-data/x.parquet")
 	out.Reset()
 	var missing *nilError
-	newLogger(&out).Error("failed", "error", missing)
+	New(&out).Error("failed", "error", missing)
 	assert.Contains(t, out.String(), "<nil>")
 }
 

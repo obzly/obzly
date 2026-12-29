@@ -176,6 +176,9 @@ func (r *Reporter) measure(now time.Time) ReplicaStats {
 		}
 	}
 	stats.MemoryLimitBytes = uint64(max(segments.ContainerMemoryLimit(), 0))
+	if limit, machine, over := segments.LimitOverMachine(); over {
+		stats.ContainerLimitBytes, stats.MachineMemoryBytes = uint64(limit), uint64(machine)
+	}
 	if sqlDB, err := storage.GetDb().DB(); err == nil {
 		pool := sqlDB.Stats()
 		stats.DBConnections, stats.DBConnectionsMax = pool.InUse, pool.MaxOpenConnections

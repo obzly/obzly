@@ -3311,7 +3311,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Lists dimensionally+temporally correlated incident sessions for a project (not semantic/ML-based correlation - see correlation_core's package doc comment)",
+                "description": "Lists dimensionally+temporally correlated incident sessions for a project, latest activity first (not semantic/ML-based correlation - see correlation_core's package doc comment). A synthetic monitor's incident has monitorId and the monitor's name as serviceName",
                 "produces": [
                     "application/json"
                 ],
@@ -3329,7 +3329,7 @@ const docTemplate = `{
                     },
                     {
                         "type": "string",
-                        "description": "Range start, RFC3339",
+                        "description": "Range start, RFC3339: sessions with a signal since, and those still open at the range's end",
                         "name": "from",
                         "in": "query"
                     },
@@ -3390,7 +3390,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Re-hydrates every signal belonging to a session against its live owning stream (logs/spans) - a signal whose underlying row no longer exists (e.g. retention deleted it) is marked unavailable rather than failing the whole response",
+                "description": "Re-hydrates the signals belonging to a session against its live owning stream (logs/spans) - a signal whose underlying row no longer exists (e.g. retention deleted it) is marked unavailable rather than failing the whole response. signals holds at most the first 100 and the latest 200, oldest first; signalCount is how many the session has",
                 "produces": [
                     "application/json"
                 ],
@@ -3458,7 +3458,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Error logs and error spans per service within the session window, for the session's services, most first",
+                "description": "Error logs and error spans per service within the session window, for the session's services, most first. At most the session's last 24 hours are counted (windowStart and windowEnd are what was counted); a synthetic monitor's incident is one row with its failed runs",
                 "produces": [
                     "application/json"
                 ],
@@ -4610,7 +4610,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Runs a search or a SQL query in the background (up to QUERY_JOB_TIMEOUT_SECONDS) and keeps up to 100,000 rows, at most QUERY_JOB_RESULT_MAX_MB, for QUERY_JOB_RESULT_TTL_MINUTES. The kinds patterns, pattern_trends, explain, volume, health_map, trace_summary, service_errors, service_map, promql and web_analytics run that route's query with request as its body (service_map: from, to; web_analytics: from, to, sources, host) and keep its answer as result (at most 16 MiB). Waits up to waitSeconds (at most 20) and returns the job: its rows' first page (limit) or its result when it finished, else its status and progress. The same request (same kind and dedupKey, or the same request without dedupKey) while the user's job for it is queued or running returns that job (reused), as does one done at most reuseSeconds ago. A job nobody read within QUERY_JOB_ORPHAN_SECONDS of its start is stopped. 429 when the user already has QUERY_JOBS_PER_USER queries queued or running, or their kept results reach QUERY_JOB_RESULTS_PER_USER_MB; 503 when this server's kept results reach QUERY_JOB_RESULTS_TOTAL_MB.",
+                "description": "Runs a search or a SQL query in the background (up to QUERY_JOB_TIMEOUT_SECONDS) and keeps up to 100,000 rows, at most QUERY_JOB_RESULT_MAX_MB, for QUERY_JOB_RESULT_TTL_MINUTES. The kinds patterns, pattern_trends, explain, volume, health_map, trace_summary, service_errors, service_map, promql and web_analytics run that route's query with request as its body (service_map: from, to; web_analytics: from, to, sources, host) and keep its answer as result (at most 16 MiB). Waits up to waitSeconds (at most 20) and returns the job: its rows' first page (limit) or its result when it finished, else its status and progress. The same request (same kind and dedupKey, or the same request without dedupKey) while the user's job for it is queued or running returns that job (reused), as does one done at most reuseSeconds ago. A job nobody read within QUERY_JOB_ORPHAN_SECONDS of its start is stopped. 429 when the user already has QUERY_JOBS_PER_USER queries queued or running (code TOO_MANY_QUERY_JOBS), or their kept results reach QUERY_JOB_RESULTS_PER_USER_MB (code QUERY_RESULT_QUOTA); 503 when this server is restarting (code SERVER_RESTARTING) or its kept results reach QUERY_JOB_RESULTS_TOTAL_MB.",
                 "consumes": [
                     "application/json"
                 ],
@@ -13334,7 +13334,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Each source (identified by obzly_source, else Kubernetes workload, else service and host) with its signals, last seen, recent rate and health. Sources seen in the last 7 days; refreshed about every 30 seconds.",
+                "description": "Each source (identified by obzly_source, else Kubernetes workload, else service and host) with its signals, last seen, recent rate and health. Sources seen in the last 7 days, at most 200 of each health state (totals counts them all); refreshed about every 30 seconds.",
                 "produces": [
                     "application/json"
                 ],
@@ -20523,7 +20523,7 @@ const docTemplate = `{
         },
         "/system/health": {
             "get": {
-                "description": "Check if the system is healthy by testing database connection",
+                "description": "For uptime monitors: 503 while Postgres doesn't answer within a second or the disk is over 95% full. The database's answer is shared for 3 seconds. Not for liveness probes, which would restart every replica during a database outage, nor for load balancers: use /system/live and /system/ready.",
                 "produces": [
                     "application/json"
                 ],
@@ -20611,7 +20611,7 @@ const docTemplate = `{
         },
         "/system/ready": {
             "get": {
-                "description": "Kubernetes readiness probe: 503 as soon as the process receives SIGTERM, so the load balancer stops sending it requests while it drains; otherwise the same database and disk checks as /system/health",
+                "description": "Kubernetes readiness probe: 503 as soon as the process receives SIGTERM, so the load balancer stops sending it requests while it drains; otherwise the disk check of /system/health. It doesn't check the database: all replicas share it, and ingest goes on without it for a while.",
                 "produces": [
                     "application/json"
                 ],
@@ -26327,7 +26327,7 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "durationMs": {
-                    "description": "DurationMs, Client (the MCP client's own name, e.g. claude-code) and\nFailure (canceled, timeout, site_\u003cstatus\u003e, refused) are recorded since\nv1.3.4; older entries lack them.",
+                    "description": "DurationMs, Client (the MCP client's own name, e.g. claude-code, or the\nstart of its User-Agent) and Failure are recorded since v1.3.4; older\nentries lack them. Failure is\ncanceled, timeout, site_\u003cstatus\u003e or a kind in mcp/calls.go; older\nentries say refused for most of those kinds.",
                     "type": "integer"
                 },
                 "failure": {
@@ -27504,6 +27504,9 @@ const docTemplate = `{
                 "session": {
                     "$ref": "#/definitions/correlation_core.SessionSummaryDTO"
                 },
+                "signalCount": {
+                    "type": "integer"
+                },
                 "signals": {
                     "type": "array",
                     "items": {
@@ -27538,14 +27541,37 @@ const docTemplate = `{
                 "createdAt": {
                     "type": "string"
                 },
+                "errorLogs": {
+                    "description": "ErrorLogs and ErrorSpans count the incident's signals; a monitor's\nfailed runs are its error logs.",
+                    "type": "integer"
+                },
+                "errorSpans": {
+                    "type": "integer"
+                },
                 "id": {
+                    "type": "string"
+                },
+                "monitorId": {
+                    "description": "MonitorID is set when the incident is a synthetic monitor's.",
                     "type": "string"
                 },
                 "projectId": {
                     "type": "string"
                 },
+                "quietSeconds": {
+                    "description": "QuietSeconds: the incident is still open this long after windowEnd.\nSites before v1.3.10 send none.",
+                    "type": "integer"
+                },
                 "serviceName": {
+                    "description": "ServiceName is the incident's first service, or the monitor's name.",
                     "type": "string"
+                },
+                "services": {
+                    "description": "Services is every service of the incident, sorted.",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
                 },
                 "triggerSummary": {
                     "type": "string"
@@ -28252,6 +28278,20 @@ const docTemplate = `{
                 "PlatformWindows"
             ]
         },
+        "ingestion.HealthCountsDTO": {
+            "type": "object",
+            "properties": {
+                "quiet": {
+                    "type": "integer"
+                },
+                "sending": {
+                    "type": "integer"
+                },
+                "stopped": {
+                    "type": "integer"
+                }
+            }
+        },
         "ingestion.IngestionStatusDTO": {
             "type": "object",
             "properties": {
@@ -28286,8 +28326,16 @@ const docTemplate = `{
                     "description": "StoppedAfterHours: a signal with nothing for this long is stopped.",
                     "type": "integer"
                 },
+                "totals": {
+                    "description": "Totals: how many sources there are, listed or not.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/ingestion.HealthCountsDTO"
+                        }
+                    ]
+                },
                 "truncated": {
-                    "description": "Truncated: more sources than the response holds; the quietest are left out.",
+                    "description": "Truncated: Sources is cut. It holds up to 200 of each health state: the\nbusiest, then the ones seen last.",
                     "type": "boolean"
                 }
             }
@@ -34849,6 +34897,10 @@ const docTemplate = `{
                 "icmp": {
                     "$ref": "#/definitions/spec.ICMPInfo"
                 },
+                "intervalSeconds": {
+                    "description": "IntervalSeconds: how often a scheduled check runs, so incidents know how\nlong to wait for its next run; 0 for an editor Test.",
+                    "type": "integer"
+                },
                 "location": {
                     "type": "string"
                 },
@@ -36582,6 +36634,10 @@ const docTemplate = `{
                     "description": "CompactionSharded: this worker compacts only the projects whose ingest shard it\nowns, so no other worker's pass stands in for its own.",
                     "type": "boolean"
                 },
+                "containerLimitBytes": {
+                    "description": "The container's limit and the machine's memory, only when the limit is the larger:\nMemoryLimitBytes then follows the machine.",
+                    "type": "integer"
+                },
                 "dbConnections": {
                     "description": "Postgres connections in use, of at most DBConnectionsMax.",
                     "type": "integer"
@@ -36607,11 +36663,14 @@ const docTemplate = `{
                         }
                     }
                 },
+                "machineMemoryBytes": {
+                    "type": "integer"
+                },
                 "memoryLimitBytes": {
                     "type": "integer"
                 },
                 "memoryUsedBytes": {
-                    "description": "Resident memory against the container's limit (0: none).",
+                    "description": "Resident memory against what the container may use (0: no limit).",
                     "type": "integer"
                 },
                 "readsCompressed": {

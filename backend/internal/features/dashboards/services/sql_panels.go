@@ -49,11 +49,13 @@ func normalizeSQLPanel(panel *dashboards_models.Panel) error {
 // executeSQLPanelQuery runs the panel's SQL through SQL mode's executor (its
 // sandbox, timeouts and row cap) over the request's window. The panel's query
 // is a pre-filter: its "logs" table holds only the logs it matches, so a
-// panel over one service doesn't load the whole project.
+// panel over one service doesn't load the whole project. threads caps its
+// sandbox (0: as SQL mode's).
 func (s *DashboardService) executeSQLPanelQuery(
 	ctx context.Context,
 	projectID uuid.UUID,
 	request *dashboards_dto.PanelQueryRequestDTO,
+	threads int,
 ) (*dashboards_dto.PanelQueryResponseDTO, error) {
 	response, err := logs_core.GetLogCoreRepository().ExecuteSQLQueryContext(ctx, projectID,
 		&logs_core.ExecuteSQLQueryRequestDTO{
@@ -61,6 +63,7 @@ func (s *DashboardService) executeSQLPanelQuery(
 			TimeRange:  request.TimeRange,
 			ScanBudget: config.GetEnv().QueryMaxScanBytes,
 			Filter:     request.Panel.Query,
+			Threads:    threads,
 		})
 	if err != nil {
 		return nil, panelQueryError(err)

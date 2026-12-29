@@ -12,6 +12,10 @@ import (
 	"github.com/google/uuid"
 )
 
+// warmSQLThreads: a pass runs for up to half of every step, and on more
+// threads its SQL panels slowed the ingest of the replica they ran on.
+const warmSQLThreads = 1
+
 // sharedSources are the panel sources whose results replicas share
 // (resultcache): log panels have their own per-hour partition cache.
 var sharedSources = map[dashboards_models.PanelSource]bool{
@@ -45,7 +49,7 @@ func (s *DashboardService) sharedPanelQuery(
 				}
 				defer release()
 			}
-			return s.executeSharedPanel(ctx, projectID, shaped)
+			return s.executeSharedPanel(ctx, projectID, shaped, 0)
 		})
 }
 
@@ -59,17 +63,19 @@ func (s *DashboardService) warmSharedPanel(
 		func(ctx context.Context) (*dashboards_dto.PanelQueryResponseDTO, error) {
 			started := time.Now().UTC()
 			defer func() { took = time.Since(started) }()
-			return s.executeSharedPanel(ctx, projectID, shaped)
+			return s.executeSharedPanel(ctx, projectID, shaped, warmSQLThreads)
 		})
 	return took, err
 }
 
+// executeSharedPanel: sqlThreads caps a SQL panel (0: as SQL mode's); span
+// and metric panels run on the queriers' shared databases, with their threads.
 func (s *DashboardService) executeSharedPanel(
-	ctx context.Context, projectID uuid.UUID, shaped *dashboards_dto.PanelQueryRequestDTO,
+	ctx context.Context, projectID uuid.UUID, shaped *dashboards_dto.PanelQueryRequestDTO, sqlThreads int,
 ) (*dashboards_dto.PanelQueryResponseDTO, error) {
 	switch shaped.Panel.EffectiveSource() {
 	case dashboards_models.PanelSourceLogsSQL:
-		return s.executeSQLPanelQuery(ctx, projectID, shaped)
+		return s.executeSQLPanelQuery(ctx, projectID, shaped, sqlThreads)
 	case dashboards_models.PanelSourceSpans:
 		return s.executeSpanPanelQuery(ctx, projectID, shaped)
 	default:

@@ -18,7 +18,7 @@ import (
 // a query job: only for a tools/call that sends a progressToken, which is
 // then answered as an SSE stream - a JSON response can't carry them.
 
-// progressStepSeconds splits a 20 s wait into polls, one notification each.
+// progressStepSeconds splits the wait into polls, one notification each.
 const progressStepSeconds = 4
 
 type progressKey struct{}

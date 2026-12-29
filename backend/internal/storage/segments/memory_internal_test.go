@@ -3,6 +3,7 @@ package segments
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -32,6 +33,43 @@ func Test_HandleMemoryLimit_ReadsTheContainerLimit(t *testing.T) {
 	}
 	cgroupLimitFiles = []string{filepath.Join(dir, "missing")}
 	require.Empty(t, HandleMemoryLimit(0.4), "no cgroup file: DuckDB's default")
+}
+
+// A pod with an 8 GiB limit on a 4 GiB machine sized itself for 8 GiB and was
+// evicted.
+func Test_ContainerMemoryLimit_LimitOverTheMachine_FollowsTheMachine(t *testing.T) {
+	const gib = int64(1) << 30
+	dir := t.TempDir()
+	originalLimits, originalMemInfo := cgroupLimitFiles, memInfoFile
+	t.Cleanup(func() { cgroupLimitFiles, memInfoFile = originalLimits, originalMemInfo })
+	limitFile, memInfo := filepath.Join(dir, "memory.max"), filepath.Join(dir, "meminfo")
+	cgroupLimitFiles, memInfoFile = []string{limitFile}, memInfo
+	cases := []struct {
+		name, limit string
+		machine     int64
+		want        int64
+		over        bool
+	}{
+		{"limit over the machine", "8589934592", 4 * gib, 3 * gib, true},
+		{"over a large machine: at most 4 GiB kept free", "137438953472", 64 * gib, 60 * gib, true},
+		{"limit under the machine", "4294967296", 16 * gib, 4 * gib, false},
+		{"limit is the machine", "4294967296", 4 * gib, 4 * gib, false},
+		{"no limit", "max", 4 * gib, 0, false},
+	}
+	for _, tc := range cases {
+		require.NoError(t, os.WriteFile(limitFile, []byte(tc.limit+"\n"), 0o644))
+		content := fmt.Sprintf("MemTotal:       %d kB\nMemFree:          123456 kB\n", tc.machine>>10)
+		require.NoError(t, os.WriteFile(memInfo, []byte(content), 0o644))
+
+		require.Equal(t, tc.want, ContainerMemoryLimit(), tc.name)
+		_, machine, over := LimitOverMachine()
+		require.Equal(t, tc.machine, machine, tc.name)
+		require.Equal(t, tc.over, over, tc.name)
+	}
+
+	require.NoError(t, os.WriteFile(limitFile, []byte("8589934592\n"), 0o644))
+	memInfoFile = filepath.Join(dir, "missing")
+	require.Equal(t, 8*gib, ContainerMemoryLimit(), "the machine's memory is unknown")
 }
 
 func Test_MemoryLimitBytes_ReadsSizesTheWayDuckDBDoes(t *testing.T) {

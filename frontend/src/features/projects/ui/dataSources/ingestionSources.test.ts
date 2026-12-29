@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { IngestionHealth, IngestionSource } from '../../../../entity/projects';
-import { filterSources, healthCounts, needingAttention } from './ingestionSources';
+import { cutNote, filterSources, healthCounts, needingAttention } from './ingestionSources';
 
 const source = (
   name: string,
@@ -32,7 +32,23 @@ const sources = [
 
 describe('ingestion sources', () => {
   it('counts sources per health', () => {
-    expect(healthCounts(sources)).toEqual({ sending: 2, quiet: 1, stopped: 2 });
+    expect(healthCounts({ sources })).toEqual({ sending: 2, quiet: 1, stopped: 2 });
+  });
+
+  it('counts and names the sources a long list leaves out', () => {
+    const status = {
+      sources,
+      truncated: true,
+      generatedAt: '2026-11-18T10:00:00Z',
+      quietAfterMinutes: 5,
+      stoppedAfterHours: 24,
+      rateWindowMinutes: 15,
+    };
+    const totals = { sending: 2, quiet: 1430, stopped: 2 };
+    expect(healthCounts({ ...status, totals })).toEqual(totals);
+    expect(cutNote({ ...status, totals })).toBe('Listed: 1 of 1,430 quiet sources.');
+    expect(cutNote(status)).toBe('Showing the most active sources only.');
+    expect(cutNote({ ...status, totals, truncated: false })).toBeUndefined();
   });
 
   it('lists stopped first, then quiet, most recently lost first', () => {

@@ -387,43 +387,47 @@ func (s *LogCleanupBackgroundService) enforceAllProjectsRetention() error {
 
 	cleanupFailures := 0
 	processedProjects := 0
-	totalCleaned := 0
+	segmentsDeleted := 0
 
 	for _, project := range projects {
 		days := project.EffectiveRetentionDays(
 			projects_services.PolicyOf(policies, project.ID, projects_models.SignalLogs))
 		if days > 0 {
-			if err := s.enforceLogRetention(project.ID, days); err != nil {
+			deleted, err := s.enforceLogRetention(project.ID, days)
+			segmentsDeleted += deleted
+			if err != nil {
 				cleanupFailures++
 				s.logger.Error("Failed to enforce retention for project",
 					slog.String("projectId", project.ID.String()),
 					slog.String("error", err.Error()))
-			} else {
-				totalCleaned++
 			}
 		}
 		processedProjects++
 	}
 
-	if err := s.enforceAIContentRetention(projects); err != nil {
+	deleted, err := s.enforceAIContentRetention(projects)
+	segmentsDeleted += deleted
+	if err != nil {
 		cleanupFailures++
 		s.logger.Error("Failed to enforce AI content retention", slog.String("error", err.Error()))
 	}
 
-	if err := s.enforceRUMRetention(time.Now().UTC()); err != nil {
+	deleted, err = s.enforceRUMRetention(time.Now().UTC())
+	segmentsDeleted += deleted
+	if err != nil {
 		cleanupFailures++
 		s.logger.Error("Failed to enforce RUM retention", slog.String("error", err.Error()))
 	}
 
 	// Routine passes log at debug; a pass that deleted data stays visible.
 	logRetention := s.logger.Debug
-	if totalCleaned > 0 {
+	if segmentsDeleted > 0 {
 		logRetention = s.logger.Info
 	}
 	logRetention("Retention cleanup completed",
 		slog.Int("processedProjects", processedProjects),
 		slog.Int("cleanupFailures", cleanupFailures),
-		slog.Int("projectsCleaned", totalCleaned))
+		slog.Int("segmentsDeleted", segmentsDeleted))
 
 	if cleanupFailures > 0 {
 		return fmt.Errorf("retention cleanup failed for %d projects", cleanupFailures)
@@ -434,14 +438,14 @@ func (s *LogCleanupBackgroundService) enforceAllProjectsRetention() error {
 
 // enforceAIContentRetention keeps prompts and responses only for each
 // project's content retention (aicontent), shorter than its logs'.
-func (s *LogCleanupBackgroundService) enforceAIContentRetention(projects []*projects_models.Project) error {
+func (s *LogCleanupBackgroundService) enforceAIContentRetention(projects []*projects_models.Project) (int, error) {
 	repository, ok := logs_core.LookupAIContentRepository()
 	if !ok {
-		return nil
+		return 0, nil
 	}
 	days, err := aicontent.RetentionDays()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	// Few projects keep content: look only at those with a segment older than
 	// the shortest retention, instead of a query per project every cycle.
@@ -449,16 +453,16 @@ func (s *LogCleanupBackgroundService) enforceAIContentRetention(projects []*proj
 	var withContent []uuid.UUID
 	if err := storage.GetDb().Raw("SELECT DISTINCT project_id FROM stream_segments WHERE stream = ? AND min_time < ?",
 		logs_core.StreamAIContent, now.AddDate(0, 0, -1)).Scan(&withContent).Error; err != nil {
-		return fmt.Errorf("failed to list projects with AI content: %w", err)
+		return 0, fmt.Errorf("failed to list projects with AI content: %w", err)
 	}
 	if len(withContent) == 0 {
-		return nil
+		return 0, nil
 	}
 	hasContent := make(map[uuid.UUID]bool, len(withContent))
 	for _, id := range withContent {
 		hasContent[id] = true
 	}
-	failures := 0
+	deleted, failures := 0, 0
 	for _, project := range projects {
 		if !hasContent[project.ID] {
 			continue
@@ -467,45 +471,49 @@ func (s *LogCleanupBackgroundService) enforceAIContentRetention(projects []*proj
 		if !ok {
 			keep = aicontent.DefaultContentRetentionDays
 		}
-		if err := repository.DeleteOldLogs(project.ID, now.AddDate(0, 0, -keep)); err != nil {
+		count, err := repository.DeleteOldLogs(project.ID, now.AddDate(0, 0, -keep))
+		deleted += count
+		if err != nil {
 			failures++
 			s.logger.Error("Failed to delete old AI content",
 				slog.String("projectId", project.ID.String()), slog.String("error", err.Error()))
 		}
 	}
 	if failures > 0 {
-		return fmt.Errorf("AI content retention failed for %d projects", failures)
+		return deleted, fmt.Errorf("AI content retention failed for %d projects", failures)
 	}
-	return nil
+	return deleted, nil
 }
 
 // enforceRUMRetention keeps visitors' events for rum_core.RawRetentionDays, or
 // the organization plan's days when that is shorter. A project's own log
 // retention doesn't apply: it is often longer, or unlimited.
-func (s *LogCleanupBackgroundService) enforceRUMRetention(now time.Time) error {
+func (s *LogCleanupBackgroundService) enforceRUMRetention(now time.Time) (int, error) {
 	repository, ok := logs_core.LookupRUMRepository()
 	if !ok {
-		return nil
+		return 0, nil
 	}
 	days := orgplan.Stricter(rum_core.RawRetentionDays, orgplan.Current().MaxLogsLifeDays)
 	cutoff := now.AddDate(0, 0, -days)
 	var expired []uuid.UUID
 	if err := storage.GetDb().Raw("SELECT DISTINCT project_id FROM stream_segments WHERE stream = ? AND max_time < ?",
 		logs_core.StreamRUM, cutoff).Scan(&expired).Error; err != nil {
-		return fmt.Errorf("failed to list projects with expired RUM events: %w", err)
+		return 0, fmt.Errorf("failed to list projects with expired RUM events: %w", err)
 	}
-	failures := 0
+	deleted, failures := 0, 0
 	for _, projectID := range expired {
-		if err := repository.DeleteOldLogs(projectID, cutoff); err != nil {
+		count, err := repository.DeleteOldLogs(projectID, cutoff)
+		deleted += count
+		if err != nil {
 			failures++
 			s.logger.Error("Failed to delete old RUM events",
 				slog.String("projectId", projectID.String()), slog.String("error", err.Error()))
 		}
 	}
 	if failures > 0 {
-		return fmt.Errorf("RUM retention failed for %d projects", failures)
+		return deleted, fmt.Errorf("RUM retention failed for %d projects", failures)
 	}
-	return nil
+	return deleted, nil
 }
 
 // enforceProjectQuotas deletes the project's oldest log segments over its
@@ -550,24 +558,27 @@ func (s *LogCleanupBackgroundService) enforceProjectQuotas(
 	return err
 }
 
-func (s *LogCleanupBackgroundService) enforceLogRetention(projectID uuid.UUID, maxLifeDays int) error {
+func (s *LogCleanupBackgroundService) enforceLogRetention(projectID uuid.UUID, maxLifeDays int) (int, error) {
 	if maxLifeDays <= 0 {
-		return nil
+		return 0, nil
 	}
 
 	cutoffTime := time.Now().UTC().AddDate(0, 0, -maxLifeDays)
 
+	deleted := 0
 	rum, _ := logs_core.LookupRUMRepository()
 	for _, repository := range logs_core.GetAllRepositories() {
 		if repository == rum {
 			continue // enforceRUMRetention
 		}
-		if err := repository.DeleteOldLogs(projectID, cutoffTime); err != nil {
-			return fmt.Errorf("failed to delete old logs: %w", err)
+		count, err := repository.DeleteOldLogs(projectID, cutoffTime)
+		deleted += count
+		if err != nil {
+			return deleted, fmt.Errorf("failed to delete old logs: %w", err)
 		}
 	}
 
-	return nil
+	return deleted, nil
 }
 
 func ownedProject(projectID uuid.UUID) bool {

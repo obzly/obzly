@@ -8,6 +8,7 @@ export interface ServiceImpact {
 
 export interface SessionImpact {
   sessionId: string;
+  // The window counted: at most the last 24 h of the incident.
   windowStart: string;
   windowEnd: string;
   services: ServiceImpact[];

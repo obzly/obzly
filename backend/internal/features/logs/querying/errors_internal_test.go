@@ -1,6 +1,7 @@
 package logs_querying
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"testing"
@@ -28,4 +29,15 @@ func Test_ErrorResponse_MemoryErrors_AnswerRetryOrNarrowNotServerError(t *testin
 
 	invalid, _ := controller.errorResponse(fmt.Errorf("invalid query: Binder Error: no such column"))
 	require.Equal(t, http.StatusBadRequest, invalid)
+}
+
+func Test_ErrorResponse_StatementNamingOurErrors_IsStillABadRequest(t *testing.T) {
+	controller := &LogQueryController{}
+
+	invalid, _ := controller.errorResponse(errors.New("invalid query: Parser Error: syntax error at or near \"GRUP\"" +
+		"\n\nLINE 1: ... WHERE message LIKE '%insufficient permissions%' GRUP BY level"))
+	require.Equal(t, http.StatusBadRequest, invalid)
+
+	refused, _ := controller.errorResponse(errors.New("insufficient permissions to query project logs"))
+	require.Equal(t, http.StatusForbidden, refused)
 }

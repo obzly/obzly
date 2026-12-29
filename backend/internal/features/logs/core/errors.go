@@ -52,4 +52,10 @@ const (
 	ErrorQueryTimeout             = "QUERY_TIMEOUT"
 	ErrorQueryTooComplex          = "QUERY_TOO_COMPLEX"
 	ErrorMissingTimeRangeTo       = "MISSING_TIME_RANGE_TO"
+
+	// Why a query job wasn't started, so a caller knows whether waiting helps:
+	// it does for the first and the last, not for the kept results.
+	ErrorTooManyQueryJobs = "TOO_MANY_QUERY_JOBS"
+	ErrorQueryResultQuota = "QUERY_RESULT_QUOTA"
+	ErrorServerRestarting = "SERVER_RESTARTING"
 )

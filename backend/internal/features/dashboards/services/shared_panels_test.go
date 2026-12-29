@@ -153,3 +153,43 @@ func Test_WarmSharedPanel_ReportsHowLongItRanHere(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, took)
 }
+
+// threadsRepository records the thread cap of each SQL statement.
+type threadsRepository struct {
+	logs_core.LogRepository
+	threads []int
+}
+
+func (r *threadsRepository) ExecuteSQLQueryContext(
+	_ context.Context, _ uuid.UUID, request *logs_core.ExecuteSQLQueryRequestDTO,
+) (*logs_core.SQLQueryResponseDTO, error) {
+	r.threads = append(r.threads, request.Threads)
+	return &logs_core.SQLQueryResponseDTO{}, nil
+}
+
+// A Keep fast pass took every CPU of the replica it ran on, and ingest there
+// slowed down; a panel someone opens keeps the usual threads.
+func Test_WarmSharedPanel_SQLPanel_RunsOnOneThreadUnlikeAnOpenedOne(t *testing.T) {
+	repository := &threadsRepository{}
+	logs_core.SetRepository(repository)
+	t.Cleanup(func() { logs_core.SetRepository(nil) })
+	s := &DashboardService{
+		results:           resultcache.New(cache.GetCache()),
+		panelQueryLimiter: querylimit.New(cache.GetCache(), "panel", 12, time.Second),
+		sqlLimiter:        logs_querying.NewSQLProjectLimiter(querylimit.NewSlots(cache.GetCache(), 0), time.Second),
+	}
+	to := time.Now().UTC()
+	from := to.Add(-time.Hour)
+	request := &dashboards_dto.PanelQueryRequestDTO{
+		Panel: dashboards_models.Panel{Type: dashboards_models.PanelTypeTable,
+			Source: dashboards_models.PanelSourceLogsSQL, SQL: "SELECT 1"},
+		TimeRange: &logs_core.TimeRangeDTO{From: &from, To: &to},
+	}
+
+	_, err := s.warmSharedPanel(context.Background(), uuid.New(), request)
+	require.NoError(t, err)
+	_, err = s.sharedPanelQuery(context.Background(), uuid.New(), request, uuid.New())
+	require.NoError(t, err)
+
+	assert.Equal(t, []int{1, 0}, repository.threads)
+}
