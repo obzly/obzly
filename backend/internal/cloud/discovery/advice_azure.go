@@ -35,6 +35,9 @@ const azureIdleQuery = `resources
 | project id = tolower(id), name, type = tolower(type), location, subscriptionId,
   sku = tostring(sku.name), size = tostring(properties.diskSizeGB), created = tostring(properties.timeCreated)`
 
+// azureIdleTypes are the types azureIdleQuery looks at.
+var azureIdleTypes = []string{"microsoft.compute/disks", "microsoft.network/publicipaddresses"}
+
 type azureIdleRow struct {
 	ID             string `json:"id"`
 	Name           string `json:"name"`
@@ -516,19 +519,28 @@ func (a *azureAdvice) checks(ctx context.Context) {
 	if !ok {
 		state, reason := spec.AdviceError, "the idle resources query failed"
 		if result := t.result(); result.State == spec.UseNeedsPermission {
-			state, reason = spec.AdviceNeedsPermission, "Reader role"
+			state, reason = spec.AdviceNeedsPermission, azureReaderRole
 		} else if errs := t.errorList(); len(errs) > 0 {
 			reason = errs[0]
 		}
 		a.c.section(spec.AdviceChecks, state, reason)
 		return
 	}
-	// Only the subscriptions the identity can still read count as checked.
-	readable, ok := azureGraph[azureSubscriptionRow](ctx, a.connection, a.options, a.token, azureSubscriptionsQuery,
-		maxAzureResources, t)
-	if ok && len(rows) < maxAzureResources {
-		for _, subscription := range readable {
-			a.c.readAll(spec.AdviceChecks, subscription.SubscriptionID, nil)
+	// Only the subscriptions the identity can still read count as checked: elsewhere a disk that isn't
+	// found would look deleted, and its saving made.
+	ids, ok := azureSubscriptions(ctx, a.connection, a.options, a.token, t)
+	switch {
+	case ok && len(ids) == 0:
+		a.c.section(spec.AdviceChecks, spec.AdviceNeedsPermission, azureReaderRole)
+	case ok && len(rows) < maxAzureResources:
+		unreadable := azureUnreadable(ctx, a.options, a.token, azureEach(ids, azureIdleTypes))
+		for _, id := range ids {
+			if err := unreadable[id].err; err != nil {
+				state, reason := azureAccessAdvice(err)
+				a.c.failed(id, spec.AdviceChecks, state, reason)
+				continue
+			}
+			a.c.readAll(spec.AdviceChecks, id, nil)
 		}
 	}
 	for _, row := range rows {

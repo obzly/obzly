@@ -129,7 +129,9 @@ func Test_CheckHealthAzure_AnEmptyAnswer_DeletesNothing(t *testing.T) {
 
 	result := CheckHealth(context.Background(), connection,
 		[]Resource{{Provider: spec.ProviderAzure, Type: "azure_virtual_machine", ID: "/vm-1"}}, options)
-	require.Empty(t, result.Resources)
+	require.Len(t, result.Resources, 1)
+	require.NotZero(t, result.Resources[0].UnreadSince)
+	require.Equal(t, spec.UseNeedsPermission, result.Scan.Uses[spec.UseInventory].State)
 	require.Empty(t, result.Gone, "the identity may have lost its access")
 	require.Empty(t, Discover(context.Background(), connection, options).Reads)
 }

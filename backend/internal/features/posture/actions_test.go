@@ -220,3 +220,16 @@ func Test_PostureActions_LinkOnlyCostRecommendationsReadLately(t *testing.T) {
 	require.Len(t, links, 1)
 	assert.Equal(t, "fresh", links[0].Key)
 }
+
+func Test_CoverageText_NamesTheAzureRoleTheSourceNeeds(t *testing.T) {
+	run := scopeRun{}
+	run.Provider, run.ConnectionName, run.Result = spec.ProviderAzure, "Fabrikam", spec.PostureRunNeedsPermission
+	for source, role := range map[string]string{
+		spec.PostureSourceNative: "Security Reader", spec.PostureSourceBaseline: "Reader",
+	} {
+		run.Source = source
+		title, steps := coverageText(run)
+		assert.Equal(t, "Assign "+role+" to Fabrikam", title)
+		assert.Contains(t, steps[0], "--role \""+role+"\"")
+	}
+}

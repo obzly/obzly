@@ -79,6 +79,10 @@ func Test_CollectPosture_AzureAuto_UsesDefenderWhereItHasAssessments_AndTheBasel
 			Query         string   `json:"query"`
 			Subscriptions []string `json:"subscriptions"`
 		}
+		if strings.HasSuffix(r.URL.Path, "/Microsoft.Authorization/permissions") {
+			fmt.Fprint(w, azureReaderRoles)
+			return
+		}
 		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
 		switch {
 		case strings.HasPrefix(body.Query, "resourcecontainers"):

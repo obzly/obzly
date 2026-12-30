@@ -166,6 +166,8 @@ func Test_CollectAdvice_Azure_ReadsAdvisorPurchaseRecommendationsAndIdleResource
 				`{"value":[{"properties":{"currencyCode":"EUR","costWithoutBenefit":600,"commitmentGranularity":"Hourly",
 				"recommendationDetails":{"commitmentAmount":0.5,"savingsAmount":60,"savingsPercentage":10,"coveragePercentage":80,"averageUtilizationPercentage":95}}}]}`,
 			)
+		case strings.HasSuffix(r.URL.Path, "/Microsoft.Authorization/permissions"):
+			fmt.Fprint(w, azureReaderRoles)
 		case strings.HasSuffix(r.URL.Path, "/Microsoft.Capacity/reservations"):
 			w.WriteHeader(http.StatusForbidden)
 			fmt.Fprint(w, `{"error":{"code":"AuthorizationFailed","message":"no access"}}`)

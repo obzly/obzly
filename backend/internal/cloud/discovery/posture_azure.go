@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -105,15 +106,11 @@ func collectAzurePosture(
 	}
 	subscriptions := []string{connection.ScopeID}
 	if connection.Scope == "management_group" {
-		rows, ok := azureGraph[azureSubscriptionRow](ctx, connection, options, token, azureSubscriptionsQuery,
-			maxAzureResources, t)
+		listed, ok := azureSubscriptions(ctx, connection, options, token, t)
 		if !ok {
 			return
 		}
-		subscriptions = subscriptions[:0]
-		for _, row := range rows {
-			subscriptions = append(subscriptions, row.SubscriptionID)
-		}
+		subscriptions = listed
 	}
 	// Resource Graph leaves out a subscription the identity lost access to without an error, so a
 	// management group's list doesn't say which ones are gone.
@@ -178,20 +175,33 @@ func collectAzurePosture(
 		types = append(types, kind)
 	}
 	slices.Sort(types)
+	// What isn't found passes, and closes its open findings, only where the identity could see it.
+	unreadable := map[string]azureUnread{}
+	if problem == nil {
+		unreadable = azureUnreadable(ctx, options, token,
+			azureEach(slices.Concat(needBaseline, recheck), slices.Sorted(maps.Keys(azureFactTypes))))
+	}
 	for _, subscription := range needBaseline {
+		problem := problem
+		if err := unreadable[subscription].err; err != nil {
+			t.azureAccess(err)
+			problem = &postureProblem{result: spec.PostureRunError, reason: firstLine(err.Error())}
+			if errors.Is(err, errAzureReaderMissing) {
+				problem = &postureProblem{result: spec.PostureRunNeedsPermission, reason: azureReaderMissing}
+			}
+		}
 		runs, findings := baselineScope(spec.ProviderAzure, subscription, spec.GlobalRegion, types,
 			facts[subscription], problem)
 		c.add(runs, findings)
 		c.cover(subscription, spec.GlobalRegion, spec.PostureSourceBaseline)
 	}
 	// Defender names its controls differently, so it says nothing about what the baseline found before
-	// it was on: that is looked at again. Resource Graph leaves out what the identity can't read
-	// without an error, so nothing found says nothing.
+	// it was on: that is looked at again.
 	if problem != nil || ctx.Err() != nil {
 		return
 	}
 	for _, subscription := range recheck {
-		if len(facts[subscription]) > 0 {
+		if unreadable[subscription].err == nil {
 			runs, findings := baselineScope(spec.ProviderAzure, subscription, spec.GlobalRegion, types,
 				facts[subscription], nil)
 			c.recheck(runs, findings)

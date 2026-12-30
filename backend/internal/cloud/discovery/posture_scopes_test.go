@@ -260,6 +260,14 @@ func Test_CollectPosture_Azure_ReadsUnhealthyPerSubscription_AndNamesResourcesOu
 				SkipToken string `json:"$skipToken"`
 			} `json:"options"`
 		}
+		if strings.HasSuffix(r.URL.Path, "/Microsoft.Authorization/permissions") {
+			if strings.Contains(r.URL.Path, "/sub-small/") {
+				fmt.Fprint(w, azureSecurityReaderRoles)
+				return
+			}
+			fmt.Fprint(w, azureReaderRoles)
+			return
+		}
 		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
 		switch {
 		case strings.HasPrefix(body.Query, "resourcecontainers"):
@@ -303,7 +311,7 @@ func Test_CollectPosture_Azure_ReadsUnhealthyPerSubscription_AndNamesResourcesOu
 	require.NotNil(t, recheck)
 	require.Len(t, recheck.Runs, 2, "a standard each")
 	for _, run := range recheck.Runs {
-		assert.Equal(t, "sub-big", run.Account, "nothing listed in sub-small: maybe not readable, so no pass")
+		assert.Equal(t, "sub-big", run.Account, "sub-small isn't readable, so no pass")
 	}
 	assert.Equal(t, []string{"azure-storage-no-public-blob@/subscriptions/sub-big/storageaccounts/contoso"},
 		controlsOf(recheck.Findings))

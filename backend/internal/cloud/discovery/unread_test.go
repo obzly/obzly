@@ -135,8 +135,12 @@ func Test_CheckHealthAzure_RefusedToken_MarksEverything(t *testing.T) {
 
 func Test_CheckHealthAzure_ASubscriptionThatVanished_IsntDeleted(t *testing.T) {
 	azure := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"access_token":"arm-token","data":[{"id":"/vm-1","name":"vm-1",
-			"type":"Microsoft.Compute/virtualMachines","subscriptionId":"333"}]}`))
+		if strings.HasPrefix(r.URL.Path, "/subscriptions/444/") {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		_, _ = w.Write([]byte(`{"access_token":"arm-token","value":[{"actions":["*/read"]}],"data":[{"id":"/vm-1",
+			"name":"vm-1","type":"Microsoft.Compute/virtualMachines","subscriptionId":"333"}]}`))
 	}))
 	defer azure.Close()
 	known := func(subscription, id string) Resource {
@@ -150,6 +154,8 @@ func Test_CheckHealthAzure_ASubscriptionThatVanished_IsntDeleted(t *testing.T) {
 
 	require.Len(t, result.Gone, 1, "the identity may have lost the other subscription")
 	require.Equal(t, "/vm-2", result.Gone[0].ID)
+	require.NotZero(t, resourcesByID(result.Resources)["/vm-3"].UnreadSince)
+	require.Equal(t, spec.UseOK, result.Scan.Uses[spec.UseInventory].State)
 }
 
 func Test_CheckHealthAzure_PastTheLimit_IsntDeleted(t *testing.T) {

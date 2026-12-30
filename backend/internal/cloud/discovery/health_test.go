@@ -134,6 +134,10 @@ func Test_CheckHealthAzure_ReadsAvailability_ForKnownResources(t *testing.T) {
 	defer imds.Close()
 	vm := "/subscriptions/333/resourcegroups/web/providers/microsoft.compute/virtualmachines/vm-1"
 	management := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/Microsoft.Authorization/permissions") {
+			fmt.Fprint(w, azureReaderRoles)
+			return
+		}
 		var body struct {
 			Query string `json:"query"`
 		}
@@ -159,6 +163,7 @@ func Test_CheckHealthAzure_ReadsAvailability_ForKnownResources(t *testing.T) {
 	}, known, Options{AzureIMDS: imds.URL, AzureManagement: management.URL})
 
 	require.Len(t, result.Resources, 1)
+	require.Len(t, result.Gone, 1)
 	require.Equal(t, HealthDegraded, result.Resources[0].Health)
 	require.Equal(t, spec.UseOK, result.Scan.Uses[spec.UseInventory].State)
 }

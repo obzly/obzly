@@ -1343,6 +1343,11 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
     status and the posture Coverage tab name them, and the connection no longer shows "needs permission" because of them. Until the probes run v1.3.11,
     "Cloud posture not read" can fire for these regions.
   - **Azure recommendations** failed with an error 400 in earlier versions. They appear at the first refresh.
+  - **Azure without the Reader role:** what isn't found any more counts as deleted, done or fixed only where
+    the identity can read those resources. Before, taking Reader away or narrowing it marked disk and public
+    IP recommendations as done, closed the baseline's posture findings and removed resources from the
+    inventory. The inventory (when nothing is found), the idle checks and posture now name the missing
+    "Reader role": assign it again. A resource group's Reader isn't enough for the idle checks and posture.
   - **Alert rules on installs with separate `worker` pods:** log, trace and metric rules now count every row
     Obzly has accepted, also those still in the ingest buffer. Before, a short window could miss a quiet
     project's data, or fire because "nothing arrived". Once **all** workers run v1.3.11, rules no longer need a

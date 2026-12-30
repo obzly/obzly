@@ -590,8 +590,13 @@ func coverageText(run scopeRun) (string, []string) {
 				"read actions posture uses.",
 		}
 	case run.Result == spec.PostureRunNeedsPermission:
-		return "Assign Security Reader to " + run.ConnectionName, []string{
-			"az role assignment create --role \"Security Reader\" --assignee <the connection's client ID> " +
+		// The baseline reads the resources themselves, Defender only its own assessments.
+		role := "Security Reader"
+		if run.Source == spec.PostureSourceBaseline {
+			role = "Reader"
+		}
+		return "Assign " + role + " to " + run.ConnectionName, []string{
+			"az role assignment create --role \"" + role + "\" --assignee <the connection's client ID> " +
 				"--scope /subscriptions/<subscription>",
 		}
 	}

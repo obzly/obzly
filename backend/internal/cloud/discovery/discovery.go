@@ -142,14 +142,6 @@ func CheckHealth(ctx context.Context, connection spec.CloudConnection, known []R
 		restoreUnread(known, result.Resources)
 	}
 	result.Gone = goneSince(known, resources)
-	if connection.Provider == spec.ProviderAzure {
-		// Azure leaves out a subscription the identity lost access to.
-		answered := map[string]bool{}
-		for _, resource := range resources {
-			answered[resource.AccountID] = true
-		}
-		result.Gone = slices.DeleteFunc(result.Gone, func(r Resource) bool { return !answered[r.AccountID] })
-	}
 	return result
 }
 

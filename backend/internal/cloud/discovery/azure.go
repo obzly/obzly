@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -121,8 +122,25 @@ func discoverAzure(ctx context.Context, connection spec.CloudConnection, options
 		t.call("listing", fmt.Errorf("stopped at %d resources", len(rows)), false)
 	}
 	if ok && len(rows) < limit {
-		for _, id := range slices.Sorted(maps.Keys(subscriptions)) {
-			t.read(Read{AccountID: id})
+		accounts := slices.Sorted(maps.Keys(subscriptions))
+		if len(rows) == 0 {
+			accounts, _ = azureSubscriptions(ctx, connection, options, token, t)
+		}
+		most := maxReads
+		if options.Sample {
+			// Its reads aren't used; one tells whether the role is there.
+			most = 1
+		}
+		accounts = accounts[:min(len(accounts), most)]
+		unreadable := azureUnreadable(ctx, options, token, azureEach(accounts, types))
+		for _, id := range accounts {
+			err := unreadable[id].err
+			if err == nil {
+				t.read(Read{AccountID: id})
+			} else if len(rows) == 0 || !errors.Is(err, errAzureReaderMissing) {
+				// A narrower role that finds something is a choice; finding nothing needs a reason.
+				t.azureAccess(err)
+			}
 		}
 	}
 	return resources
@@ -172,15 +190,34 @@ func healthAzure(
 		availability[status.ID] = azureAvailability[status.Availability]
 	}
 
+	// Only where the identity can still read them are those not found gone.
+	missing := map[string][]string{}
+	for _, resource := range known {
+		if name, checked := graphTypes[resource.Type]; checked && len(rows) < maxAzureResources {
+			if _, found := current[resource.ID]; !found {
+				if !slices.Contains(missing[resource.AccountID], name) {
+					missing[resource.AccountID] = append(missing[resource.AccountID], name)
+				}
+			}
+		}
+	}
+	unreadable := azureUnreadable(ctx, options, token, missing)
+	for _, unread := range unreadable {
+		if len(rows) == 0 || !errors.Is(unread.err, errAzureReaderMissing) {
+			t.azureAccess(unread.err)
+		}
+	}
+
 	out := make([]Resource, 0, len(known))
 	for _, resource := range known {
-		if _, checked := graphTypes[resource.Type]; !checked {
+		name, checked := graphTypes[resource.Type]
+		if !checked {
 			out = append(out, resource)
 			continue
 		}
 		found, ok := current[resource.ID]
-		if !ok && len(rows) >= maxAzureResources {
-			// It may just be past the limit.
+		if !ok && (len(rows) >= maxAzureResources || slices.Contains(unreadable[resource.AccountID].types, name)) {
+			// It may just be past the limit, or not readable any more.
 			out = append(out, markUnread([]Resource{resource})...)
 			continue
 		}
@@ -229,7 +266,7 @@ func azureGraph[T any](
 		}
 		status, err := azureJSON(ctx, options.HTTP, http.MethodPost, endpoint, token, body, &page)
 		if status == http.StatusForbidden || status == http.StatusUnauthorized {
-			t.call("Reader role", err, true)
+			t.call(azureReaderRole, err, true)
 			return rows, false
 		}
 		if !t.call("Microsoft.ResourceGraph/resources/read", err, false) {
