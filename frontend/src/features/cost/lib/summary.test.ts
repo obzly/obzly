@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
 
 import type { CostBudget, CostRecommendation, ExploreResponse } from '../../../entity/cost';
-import type { PostureAction, PostureSummary } from '../../../entity/posture';
+import type { PostureAction, PostureSummary, TrendPeriod } from '../../../entity/posture';
 import {
+  anomalyRise,
   basisForecast,
   basisTotals,
   commitmentCoverage,
@@ -78,15 +79,21 @@ describe('basisTotals', () => {
     ],
   };
 
-  it('adds up this month and the same days of last month, stacked by provider', () => {
+  it('adds up this month, stacked by provider', () => {
     const totals = basisTotals(explore, 'USD', '2026-11-02', new Set(['2026-11-02']))!;
     expect(totals.monthToDate).toBe(65);
-    expect(totals.sameDaysLastMonth).toBe(30);
+    expect(totals.compared).toBeUndefined();
     expect(totals.providers).toEqual(['aws', 'azure']);
     expect(totals.days).toEqual([
       { day: '2026-11-01', amounts: { aws: 20, azure: 5 }, total: 25, estimated: false },
       { day: '2026-11-02', amounts: { aws: 30, azure: 10 }, total: 40, estimated: true },
     ]);
+  });
+
+  it('compares with last month only up to the last complete day', () => {
+    const totals = basisTotals(explore, 'USD', '2026-11-02', new Set(), '2026-11-01')!;
+    expect(totals.monthToDate).toBe(65);
+    expect(totals.compared).toEqual({ monthToDate: 25, lastMonth: 15 });
   });
 
   it('has nothing for a currency it did not return', () => {
@@ -102,7 +109,7 @@ describe('basisForecast', () => {
 });
 
 describe('serviceRows', () => {
-  it('pairs this month with the same days of last month', () => {
+  it('shows the month so far, and the change over the complete days', () => {
     const now: ExploreResponse = {
       periods: [],
       currencies: [
@@ -128,30 +135,106 @@ describe('serviceRows', () => {
         },
       ],
     };
-    expect(serviceRows(now, before, 'USD')).toEqual([
-      { key: 'Amazon EC2', label: 'Amazon EC2', total: 120, change: 20 },
+    const complete: ExploreResponse = {
+      periods: [],
+      currencies: [
+        {
+          currency: 'USD',
+          rows: [{ key: 'Amazon EC2', values: [], total: 90 }],
+          totals: [],
+          total: 90,
+        },
+      ],
+    };
+    expect(serviceRows(now, { now: complete, before }, 'USD')).toEqual([
+      { key: 'Amazon EC2', label: 'Amazon EC2', total: 120, change: -10 },
       { key: 'Amazon S3', label: 'Amazon S3', total: 30, change: undefined },
     ]);
+    expect(serviceRows(now, undefined, 'USD')[0].change).toBeUndefined();
   });
 });
 
 describe('savings', () => {
   const items = [
-    recommendation({ key: 'a', monthlySavings: 300 }),
-    recommendation({ key: 'b', kind: 'idle', monthlySavings: 50, status: 'planned' }),
-    recommendation({ key: 'c', monthlySavings: null }),
-    recommendation({ key: 'd', currency: 'EUR', monthlySavings: 999 }),
-    recommendation({ key: 'e', status: 'done', expectedMonthly: 200, realizedMonthly: 150 }),
-    recommendation({ key: 'f', status: 'done', realizedMonthly: null }),
+    recommendation({ key: 'a', resourceKey: 'i-a', monthlySavings: 300 }),
+    recommendation({
+      key: 'b',
+      resourceKey: 'i-b',
+      kind: 'idle',
+      monthlySavings: 50,
+      status: 'planned',
+    }),
+    recommendation({ key: 'c', resourceKey: 'i-c', monthlySavings: null }),
+    recommendation({ key: 'd', resourceKey: 'i-d', currency: 'EUR', monthlySavings: 999 }),
+    recommendation({
+      key: 'e',
+      resourceKey: 'i-e',
+      status: 'done',
+      expectedMonthly: 200,
+      realizedMonthly: 150,
+    }),
+    recommendation({ key: 'f', resourceKey: 'i-f', status: 'done', realizedMonthly: null }),
   ];
 
-  it('adds up open savings in one currency, counting unpriced ones apart', () => {
+  it('adds up what is open in one currency, with planned and unpriced ones apart', () => {
     expect(openSavings(items, 'USD')).toEqual({
-      total: 350,
+      total: 300,
       count: 3,
       unknown: 1,
+      otherCurrency: 1,
+      planned: 50,
       topKind: 'rightsizing',
     });
+    const unpriced = recommendation({
+      key: 'n',
+      resourceKey: 'v',
+      currency: '',
+      monthlySavings: null,
+    });
+    expect(openSavings([unpriced], 'USD')).toMatchObject({
+      count: 1,
+      unknown: 1,
+      otherCurrency: 0,
+    });
+  });
+
+  it('counts a resource with two recommendations once, by the largest, and leaves stale ones out', () => {
+    const overlapping = [
+      ...items,
+      recommendation({ key: 'g', kind: 'idle', resourceKey: 'i-a', monthlySavings: 120 }),
+      recommendation({ key: 'h', resourceKey: 'i-h', monthlySavings: 5000, stale: true }),
+    ];
+    expect(openSavings(overlapping, 'USD')).toEqual({
+      total: 300,
+      count: 4,
+      unknown: 1,
+      otherCurrency: 1,
+      planned: 50,
+      topKind: 'rightsizing',
+    });
+    expect(nextActions(overlapping, [], 'USD').map((action) => action.item.key)).toEqual([
+      'a',
+      'c',
+    ]);
+  });
+
+  it('counts one measured drop once when two changes to a resource were done that day', () => {
+    const both = ['x', 'y'].map((key, index) =>
+      recommendation({
+        key,
+        status: 'done',
+        doneAt: '2026-11-02T10:00:00Z',
+        expectedMonthly: 200 - index * 50,
+        realizedMonthly: 180,
+      }),
+    );
+    expect(realizedSavings(both, 'USD')).toEqual({
+      realized: 180,
+      expected: 200,
+      measured: 1,
+    });
+    const later = { ...both[1], doneAt: '2026-12-20T10:00:00Z' };
+    expect(realizedSavings([both[0], later], 'USD').measured).toBe(2);
   });
 
   it('compares realized savings with what was expected', () => {
@@ -159,7 +242,6 @@ describe('savings', () => {
       realized: 150,
       expected: 200,
       measured: 1,
-      pending: 1,
     });
   });
 });
@@ -235,6 +317,14 @@ describe('topAnomaly', () => {
   });
 });
 
+describe('anomalyRise', () => {
+  it('says rises, drops and new spend', () => {
+    expect(anomalyRise({ expected: 100, actual: 150 })).toBe('+50%');
+    expect(anomalyRise({ expected: 200, actual: 0 })).toBe('−100%');
+    expect(anomalyRise({ expected: 0, actual: 300 })).toBe('new spend');
+  });
+});
+
 describe('commitmentCoverage', () => {
   it('weights by eligible spend when every row has it', () => {
     // 50% of 200 eligible and 80% of 500 eligible: 500 covered of 700.
@@ -299,27 +389,31 @@ describe('posture', () => {
     expect(rows[0].weekChange).toBe(2);
   });
 
-  it('compares open findings with the first trend period', () => {
-    expect(
-      severityChanges(summary, {
-        periods: [
-          {
-            key: '',
-            from: '',
-            to: '',
-            open: { critical: 3, high: 22 },
-            opened: 0,
-            resolved: 0,
-            scores: {},
-          },
-        ],
-      }),
-    ).toEqual([
-      { severity: 'critical', count: 4, change: 1 },
+  it("takes the change of open findings from the trend's two ends", () => {
+    const period = (open: TrendPeriod['open']): TrendPeriod => ({
+      key: '',
+      from: '',
+      to: '',
+      open,
+      opened: 0,
+      resolved: 0,
+      scores: {},
+    });
+    // The low finding is suppressed: the trend counts it, the summary doesn't.
+    const changes = severityChanges(summary, {
+      periods: [
+        period({ high: 22, low: 1 }),
+        period({ critical: 1 }),
+        period({ critical: 4, high: 19, low: 1 }),
+      ],
+    });
+    expect(changes).toEqual([
+      { severity: 'critical', count: 4, change: 4 },
       { severity: 'high', count: 19, change: -3 },
-      { severity: 'medium', count: 0, change: undefined },
-      { severity: 'low', count: 0, change: undefined },
+      { severity: 'medium', count: 0, change: 0 },
+      { severity: 'low', count: 0, change: 0 },
     ]);
+    expect(severityChanges(summary, undefined)[0].change).toBeUndefined();
   });
 });
 
@@ -345,10 +439,15 @@ describe('nextActions', () => {
   it('alternates the best cost and posture items', () => {
     const result = nextActions(
       [
-        recommendation({ key: 'small', monthlySavings: 10 }),
-        recommendation({ key: 'big', monthlySavings: 700 }),
-        recommendation({ key: 'unknown', monthlySavings: null }),
-        recommendation({ key: 'done', status: 'done', monthlySavings: 9999 }),
+        recommendation({ key: 'small', resourceKey: 'i-small', monthlySavings: 10 }),
+        recommendation({ key: 'big', resourceKey: 'i-big', monthlySavings: 700 }),
+        recommendation({ key: 'unknown', resourceKey: 'i-unknown', monthlySavings: null }),
+        recommendation({
+          key: 'done',
+          resourceKey: 'i-done',
+          status: 'done',
+          monthlySavings: 9999,
+        }),
       ],
       [action('low', 1), action('high', 9), action('dismissed', 99, { dismissed: true })],
       'USD',

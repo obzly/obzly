@@ -92,7 +92,8 @@ interface ListPanelProps {
   tag?: (row: WebAnalyticsRow) => { text: string; tone: TagTone } | undefined;
   note?: ReactNode;
   empty?: ReactNode;
-  onOpenRow?: (row: WebAnalyticsRow) => void;
+  /** Opens a row's requests in Logs; undefined for a row no search can find. */
+  openRow?: (row: WebAnalyticsRow) => (() => void) | undefined;
   onOpenAll?: () => void;
   csvName: string;
 }
@@ -110,7 +111,7 @@ export const ListPanel = ({
   tag,
   note,
   empty,
-  onOpenRow,
+  openRow,
   onOpenAll,
   csvName,
 }: ListPanelProps): JSX.Element => {
@@ -156,6 +157,7 @@ export const ListPanel = ({
           ))}
           {shown.map((row) => {
             const rowTag = tag?.(row);
+            const open = openRow?.(row);
             const body = (
               <>
                 <span
@@ -174,12 +176,12 @@ export const ListPanel = ({
               </>
             );
             return [
-              onOpenRow ? (
+              open ? (
                 <button
                   key={`${row.key}-label`}
                   type="button"
                   title="Open these requests in Logs"
-                  onClick={() => onOpenRow(row)}
+                  onClick={open}
                   className="flex min-w-0 cursor-pointer flex-col gap-1 border-0 bg-transparent p-0 text-left"
                 >
                   {body}

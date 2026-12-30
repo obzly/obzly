@@ -3,6 +3,7 @@ package segments
 import (
 	"context"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -27,6 +28,50 @@ type TailFile struct {
 	Path             string
 	MinTime, MaxTime time.Time
 }
+
+// TailRead is how a query that must not miss rows reads the pending ones: an
+// alert rule would take rows it can't see for silence.
+type TailRead struct {
+	// At is the time the query is about. Every row accepted by then is in a
+	// readable segment, or with Pending also in the tail.
+	At time.Time
+	// Pending: read the tail. Otherwise it is left out, also where other
+	// queries read it.
+	Pending bool
+	// Started is set by WithTailRead: the query lists its segments after it. A
+	// batch written to a segment and gone from the tail since may be in neither.
+	Started time.Time
+
+	missed atomic.Bool
+}
+
+type tailReadKey struct{}
+
+// WithTailRead makes the queries run with the returned context read as read
+// says. Use a new one for each try.
+func WithTailRead(ctx context.Context, read *TailRead) context.Context {
+	read.Started = time.Now()
+	return context.WithValue(ctx, tailReadKey{}, read)
+}
+
+// TailReadOf is ctx's TailRead, nil without one.
+func TailReadOf(ctx context.Context) *TailRead {
+	read, _ := ctx.Value(tailReadKey{}).(*TailRead)
+	return read
+}
+
+// Missed reports whether a query couldn't get every pending row, so its
+// result must not be used.
+func (r *TailRead) Missed() bool { return r != nil && r.missed.Load() }
+
+// onRequest is a tail only queries with a TailRead read.
+type onRequest struct{ TailSource }
+
+// OnRequest makes tail one that only queries with a TailRead read. Workers run
+// alert rules beside rollups, inventory and correlation, which wait for the
+// segments instead: with the tail they would read nearly every project's
+// pending batches from the brokers all the time.
+func OnRequest(tail TailSource) TailSource { return onRequest{tail} }
 
 // LateRowsMargin: a range that ended longer than this before the oldest
 // pending batch arrived is read without the tail (TailSource.MayHoldRows).
@@ -68,8 +113,9 @@ func AppendTail(
 	return files
 }
 
-// AppendTailNoting is AppendTail that also reports whether the tail could
-// give all of the project's rows that aren't in a readable segment yet.
+// AppendTailNoting is AppendTail that also reports whether files and the
+// segments hold all of the project's rows: those accepted so far, or by the
+// context's TailRead.At.
 func AppendTailNoting(
 	ctx context.Context,
 	tail TailSource,
@@ -79,7 +125,20 @@ func AppendTailNoting(
 	from, to time.Time,
 	files []ResolvedFile,
 ) (all []ResolvedFile, complete bool) {
-	if tail == nil || !tail.MayHoldRows(ctx, projectID, to) {
+	if tail == nil {
+		return files, true
+	}
+	read := TailReadOf(ctx)
+	if _, asksFirst := tail.(onRequest); read == nil && asksFirst {
+		return files, false
+	}
+	if read != nil && !read.Pending {
+		return files, true
+	}
+	if read.Missed() {
+		return files, false // no use waiting for the tail again
+	}
+	if !tail.MayHoldRows(ctx, projectID, to) {
 		return files, true
 	}
 	var newestReadable time.Time
@@ -95,6 +154,9 @@ func AppendTailNoting(
 		covered = append(covered, record.IngestSeqs...)
 	}
 	pending, complete := tail.TailFiles(ctx, projectID, stream, newestReadable, covered)
+	if read != nil && !complete {
+		read.missed.Store(true)
+	}
 	for _, file := range pending {
 		if !file.MaxTime.Before(from) && !file.MinTime.After(to) {
 			files = append(files, ResolvedFile{Path: file.Path, MinTime: file.MinTime, MaxTime: file.MaxTime})

@@ -84,7 +84,7 @@ export function SettingsComponent({ contentHeight }: Props) {
   const active = panes.find((pane) => pane.key === tab) ?? panes[0];
 
   return (
-    <div className="flex grow">
+    <div className="flex min-w-0 grow">
       <div
         className="w-full grow overflow-y-auto rounded-2xl border border-gray-200 bg-white p-5 dark:border-gray-700 dark:bg-gray-800"
         style={{ height: contentHeight }}

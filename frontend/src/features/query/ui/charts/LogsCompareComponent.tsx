@@ -13,6 +13,7 @@ import { useTheme } from '../../../../shared/theme';
 import { formatInTimezone, useDisplayTimezone } from '../../../../shared/time';
 import { ChangePill } from '../../../../shared/ui/v2';
 import { computeAutoBucketMs } from '../../../dashboards';
+import { NOT_ENOUGH_HISTORY } from '../../lib/logInsights';
 import {
   type CompareKind,
   comparisonWindows,
@@ -497,6 +498,8 @@ export const LogsCompareComponent = ({
               muted('Pattern changes are not available for this search')
             ) : patterns === null ? (
               loading
+            ) : patterns.notEnoughHistory ? (
+              muted(NOT_ENOUGH_HISTORY)
             ) : patterns.changes.length === 0 ? (
               muted('No pattern changed much')
             ) : (

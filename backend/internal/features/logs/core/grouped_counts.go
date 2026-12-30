@@ -24,8 +24,8 @@ const (
 // only those reach the caller however many groups there are.
 type GroupWindowsRequestDTO struct {
 	Query *QueryNode
-	// GroupField: fields joined by JoinGroupFields (WorkloadField and
-	// ReplicaSetField too); "" counts every log under the key "".
+	// GroupField: fields joined by JoinGroupFields (WorkloadField,
+	// ReplicaSetField and SourceField too); "" counts every log under the key "".
 	GroupField string
 	// GroupSets, instead of GroupField, counts by each field on its own: a
 	// key is the field's index in GroupSets and its value, joined by
@@ -43,6 +43,9 @@ type GroupWindowsRequestDTO struct {
 type CountWindowDTO struct {
 	From, To time.Time
 	Levels   []string
+	// Bytes sums the logs' raw size instead of counting them. The rollups
+	// don't have it: every window of the request then reads the logs.
+	Bytes bool
 }
 
 // GroupSelectionDTO picks up to Limit keys passing Where, ordered by OrderBy
@@ -63,6 +66,9 @@ type GroupWindowsResponseDTO struct {
 	// Keys: the group keys counted.
 	Keys       int64
 	Selections []GroupSelectionResultDTO
+	// Incomplete: some of the newest logs, not in a segment yet, couldn't be
+	// read, so the counts are too low.
+	Incomplete bool
 }
 
 type GroupSelectionResultDTO struct {

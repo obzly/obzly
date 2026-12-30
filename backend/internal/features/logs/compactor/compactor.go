@@ -158,7 +158,9 @@ func (c *LogCompactor) CompactSmallSegments(projectID uuid.UUID) (*CompactionRes
 		result.SegmentsRemoved += len(group)
 		result.SegmentsCreated++
 
-		if planned.Level == segments.LevelCold && c.stream == logs_core.StreamLogs {
+		// The sources' counts include the copies a merge left out: RollupSegments
+		// builds that merge's from its file.
+		if planned.Level == segments.LevelCold && c.stream == logs_core.StreamLogs && merged.RepeatedRows == 0 {
 			if sourceRollups == nil {
 				if sourceRollups, err = c.segmentRepo.ListSlim(projectID, logs_core.StreamLogsRollup); err != nil {
 					return result, fmt.Errorf("failed to list log rollups: %w", err)

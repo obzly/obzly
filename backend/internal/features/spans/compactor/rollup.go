@@ -33,7 +33,8 @@ const (
 	derivedTimeBudget = 30 * time.Second
 	// joinRows: spans joined at once for spans_1m_edges and spans_1m_traces.
 	// A cold segment of 20M spans joined whole spilled 7 GB and failed at
-	// the compactor's 1 GB; it's joined in parts of whole traces instead.
+	// the compactor's 1 GB; it's joined in parts of whole traces instead. A
+	// smaller worker takes fewer at once (segments.RowsWithinLimit).
 	joinRows = 2_000_000
 )
 
@@ -288,10 +289,12 @@ func rollupsBySource(
 }
 
 // joinParts is a joining tier's queries for a segment of rows spans: one
-// per joinRows, each over the traces hashing to its part.
+// per joinRows, or as many of them as fit in the compactor's memory, each over
+// the traces hashing to its part.
 func joinParts(query func(parts, part int) string) func(rows int64) []string {
 	return func(rows int64) []string {
-		parts := int(max((rows+joinRows-1)/joinRows, 1))
+		atOnce := segments.RowsWithinLimit(joinRows)
+		parts := int(max((rows+atOnce-1)/atOnce, 1))
 		queries := make([]string, parts)
 		for part := range parts {
 			queries[part] = query(parts, part)

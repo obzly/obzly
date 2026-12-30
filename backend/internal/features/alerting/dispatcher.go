@@ -13,6 +13,7 @@ import (
 	users_repositories "obzly/internal/features/users/repositories"
 	"obzly/internal/telemetry"
 	"obzly/internal/util/leaderlock"
+	"obzly/internal/util/recovery"
 
 	"github.com/google/uuid"
 )
@@ -74,7 +75,11 @@ func (d *Dispatcher) Start(ctx context.Context) {
 			case <-ticker.C:
 			}
 			for range maxBatchesPerTick {
-				handled, err := d.dispatchOnce(ctx)
+				handled := 0
+				err := recovery.Error(d.log, "alert-dispatch", func() (err error) {
+					handled, err = d.dispatchOnce(ctx)
+					return err
+				})
 				if err != nil {
 					// Back off to the next tick instead of retrying at once.
 					d.log.Error("notification dispatch failed", "error", err)
@@ -136,7 +141,8 @@ func (d *Dispatcher) dispatchOnce(ctx context.Context) (int, error) {
 		slots <- struct{}{}
 		go func() {
 			defer func() { <-slots; wg.Done() }()
-			errs[i] = d.record(item, d.deliver(ctx, item))
+			err := recovery.Error(d.log, "alert-delivery", func() error { return d.deliver(ctx, item) })
+			errs[i] = d.record(item, err)
 		}()
 	}
 	wg.Wait()

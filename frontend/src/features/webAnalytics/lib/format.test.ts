@@ -1,6 +1,23 @@
+import dayjs from 'dayjs';
+import timezone from 'dayjs/plugin/timezone';
+import utc from 'dayjs/plugin/utc';
 import { describe, expect, it } from 'vitest';
 
-import { axisLabels, countryName, formatBytes, formatCount, formatMs, formatShare } from './format';
+import type { WebAnalyticsTotals } from '../../../entity/webAnalytics';
+import {
+  axisLabels,
+  bucketLabel,
+  comparisonNote,
+  countryName,
+  formatBytes,
+  formatCount,
+  formatMs,
+  formatShare,
+  timeSpan,
+} from './format';
+
+dayjs.extend(utc);
+dayjs.extend(timezone);
 
 describe('formatCount', () => {
   it('compacts like the board', () => {
@@ -42,7 +59,71 @@ describe('axisLabels', () => {
     const starts = Array.from({ length: 24 }, (_, i) =>
       new Date(Date.UTC(2026, 10, 18, i)).toISOString(),
     );
-    expect(axisLabels(starts, 3600)).toHaveLength(5);
-    expect(axisLabels([], 3600)).toEqual([]);
+    expect(axisLabels(starts, 3600, 'UTC')).toHaveLength(5);
+    expect(axisLabels([], 3600, 'UTC')).toEqual([]);
+  });
+});
+
+describe('bucketLabel', () => {
+  it('names a day bar by its UTC day in every time zone', () => {
+    for (const zone of ['UTC', 'America/New_York', 'Asia/Kolkata']) {
+      expect(bucketLabel('2026-11-18T00:00:00Z', 86_400, zone)).toBe('Wed 18');
+    }
+  });
+
+  it('shows shorter buckets in the display time zone, with minutes', () => {
+    expect(bucketLabel('2026-11-18T00:00:00Z', 3600, 'America/New_York')).toBe('19:00');
+    expect(bucketLabel('2026-11-18T00:00:00Z', 21_600, 'Asia/Kolkata')).toBe('Wed 05:30');
+  });
+});
+
+describe('timeSpan', () => {
+  it('has dates only when the ends are on different days', () => {
+    expect(timeSpan('2026-11-18T10:00:00Z', '2026-11-18T14:00:00Z', 'UTC')).toBe('10:00–14:00');
+    expect(timeSpan('2026-11-11T14:00:00Z', '2026-11-18T14:00:00Z', 'UTC')).toBe(
+      '11 Nov 14:00–18 Nov 14:00',
+    );
+  });
+});
+
+describe('comparisonNote', () => {
+  const totals = {} as WebAnalyticsTotals;
+  const day = {
+    from: '2026-11-17T15:00:00Z',
+    to: '2026-11-18T14:00:00Z',
+    previousFrom: '2026-11-16T15:00:00Z',
+    previousTo: '2026-11-17T14:00:00Z',
+    hours: 23,
+    current: totals,
+    previous: totals,
+  };
+
+  it('names both windows', () => {
+    expect(comparisonNote(day, 'UTC')).toBe(
+      'Changes compare the whole hours 17 Nov 15:00–18 Nov 14:00 with the same hours before, ' +
+        '16 Nov 15:00–17 Nov 14:00.',
+    );
+    // 00:00–23:00 of two days there: not "00:00–23:00 with 00:00–23:00".
+    expect(comparisonNote(day, 'Asia/Tokyo')).toContain('18 Nov 00:00–18 Nov 23:00 with');
+  });
+
+  it('says when hours are left out', () => {
+    expect(comparisonNote({ ...day, hours: 20 }, 'UTC')).toContain(
+      '(20 of 23; the others aren’t summarised on both sides)',
+    );
+  });
+
+  it('has clock times for less than 2 hours, and a reason without a comparison', () => {
+    const hour = {
+      ...day,
+      from: '2026-11-18T13:35:00Z',
+      to: '2026-11-18T14:35:00Z',
+      previousFrom: '2026-11-18T12:35:00Z',
+      previousTo: '2026-11-18T13:35:00Z',
+      hours: 0,
+    };
+    expect(comparisonNote(hour, 'UTC')).toBe('Changes compare 13:35–14:35 with 12:35–13:35.');
+    expect(comparisonNote(null, 'UTC')).toContain('No changes are shown');
+    expect(comparisonNote(undefined, 'UTC')).toBeUndefined();
   });
 });

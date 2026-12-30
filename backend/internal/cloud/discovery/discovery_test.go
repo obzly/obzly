@@ -32,6 +32,10 @@ func Test_DiscoverAzure_Federated_PagesTheResourceGraph_AndMapsResources(t *test
 	var mu sync.Mutex
 	management := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		require.Equal(t, "Bearer arm-token", r.Header.Get("Authorization"))
+		if strings.HasSuffix(r.URL.Path, "/Microsoft.Authorization/permissions") {
+			fmt.Fprint(w, azureReaderRoles)
+			return
+		}
 		var body struct {
 			Query         string         `json:"query"`
 			Subscriptions []string       `json:"subscriptions"`

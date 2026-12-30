@@ -21,7 +21,7 @@ func Test_Observe_CloudResources_JoinAgentAssets_OrStandAlone_WithHealth(t *test
 	}
 	cloud := func(typ, id, name, state string, extra map[string]string) metrics_core.SeriesLifetimeDTO {
 		labels := map[string]string{
-			"cloud_provider": "aws", "cloud_account_id": "123456789012", "cloud_region": "ap-south-1",
+			"cloud_provider": "aws", "cloud_account_id": "123456789012", "cloud_region": "us-east-1",
 			"cloud_resource_type": typ, "cloud_resource_id": id, "cloud_resource_name": name,
 			"cloud_resource_state": state, "cloud_connection_id": "conn-1",
 		}
@@ -45,7 +45,7 @@ func Test_Observe_CloudResources_JoinAgentAssets_OrStandAlone_WithHealth(t *test
 			spare.LastSeen = testNow.Add(-30 * time.Minute)
 			return spare
 		}(),
-		cloud("aws_eks_cluster", "arn:aws:eks:ap-south-1:123456789012:cluster/prd", "prd", "active",
+		cloud("aws_eks_cluster", "arn:aws:eks:us-east-1:123456789012:cluster/prd", "prd", "active",
 			map[string]string{"k8s_cluster_name": "prd"}),
 		cloud("aws_load_balancer", "arn:lb/web", "web-alb", "active", map[string]string{"lb_type": "application"}),
 		cloud("aws_s3_bucket", "arn:aws:s3:::logs", "logs", "available", nil),
@@ -73,7 +73,7 @@ func Test_Observe_CloudResources_JoinAgentAssets_OrStandAlone_WithHealth(t *test
 	assert.Equal(t, "Application Load Balancer", lb.Subtype)
 	require.NotNil(t, assets["cloud:aws_s3_bucket/arn:aws:s3:::logs"])
 
-	saved, _, _ := reconcile(uuid.New(), nil, assets, nil, testNow, 30*24*time.Hour)
+	saved, _, _ := reconcile(uuid.New(), nil, assets, nil, cloudReads{}, testNow, 30*24*time.Hour)
 	byKey := indexByKey(saved)
 	assert.Equal(t, HealthInactive, byKey["host:cloud/i-0idle"].Health)
 	assert.Equal(t, StateNew, byKey["host:cloud/i-0idle"].State, "a cloud-only asset isn't missing between scans")
@@ -107,7 +107,7 @@ func Test_Reconcile_CloudOnlyAssets_FollowTheirRefreshInterval_AndCloudHealth(t 
 		resource("recovered", "900", testNow.Add(-10*time.Minute), nil),
 	}}
 
-	saved, _, _ := reconcile(uuid.New(), nil, observe(snap), nil, testNow, 30*24*time.Hour)
+	saved, _, _ := reconcile(uuid.New(), nil, observe(snap), nil, cloudReads{}, testNow, 30*24*time.Hour)
 	byKey := indexByKey(saved)
 	key := func(id string) string { return "cloud:aws_rds_instance/" + id }
 	assert.Equal(t, StateActive, byKey[key("hourly")].State)
@@ -115,4 +115,23 @@ func Test_Reconcile_CloudOnlyAssets_FollowTheirRefreshInterval_AndCloudHealth(t 
 	assert.Equal(t, HealthCritical, byKey[key("impaired")].Health)
 	assert.Contains(t, texts(byKey[key("impaired")])[0], "unhealthy")
 	assert.Equal(t, HealthHealthy, byKey[key("recovered")].Health, "only the latest scan's health counts")
+}
+
+func Test_CloudLoadBalancer_WhoseTargetsCouldntBeRead_IsUnknown_NotHealthy(t *testing.T) {
+	balancer := func(health string) *Asset {
+		extra := map[string]string{}
+		if health != "" {
+			extra["cloud_health"] = health
+		}
+		assets := observe(cloudSnapshot(testNow,
+			cloudSeries("aws_load_balancer", "arn:lb/web", testNow.Add(-5*time.Minute), extra)))
+		saved, _, _ := reconcile(uuid.New(), nil, assets, nil, cloudReads{}, testNow, 30*24*time.Hour)
+		found := indexByKey(saved)["cloud:aws_load_balancer/arn:lb/web"]
+		require.NotNil(t, found)
+		return found
+	}
+	assert.Equal(t, HealthHealthy, balancer("").Health)
+	unknown := balancer("unknown")
+	assert.Equal(t, HealthUnknown, unknown.Health)
+	assert.Contains(t, texts(unknown)[0], "targets' health couldn't be read")
 }

@@ -47,8 +47,8 @@ type PatternTrendsRequestDTO struct {
 }
 
 // PatternTrendDTO is one pattern on the Patterns tab. Change is "new" (not
-// seen in the 7 days before the range nor 24 h earlier), "spike" (at least
-// twice its count 24 h earlier), "drop" (at most half of it) or "".
+// seen in the 7 days before the range), "spike" (at least twice Expected),
+// "drop" (at most half of it) - both by more than chance - or "".
 type PatternTrendDTO struct {
 	Hash    string `json:"hash"`
 	Pattern string `json:"pattern"`
@@ -57,14 +57,21 @@ type PatternTrendDTO struct {
 	Level string `json:"level"`
 	// Services: the services logging it, most lines first (at most 5).
 	Services []string `json:"services"`
-	Count    int64    `json:"count"`
+	// Workloads, for a pattern without any service name: the workloads of the
+	// pods logging it in the last day of the range (at most 5).
+	Workloads []string `json:"workloads,omitempty"`
+	Count     int64    `json:"count"`
 	// Series: lines per bucket, one per PatternTrendsResponseDTO.Buckets.
 	Series []int64 `json:"series"`
-	// Yesterday: lines in the same window 24 h earlier.
+	// Yesterday: lines in the compared window (ComparedFrom to ComparedTo),
+	// for a range up to a day the same time 24 h earlier.
 	Yesterday int64 `json:"yesterday"`
 	// PreviousWeek: lines in the 7 days before the range.
-	PreviousWeek int64  `json:"previousWeek"`
-	Change       string `json:"change"`
+	PreviousWeek int64 `json:"previousWeek"`
+	// Expected: lines the range would hold at the compared window's rate, or
+	// at the 7 days' for a pattern without any there.
+	Expected float64 `json:"expected"`
+	Change   string  `json:"change"`
 }
 
 type PatternTrendsResponseDTO struct {
@@ -81,6 +88,15 @@ type PatternTrendsResponseDTO struct {
 	Patterns   []PatternTrendDTO `json:"patterns"`
 	// Partial: more patterns than one query counts; the smallest are left out.
 	Partial bool `json:"partial"`
+	// Incomplete: some of the newest logs couldn't be read, so counts are too low.
+	Incomplete bool `json:"incomplete,omitempty"`
+	// ComparedFrom and ComparedTo: the window Yesterday counts, the same time
+	// whole days earlier; for a range over 7 days, or a project too young for
+	// that, the 7 days before the range.
+	ComparedFrom time.Time `json:"comparedFrom"`
+	ComparedTo   time.Time `json:"comparedTo"`
+	// NotEnoughHistory: the project's logs start too late to tell changes.
+	NotEnoughHistory bool `json:"notEnoughHistory,omitempty"`
 	// PatternVersionSince is set when the 24 h or 7 day comparison reaches
 	// back before the current pattern version started: patterns it regrouped
 	// are left out of the new and dropping ones.
@@ -112,9 +128,18 @@ type ExplainFieldDTO struct {
 type ExplainResponseDTO struct {
 	CurrentTotal  int64 `json:"currentTotal"`
 	BaselineTotal int64 `json:"baselineTotal"`
-	// Fields: values whose share grew most, largest gain first.
-	Fields  []ExplainFieldDTO `json:"fields"`
-	Partial bool              `json:"partial"`
+	// Shrank: Current has clearly fewer lines than Baseline, so Fields and
+	// Patterns tell what went missing.
+	Shrank bool `json:"shrank,omitempty"`
+	// Fields: values whose share grew most, largest gain first; when Shrank,
+	// those whose share fell most.
+	Fields []ExplainFieldDTO `json:"fields"`
+	// Patterns: the new or spiking message patterns with the most extra lines;
+	// when Shrank, the dropping ones missing the most. At most 5.
+	Patterns []PatternChangeDTO `json:"patterns"`
+	Partial  bool               `json:"partial"`
+	// Incomplete: some of the newest logs couldn't be read, so counts are too low.
+	Incomplete bool `json:"incomplete,omitempty"`
 }
 
 // VolumeRequestDTO asks for the Volume & noise tab over the last Days UTC
@@ -127,10 +152,36 @@ type VolumeRequestDTO struct {
 // VolumeSeriesDTO is one service's lines per day; Other marks the rest of
 // the services together.
 type VolumeSeriesDTO struct {
-	Name   string  `json:"name"`
+	VolumeSourceDTO
+
 	Counts []int64 `json:"counts"`
 	Total  int64   `json:"total"`
 	Other  bool    `json:"other,omitempty"`
+}
+
+// VolumeSourceDTO is where lines come from: a service or, for lines without a
+// service name, their pods' workload, or neither (Name "").
+type VolumeSourceDTO struct {
+	Name     string `json:"name"`
+	Workload bool   `json:"workload,omitempty"`
+	// Source is what a sampling rule names it by (SourceField); "" for the
+	// other services together.
+	Source string `json:"source,omitempty"`
+	// BytesPerLine is a rough stored size, from the raw size of recent lines
+	// and how well the project's logs compress.
+	BytesPerLine float64 `json:"bytesPerLine"`
+}
+
+// VolumeServiceDTO is a row of the services table.
+type VolumeServiceDTO struct {
+	VolumeSourceDTO
+
+	// Total: lines over VolumeResponseDTO.Days.
+	Total int64 `json:"total"`
+	// Last7Days: lines in the last 7 full days; Previous7Days: in the 7 before
+	// them, absent when logs aren't stored that far back.
+	Last7Days     int64  `json:"last7Days"`
+	Previous7Days *int64 `json:"previous7Days,omitempty"`
 }
 
 type VolumeCountDTO struct {
@@ -138,22 +189,37 @@ type VolumeCountDTO struct {
 	Count int64  `json:"count"`
 }
 
-// NoisyPatternDTO is a pattern of one service at one level, with its lines
-// over the last 7 days.
+// NoisyPatternDTO is a pattern of one service at one level. Count is its
+// lines over the last 7 days (shared out by today's among workloads).
 type NoisyPatternDTO struct {
 	Hash    string `json:"hash"`
 	Pattern string `json:"pattern"`
 	Sample  string `json:"sample"`
 	Service string `json:"service"`
-	Level   string `json:"level"`
-	Count   int64  `json:"count"`
-	// PerDay: Count over the days of the 7 that had logs.
+	// Workload, for lines without a service name: their pods' workload.
+	Workload string `json:"workload,omitempty"`
+	// Source is what a sampling rule for these lines names as their service.
+	Source string `json:"source"`
+	Level  string `json:"level"`
+	// Hashes: Hash, then the sample's hash under each earlier pattern version,
+	// which a rule may still have.
+	Hashes []string `json:"hashes"`
+	Count  int64    `json:"count"`
+	// PerDay: lines in the last 24 hours, 0 for a pattern that stopped.
 	PerDay float64 `json:"perDay"`
+	// UsualPerDay: lines a day in the 6 days before, absent when that isn't
+	// known (logs stored for less than 2 days, or patterns regrouped since).
+	UsualPerDay *float64 `json:"usualPerDay,omitempty"`
+	// BytesPerLine: as VolumeSourceDTO's, for this pattern's lines.
+	BytesPerLine float64 `json:"bytesPerLine"`
 }
 
 type VolumeResponseDTO struct {
 	Days     []time.Time       `json:"days"`
 	Services []VolumeSeriesDTO `json:"services"`
+	// TopServices: the services with most lines (at most 50), of ServiceCount.
+	TopServices  []VolumeServiceDTO `json:"topServices"`
+	ServiceCount int64              `json:"serviceCount"`
 	// Levels: lines per level over the last 7 days.
 	Levels []VolumeCountDTO `json:"levels"`
 	// Today: lines since 00:00 UTC; YesterdaySoFar: lines yesterday up to the same time.
@@ -161,11 +227,20 @@ type VolumeResponseDTO struct {
 	YesterdaySoFar int64 `json:"yesterdaySoFar"`
 	// BytesPerLine / RawBytesPerLine: the project's stored (compressed) and
 	// ingested bytes per line; 0 when it has no logs.
-	BytesPerLine    float64           `json:"bytesPerLine"`
-	RawBytesPerLine float64           `json:"rawBytesPerLine"`
-	StoredBytes     int64             `json:"storedBytes"`
-	Noisy           []NoisyPatternDTO `json:"noisy"`
-	Partial         bool              `json:"partial"`
+	BytesPerLine    float64 `json:"bytesPerLine"`
+	RawBytesPerLine float64 `json:"rawBytesPerLine"`
+	StoredBytes     int64   `json:"storedBytes"`
+	// OldestStored: the first log still stored. Days before it have no lines
+	// because they were deleted, or nothing was sent yet.
+	OldestStored *time.Time `json:"oldestStored,omitempty"`
+	// RetentionDays: how long the project's logs are kept, 0 for ever.
+	RetentionDays int `json:"retentionDays"`
+	// Noisy: the patterns with most lines in the last 24 hours, those that take
+	// most storage, and the noisy ones of the week that stopped.
+	Noisy   []NoisyPatternDTO `json:"noisy"`
+	Partial bool              `json:"partial"`
+	// Incomplete: some of the newest logs couldn't be read, so counts are too low.
+	Incomplete bool `json:"incomplete,omitempty"`
 }
 
 // HealthMapRequestDTO asks for the Health map tab over TimeRange (From and
@@ -199,6 +274,8 @@ type HealthMapResponseDTO struct {
 	// HiddenTiles: smaller tiles left out to keep the map readable.
 	HiddenTiles int  `json:"hiddenTiles"`
 	Partial     bool `json:"partial"`
+	// Incomplete: some of the newest logs couldn't be read, so counts are too low.
+	Incomplete bool `json:"incomplete,omitempty"`
 }
 
 // JoinGroupFields is the GroupField counting by every one of fields.
@@ -214,3 +291,8 @@ func SplitGroupKey(key string, n int) []string {
 	}
 	return values
 }
+
+// MissesLogs: the answer is kept only briefly.
+func (r *PatternTrendsResponseDTO) MissesLogs() bool { return r.Incomplete }
+func (r *VolumeResponseDTO) MissesLogs() bool        { return r.Incomplete }
+func (r *HealthMapResponseDTO) MissesLogs() bool     { return r.Incomplete }

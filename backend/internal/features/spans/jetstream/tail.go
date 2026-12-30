@@ -15,16 +15,16 @@ import (
 
 // NewTail serves the spans rows still pending in JetStream (see
 // ingest.Tail), written under dir.
-func NewTail(dir string, log *slog.Logger) (*ingest.Tail, error) {
+func NewTail(dir string, log *slog.Logger, options ...ingest.TailOption) (*ingest.Tail, error) {
 	newWriter := func() (ingest.DeltaWriter, error) { return newDeltaWriter(dir) }
-	return ingest.NewTail(broker.SignalSpans, dir, newWriter, log)
+	return ingest.NewTail(broker.SignalSpans, dir, newWriter, log, options...)
 }
 
 // newDeltaWriter is one of the tail's writers, with its own segment writer:
 // it buffers one project's rows at a time.
 func newDeltaWriter(dir string) (ingest.DeltaWriter, error) {
 	writer, err := spans_ingester.NewSpanIngester(dir,
-		segments.WithMaxRows(math.MaxInt), segments.WithMaxBytes(math.MaxInt64))
+		segments.WithMaxRows(math.MaxInt), segments.WithMaxBytes(math.MaxInt64), segments.WithoutMetrics())
 	if err != nil {
 		return nil, err
 	}

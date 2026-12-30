@@ -1,3 +1,4 @@
+export { columnTitle, type ColumnPart } from './columnTitle';
 export { copyToClipboard } from './copyToClipboard';
 export { escapeHtml } from './escapeHtml';
 export { FormValidator } from './FormValidator';

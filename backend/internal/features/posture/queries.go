@@ -39,11 +39,15 @@ type StandardScore struct {
 	// region" (Summary only).
 	Reason string       `json:"reason,omitempty"`
 	Trend  []ScorePoint `json:"trend,omitempty"`
+
+	passedControls, failedControls []string
 }
 
 type ScorePoint struct {
-	Day     string  `json:"day"`
-	Percent float64 `json:"percent"`
+	Day       string  `json:"day"`
+	Percent   float64 `json:"percent"`
+	Passed    int     `json:"passed"`
+	Evaluated int     `json:"evaluated"`
 }
 
 type CoverageCounts struct {
@@ -59,6 +63,9 @@ type SummaryDTO struct {
 	// Open: open findings that aren't suppressed, by severity.
 	Open       map[string]int `json:"open"`
 	Suppressed int            `json:"suppressed"`
+	// NotRead: open findings left out of Open and Suppressed, as their connection or account hasn't
+	// been read for 30 days.
+	NotRead int `json:"notRead,omitempty"`
 	// Resolved30d: findings resolved in the last 30 days.
 	Resolved30d int            `json:"resolved30d"`
 	Coverage    CoverageCounts `json:"coverage"`
@@ -136,6 +143,8 @@ type TrendPeriod struct {
 	Resolved int            `json:"resolved"`
 	// Scores: each standard's percent at the period's end; absent before it was evaluated.
 	Scores map[string]float64 `json:"scores"`
+	// ScoreCounts: the controls behind Scores.
+	ScoreCounts map[string]ScoreCount `json:"scoreCounts"`
 }
 
 type TrendsResponse struct {
@@ -150,7 +159,7 @@ type period struct {
 // Summary is the Posture tab's overview.
 func (s *Service) Summary(ctx context.Context, projects []uuid.UUID) (*SummaryDTO, error) {
 	db := storage.GetDb().WithContext(ctx)
-	scores, err := standardScores(db, projects, nil)
+	scores, err := standardScores(db, projects, nil, s.now())
 	if err != nil {
 		return nil, err
 	}
@@ -161,16 +170,22 @@ func (s *Service) Summary(ctx context.Context, projects []uuid.UUID) (*SummaryDT
 	var counts []struct {
 		Severity   string
 		Suppressed bool
+		Counted    bool
 		Count      int
 	}
-	if err := db.Raw(`SELECT severity, suppressed, count(*) AS count FROM posture_findings
-		WHERE project_id IN ? AND status = 'open' GROUP BY 1, 2`, projects).Scan(&counts).Error; err != nil {
+	counted, args := countedSQL(projects, s.now().Add(-notCountedAfter))
+	if err := db.Raw(`SELECT severity, suppressed, `+counted+` AS counted, count(*) AS count FROM posture_findings
+		WHERE project_id IN ? AND status = 'open' GROUP BY 1, 2, 3`, append(args, projects)...).
+		Scan(&counts).Error; err != nil {
 		return nil, err
 	}
 	for _, count := range counts {
-		if count.Suppressed {
+		switch {
+		case !count.Counted:
+			summary.NotRead += count.Count
+		case count.Suppressed:
 			summary.Suppressed += count.Count
-		} else {
+		default:
 			summary.Open[count.Severity] += count.Count
 		}
 	}
@@ -350,88 +365,17 @@ func (s *Service) Coverage(ctx context.Context, projects []uuid.UUID) ([]Coverag
 	return rows, nil
 }
 
-// Trends: open findings at each period's end, opened and resolved within it, and scores.
-func (s *Service) Trends(ctx context.Context, projects []uuid.UUID, request TrendsRequest) (*TrendsResponse, error) {
-	from, to, err := rangeOf(request.From, request.To)
-	if err != nil {
-		return nil, err
-	}
-	if request.Granularity == "daily" && to.Sub(from) >= maxDailySpan*24*time.Hour {
-		return nil, fmt.Errorf("daily periods are for ranges of up to %d days", maxDailySpan)
-	}
-	list, err := periods(from, to, request.Granularity)
-	if err != nil {
-		return nil, err
-	}
-	db := storage.GetDb().WithContext(ctx)
-	filters := request.Filters
-	filters.Status = "all"
-	where, args := filterSQL(projects, filters, "")
-	response := &TrendsResponse{Periods: make([]TrendPeriod, 0, len(list))}
-	for _, p := range list {
-		end := p.To.AddDate(0, 0, 1)
-		trend := TrendPeriod{Key: p.Key, From: p.From.Format(dayLayout), To: p.To.Format(dayLayout),
-			Open: map[string]int{}, Scores: map[string]float64{}}
-		var open []struct {
-			Severity string
-			Count    int
-		}
-		query := fmt.Sprintf(`SELECT f.severity, count(*) AS count
-			FROM (SELECT id, severity FROM posture_findings WHERE %s) f
-			JOIN LATERAL (SELECT e.kind FROM posture_finding_events e
-				WHERE e.finding_id = f.id AND e.kind IN ('opened', 'reopened', 'resolved') AND e.at < ?
-				ORDER BY e.at DESC, e.id DESC LIMIT 1) last ON true
-			WHERE last.kind <> 'resolved' GROUP BY 1`, where)
-		if err := db.Raw(query, append(slices.Clone(args), end)...).Scan(&open).Error; err != nil {
-			return nil, err
-		}
-		for _, row := range open {
-			trend.Open[row.Severity] = row.Count
-		}
-		var moved []struct {
-			Kind  string
-			Count int
-		}
-		query = fmt.Sprintf(`SELECT CASE WHEN e.kind = 'resolved' THEN 'resolved' ELSE 'opened' END AS kind,
-			count(*) AS count FROM posture_finding_events e
-			JOIN (SELECT id FROM posture_findings WHERE %s) f ON f.id = e.finding_id
-			WHERE e.kind IN ('opened', 'reopened', 'resolved') AND e.at >= ? AND e.at < ? GROUP BY 1`, where)
-		if err := db.Raw(query, append(slices.Clone(args), p.From, end)...).Scan(&moved).Error; err != nil {
-			return nil, err
-		}
-		for _, row := range moved {
-			if row.Kind == "resolved" {
-				trend.Resolved = row.Count
-			} else {
-				trend.Opened = row.Count
-			}
-		}
-		var scores []struct {
-			Standard       string
-			Passed, Failed int
-		}
-		if err := db.Raw(`SELECT standard, sum(passed) AS passed, sum(failed) AS failed FROM (
-				SELECT DISTINCT ON (connection_id, standard) connection_id, standard, passed, failed
-				FROM posture_scores_daily WHERE project_id IN ? AND day <= ?
-				ORDER BY connection_id, standard, day DESC) latest GROUP BY 1`,
-			projects, p.To.Format(dayLayout)).Scan(&scores).Error; err != nil {
-			return nil, err
-		}
-		for _, score := range scores {
-			if score.Passed+score.Failed > 0 {
-				trend.Scores[score.Standard] = percent(score.Passed, score.Passed+score.Failed)
-			}
-		}
-		response.Periods = append(response.Periods, trend)
-	}
-	return response, nil
-}
-
 // standardScores scores each standard over the ok runs of the projects (one connection's when
-// given): evaluated controls from the runs, failed ones from open, unsuppressed findings.
-func standardScores(db *gorm.DB, projects []uuid.UUID, connection *uuid.UUID) ([]StandardScore, error) {
-	runs := db.Where("project_id IN ? AND result = ?", projects, spec.PostureRunOK)
-	findings := db.Where("project_id IN ? AND status = ? AND NOT suppressed", projects, StatusOpen)
+// given) from the 30 days before now: evaluated controls from the runs, failed ones from open,
+// unsuppressed findings.
+func standardScores(
+	db *gorm.DB, projects []uuid.UUID, connection *uuid.UUID, now time.Time,
+) ([]StandardScore, error) {
+	since := now.Add(-notCountedAfter)
+	runs := db.Where("project_id IN ? AND result = ? AND scanned_at > ?", projects, spec.PostureRunOK, since)
+	counted, args := countedSQL(projects, since)
+	findings := db.Where("project_id IN ? AND status = ? AND NOT suppressed", projects, StatusOpen).
+		Where(counted, args...)
 	if connection != nil {
 		runs, findings = runs.Where("connection_id = ?", *connection), findings.Where("connection_id = ?", *connection)
 	}
@@ -468,38 +412,20 @@ func standardScores(db *gorm.DB, projects []uuid.UUID, connection *uuid.UUID) ([
 	scores := make([]StandardScore, 0, len(evaluated))
 	for _, standard := range slices.Sorted(maps.Keys(evaluated)) {
 		total, bad := len(evaluated[standard]), len(failed[standard])
+		var passedControls []string
+		for _, control := range slices.Sorted(maps.Keys(evaluated[standard])) {
+			if !failed[standard][control] {
+				passedControls = append(passedControls, control)
+			}
+		}
 		scores = append(scores, StandardScore{
 			Standard: standard, Name: orDefault(spec.PostureStandardName[standard], standard),
 			Passed: total - bad, Failed: bad, Evaluated: total, Percent: percent(total-bad, total),
-			Sources: slices.Sorted(maps.Keys(sources[standard])),
+			Sources:        slices.Sorted(maps.Keys(sources[standard])),
+			passedControls: passedControls, failedControls: slices.Sorted(maps.Keys(failed[standard])),
 		})
 	}
 	return scores, nil
-}
-
-// attachTrends adds the last trendDays' daily scores to each standard.
-func attachTrends(db *gorm.DB, projects []uuid.UUID, scores []StandardScore, now time.Time) error {
-	var rows []struct {
-		Standard       string
-		Day            time.Time
-		Passed, Failed int
-	}
-	if err := db.Raw(`SELECT standard, day, sum(passed) AS passed, sum(failed) AS failed FROM posture_scores_daily
-		WHERE project_id IN ? AND day > ? GROUP BY 1, 2 ORDER BY 2`,
-		projects, now.AddDate(0, 0, -trendDays).Format(dayLayout)).Scan(&rows).Error; err != nil {
-		return err
-	}
-	byStandard := map[string][]ScorePoint{}
-	for _, row := range rows {
-		if row.Passed+row.Failed > 0 {
-			byStandard[row.Standard] = append(byStandard[row.Standard],
-				ScorePoint{Day: row.Day.Format(dayLayout), Percent: percent(row.Passed, row.Passed+row.Failed)})
-		}
-	}
-	for i := range scores {
-		scores[i].Trend = byStandard[scores[i].Standard]
-	}
-	return nil
 }
 
 // coverageOf: native when a native run is ok; fallback when the baseline covers what native
@@ -530,10 +456,12 @@ func coverageOf(row CoverageRow, now time.Time) (string, string) {
 		status, reason = CoverageBaseline, ""
 	}
 	if status != CoverageNotCovered && now.Sub(row.ScannedAt) > staleAfter {
-		return CoverageStale, fmt.Sprintf("last read %s", row.ScannedAt.Format(time.RFC3339))
+		return CoverageStale, "last read " + readAt(row.ScannedAt)
 	}
 	return status, reason
 }
+
+func readAt(at time.Time) string { return at.UTC().Format("2006-01-02 15:04 UTC") }
 
 // sourceReasons says, per standard, where its results come from: in how many scopes the native
 // service is read, where the Obzly baseline stands in and why, and where neither does.
@@ -751,6 +679,18 @@ func rangeOf(fromText, toText string) (time.Time, time.Time, error) {
 		return time.Time{}, time.Time{}, fmt.Errorf("a range is at most %d days", maxRangeDays)
 	}
 	return from, to, nil
+}
+
+// lastRead is when the connection's newest stored refresh was read, nil without one.
+func lastRead(ctx context.Context, projectID, connectionID uuid.UUID) (*time.Time, error) {
+	var last struct{ ScannedAt *time.Time }
+	err := storage.GetDb().WithContext(ctx).Raw(`SELECT max(scanned_at) AS scanned_at FROM posture_scope_runs
+		WHERE project_id = ? AND connection_id = ?`, projectID, connectionID).Scan(&last).Error
+	if err != nil || last.ScannedAt == nil {
+		return nil, err
+	}
+	at := last.ScannedAt.UTC()
+	return &at, nil
 }
 
 func percent(part, whole int) float64 {

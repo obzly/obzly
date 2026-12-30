@@ -10,7 +10,7 @@ import {
   llmAppsTabs,
   llmAppsVariables,
 } from './aiDashboardTemplates';
-import { awsWafTabs } from './awsWafTemplate';
+import { awsWafTabs, awsWafVariables } from './awsWafTemplate';
 import { claudeCodeUsageTabs, claudeCodeUsageVariables } from './claudeCodeUsageTemplate';
 import { kubernetesClusterTabs, kubernetesClusterVariables } from './kubernetesClusterTemplate';
 
@@ -368,6 +368,8 @@ export interface DashboardTemplate {
   variables?: Variable[];
   /** Created with Keep fast on: for presets people open over a day on busy projects. */
   keepWarm?: boolean;
+  /** Asks which service the WAF logs have first (AwsWafPresetModalComponent). */
+  asksForWafService?: boolean;
 }
 
 const singleTab = (buildPanels: () => Panel[]) => (): Tab[] => [
@@ -461,7 +463,9 @@ export const dashboardTemplates: DashboardTemplate[] = [
     title: 'AWS WAF',
     description:
       'Requests, blocks, rules, client IPs, countries, URIs, fingerprints, labels and count-mode matches from AWS WAF logs (Data Sources, AWS WAF). The Rule details tab reads the full WAF record with SQL: keep it to short time ranges on busy projects.',
-    buildTabs: awsWafTabs,
+    buildTabs: () => awsWafTabs(),
+    variables: awsWafVariables(),
     keepWarm: true,
+    asksForWafService: true,
   },
 ];

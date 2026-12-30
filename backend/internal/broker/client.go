@@ -75,6 +75,8 @@ type Client struct {
 	// requests (publishes, reads of pending batches) and fetches (the shard
 	// loops) pass these, so a move to another broker cuts none off.
 	requests, fetches gate
+
+	stuck *stuckIDs
 }
 
 // defaultClient is this process's broker connection, set at startup when
@@ -181,7 +183,7 @@ func newClient(conn *nats.Conn) (*Client, error) {
 		conn.Close()
 		return nil, fmt.Errorf("failed to open JetStream: %w", err)
 	}
-	return &Client{Conn: conn, JetStream: js}, nil
+	return &Client{Conn: conn, JetStream: js, stuck: newStuckIDs()}, nil
 }
 
 // ensureIngestStreams returns the streams it kept as they were: an existing

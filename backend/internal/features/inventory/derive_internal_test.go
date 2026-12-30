@@ -83,7 +83,7 @@ func Test_Reconcile_HealthRules_GiveReasonsAndRollUp(t *testing.T) {
 	alerts := []firingAlert{{rule: "Orders DB down", severity: "critical",
 		labels: map[string]string{"k8s_pod_name": "orders-db-0", "k8s_namespace_name": "shop"}}}
 
-	assets, _, _ := reconcile(uuid.New(), nil, observe(clusterSnapshot()), alerts, testNow, 30*24*time.Hour)
+	assets, _, _ := reconcile(uuid.New(), nil, observe(clusterSnapshot()), alerts, cloudReads{}, testNow, 30*24*time.Hour)
 
 	byKey := indexByKey(assets)
 	checkout := byKey["pod:prd/shop/uid-checkout-1"]
@@ -108,7 +108,7 @@ func Test_Reconcile_HealthRules_GiveReasonsAndRollUp(t *testing.T) {
 
 func Test_Reconcile_Lifecycle_TracksStatesChangesAndRetention(t *testing.T) {
 	projectID := uuid.New()
-	first, changes, _ := reconcile(projectID, nil, observe(clusterSnapshot()), nil, testNow, 30*24*time.Hour)
+	first, changes, _ := reconcile(projectID, nil, observe(clusterSnapshot()), nil, cloudReads{}, testNow, 30*24*time.Hour)
 	assert.Empty(t, changes, "the first build of a project records no changes")
 	byKey := indexByKey(first)
 	assert.Equal(t, StateActive, byKey["node:prd/ip-10-0-1-5.ec2.internal"].State)
@@ -141,7 +141,7 @@ func Test_Reconcile_Lifecycle_TracksStatesChangesAndRetention(t *testing.T) {
 		"k8s_pod_uid": "uid-new", "host_name": "ip-10-0-1-5.ec2.internal",
 	}))
 
-	second, changes, stale := reconcile(projectID, existing, observe(snap), nil, later, 30*24*time.Hour)
+	second, changes, stale := reconcile(projectID, existing, observe(snap), nil, cloudReads{}, later, 30*24*time.Hour)
 
 	byKey = indexByKey(second)
 	host := byKey["host:build-01"]
@@ -189,7 +189,7 @@ func Test_Reconcile_ReplacedNodesAndCloudResources_AreDroppedWhileTheirSourceRep
 		}),
 	}
 
-	kept, _, stale := reconcile(uuid.New(), existing, nil, nil, testNow, 30*24*time.Hour)
+	kept, _, stale := reconcile(uuid.New(), existing, nil, nil, cloudReads{}, testNow, 30*24*time.Hour)
 
 	byKey := indexByKey(kept)
 	for _, key := range []string{"node:prd/spot-reclaimed", "host:cloud/i-spot", "host:cloud/i-deleted"} {
@@ -262,7 +262,7 @@ func Test_Reconcile_CronJobRuns_FoldIntoTheCronJobAndLeaveOnceDone(t *testing.T)
 		oldJob, madeUp, oldDone, oldDoneContainer, unknownEnd, unknownEndContainer, recentFailure, oldFailure,
 	}
 
-	assets, changes, stale := reconcile(projectID, existing, observe(snap), nil, testNow, 30*24*time.Hour)
+	assets, changes, stale := reconcile(projectID, existing, observe(snap), nil, cloudReads{}, testNow, 30*24*time.Hour)
 
 	byKey := indexByKey(assets)
 	for key, a := range byKey {
@@ -321,7 +321,7 @@ func Test_Reconcile_TerminatedAssets_LeaveSoonerAndRemovedNodesAreNotCritical(t 
 		FirstSeen: testNow.Add(-day), LastSeen: testNow, Metrics: Metrics{Ready: &ready},
 	}}
 
-	kept, _, stale := reconcile(uuid.New(), existing, observed, nil, testNow, 30*day)
+	kept, _, stale := reconcile(uuid.New(), existing, observed, nil, cloudReads{}, testNow, 30*day)
 
 	byKey := indexByKey(kept)
 	for _, key := range []string{

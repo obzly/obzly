@@ -8,20 +8,50 @@ type ReportDTO struct {
 	From time.Time `json:"from"`
 	To   time.Time `json:"to"`
 	// BucketSeconds is the width of a Series bucket.
-	BucketSeconds int64          `json:"bucketSeconds"`
-	Rollups       RollupInfoDTO  `json:"rollups"`
-	Live          LiveInfoDTO    `json:"live"`
-	Sources       []SourceDTO    `json:"sources"`
-	Selected      []string       `json:"selected"`
-	Hosts         []HostDTO      `json:"hosts"`
-	Totals        TotalsDTO      `json:"totals"`
-	Previous      *TotalsDTO     `json:"previous"`
-	Series        []BucketDTO    `json:"series"`
-	Heatmap       []HourCountDTO `json:"heatmap"`
-	Panels        PanelsDTO      `json:"panels"`
-	Geo           GeoDTO         `json:"geo"`
-	IPMode        string         `json:"ipMode"`
-	ExcludeBots   bool           `json:"excludeBots"`
+	BucketSeconds int64         `json:"bucketSeconds"`
+	Rollups       RollupInfoDTO `json:"rollups"`
+	Live          LiveInfoDTO   `json:"live"`
+	Sources       []SourceDTO   `json:"sources"`
+	Selected      []string      `json:"selected"`
+	Hosts         []HostDTO     `json:"hosts"`
+	Totals        TotalsDTO     `json:"totals"`
+	// Previous is the period before, rounded to whole hours; only Comparison
+	// tells a change, as Totals has the hour in progress.
+	Previous    *TotalsDTO     `json:"previous"`
+	Comparison  *ComparisonDTO `json:"comparison"`
+	Summaries   SummariesDTO   `json:"summaries"`
+	Series      []BucketDTO    `json:"series"`
+	Heatmap     []HourCountDTO `json:"heatmap"`
+	Panels      PanelsDTO      `json:"panels"`
+	Geo         GeoDTO         `json:"geo"`
+	IPMode      string         `json:"ipMode"`
+	ExcludeBots bool           `json:"excludeBots"`
+}
+
+// ComparisonDTO compares the range's closed hours with the same hours of the
+// period before: 24 hours earlier for the last 24 hours, 7 days for the last
+// 7. The hour in progress would always look like a drop, and an hour that
+// isn't summarised on one side is left out on both. Ranges under 2 hours
+// compare whole minutes or 5 minutes. Nil when too few hours can be compared.
+type ComparisonDTO struct {
+	From         time.Time `json:"from"`
+	To           time.Time `json:"to"`
+	PreviousFrom time.Time `json:"previousFrom"`
+	PreviousTo   time.Time `json:"previousTo"`
+	// Hours is how many whole hours each side has (0 for ranges under 2
+	// hours); fewer than From to To when some aren't summarised.
+	Hours    int       `json:"hours"`
+	Current  TotalsDTO `json:"current"`
+	Previous TotalsDTO `json:"previous"`
+}
+
+// SummariesDTO says whether the project's hours are summarised.
+type SummariesDTO struct {
+	Enabled bool `json:"enabled"`
+	// Until is when they stop unless someone opens the report again.
+	Until *time.Time `json:"until"`
+	// Started: opening this report started them (again).
+	Started bool `json:"started"`
 }
 
 // RollupInfoDTO says which part of the range came from stored rollups.
@@ -61,19 +91,37 @@ type SourceDTO struct {
 	Kind         string            `json:"kind"`
 	Format       string            `json:"format"`
 	Fields       map[string]string `json:"fields"`
-	Where        string            `json:"where"`
-	Hosts        []string          `json:"hosts"`
-	Requests     int64             `json:"requests"`
-	Share        float64           `json:"share"`
-	HasReferrer  bool              `json:"hasReferrer"`
-	HasUserAgent bool              `json:"hasUserAgent"`
-	HasDuration  bool              `json:"hasDuration"`
-	HasTLS       bool              `json:"hasTls"`
+	// AllFields has every name each field was read from, the most used first,
+	// and under "forwarded" those a visitor's address behind a proxy came from.
+	AllFields    map[string][]string `json:"allFields"`
+	Where        string              `json:"where"`
+	Hosts        []string            `json:"hosts"`
+	Requests     int64               `json:"requests"`
+	Share        float64             `json:"share"`
+	HasBytes     bool                `json:"hasBytes"`
+	HasReferrer  bool                `json:"hasReferrer"`
+	HasUserAgent bool                `json:"hasUserAgent"`
+	HasDuration  bool                `json:"hasDuration"`
+	HasTLS       bool                `json:"hasTls"`
+	// PrivateClients: most client addresses are private and no forwarded one
+	// is logged, so they are a load balancer's, not the visitors'.
+	PrivateClients bool `json:"privateClients"`
+	// CountInTotals: counted when no source is picked.
+	CountInTotals bool `json:"countInTotals"`
 	// MergedFrom lists the keys of sources merged into this one.
-	MergedFrom []string  `json:"mergedFrom"`
-	MergedInto string    `json:"mergedInto,omitempty"`
-	FirstSeen  time.Time `json:"firstSeen"`
-	LastSeen   time.Time `json:"lastSeen"`
+	MergedFrom []string `json:"mergedFrom"`
+	// Merged says what those sources' logs are identified by.
+	Merged     []MergedSourceDTO `json:"merged"`
+	MergedInto string            `json:"mergedInto,omitempty"`
+	FirstSeen  time.Time         `json:"firstSeen"`
+	LastSeen   time.Time         `json:"lastSeen"`
+}
+
+// MergedSourceDTO is a source counted as another one.
+type MergedSourceDTO struct {
+	Key          string         `json:"key"`
+	IdentifiedBy string         `json:"identifiedBy"`
+	Identity     []AttributeDTO `json:"identity"`
 }
 
 type AttributeDTO struct {
@@ -87,16 +135,21 @@ type HostDTO struct {
 }
 
 // TotalsDTO: Visitors is nil when no selected source logs client addresses;
-// P95Ms is nil when none logs a duration.
+// P95Ms is nil when none logs a duration. PageViews (pages opened, without
+// static files, crawlers left out of lists, redirects and errors) is nil
+// when the range has hours summarised before they were counted.
 type TotalsDTO struct {
-	Requests        int64    `json:"requests"`
-	Visitors        *int64   `json:"visitors"`
-	Failed          int64    `json:"failed"`
-	NotFound        int64    `json:"notFound"`
-	Bytes           int64    `json:"bytes"`
+	Requests int64  `json:"requests"`
+	Visitors *int64 `json:"visitors"`
+	Failed   int64  `json:"failed"`
+	NotFound int64  `json:"notFound"`
+	Bytes    int64  `json:"bytes"`
+	// BytesKnown is false when no selected source logs a response size.
+	BytesKnown      bool     `json:"bytesKnown"`
 	BotRequests     int64    `json:"botRequests"`
 	P95Ms           *float64 `json:"p95Ms"`
 	DurationSources []string `json:"durationSources"`
+	PageViews       *int64   `json:"pageViews"`
 }
 
 type BucketDTO struct {
@@ -144,6 +197,8 @@ type PanelsDTO struct {
 	Protocols []RowDTO `json:"protocols"`
 	TLS       []RowDTO `json:"tls"`
 	Status    []RowDTO `json:"status"`
+	// Crawlers by name; hours summarised before v1.3.11 have none.
+	Crawlers []RowDTO `json:"crawlers"`
 }
 
 // GeoDTO: country lookups and the attribution DB-IP's licence requires.
@@ -171,6 +226,12 @@ type SettingsDTO struct {
 	Schema           []SchemaFieldDTO `json:"schema"`
 	CanManage        bool             `json:"canManage"`
 	BuildDelayMin    int              `json:"buildDelayMinutes"`
+	// BuildEnabled is the switch for summarising hours; SummariesUntil is
+	// when they stop by themselves unless someone opens the report.
+	BuildEnabled   bool       `json:"buildEnabled"`
+	SummariesUntil *time.Time `json:"summariesUntil"`
+	// FailedHours couldn't be summarised yet and wait for another try.
+	FailedHours int `json:"failedHours"`
 }
 
 type BuildDTO struct {
@@ -199,13 +260,16 @@ type UpdateSettingsDTO struct {
 	ExcludeBots      *bool             `json:"excludeBots"`
 	StaticExtensions *string           `json:"staticExtensions"`
 	GeoEnabled       *bool             `json:"geoEnabled"`
+	BuildEnabled     *bool             `json:"buildEnabled"`
 	Sources          []UpdateSourceDTO `json:"sources"`
 }
 
 // UpdateSourceDTO renames a source ("" restores its default name) or merges
-// it into another ("" un-merges).
+// it into another ("" un-merges), or leaves it out of totals.
 type UpdateSourceDTO struct {
 	Key        string `json:"key"`
 	Name       string `json:"name"`
 	MergedInto string `json:"mergedInto"`
+	// CountInTotals nil leaves it as it is.
+	CountInTotals *bool `json:"countInTotals"`
 }

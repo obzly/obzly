@@ -7,6 +7,7 @@ import (
 	"hash/fnv"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/nats-io/nats.go/jetstream"
@@ -89,6 +90,8 @@ func (c *Client) PublishIngest(ctx context.Context, signal string, projectID uui
 // The window is per stream, so a resend on another lane is caught too. A
 // project with lanes spreads its payloads over them (laneSubject). Payloads are
 // compressed on the way once every worker can read that (CompressionGate).
+// A payload the stream still has in process from an earlier attempt is asked
+// for again until ctx ends.
 func (c *Client) PublishIngestWithIDs(
 	ctx context.Context,
 	signal string,
@@ -100,26 +103,25 @@ func (c *Client) PublishIngestWithIDs(
 		return fmt.Errorf("%w: %w", ErrIngestUnavailable, err)
 	}
 	defer c.requests.leave()
-	futures := make([]jetstream.PubAckFuture, 0, len(payloads))
-	for i, payload := range payloads {
-		future, err := c.JetStream.PublishAsync(laneSubject(signal, projectID), packPayload(signal, payload),
-			jetstream.WithMsgID(msgIDs[i]))
+	left := make([]int, len(payloads))
+	for i := range left {
+		left[i] = i
+	}
+	for wait := idRetryFirst; ; wait = min(2*wait, idRetryMax) {
+		refused, err := c.publishOnce(ctx, signal, projectID, payloads, msgIDs, left)
 		if err != nil {
 			return classifyPublishError(err)
 		}
-		futures = append(futures, future)
-	}
-
-	for _, future := range futures {
+		if len(refused) == 0 {
+			return nil
+		}
+		left = refused
 		select {
-		case <-future.Ok():
-		case err := <-future.Err():
-			return classifyPublishError(err)
 		case <-ctx.Done():
-			return fmt.Errorf("%w: %w", ErrIngestUnavailable, ctx.Err())
+			return fmt.Errorf("%w: a message is still in process: %w", ErrIngestUnavailable, ctx.Err())
+		case <-time.After(wait):
 		}
 	}
-	return nil
 }
 
 // SplitPayloads packs pre-encoded items into JSON arrays of at most
@@ -151,6 +153,42 @@ func SplitPayloadRanges(items [][]byte) (payloads [][]byte, starts []int) {
 		starts = append(starts, start)
 	}
 	return payloads, starts
+}
+
+// publishOnce sends the payloads at indexes and returns those the leader still
+// has in process from an earlier attempt, to ask for again: under the same id
+// nothing is stored twice, and only an ack counts as stored.
+func (c *Client) publishOnce(
+	ctx context.Context, signal string, projectID uuid.UUID, payloads [][]byte, msgIDs []string, indexes []int,
+) (refused []int, err error) {
+	futures := make([]jetstream.PubAckFuture, 0, len(indexes))
+	lost := make([]bool, len(indexes))
+	sent := time.Now()
+	for n, i := range indexes {
+		lost[n] = c.stuck.overtaken(signal, msgIDs[i])
+		future, err := c.JetStream.PublishAsync(laneSubject(signal, projectID), packPayload(signal, payloads[i]),
+			jetstream.WithMsgID(msgIDs[i]))
+		if err != nil {
+			return nil, err
+		}
+		futures = append(futures, future)
+	}
+	for n, i := range indexes {
+		ack, err := awaitAck(ctx, futures[n])
+		switch {
+		case err == nil:
+			c.stuck.settle(signal, msgIDs[i], sent, ack.Duplicate)
+		case idInProcess(err):
+			c.stuck.refuse(msgIDs[i])
+			refused = append(refused, i)
+			if lost[n] && c.stuck.mayStepDown(signal) {
+				c.changeStreamLeader(ctx, signal)
+			}
+		default:
+			return nil, err
+		}
+	}
+	return refused, nil
 }
 
 func classifyPublishError(err error) error {

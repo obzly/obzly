@@ -42,9 +42,13 @@ type compactorOptions struct {
 
 // compactorMemoryLimit bounds a merge: DuckDB defaults to 80% of RAM per
 // handle, and in-memory sorts of L0->L1 merges OOM-killed the worker. Past the
-// limit a merge fails instead; L1MaxRawBytes keeps sorted merges inside it and
-// cold merges don't sort.
-const compactorMemoryLimit = "1GB"
+// limit a merge fails instead; l1MaxRawBytes keeps sorted merges inside it and
+// cold merges don't sort. A container under 5 GB gets a fifth of its memory: a merge
+// takes about a third more than its limit, and one that runs out is tried again
+// on one thread, then in halves (splitRetried).
+var compactorMemoryLimit = ContainerShare(ContainerMemoryLimit(), 1.0/5, 200_000_000, maxCompactorMemory)
+
+const maxCompactorMemory = 1_000_000_000
 
 // A compaction handle runs on one thread, so that each streaming statement
 // (several run at once, see compactorGateSlots) buffers one row group while
@@ -54,6 +58,9 @@ const compactorMemoryLimit = "1GB"
 const (
 	compactorBaseThreads = 1
 	maxCompactorThreads  = 4
+	// threadedMergeMemory: a merge with a lower limit sorts on one thread, as
+	// several take a third more memory outside that limit.
+	threadedMergeMemory = 400_000_000
 )
 
 // compactorThreads is what sorting statements run on (SetCompactionThreads).
@@ -70,6 +77,9 @@ func SetCompactionThreads(threads int) {
 }
 
 func compactionThreads() int {
+	if MemoryLimitBytes(compactorMemoryLimit) < threadedMergeMemory {
+		return compactorBaseThreads
+	}
 	if threads := compactorThreads.Load(); threads > 0 {
 		return int(threads)
 	}
@@ -79,14 +89,28 @@ func compactionThreads() int {
 // A sorting statement (an L1 merge, a legacy rewrite, an ordered rollup)
 // sorts in memory and may need the whole limit, so it holds every slot of
 // its handle's gate; a streaming one (a cold concatenation, a grouped
-// rollup, which spill) holds one. On the shared handle three cleanup loops
-// and the segment rewrite compact at once: their cold merges, the long
-// I/O-bound ones, still overlap, but two sorts never split the limit.
+// rollup, which spill) holds streamingWeight. On the shared handle three
+// cleanup loops and the segment rewrite compact at once: their cold merges,
+// the long I/O-bound ones, still overlap, but two sorts never split the limit.
 const (
 	compactorGateSlots = 4
 	sortingWeight      = compactorGateSlots
-	streamingWeight    = 1
+	// streamingMemory is what a cold merge needs to itself. A day's end brings
+	// the logs', spans' and metrics' at once: three in 429 MB ran out of memory.
+	streamingMemory = 250_000_000
 )
+
+var streamingWeight = streamingWeightWithin(MemoryLimitBytes(compactorMemoryLimit))
+
+// oneMergeAtATime: this process (a container under 2.5 GB) has memory for one
+// merge at a time, of any kind.
+var oneMergeAtATime = streamingWeight == compactorGateSlots
+
+// admission is how a statement gets through the gate, and its threads.
+type admission struct {
+	weight  int64
+	threads int
+}
 
 // compactorHandle and compactorGate back every WithSharedHandle compactor.
 var (
@@ -162,7 +186,7 @@ func (c *Compactor) MergeSegments(records []*SegmentRecord, dataDir string) (*Se
 // MergeSegmentsAt merges records into one file at level (0: one above the
 // inputs, at least LevelCompacted). LevelCold merges concatenate instead of
 // sorting: their inputs are sorted L1 files, and a sort of 512 MB-1 GB
-// would need several GB of memory.
+// would need several GB of memory. All keep one row per id (RepeatedRows).
 func (c *Compactor) MergeSegmentsAt(records []*SegmentRecord, dataDir string, level int) (*Segment, error) {
 	return c.MergeSegmentsWhere(records, dataDir, level, "", nil)
 }
@@ -228,27 +252,43 @@ func (c *Compactor) MergeSegmentsWhere(
 	query := "SELECT * FROM " + fromExpr
 	_, deduplicates := DeduplicatingMerges[stream]
 	sorts := deduplicates || level < LevelCold
-	recount := false
+	rowBytes := averageRowBytes(totalRawBytes, totalRows)
+	var repeated int64
+	copied := false
 	if deduplicates {
 		query = fmt.Sprintf(DeduplicatingMerges[stream], fromExpr)
 	} else if level < LevelCold {
-		source, err := c.withoutRepeatedIDs(stream, fromExpr, args)
+		var source string
+		var err error
+		source, repeated, err = c.withoutRepeatedIDs(stream, fromExpr, args)
 		if err != nil {
 			return nil, err
 		}
-		recount = source != fromExpr
 		sorted, err := sortedSelect(c.db, stream, source, args, !records[0].IsLegacy())
 		if err != nil {
 			return nil, err
 		}
 		query = sorted
+	} else {
+		var err error
+		repeated, err = c.copyWithoutRepeatedIDs(stream, fromExpr, args, where, whereArgs, outputPath,
+			totalRows, rowBytes)
+		c.handBackMemory() // the check of the ids took up to 210 MB
+		if err != nil {
+			// Rows stored twice are better than a day that never goes cold.
+			logger.GetLogger().Warn("Failed to leave repeated rows out of a cold merge - merging them all",
+				"stream", stream, "projectId", projectID, "error", err)
+		}
+		copied = repeated > 0
 	}
 	if where != "" {
 		query = "SELECT * FROM (" + query + ") WHERE " + where
 		args = append(append([]any{}, args...), whereArgs...)
 	}
-	if err := c.copyToSegment(query, args, outputPath, sorts, averageRowBytes(totalRawBytes, totalRows)); err != nil {
-		return nil, fmt.Errorf("failed to merge %d segments from %s: %w", len(records), records[0].ID, err)
+	if !copied {
+		if err := c.copyToSegment(query, args, outputPath, admissionOf(sorts), rowBytes); err != nil {
+			return nil, fmt.Errorf("failed to merge %d segments from %s: %w", len(records), records[0].ID, err)
+		}
 	}
 
 	fileInfo, err := os.Stat(outputPath)
@@ -256,7 +296,7 @@ func (c *Compactor) MergeSegmentsWhere(
 		_ = os.Remove(outputPath)
 		return nil, fmt.Errorf("failed to stat merged segment: %w", err)
 	}
-	if deduplicates || recount || where != "" {
+	if deduplicates || repeated > 0 || where != "" {
 		if err := c.db.QueryRow("SELECT count(*) FROM read_parquet(?)", outputPath).Scan(&totalRows); err != nil {
 			_ = os.Remove(outputPath)
 			return nil, fmt.Errorf("failed to count merged segment rows: %w", err)
@@ -276,6 +316,7 @@ func (c *Compactor) MergeSegmentsWhere(
 		SchemaVersion: version,
 		Stats:         mergeStats(stream, inputStats),
 		Level:         level,
+		RepeatedRows:  repeated,
 	}, nil
 }
 
@@ -298,7 +339,7 @@ func (c *Compactor) RewriteLegacySegment(record *SegmentRecord, sourcePath, data
 		return nil, err
 	}
 	rowBytes := averageRowBytes(record.RawSizeBytes, record.RowCount)
-	if err := c.copyToSegment(query, args, outputPath, true, rowBytes); err != nil {
+	if err := c.copyToSegment(query, args, outputPath, admissionOf(true), rowBytes); err != nil {
 		return nil, fmt.Errorf("failed to rewrite segment: %w", err)
 	}
 
@@ -339,10 +380,12 @@ func (c *Compactor) DeleteSegmentFiles(records []*SegmentRecord) error {
 // truncated file under a segment's name. A failed merge is retried
 // (MaxCompactionAttempts), so the temp file is removed on failure. rowBytes is
 // the average raw row, 0 when unknown: it sizes the row groups of a sort.
-func (c *Compactor) copyToSegment(query string, args []any, outputPath string, sorts bool, rowBytes int64) error {
+func (c *Compactor) copyToSegment(
+	query string, args []any, outputPath string, admitted admission, rowBytes int64,
+) error {
 	tempPath := outputPath + ".tmp"
 	statement := func(threads int) string { return sizedCompactionCopySQL(query, tempPath, threads, rowBytes) }
-	if err := c.execGatedOn(sorts, statement, args...); err != nil {
+	if err := c.execGatedOn(admitted, statement, args...); err != nil {
 		_ = os.Remove(tempPath)
 		return err
 	}
@@ -360,7 +403,7 @@ func (c *Compactor) CopyQuery(query string, args []any, path string) error {
 		return err
 	}
 	own := strings.TrimSuffix(path, ".parquet") + "_" + uuid.NewString()[:8] + ".parquet"
-	if err := c.copyToSegment(query, args, own, false, 0); err != nil {
+	if err := c.copyToSegment(query, args, own, admissionOf(false), 0); err != nil {
 		return err
 	}
 	if err := os.Rename(own, path); err != nil {
@@ -394,36 +437,62 @@ func isOutOfMemory(err error) bool {
 }
 
 // withoutRepeatedIDs is fromExpr keeping one row per CompactionUniqueColumn
-// value, or fromExpr itself when no id repeats. The check reads only the id
-// column, so a merge without repeats (nearly all) costs little more.
-func (c *Compactor) withoutRepeatedIDs(stream, fromExpr string, args []any) (string, error) {
+// value and how many rows that leaves out, or fromExpr itself when no id
+// repeats. The check reads only the id column, so a merge without repeats
+// (nearly all) costs little more.
+func (c *Compactor) withoutRepeatedIDs(stream, fromExpr string, args []any) (string, int64, error) {
 	column := CompactionUniqueColumn[stream]
 	if column == "" {
-		return fromExpr, nil
+		return fromExpr, 0, nil
 	}
 	present, err := columnsOf(c.db, fromExpr, args)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	if !present[column] {
-		return fromExpr, nil
+		return fromExpr, 0, nil
 	}
 	if err := c.gate.Acquire(context.Background(), streamingWeight); err != nil {
-		return "", err
+		return "", 0, err
 	}
 	var repeated int64
 	query := `SELECT count("` + column + `") - count(DISTINCT "` + column + `") FROM ` + fromExpr
 	err = c.db.QueryRow(query, args...).Scan(&repeated)
+	c.handBackMemory()
 	c.gate.Release(streamingWeight)
 	if err != nil {
-		return "", fmt.Errorf("failed to check merge for repeated ids: %w", err)
+		return "", 0, fmt.Errorf("failed to check merge for repeated ids: %w", err)
 	}
 	if repeated == 0 {
-		return fromExpr, nil
+		return fromExpr, 0, nil
 	}
 	telemetry.CompactionRepeatedRows.WithLabelValues(stream).Add(float64(repeated))
 	return `(SELECT * FROM ` + fromExpr + ` QUALIFY "` + column + `" IS NULL OR row_number() OVER (PARTITION BY "` +
-		column + `") = 1)`, nil
+		column + `") = 1)`, repeated, nil
+}
+
+// streamingWeightWithin admits as many streaming statements at once as have
+// streamingMemory each in a limit of limitBytes, and always one.
+func streamingWeightWithin(limitBytes int64) int64 {
+	together := min(max(limitBytes/streamingMemory, 1), compactorGateSlots)
+	return (compactorGateSlots + together - 1) / together
+}
+
+func admissionOf(sorts bool) admission {
+	if sorts {
+		return admission{weight: sortingWeight, threads: compactionThreads()}
+	}
+	return admission{weight: streamingWeight, threads: compactorBaseThreads}
+}
+
+// RowsWithinLimit is how many rows a statement that holds rows of them at the
+// largest compactorMemoryLimit can take at once in this process's.
+func RowsWithinLimit(rows int64) int64 {
+	return rowsWithin(rows, MemoryLimitBytes(compactorMemoryLimit))
+}
+
+func rowsWithin(rows, limitBytes int64) int64 {
+	return max(rows*min(limitBytes, maxCompactorMemory)/maxCompactorMemory, 1)
 }
 
 // averageRowBytes is 0 (unknown) for segments recorded without a raw size.
@@ -436,7 +505,7 @@ func averageRowBytes(rawBytes, rows int64) int64 {
 
 // execGated is execGatedOn for a statement that is the same on any threads.
 func (c *Compactor) execGated(sorts bool, statement string, args ...any) error {
-	return c.execGatedOn(sorts, func(int) string { return statement }, args...)
+	return c.execGatedOn(admissionOf(sorts), func(int) string { return statement }, args...)
 }
 
 // execGatedOn runs a COPY that reads or writes whole segments once the gate
@@ -447,21 +516,19 @@ func (c *Compactor) execGated(sorts bool, statement string, args ...any) error {
 // copyToSegment sizes them by the average row (rowGroupRows). A sorting
 // statement that still runs out (callers that don't know their rows, rows far
 // from the average) runs again on one thread, which needs a fraction of it.
-func (c *Compactor) execGatedOn(sorts bool, statement func(threads int) string, args ...any) error {
-	weight := int64(streamingWeight)
-	if sorts {
-		weight = sortingWeight
-	}
-	if err := c.gate.Acquire(context.Background(), weight); err != nil {
+func (c *Compactor) execGatedOn(admitted admission, statement func(threads int) string, args ...any) error {
+	if err := c.gate.Acquire(context.Background(), admitted.weight); err != nil {
 		return err
 	}
-	defer c.gate.Release(weight)
-	if threads := compactionThreads(); sorts && threads != compactorBaseThreads {
+	defer c.gate.Release(admitted.weight)
+	defer c.handBackMemory()
+	if threads := admitted.threads; threads != compactorBaseThreads {
 		err := c.execOnThreads(threads, statement(threads), args...)
 		if !isOutOfMemory(err) {
 			return err
 		}
 		logger.GetLogger().Info("compaction ran out of memory, trying again on one thread", "threads", threads)
+		c.handBackMemory()
 	}
 	_, err := c.db.Exec(statement(compactorBaseThreads), args...)
 	return err
@@ -476,4 +543,18 @@ func (c *Compactor) execOnThreads(threads int, statement string, args ...any) er
 	defer func() { _, _ = c.db.Exec(fmt.Sprintf("SET threads = %d", compactorBaseThreads)) }()
 	_, err := c.db.Exec(statement, args...)
 	return err
+}
+
+// handBackMemory returns what the last statement freed to the OS before the
+// next one starts, where only one fits: DuckDB's allocator otherwise keeps it
+// for a second or two (100 to 300 MB of a 1 GiB worker), and the next merge
+// comes on top. Setting the memory limit, here to what it is, makes DuckDB
+// return all of it at once.
+func (c *Compactor) handBackMemory() {
+	if !oneMergeAtATime {
+		return
+	}
+	if err := SetHandleLimits(c.db, compactorMemoryLimit, 0); err != nil {
+		logger.GetLogger().Warn("DuckDB could not be told to return freed memory", "error", err)
+	}
 }

@@ -121,8 +121,15 @@ func (s *UserService) RefreshBrowserSession(rawRefreshToken string) (*BrowserSes
 		return nil, fmt.Errorf("%w: failed to update the session: %w", ErrAuthUnavailable, err)
 	}
 	if !consumed {
-		usedAt := stored.UsedAt
-		if usedAt == nil || now.Sub(*usedAt) > refreshReuseGrace {
+		// Read again: another tab may have used it since the first read.
+		stored, err = sessionRefreshRepository.GetByHash(stored.TokenHash)
+		if err != nil {
+			return nil, fmt.Errorf("%w: failed to read the session: %w", ErrAuthUnavailable, err)
+		}
+		if stored == nil || stored.RevokedAt != nil {
+			return nil, ErrRefreshInvalid
+		}
+		if stored.UsedAt == nil || now.Sub(*stored.UsedAt) > refreshReuseGrace {
 			s.endReusedFamily(stored, now)
 			return nil, ErrRefreshInvalid
 		}

@@ -142,14 +142,22 @@ export const ShareBar = ({
   </span>
 );
 
-/** Stacked columns (one per bucket), each segment sized by its value. */
+/**
+ * Stacked columns (one per bucket), each segment sized by its value. A muted
+ * column has a grey ground: there is no telling whether it had values.
+ */
 export const StackedColumns = ({
   columns,
   height = 150,
   label,
   gap = 3,
 }: {
-  columns: { key: string; title: string; segments: { value: number; color: string }[] }[];
+  columns: {
+    key: string;
+    title: string;
+    segments: { value: number; color: string }[];
+    muted?: boolean;
+  }[];
   height?: number;
   label: string;
   gap?: number;
@@ -166,7 +174,7 @@ export const StackedColumns = ({
         <span
           key={column.key}
           title={column.title}
-          className="flex h-full min-w-0 flex-1 flex-col-reverse"
+          className={`flex h-full min-w-0 flex-1 flex-col-reverse ${column.muted ? 'bg-gray-100 dark:bg-gray-700/40' : ''}`}
         >
           {column.segments.map((segment, i) =>
             segment.value > 0 ? (

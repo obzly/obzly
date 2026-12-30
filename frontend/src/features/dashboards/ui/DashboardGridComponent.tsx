@@ -8,7 +8,7 @@ import RGL, { type Layout, WidthProvider } from 'react-grid-layout/legacy';
 import 'react-grid-layout/css/styles.css';
 import 'react-resizable/css/styles.css';
 
-import type { Panel } from '../../../entity/dashboards';
+import type { Panel, Variable } from '../../../entity/dashboards';
 import type { TimeRange } from '../../query';
 import { type DashboardFilters, applyFiltersToPanel } from '../lib/dashboardFilters';
 import { applyVariablesToPanel } from '../lib/dashboardVariables';
@@ -57,6 +57,7 @@ const DashboardPanelChart = ({
   projectId,
   panel,
   filters,
+  variables,
   variableValues,
   timeRange,
   refreshToken,
@@ -65,6 +66,7 @@ const DashboardPanelChart = ({
   projectId: string;
   panel: Panel;
   filters?: DashboardFilters;
+  variables?: Variable[];
   variableValues?: Record<string, string>;
   timeRange: TimeRange;
   refreshToken?: number;
@@ -75,10 +77,10 @@ const DashboardPanelChart = ({
   const derivedPanel = useMemo(
     () =>
       applyFiltersToPanel(
-        variableValues ? applyVariablesToPanel(panel, variableValues) : panel,
+        variableValues ? applyVariablesToPanel(panel, variableValues, variables) : panel,
         filters ?? {},
       ),
-    [panel, filters, variableValues],
+    [panel, filters, variables, variableValues],
   );
 
   return (
@@ -102,6 +104,7 @@ interface Props {
   isEditing: boolean;
   refreshToken?: number;
   filters?: DashboardFilters;
+  variables?: Variable[];
   variableValues?: Record<string, string>;
   onLayoutChange?: (panels: Panel[]) => void;
   onEditPanel?: (panel: Panel) => void;
@@ -115,6 +118,7 @@ export const DashboardGridComponent = ({
   isEditing,
   refreshToken,
   filters,
+  variables,
   variableValues,
   onLayoutChange,
   onEditPanel,
@@ -220,6 +224,7 @@ export const DashboardGridComponent = ({
             projectId={projectId}
             panel={panel}
             filters={filters}
+            variables={variables}
             variableValues={variableValues}
             timeRange={timeRange}
             refreshToken={refreshToken}

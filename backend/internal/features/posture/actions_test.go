@@ -2,6 +2,7 @@ package posture
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
@@ -9,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"obzly/internal/storage"
 	"obzly/internal/synthetics/spec"
 	test_utils "obzly/internal/util/testing"
 )
@@ -103,6 +105,43 @@ func Test_PostureActions_PlannedActionsAreDoneWhenTheirFindingsResolve_OrAnAccep
 		Body: ActionUpdate{ProjectID: f.project, Key: bucketKey, Planned: ptr(false)}})
 }
 
+// Only 200 of an action's findings are listed; the scores and the plan are about all of them.
+func Test_PostureActions_WithMoreFindingsThanAreListed_CountThemAll(t *testing.T) {
+	f := newFixture(t, "Posture large actions")
+	const count = maxActionFindings + 50
+	findings := make([]spec.PostureFinding, 0, 2*count)
+	for i := range count {
+		findings = append(findings, finding("EC2.8", fmt.Sprintf("%s%03d", instance, i), spec.SeverityHigh),
+			finding("EC2.7", fmt.Sprintf("%s%03d", regional, i), spec.SeverityMedium))
+	}
+	f.send(t, f.batch(testNow.Add(-2*time.Hour), []spec.PostureRun{nativeRun("eu-west-1", nil,
+		[]string{"EC2.8", "EC2.7"})}, findings...))
+	key := "fix:control:" + f.connection.String() + ":111122223333:EC2.8"
+
+	planned := f.patchAction(t, ActionUpdate{ProjectID: f.project, Key: key, Planned: ptr(true)}, http.StatusOK)
+
+	assert.Len(t, planned.Findings, maxActionFindings)
+	assert.Equal(t, count, planned.FindingCount)
+	actions := f.actions(t)
+	fsbp := simulated(actions, "aws-fsbp")
+	assert.Equal(t, 0.0, fsbp.Current)
+	assert.Equal(t, 50.0, fsbp.WithPlan, "EC2.8 passes with the plan done")
+	assert.Equal(t, 100.0, fsbp.WithAll)
+	for _, item := range actions.Actions {
+		assert.NotContains(t, item.Key, "fix:control:"+f.connection.String()+":111122223333:EC2.7",
+			"the guardrail closes them all")
+	}
+
+	// All but one past the listed ones are fixed: the action isn't done.
+	var saved actionState
+	require.NoError(t, storage.GetDb().Where("project_id = ? AND key = ?", f.project, key).First(&saved).Error)
+	require.Len(t, saved.FindingIDs, count)
+	last := saved.FindingIDs[count-1]
+	require.NoError(t, storage.GetDb().Model(&Finding{}).Where("project_id = ? AND control = 'EC2.8' AND id <> ?",
+		f.project, last).Update("status", StatusResolved).Error)
+	assert.Equal(t, ActionOpen, action(t, f.actions(t), key).Status)
+}
+
 func (f *fixture) actions(t *testing.T) ActionsDTO {
 	t.Helper()
 	var actions ActionsDTO
@@ -164,3 +203,33 @@ func simulated(actions ActionsDTO, standard string) SimulatedScore {
 }
 
 func ptr[T any](value T) *T { return &value }
+
+func Test_PostureActions_LinkOnlyCostRecommendationsReadLately(t *testing.T) {
+	f := newFixture(t, "Posture cost links")
+	f.send(t, f.batch(testNow.Add(-time.Hour), actionRuns(), finding("EC2.8", instance, spec.SeverityHigh)))
+	for key, refreshed := range map[string]time.Time{"fresh": testNow.AddDate(0, 0, -7),
+		"stale": testNow.AddDate(0, 0, -31)} {
+		require.NoError(t, storage.GetDb().Exec(`INSERT INTO cost_recommendations (project_id, connection_id, key,
+				connection_name, provider, source, kind, resource_key, action, refreshed_at)
+			VALUES (?, ?, ?, 'Contoso-Prod', 'aws', 'obzly', 'idle', ?, 'Stop it', ?)`, f.project, f.connection, key,
+			instance, refreshed).Error)
+	}
+
+	links := action(t, f.actions(t), "fix:finding:"+f.connection.String()+":EC2.8:"+instance).CostLinks
+
+	require.Len(t, links, 1)
+	assert.Equal(t, "fresh", links[0].Key)
+}
+
+func Test_CoverageText_NamesTheAzureRoleTheSourceNeeds(t *testing.T) {
+	run := scopeRun{}
+	run.Provider, run.ConnectionName, run.Result = spec.ProviderAzure, "Fabrikam", spec.PostureRunNeedsPermission
+	for source, role := range map[string]string{
+		spec.PostureSourceNative: "Security Reader", spec.PostureSourceBaseline: "Reader",
+	} {
+		run.Source = source
+		title, steps := coverageText(run)
+		assert.Equal(t, "Assign "+role+" to Fabrikam", title)
+		assert.Contains(t, steps[0], "--role \""+role+"\"")
+	}
+}

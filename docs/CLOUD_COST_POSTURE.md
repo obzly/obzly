@@ -79,6 +79,22 @@ Obzly stays read-only: it never changes a resource and never buys a commitment.
   once all of them have arrived, replacing that connection's and source's rows for those days in
   one transaction. A half-delivered batch changes nothing, and resending a chunk is harmless.
   For a day an export covers, the export's rows replace the API's.
+  - The batch is applied outside the probe's request, one chunk in memory at a time, one batch per
+    kind and pod at a time. The last chunk is answered `applied: true`, or `applying: true` when it
+    takes longer than 15 seconds: the probe then sends that chunk again until the batch is applied.
+    A batch whose pod went away is applied by another replica within minutes.
+  - The Site remembers the IDs of applied batches for two days, so a chunk sent again after a lost
+    answer is recognised. An incomplete batch is dropped after an hour without a new chunk.
+  - A project may have 2 GiB of cost, 128 MiB of posture and 64 MiB of advice waiting (uncompressed);
+    beyond that the Site answers 429 and the probe tries again later. A batch that alone is larger
+    is refused with a 413 and its chunks are dropped, so other connections don't wait for them.
+  - The probe tries each chunk up to five times. When a refresh still doesn't arrive, the next one
+    comes after 15 minutes, then after twice as long each time, up to the usual interval.
+- **Progress:** how far a connection's cost was read (days, export files, when recommendations were
+  read) is kept on its Site: `GET` and `PUT /v1/cloud/cost`, same key and scope. Whichever probe
+  instance reads the connection next goes on from there, also after a restart with an empty disk,
+  instead of paying for the same Cost Explorer calls again. The probe asks for it first, so while a
+  Site is unreachable nothing is read. With a Site before v1.3.11 the probe keeps it on its own disk.
 - **Data volume:** daily cost rows at resource level for a few thousand resources are a few
   million rows a year. That fits Postgres with monthly partitions. Moving them to the segment store
   is an open question for very large estates.
@@ -129,13 +145,25 @@ The source can be changed later without losing history.
 - **Exports:**
   - The probe lists the export prefix and reads each billing period's files.
   - A provider rewrites a month's files when it restates them, so a new file set for a period
-    replaces that period's rows.
-  - The current and previous month are reread daily; older months only when their files change.
+    replaces that period's rows. A month whose files didn't change isn't read again.
+  - "This account only" keeps an AWS export's rows of the connection's own account; the scan reports
+    how many other accounts were left out.
+  - A line dated outside its billing month (late usage, a fee) is counted on the month's nearest
+    day, so the bill adds up; the scan reports how many lines and how much.
+  - Files don't say when a month is closed, so last month isn't shown as final before the 6th.
 - **API:**
-  - after a one-off backfill, only the last 5 days are reread, because restatements happen there;
+  - the first refresh reads 90 days; in Automatic mode that includes the days before the export's
+    first one;
+  - later ones go on from the last day that arrived, at least the last 5 days, so an outage leaves
+    no hole (up to 90 days);
+  - once a day the whole open month is reread, and last month until the provider has closed it:
+    taxes, support fees and credits are booked on its first day and change until then. AWS marks
+    such days as estimated; Azure doesn't, so there last month counts as open until the 5th. After
+    a long outage it goes back to the first month that wasn't read since it closed;
   - payer accounts are filtered by `LINKED_ACCOUNT` per member;
   - Cost Explorer's `End` date is exclusive;
-  - forecast = month-to-date actual + the provider's forecast for the remaining days only.
+  - forecast = the provider's, for the day it is read and the rest of the month. The Site adds the
+    cost before that day (see Budgets and anomalies).
 - **Rate limits:**
   - one cost refresh at a time per payer or tenant, because limits are shared there;
   - provider retry-after headers are obeyed;
@@ -149,6 +177,14 @@ The source can be changed later without losing history.
   - They go to the Site's own `POST /v1/cloud/advice`, chunked like cost and posture batches.
   - Each part (rightsizing, Obzly checks, commitments, planner) reports ok, not enabled, needs
     permission or error. A part that isn't ok keeps its last good data on the Site.
+  - The refresh says which accounts and regions each part read in full. Only those are replaced, so
+    an account that couldn't be read loses nothing and its recommendations don't count as done.
+  - A part that failed is read again at the next cost refresh, then once a day, only where it
+    failed. Cost Explorer is left for the next weekly refresh once it was called: each call costs.
+  - A refresh that a restart or a config change cuts off after its paid calls is still sent, and
+    only the free rest is read again.
+  - Data of an account or region the connection no longer covers is removed. That needs a complete
+    account or region list; a list that failed or was cut short removes nothing.
 
 ### On the Site
 
@@ -157,16 +193,44 @@ The source can be changed later without losing history.
     sub-account, service, region, resource key, charge and pricing category, currency. Amounts:
     billed, effective, list. Also tracked tags and an `estimated` flag.
   - `cloud_cost_sources`: per connection, source and period: last file or call, rows, final or
-    estimated, and section status.
+    estimated, the ranges of days that arrived (a gap between them isn't covered), and section status.
 - **Money:** stored as `NUMERIC(20,6)`, never floating point.
 - **Tracked tags:** the keys to group and budget by. They are set on the control plane and sent to
   probes in the connection config.
+- **Names:** the billing API and the export name some things differently. When a connection has an
+  export, EC2 rows of the API take the export's service name; Azure regions and subscription IDs
+  are written one way, whatever the source.
+
+### Connections that go away
+
+When a connection is deleted, reads its cost through another one from now on, or sends to another
+destination, its stored cost would be counted next to the one that replaces it.
+
+- The control plane keeps the change for 90 days (`cloud_cost_retirements`) and gives it to the
+  probe group (`retiredCost` in its config), which tells the Site.
+  When that group is deleted too, only groups that already use the destination get it: anything else
+  would hand them its API key. Without such a group, use **Remove data**.
+- The Site then removes an account's day only where another connection has the same account and day:
+  one of the project that still reads cost, or the same connection in the project it moved to. Days
+  nobody else has stay as history. Its forecasts and recommendations go. A connection that delivers
+  again is an ordinary one again.
+- It is compared again after a delivery of days it still has cost on (`asked`), and marked done
+  (`cleaned_at`) only once its rows are gone, so a pass that is cut short is picked up again.
+- In the Overview's Data status it shows "No longer connected". **Remove data** (admins) deletes all
+  that is left, for good; that is also the way to clean up connections removed before v1.3.11, or
+  moved to another Site.
+- A move to another destination of the same project (a new API key, say) changes nothing. Neither does
+  a move to or from a destination that doesn't say its Site and project: it may be the same one, so
+  use **Remove data** if it isn't.
+- A disabled connection keeps everything. Two connections that both read the same account are not
+  touched: nothing says which one is meant.
 
 ### Views
 
 - **Overview:**
   - month to date, forecast and last month, each per currency;
-  - pace against last month;
+  - pace against last month: both months up to the last day that is complete for every connection,
+    so days still on their way don't read as savings; no comparison when either month has a gap;
   - budget status;
   - daily trend with estimated days dashed and anomalies marked;
   - top services, accounts and tags;
@@ -194,8 +258,15 @@ The source can be changed later without losing history.
 ### Budgets and anomalies
 
 - **Budgets:**
-  - monthly, per connection, account or tracked tag, in one currency;
-  - checked against the month-end forecast;
+  - monthly, per provider, account, region, service or tracked tag, in one currency;
+  - checked against the month-end projection, worked out per connection as on the Overview: what it
+    cost before its provider's forecast starts plus that forecast. Without a forecast read in the
+    last 3 days, it is the cost of its complete days plus their average over the last 7 for every
+    day after them. The answer says which (`forecast`, `run-rate` or `mixed`); a filtered budget always uses the average;
+  - a connection that stopped reading cost counts with what it spent;
+  - tags and single resources exist only in exports, and the Azure query API has no regions for a
+    management group. Cost without them isn't counted as untagged or as zero: the budget's
+    `coverage` is `none` (shown as n/a) or `partial`;
   - alerts at a threshold and when over, through managed Site alert rules (as AI budgets do) to
     shared channels;
   - an alert fires when the status changes, not on every refresh.
@@ -203,6 +274,11 @@ The source can be changed later without losing history.
   - per service and per account total;
   - each day is compared with the median of the same weekday over the previous 8 weeks, using a
     robust z-score (median absolute deviation);
+  - at least 4 of those weeks must have been delivered. With cost in fewer than 4 of them, delivered
+    weeks without any count as zero, so a service that starts is flagged as new spend: once, on its
+    first day, and not again unless it doubles;
+  - a service with cost every week that then has none is flagged once, on the first day without,
+    once that day is final and a later one has arrived;
   - flagged when z ≥ 3.5 **and** the change is at least 10% **and** at least 50 in the account's
     currency;
   - a drop on an estimated day is never flagged;
@@ -226,17 +302,32 @@ The source can be changed later without losing history.
     on, `GetEnabledStandards` which standards are; `GetFindingsV2` (OCSF) stays an option once it
     leaves preview;
   - filtered to Security Hub's own control findings (`ProductName` Security Hub, active, passed or
-    failed), so passed controls count toward scores too;
+    failed) of the connection's account and the region, so an administrator account's member
+    accounts and linked regions aren't mixed in; failed ones are read first, passed ones for the
+    scores;
+  - more than 20,000 failed findings in a region is an error for that region: nothing resolves and
+    its score waits until all can be read;
+  - a finding suppressed in Security Hub is suppressed here too (reason "Suppressed in Security
+    Hub"), and open again once it no longer is. A user's own suppression is never changed;
   - a finding's control is its consolidated `SecurityControlId` (e.g. `S3.8`); CIS numbers come
     from its related requirements ("CIS AWS Foundations Benchmark v3.0.0/2.1.4");
   - only FSBP and CIS AWS are mapped; other enabled standards are left out.
-- **Azure:** one Resource Graph query over `securityresources` (Defender assessments, healthy and
-  unhealthy), mapped to the Microsoft cloud security benchmark, which Defender assesses by default.
-  A subscription with no assessments counts as "not enabled". Azure scopes are whole subscriptions.
+- **Azure:** Resource Graph queries over `securityresources` (Defender assessments) per
+  subscription: which were evaluated, then the unhealthy ones, mapped to the Microsoft cloud
+  security benchmark, which Defender assesses by default. A subscription with no assessments counts
+  as "not enabled". Azure scopes are whole subscriptions.
+- **On but not evaluating:** a region where Security Hub is on but gives no result for any control
+  the baseline knows (AWS Config off, or just turned on) counts as "not enabled" with that reason,
+  and Automatic mode uses the baseline there.
 - **Detection:** the probe records per region (AWS) or subscription (Azure) and standard whether
   native is on and readable, which feeds the Coverage view and Automatic mode.
 - **Account-wide controls** (IAM, CloudTrail, S3 account settings) come from Security Hub wherever
-  it runs; the baseline reads them only when no region of the account has it.
+  it runs; the baseline reads them when no region of the account has it.
+- **After the native service is turned on:** in Automatic mode the baseline looks again at what it
+  found before, for the controls the native service doesn't evaluate (Security Hub's default
+  standard has none for a port 22 open to the world; Defender's have other names). What was fixed
+  resolves, nothing new is opened. The probe sends this apart from the rest (`recheck`), so a Site
+  before v1.3.11 ignores it. If the read fails, those findings stay as they are.
 
 ### Obzly baseline
 
@@ -272,6 +363,12 @@ The source can be changed later without losing history.
 - **Delivery:** the probe posts each refresh to the Site's `POST /v1/cloud/posture` with the
   project's API key (with the Cloud data scope, as for cost), in chunks of up to 5,000 findings; the Site applies it once every chunk has
   arrived, like cost.
+  - **Size:** 128 MiB holds about 260,000 findings (170,000 with long evidence). With more, the
+    connection's status says "too many findings to store", the last stored findings stay, and the
+    probe reads again at the usual interval, or soon after the connection covers something else.
+    Limit it to fewer regions, or split its accounts over several connections.
+  - **Another probe instance** that takes a connection over notices within an hour. It asks the Site
+    when the connection was last read (`GET /v1/cloud/posture`) and waits for the rest of the interval.
 - **`posture_findings`:** one row per connection, control and resource key (the source is a column,
   so it can change). It holds:
   - severity and status;
@@ -281,7 +378,9 @@ The source can be changed later without losing history.
   - the standards and controls.
 - **Resolving:** a finding missing from a refresh resolves only if an ok run of its scope came from
   its own source, or from a source that evaluated its control. A source that doesn't evaluate the
-  control, or a scope that wasn't read, leaves it open.
+  control, a control not read on every resource, or a scope that wasn't read in full leaves it open.
+- **Invalid findings** (e.g. without a resource) are left out and counted in the answer's `skipped`
+  and a Site log line; the rest of the refresh is applied.
 - **`posture_finding_events`:** opened, resolved, reopened, suppressed, unsuppressed. Used by Trends
   and history.
 - **`posture_scope_runs`:** per connection, region, standard and source: result and reason. A
@@ -289,7 +388,9 @@ The source can be changed later without losing history.
 - **When the source changes** (for example Security Hub turned on in a region), findings carry over
   by resource and control, keeping their history.
 - **Scores:** per standard, passed ÷ evaluated controls, like the native consoles. Suppressed
-  findings are left out; unknown is never counted as a pass.
+  findings are left out; unknown is never counted as a pass. A control several connections read
+  counts once per Site. `posture_scores_daily` keeps each day's passed and failed controls,
+  so the trend is counted like the score; days before v1.3.11 have only counts, which are added up.
 - **Retention:** findings resolved over `POSTURE_RESOLVED_RETENTION_DAYS` (90) ago are deleted
   with their events, daily scores after `POSTURE_SCORE_RETENTION_DAYS` (1900); cost daily rows after
   `CLOUD_COST_RETENTION_DAYS` (1900) and anomalies after `COST_ANOMALY_RETENTION_DAYS` (90). Trends
@@ -306,9 +407,26 @@ The source can be changed later without losing history.
     standard and source;
   - measures: open findings at period end, new vs resolved, standard scores.
 - **Coverage:** a connection × region grid (native, baseline, not covered, not in scope) with the
-  reason for each.
-- **Alerts:** a new or reopened critical or high finding, and a posture section turning Stale or
-  Needs permission, sent to shared channels.
+  reason for each. A region that a service control policy of the AWS Organization blocks shows as not
+  covered with that reason. It needs no permission, so it raises no alert and no action; inventory and
+  cost recommendations leave it out too, and buckets there are counted in the account's reason. Obzly
+  calls a region blocked when both EC2 and RDS answer that a service control policy denies the call.
+- **Alerts:** a project's posture alerts send two rules to its channels: a new or reopened finding
+  of the chosen severity (High by default), and **Cloud posture not read**, one per connection that
+  needs a permission where nothing else covers the scope, or that was not refreshed for 3 days. It
+  resolves once the connection is read again, or after 14 days without a refresh (a connection
+  that was turned off).
+- **When something goes away:**
+  - an account or region the connection no longer covers: its findings resolve with that reason and
+    its coverage row goes. Only a complete account or region list does this, never a failed read. A
+    management group's list from Resource Graph hides what can't be read, so it never does;
+  - a connection that is deleted, moved to another project or no longer reads posture (not one moved
+    to another destination of the same project, as for a new API key): the control plane keeps it in
+    `cloud_posture_retirements`, and the probe tells the Site for 90 days, once an hour. The Site
+    resolves the findings and drops the connection from the scores. Posture turned on again is read
+    again soon, not after the refresh interval. A disabled connection keeps everything;
+  - a connection, or an account of one, not read for 30 days for any other reason: its findings stay
+    open, but count in no score or total until it is read again.
 
 ## Recommendations
 
@@ -333,14 +451,22 @@ The source can be changed later without losing history.
   gp3), and is "n/a" until an export has resource-level cost. Elastic IPs use the list price
   ($0.005 an hour).
 - **Storage:**
-  - `cost_recommendations` is replaced on each refresh, per section that came back ok;
+  - `cost_recommendations` is replaced on each refresh, per section, account and region that was
+    read in full;
   - `cost_recommendation_states` keeps open, planned (owner, due date), done and dismissed (reason)
     by a stable key, so state survives refreshes.
-- **Done is detected** when a recommendation disappears from a refresh whose section read ok. If it
-  comes back later, the change didn't stick and it reopens; one someone marked done stays done.
+- **Done is detected** when a recommendation disappears from a refresh that read its account and
+  region. If it comes back later, the change didn't stick and it reopens; one someone marked done
+  stays done. One whose account or region left the connection is removed, not done.
+- **Totals** count the largest saving per resource, so stopping and shrinking the same machine
+  aren't added up. Open savings are what nobody has started; planned ones have their own total.
+  A drop in cost shared by changes made on one day is counted once.
+- **Not read for 30 days:** recommendations, commitments and purchase options stay visible, marked
+  "Not read since", but count in no total, plan or alert.
 - **Realized savings:** the median daily cost 14 days before vs 14 days after, shown against what
   was expected, measured 16 days after the change so late cost data has arrived. Without at least 7
-  days on each side it stays n/a.
+  days on each side it is n/a and tried again once a day, until 45 days after the change. A deleted
+  resource counts as 0 on each day its export delivered.
 
 ### Commitments
 
@@ -367,8 +493,13 @@ The source can be changed later without losing history.
   - **Combinations not offered** show "Not offered". For example, AWS doesn't sell 3-year RDS
     reservations without upfront, and some newer RDS families have no 3-year term.
   - **What Obzly adds:**
-    - **Rightsize first** (on by default): eligible usage is reduced by the open rightsizing
-      savings, so the planner and the rightsizing list never count the same saving twice;
+    - **Rightsize first** (on by default): a Savings Plan is reduced by the open and
+      planned rightsizing savings on the usage it covers, so the planner and the rightsizing list
+      never count the same saving twice. Reservations are for a machine size and can't be reduced:
+      the planner says how many open or planned changes affect them, to make first and then read again;
+    - on an Azure management group, the subscriptions' recommendations added up per type, term and
+      look-back. Subscriptions billed in another currency than most of the savings are left out,
+      and the option says so;
     - "Lowest risk" and "Most savings" labels;
     - payback month;
     - a usage chart.
@@ -403,6 +534,8 @@ The source can be changed later without losing history.
 
 - **Uses:** Cost and Posture are enabled on an existing connection. Adding them produces an update
   to the same CloudFormation stack, Bicep deployment or CLI script, never a second connection.
+  On AWS the script then updates what exists: it keeps who may assume the role unless the access,
+  probe group or probe role changes, and an Organization's StackSet is updated, not created.
 - **Cost step:**
   - billing scope: this account, or the management account / billing scope for all members;
   - data source cards (Automatic, Export only, API only) with live estimates;
@@ -425,7 +558,9 @@ The source can be changed later without losing history.
 Every permission is read-only. The cost use reads only the export prefix, never other data in the
 bucket or storage account: wherever an AWS export bucket is set, its prefix is required (the
 template, the wizard, its CLI scripts and the control plane all refuse an empty one, which would
-cover the whole bucket). For an Organization, every use also needs `organizations:ListAccounts` in
+cover the whole bucket). The statements match `<prefix>/*`, so `focus` doesn't cover
+`focus-archive/`, and the template refuses a prefix with a slash at either end (v1.3.11; a stack
+deployed before keeps `<prefix>*` until it is updated). For an Organization, every use also needs `organizations:ListAccounts` in
 the management account, which the template always grants. `SecurityAudit` returns resource configuration, which can carry secrets put there
 (see [INFRASTRUCTURE.md](INFRASTRUCTURE.md#permissions-per-use)).
 
@@ -466,7 +601,10 @@ finding, recommendation or budget needs a project member.
   - `/recommendations` (and `PATCH` with the project and key in the body, since keys are ARNs),
     `/resource-recommendations` (the asset drawer), `/commitments`, `/planner` (look-back,
     rightsizing first);
-  - receiver: `POST /v1/cloud/advice`.
+  - `DELETE /connections/{id}?projectId=` (project managers): removes the cost data of a connection
+    that is gone;
+  - receivers: `POST /v1/cloud/cost` (and `GET`, `PUT` for a connection's progress),
+    `POST /v1/cloud/advice`.
 - **Posture:**
   - `/api/v1/posture/standards`, `/findings`, `PATCH /findings/{id}` (suppress or unsuppress);
   - `/trends`, `/coverage`;

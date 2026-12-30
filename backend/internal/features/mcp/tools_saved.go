@@ -40,7 +40,7 @@ type runSavedQueryArgs struct {
 	projectArgs
 	windowArgs
 	SavedQueryID string            `json:"savedQueryId"        jsonschema:"id from list_saved_queries"`
-	Variables    map[string]string `json:"variables,omitempty" jsonschema:"Dashboard variable values by key; unset ones use their default"`
+	Variables    map[string]string `json:"variables,omitempty" jsonschema:"Dashboard variable values by key; unset ones use their default, else mean all"`
 	Limit        int               `json:"limit,omitempty"     jsonschema:"search: logs per page (default 50, max 200)"`
 	Fields       []string          `json:"fields,omitempty"    jsonschema:"search: only these custom fields, as search_logs"`
 	Format       string            `json:"format,omitempty"    jsonschema:"search: json (default) or compact, as search_logs"`
@@ -123,7 +123,7 @@ func (t *toolSet) runSavedQuery(ctx context.Context, user *users_models.User, ar
 	if saved == nil {
 		return nil, fmt.Errorf("no saved query %q - call list_saved_queries", args.SavedQueryID)
 	}
-	applyPanelVariables(saved.panel, dashboard.variableValues(args.Variables))
+	applyPanelVariables(saved.panel, dashboard.variableValues(args.Variables), dashboard.variableKeys())
 
 	// Each kind runs through its tool, so the result, paging and jobs are that tool's.
 	project := projectArgs{siteArg: args.siteArg, Project: projectID}
@@ -205,6 +205,14 @@ func (d dashboardDefinition) variableValues(given map[string]string) map[string]
 		values[key] = value
 	}
 	return values
+}
+
+func (d dashboardDefinition) variableKeys() map[string]bool {
+	keys := map[string]bool{}
+	for _, variable := range d.Variables {
+		keys[variable.Key] = true
+	}
+	return keys
 }
 
 func (q savedQuery) summary(links uiLinks) map[string]any {

@@ -1,7 +1,7 @@
 import { Input, Segmented, Select, Table, Tooltip } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 
 import {
   type FindingStatusFilter,
@@ -17,13 +17,20 @@ import {
   RegionMark,
   ServiceIcon,
   SiteErrors,
-  type SiteOutcome,
   StandardMark,
   fanOut,
   guessProvider,
 } from '../../cost';
+import {
+  type FindingsCache,
+  type FindingsPage,
+  MAX_MERGED,
+  PAGE,
+  isNotRead,
+  loadFindingsPage,
+} from '../lib/findings';
 import { regionLabel, shortResource } from '../lib/format';
-import { type SiteFinding, mergeFacets, mergeFindings } from '../lib/merge';
+import { type SiteFinding, mergeFacets } from '../lib/merge';
 import { FindingDrawer } from './FindingDrawer';
 import { SeverityTag, SourceTag } from './parts';
 
@@ -33,8 +40,6 @@ interface Props {
   filters: PostureFilters;
   onChange: (filters: PostureFilters) => void;
 }
-
-const PAGE = 50;
 
 // The filters a user picks from, with how they read.
 const DIMENSIONS: { key: keyof PostureFilters; label: string }[] = [
@@ -73,35 +78,38 @@ const facetIcon = (key: keyof PostureFilters, value: string, label: string) => {
 
 export const FindingsTab = ({ sites, refresh, filters, onChange }: Props) => {
   const [page, setPage] = useState(1);
-  const [result, setResult] = useState<{
-    total: number;
-    findings: SiteFinding[];
-    outcomes: SiteOutcome<unknown>[];
-  }>();
+  const [result, setResult] = useState<FindingsPage>();
   const [facets, setFacets] = useState<PostureFacets>({ dimensions: {} });
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState(filters.search ?? '');
   const [open, setOpen] = useState<SiteFinding>();
   const [changed, setChanged] = useState(0);
 
+  // What several Sites' pages were merged from; anything but another page starts over.
+  const read = useRef<{ of: unknown[]; cache: FindingsCache }>({ of: [], cache: new Map() });
+
   useEffect(() => setPage(1), [filters]);
 
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true);
-    // Each Site's first page*PAGE findings, so the merged page is exact.
-    const request = { filters, limit: page * PAGE };
+    const of = [sites, filters, refresh, changed];
+    if (of.some((value, index) => value !== read.current.of[index])) {
+      read.current = { of, cache: new Map() };
+    }
     void Promise.all([
-      fanOut(sites, (siteId) => postureApi.findings(siteId, request, controller.signal)),
+      loadFindingsPage(sites, page, read.current.cache, (siteId, offset, limit) =>
+        postureApi.findings(siteId, { filters, offset, limit }, controller.signal),
+      ),
       fanOut(sites, (siteId) => postureApi.facets(siteId, filters, controller.signal)),
-    ]).then(([findingOutcomes, facetOutcomes]) => {
+    ]).then(([loaded, facetOutcomes]) => {
       if (controller.signal.aborted) return;
-      const merged = mergeFindings(findingOutcomes);
-      setResult({
-        total: merged.total,
-        findings: merged.findings.slice((page - 1) * PAGE, page * PAGE),
-        outcomes: findingOutcomes,
-      });
+      // Suppressing the last page's only finding leaves it empty.
+      if (loaded.findings.length === 0 && loaded.reachable > 0 && page > 1) {
+        setPage(Math.min(page - 1, Math.ceil(loaded.reachable / PAGE)));
+        return;
+      }
+      setResult(loaded);
       setFacets(mergeFacets(facetOutcomes));
       setLoading(false);
     });
@@ -175,9 +183,18 @@ export const FindingsTab = ({ sites, refresh, filters, onChange }: Props) => {
         key: 'firstSeen',
         width: 120,
         render: (_, finding) => (
-          <Tooltip title={dayjs(finding.firstSeen).format('YYYY-MM-DD HH:mm')}>
-            {dayjs(finding.firstSeen).fromNow()}
-          </Tooltip>
+          <>
+            <Tooltip title={dayjs(finding.firstSeen).format('YYYY-MM-DD HH:mm')}>
+              {dayjs(finding.firstSeen).fromNow()}
+            </Tooltip>
+            {isNotRead(finding, new Date()) && (
+              <Tooltip title="Its account or region hasn't been read for 30 days, so it may be out of date. Check the cloud connection.">
+                <span className="block text-xs text-amber-700 dark:text-amber-400">
+                  Last read {dayjs(finding.lastSeen).format('MMM D')}
+                </span>
+              </Tooltip>
+            )}
+          </>
         ),
       },
     ],
@@ -259,7 +276,14 @@ export const FindingsTab = ({ sites, refresh, filters, onChange }: Props) => {
       {result && <SiteErrors outcomes={result.outcomes} />}
       <Card
         title="Findings"
-        subtitle={result ? `${result.total} findings, most severe first` : undefined}
+        subtitle={
+          result &&
+          `${result.total} findings, most severe first${
+            result.reachable < result.total
+              ? `; the first ${MAX_MERGED} are listed, use the filters or one Site for the rest`
+              : ''
+          }`
+        }
       >
         <Table<SiteFinding>
           size="small"
@@ -272,10 +296,10 @@ export const FindingsTab = ({ sites, refresh, filters, onChange }: Props) => {
           pagination={{
             current: page,
             pageSize: PAGE,
-            total: result?.total ?? 0,
+            total: result?.reachable ?? 0,
             showSizeChanger: false,
             onChange: setPage,
-            showTotal: (total) => `${total} findings`,
+            showTotal: () => `${result?.total ?? 0} findings`,
           }}
           onRow={(finding) => ({ onClick: () => setOpen(finding), className: 'cursor-pointer' })}
         />

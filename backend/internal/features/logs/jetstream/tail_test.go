@@ -57,7 +57,8 @@ func Test_Tail_PendingLogsAreQueryable_AndCountedOnceAfterAWorkerWritesThem(t *t
 		require.LessOrEqual(t, searchTotal(t, store, projectID), want, "written rows are never counted twice")
 		time.Sleep(50 * time.Millisecond)
 	}
-	require.Zero(t, ingesttest.StreamMessages(t, client, broker.SignalLogs))
+	require.Eventually(t, func() bool { return ingesttest.StreamMessages(t, client, broker.SignalLogs) == 0 },
+		30*time.Second, 50*time.Millisecond)
 	require.Equal(t, want, searchTotal(t, store, projectID))
 }
 

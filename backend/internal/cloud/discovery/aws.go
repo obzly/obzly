@@ -20,6 +20,7 @@ import (
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/aws-sdk-go-v2/service/eks"
 	elbv2 "github.com/aws/aws-sdk-go-v2/service/elasticloadbalancingv2"
+	elbv2types "github.com/aws/aws-sdk-go-v2/service/elasticloadbalancingv2/types"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/organizations"
 	orgtypes "github.com/aws/aws-sdk-go-v2/service/organizations/types"
@@ -36,9 +37,13 @@ const (
 	// awsDefaultRegion answers the global calls (STS, Organizations, S3).
 	awsDefaultRegion = "us-east-1"
 	maxOrgAccounts   = 200
-	maxTargetGroups  = 200
-	awsMaxAttempts   = 8
-	awsMaxBackoff    = 30 * time.Second
+	// maxTargetGroups is AWS' default quota for a region.
+	maxTargetGroups = 3000
+	awsMaxAttempts  = 8
+	// A region that doesn't answer mustn't hold up the scan of the others.
+	regionCheckTimeout  = 10 * time.Second
+	regionCheckAttempts = 2
+	awsMaxBackoff       = 30 * time.Second
 	// maxAWSResources bounds one connection's inventory, as for Azure.
 	maxAWSResources = 50000
 	// A health scan reads only its known instances: by filter up to
@@ -50,7 +55,10 @@ const (
 	// targetHealthEvery: health scans read load balancers' target health
 	// every this many scans (discovery reads it too), unless one is
 	// unhealthy.
-	targetHealthEvery = 3
+	targetHealthEvery   = 3
+	awsLoadBalancerType = "aws_load_balancer"
+	// bucketsPerPage: S3 names a bucket's region only in a paged listing.
+	bucketsPerPage = 1000
 	// credentialsExpiryWindow refreshes kept credentials before they expire.
 	credentialsExpiryWindow = time.Minute
 	tokenFetchTimeout       = 30 * time.Second
@@ -78,6 +86,13 @@ type awsKey struct{}
 
 func NewAWSCache() *AWSCache { return &AWSCache{accounts: map[string]awsAccount{}} }
 
+// awsDefaultRegions are the regions every account has unless it opts out.
+var awsDefaultRegions = []string{
+	"us-east-1", "eu-west-1", "eu-central-1", "us-west-2", "us-east-2", "ap-southeast-1", "ap-southeast-2",
+	"ap-south-1", "ap-northeast-1", "ap-northeast-2", "ap-northeast-3", "ca-central-1", "eu-north-1", "eu-west-2",
+	"eu-west-3", "sa-east-1", "us-west-1",
+}
+
 // awsDenied are the error codes AWS answers a missing permission with.
 var awsDenied = map[string]bool{
 	"AccessDenied": true, "AccessDeniedException": true, "UnauthorizedOperation": true,
@@ -93,27 +108,37 @@ func discoverAWS(ctx context.Context, connection spec.CloudConnection, options O
 	var mu sync.Mutex
 	var resources []Resource
 	eachAWSAccount(ctx, connection, options, t, nil, func(ctx context.Context, account awsAccount) {
-		regions := connection.Regions
-		if len(regions) == 0 {
-			regions = awsEnabledRegions(ctx, account, t)
-		}
+		inAccount := newTracker()
+		defer func() { t.merge(inAccount) }()
+		regions, blocked, listed := awsAccountRegions(ctx, connection, account, inAccount)
 		if options.Sample {
 			regions = regions[:min(len(regions), sampleRegions)]
 		}
 		var found []Resource
 		if wants(connection, "s3_bucket") {
-			found = awsBuckets(ctx, account, t)
+			found = awsBuckets(ctx, account, inAccount)
 		}
+		read := map[string][]string{}
 		var regionMu sync.Mutex
 		inParallel(regions, maxRegionsInParallel, func(region string) {
-			inRegion := awsRegion(ctx, connection, account, region, t, awsFilter{})
+			sub := newTracker()
+			inRegion := awsRegion(ctx, connection, account, region, sub, awsFilter{})
+			inAccount.merge(sub)
 			regionMu.Lock()
+			read[region] = awsRegionTypes(connection, sub)
 			found = append(found, inRegion...)
 			regionMu.Unlock()
 		})
 		mu.Lock()
+		before := len(resources)
 		resources = appendCapped(resources, found, maxAWSResources, t)
+		kept := len(resources)-before == len(found)
 		mu.Unlock()
+		if kept {
+			t.read(awsAccountReads(account.id, read,
+				wants(connection, "s3_bucket") && !inAccount.failedAny("s3:ListAllMyBuckets"),
+				listed && len(blocked) == 0)...)
+		}
 	})
 	return resources
 }
@@ -124,6 +149,7 @@ func appendCapped(resources, found []Resource, limit int, t *tracker) []Resource
 	if room := limit - len(resources); len(found) > room {
 		found = found[:max(room, 0)]
 		t.call("listing", fmt.Errorf("stopped at %d resources", limit), false)
+		t.cap()
 	}
 	return append(resources, found...)
 }
@@ -159,14 +185,23 @@ func eachAWSAccount(
 		return account, err
 	}
 	first, err := signIn(ctx, connection.Identity)
+	if err == nil && !checkAccount(connection, first.id, options, t) {
+		return
+	}
 	if err == nil && connection.Scope == "organization" && !options.Sample {
 		var members []string
+		var more bool
 		if only != nil {
 			members = slices.Sorted(maps.Keys(only))
 		} else {
-			members, err = awsMemberAccounts(ctx, first)
+			members, more, err = awsMemberAccounts(ctx, first)
+			if more {
+				t.call("organizations:ListAccounts", fmt.Errorf("stopped at %d accounts", maxOrgAccounts), false)
+				t.cap()
+			}
 		}
 		if err == nil {
+			t.listed(members, only == nil && !more)
 			inParallel(members, maxAccountsInParallel, func(id string) {
 				if only != nil && !only[id] {
 					return
@@ -193,6 +228,8 @@ func eachAWSAccount(
 		}
 		return
 	}
+	t.listed([]string{first.id}, connection.Scope != "organization" &&
+		(connection.ScopeID == "" || connection.ScopeID == first.id))
 	scan(withScope(ctx, first.id), first)
 }
 
@@ -216,24 +253,48 @@ func awsBaseConfig(ctx context.Context, connection spec.CloudConnection, options
 }
 
 // awsMemberAccounts lists the Organization's active accounts (the role has
-// the same name in each, from the StackSet).
-func awsMemberAccounts(ctx context.Context, first awsAccount) ([]string, error) {
+// the same name in each, from the StackSet), up to maxOrgAccounts, and
+// whether there are more.
+func awsMemberAccounts(ctx context.Context, first awsAccount) ([]string, bool, error) {
 	var accounts []string
 	paginator := organizations.NewListAccountsPaginator(organizations.NewFromConfig(first.config),
 		&organizations.ListAccountsInput{})
-	for paginator.HasMorePages() && len(accounts) < maxOrgAccounts {
+	for paginator.HasMorePages() {
 		page, err := paginator.NextPage(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("listing the Organization's accounts: %w", err)
+			return nil, false, fmt.Errorf("listing the Organization's accounts: %w", err)
 		}
 		for _, member := range page.Accounts {
-			if member.Status == orgtypes.AccountStatusActive && aws.ToString(member.Id) != "" &&
-				len(accounts) < maxOrgAccounts {
-				accounts = append(accounts, aws.ToString(member.Id))
+			if member.Status != orgtypes.AccountStatusActive || aws.ToString(member.Id) == "" {
+				continue
 			}
+			if len(accounts) == maxOrgAccounts {
+				return accounts, true, nil
+			}
+			accounts = append(accounts, aws.ToString(member.Id))
 		}
 	}
-	return accounts, nil
+	return accounts, false, nil
+}
+
+// checkAccount compares the account signed in to with the one the
+// connection is for (an Organization's ID can't be, and an unknown one
+// isn't). Test access fails on a mismatch; a saved connection goes on, as an
+// error (tracker.result), so an upgrade doesn't stop its data.
+func checkAccount(connection spec.CloudConnection, account string, options Options, t *tracker) bool {
+	if connection.Scope == "organization" || connection.ScopeID == "" || connection.ScopeID == account {
+		return true
+	}
+	err := fmt.Errorf("this access signs in to AWS account %s, but the connection is for account %s: "+
+		"use a role in that account, or correct the account ID", account, connection.ScopeID)
+	if options.Sample {
+		t.fail(err)
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.wrongAccount = err
+	return true
 }
 
 func awsSignIn(
@@ -267,16 +328,68 @@ func awsSignIn(
 	return awsAccount{id: aws.ToString(identity.Account), config: cfg}, nil
 }
 
-func awsEnabledRegions(ctx context.Context, account awsAccount, t *tracker) []string {
-	output, err := ec2.NewFromConfig(account.config).DescribeRegions(ctx, &ec2.DescribeRegionsInput{})
+// awsEnabledRegions lists the account's regions, in another region when the Organization blocks the
+// one signed in to. False when none answers.
+func awsEnabledRegions(ctx context.Context, account awsAccount, t *tracker) ([]string, bool) {
+	list := func(region string) (*ec2.DescribeRegionsOutput, error) {
+		return ec2.NewFromConfig(awsRegionConfig(account, region)).DescribeRegions(ctx, &ec2.DescribeRegionsInput{})
+	}
+	output, err := list(account.config.Region)
+	if isAWSBlocked(err) {
+		for _, region := range awsDefaultRegions {
+			if other, otherErr := list(region); !isAWSBlocked(otherErr) {
+				output, err = other, otherErr
+				break
+			}
+		}
+	}
 	if !t.call("ec2:DescribeRegions", err, isAWSDenied(err)) {
-		return []string{account.config.Region}
+		return []string{account.config.Region}, false
 	}
 	regions := make([]string, 0, len(output.Regions))
 	for _, region := range output.Regions {
 		regions = append(regions, aws.ToString(region.RegionName))
 	}
-	return regions
+	return regions, true
+}
+
+// awsOpenRegions leaves out the regions the account's Organization blocks and notes them on t: AWS
+// lists these as enabled and then denies nearly every call in them, whatever the role allows.
+func awsOpenRegions(ctx context.Context, account awsAccount, regions []string, t *tracker) (open, blocked []string) {
+	var mu sync.Mutex
+	isBlocked := map[string]bool{}
+	inParallel(regions, maxRegionsInParallel, func(region string) {
+		if awsRegionBlocked(ctx, account, region) {
+			mu.Lock()
+			isBlocked[region] = true
+			mu.Unlock()
+		}
+	})
+	for _, region := range regions {
+		if isBlocked[region] {
+			blocked = append(blocked, region)
+		} else {
+			open = append(open, region)
+		}
+	}
+	t.block(blocked)
+	return open, blocked
+}
+
+// awsRegionBlocked asks two services, as a policy can deny just one. AWS's own region policies exempt
+// DescribeRegions, so its answer would prove nothing. Anything unclear counts as open.
+func awsRegionBlocked(ctx context.Context, account awsAccount, region string) bool {
+	ctx, cancel := context.WithTimeout(ctx, regionCheckTimeout)
+	defer cancel()
+	cfg := awsRegionConfig(account, region)
+	_, err := ec2.NewFromConfig(cfg, func(o *ec2.Options) { o.RetryMaxAttempts = regionCheckAttempts }).
+		DescribeInstances(ctx, &ec2.DescribeInstancesInput{MaxResults: aws.Int32(5)})
+	if !isAWSBlocked(err) {
+		return false
+	}
+	_, err = rds.NewFromConfig(cfg, func(o *rds.Options) { o.RetryMaxAttempts = regionCheckAttempts }).
+		DescribeDBInstances(ctx, &rds.DescribeDBInstancesInput{MaxRecords: aws.Int32(20)})
+	return isAWSBlocked(err)
 }
 
 func awsRegion(
@@ -309,9 +422,6 @@ func awsRegion(
 			}
 		}
 	}
-	if wants(connection, "load_balancer") {
-		found = append(found, awsLoadBalancers(ctx, cfg, resource, t, !filter.skipTargets)...)
-	}
 	if wants(connection, "eks_cluster") {
 		client := eks.NewFromConfig(cfg)
 		paginator := eks.NewListClustersPaginator(client, &eks.ListClustersInput{})
@@ -325,7 +435,8 @@ func awsRegion(
 				if !t.call("eks:DescribeCluster", err, isAWSDenied(err)) || described.Cluster == nil {
 					found = append(
 						found,
-						resource("eks_cluster", name, name, "", map[string]string{"k8s_cluster_name": name}),
+						resource("eks_cluster", eksClusterARN(region, account.id, name), name, "",
+							map[string]string{"k8s_cluster_name": name}),
 					)
 					continue
 				}
@@ -388,7 +499,24 @@ func awsRegion(
 			}
 		}
 	}
+	// Last: reading thousands of target groups takes minutes.
+	if wants(connection, "load_balancer") {
+		found = append(found, awsLoadBalancers(ctx, cfg, resource, t, !filter.skipTargets)...)
+	}
 	return found
+}
+
+// eksClusterARN names a cluster that couldn't be described as one that
+// could, so it stays the same resource.
+func eksClusterARN(region, account, name string) string {
+	partition := "aws"
+	switch {
+	case strings.HasPrefix(region, "cn-"):
+		partition = "aws-cn"
+	case strings.HasPrefix(region, "us-gov-"):
+		partition = "aws-us-gov"
+	}
+	return fmt.Sprintf("arn:%s:eks:%s:%s:cluster/%s", partition, region, account, name)
 }
 
 // describeInstancesInputs lists ids by instance-id filter in batches (a
@@ -435,7 +563,8 @@ func awsInstances(
 }
 
 // awsLoadBalancers lists ALBs, NLBs and gateway LBs, with their targets'
-// health when targets.
+// health when targets; Targets stays nil, and the health unknown, where it
+// wasn't read.
 func awsLoadBalancers(
 	ctx context.Context, cfg aws.Config,
 	resource func(kind, id, name, state string, attributes map[string]string) Resource, t *tracker, targets bool,
@@ -459,41 +588,14 @@ func awsLoadBalancers(
 				"lb_type": string(lb.Type), "lb_scheme": string(lb.Scheme), "dns_name": aws.ToString(lb.DNSName),
 				"vpc_id": aws.ToString(lb.VpcId),
 			})
-			found.Targets = map[string]int{}
 			byARN[arn] = &found
 			order = append(order, arn)
 		}
 	}
 	if len(byARN) > 0 && targets {
-		groups := elbv2.NewDescribeTargetGroupsPaginator(client, &elbv2.DescribeTargetGroupsInput{})
-		checked := 0
-		for groups.HasMorePages() && checked < maxTargetGroups {
-			page, err := groups.NextPage(ctx)
-			if !t.call("elasticloadbalancing:DescribeTargetGroups", err, isAWSDenied(err)) {
-				break
-			}
-			for _, group := range page.TargetGroups {
-				if len(group.LoadBalancerArns) == 0 || checked >= maxTargetGroups {
-					continue
-				}
-				checked++
-				health, err := client.DescribeTargetHealth(ctx,
-					&elbv2.DescribeTargetHealthInput{TargetGroupArn: group.TargetGroupArn})
-				if !t.call("elasticloadbalancing:DescribeTargetHealth", err, isAWSDenied(err)) {
-					continue
-				}
-				for _, arn := range group.LoadBalancerArns {
-					if lb, ok := byARN[arn]; ok {
-						for _, target := range health.TargetHealthDescriptions {
-							state := "unknown"
-							if target.TargetHealth != nil {
-								state = string(target.TargetHealth.State)
-							}
-							lb.Targets[state]++
-						}
-					}
-				}
-			}
+		awsTargets(ctx, client, cfg.Region, byARN, t)
+		for _, balancer := range byARN {
+			*balancer = keepTargets(*balancer, Resource{})
 		}
 	}
 	resources := make([]Resource, 0, len(order))
@@ -503,11 +605,82 @@ func awsLoadBalancers(
 	return resources
 }
 
+// awsTargets counts balancers' targets by health. Those with a target group
+// it couldn't read, or didn't get to, keep nil Targets.
+func awsTargets(
+	ctx context.Context, client *elbv2.Client, region string, balancers map[string]*Resource, t *tracker,
+) {
+	if deadline, ok := ctx.Deadline(); ok {
+		// Leaves time for what a health scan reads after it.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Until(deadline)/2)
+		defer cancel()
+	}
+	var groups []elbv2types.TargetGroup
+	paginator := elbv2.NewDescribeTargetGroupsPaginator(client, &elbv2.DescribeTargetGroupsInput{})
+	for paginator.HasMorePages() {
+		page, err := paginator.NextPage(ctx)
+		if !t.call("elasticloadbalancing:DescribeTargetGroups", err, isAWSDenied(err)) {
+			return
+		}
+		for _, group := range page.TargetGroups {
+			if len(group.LoadBalancerArns) > 0 {
+				groups = append(groups, group)
+			}
+		}
+	}
+	counts, unread, skipped := map[string]map[string]int{}, map[string]bool{}, 0
+	for i, group := range groups {
+		read := false
+		if i >= maxTargetGroups || ctx.Err() != nil {
+			skipped++
+		} else {
+			health, err := client.DescribeTargetHealth(ctx,
+				&elbv2.DescribeTargetHealthInput{TargetGroupArn: group.TargetGroupArn})
+			read = t.call("elasticloadbalancing:DescribeTargetHealth", err, isAWSDenied(err))
+			if read {
+				for _, arn := range group.LoadBalancerArns {
+					if counts[arn] == nil {
+						counts[arn] = map[string]int{}
+					}
+					for _, target := range health.TargetHealthDescriptions {
+						state := "unknown"
+						if target.TargetHealth != nil {
+							state = string(target.TargetHealth.State)
+						}
+						counts[arn][state]++
+					}
+				}
+			}
+		}
+		if !read {
+			for _, arn := range group.LoadBalancerArns {
+				unread[arn] = true
+			}
+		}
+	}
+	if skipped > 0 {
+		t.call("elasticloadbalancing:DescribeTargetHealth", fmt.Errorf("read %d of %d target groups in %s",
+			len(groups)-skipped, len(groups), region), false)
+	}
+	for arn, balancer := range balancers {
+		if unread[arn] {
+			continue
+		}
+		balancer.Targets = counts[arn]
+		if balancer.Targets == nil {
+			balancer.Targets = map[string]int{}
+		}
+	}
+}
+
 func awsBuckets(ctx context.Context, account awsAccount, t *tracker) []Resource {
 	cfg := account.config.Copy()
 	cfg.Region = awsDefaultRegion
 	var found []Resource
-	paginator := s3.NewListBucketsPaginator(s3.NewFromConfig(cfg), &s3.ListBucketsInput{})
+	paginator := s3.NewListBucketsPaginator(s3.NewFromConfig(cfg), &s3.ListBucketsInput{
+		MaxBuckets: aws.Int32(bucketsPerPage),
+	})
 	for paginator.HasMorePages() {
 		page, err := paginator.NextPage(ctx)
 		if !t.call("s3:ListAllMyBuckets", err, isAWSDenied(err)) {
@@ -579,6 +752,23 @@ func signInAction(connection spec.CloudConnection) string {
 func isAWSDenied(err error) bool {
 	var apiErr smithy.APIError
 	return err != nil && errors.As(err, &apiErr) && awsDenied[apiErr.ErrorCode()]
+}
+
+// isAWSBlocked: an Organization's service control policy denied the call, or none allows it. Only
+// AWS's message says so.
+func isAWSBlocked(err error) bool {
+	return isAWSDenied(err) && (strings.Contains(err.Error(), "explicit deny in a service control policy") ||
+		strings.Contains(err.Error(), "no service control policy allows"))
+}
+
+// awsAccountCall makes a call whose answer is the same in every region: in the default one, or when
+// the Organization blocks it there, in one that is read.
+func awsAccountCall(regions []string, call func(region string) error) error {
+	err := call(awsDefaultRegion)
+	if isAWSBlocked(err) && len(regions) > 0 && regions[0] != awsDefaultRegion {
+		return call(regions[0])
+	}
+	return err
 }
 
 // tokenRetriever hands the control plane's token to the web identity

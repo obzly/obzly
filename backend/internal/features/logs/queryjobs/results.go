@@ -405,6 +405,13 @@ func (r *resultStore) query(ctx context.Context, job *Job, statement string) (*P
 
 	queryCtx, cancel := context.WithTimeout(ctx, resultSQLTimeout)
 	defer cancel()
+	statement = logs_querier.ComparableClock(db, statement, func(statement string) error {
+		prepared, err := db.PrepareContext(queryCtx, statement)
+		if err != nil {
+			return err
+		}
+		return prepared.Close()
+	})
 	hasFields := slices.Contains(job.Columns, "fields")
 	rows, err := db.QueryContext(queryCtx, statement)
 	if err != nil {

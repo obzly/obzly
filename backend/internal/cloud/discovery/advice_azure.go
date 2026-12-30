@@ -1,9 +1,11 @@
 package discovery
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -20,6 +22,7 @@ const (
 	azureCapacityAPIVersion     = "2022-11-01"
 	azureBenefitsAPIVersion     = "2022-11-01"
 	azureMaxPages               = 50
+	maxPurchaseLines            = 50
 )
 
 var azureTerms = []struct{ term, api string }{{spec.Term1Year, "P1Y"}, {spec.Term3Years, "P3Y"}}
@@ -31,6 +34,9 @@ const azureIdleQuery = `resources
       and isnull(properties.natGateway))
 | project id = tolower(id), name, type = tolower(type), location, subscriptionId,
   sku = tostring(sku.name), size = tostring(properties.diskSizeGB), created = tostring(properties.timeCreated)`
+
+// azureIdleTypes are the types azureIdleQuery looks at.
+var azureIdleTypes = []string{"microsoft.compute/disks", "microsoft.network/publicipaddresses"}
 
 type azureIdleRow struct {
 	ID             string `json:"id"`
@@ -51,11 +57,13 @@ type azureAdvice struct {
 }
 
 func collectAzureAdvice(ctx context.Context, connection spec.CloudConnection, options Options, c *adviceCollector) {
+	// Everything read here is free, and the planner adds the subscriptions up: a retry reads them all.
+	c.everyAccount = true
 	token, err := azureToken(ctx, connection, options, options.HTTP)
 	if err != nil {
 		for _, section := range []string{spec.AdviceRightsizing, spec.AdviceChecks, spec.AdviceCommitments,
 			spec.AdvicePlanner} {
-			c.section(section, spec.AdviceError, "couldn't sign in to Microsoft Entra: "+err.Error())
+			c.section(section, spec.AdviceError, adviceSignInFailed)
 		}
 		return
 	}
@@ -75,13 +83,28 @@ func collectAzureAdvice(ctx context.Context, connection spec.CloudConnection, op
 			subscriptions = append(subscriptions, row.SubscriptionID)
 		}
 	}
-	for _, subscription := range subscriptions {
-		a.advisor(ctx, subscription)
-		a.reservationOptions(ctx, subscription)
-		a.savingsPlanOptions(ctx, subscription)
+	// Resource Graph leaves out a subscription the identity lost access to without an error, so a
+	// management group's list doesn't say which ones are gone.
+	if connection.Scope != "management_group" && connection.ScopeID != "" {
+		c.accounts = []spec.CloudAccount{{ID: connection.ScopeID}}
 	}
-	a.checks(ctx)
-	a.commitments(ctx)
+	if c.wants(spec.AdviceRightsizing) {
+		for _, subscription := range subscriptions {
+			if a.advisor(ctx, subscription) {
+				c.readAll(spec.AdviceRightsizing, subscription, nil)
+			}
+		}
+	}
+	if c.wants(spec.AdvicePlanner) {
+		a.reservationOptions(ctx, subscriptions)
+		a.savingsPlanOptions(ctx, subscriptions)
+	}
+	if c.wants(spec.AdviceChecks) {
+		a.checks(ctx)
+	}
+	if c.wants(spec.AdviceCommitments) {
+		a.commitments(ctx)
+	}
 	for _, section := range []string{spec.AdviceRightsizing, spec.AdviceChecks, spec.AdviceCommitments,
 		spec.AdvicePlanner} {
 		c.section(section, spec.AdviceOK, "")
@@ -90,6 +113,14 @@ func collectAzureAdvice(ctx context.Context, connection spec.CloudConnection, op
 
 // get reads every page of a list endpoint; false after a failure it has recorded.
 func (a *azureAdvice) get(ctx context.Context, section, endpoint, permission string, each func(json.RawMessage)) bool {
+	ok, _ := a.getPages(ctx, section, endpoint, permission, each)
+	return ok
+}
+
+// getPages is get that also says whether it read all: it stops at azureMaxPages.
+func (a *azureAdvice) getPages(
+	ctx context.Context, section, endpoint, permission string, each func(json.RawMessage),
+) (ok, all bool) {
 	for pages := 0; endpoint != "" && pages < azureMaxPages; pages++ {
 		var page struct {
 			Value    []json.RawMessage `json:"value"`
@@ -99,17 +130,17 @@ func (a *azureAdvice) get(ctx context.Context, section, endpoint, permission str
 		switch {
 		case status == http.StatusForbidden || status == http.StatusUnauthorized:
 			a.c.section(section, spec.AdviceNeedsPermission, permission)
-			return false
+			return false, false
 		case err != nil:
 			a.c.section(section, spec.AdviceError, err.Error())
-			return false
+			return false, false
 		}
 		for _, item := range page.Value {
 			each(item)
 		}
 		endpoint = page.NextLink
 	}
-	return true
+	return true, endpoint == ""
 }
 
 func (a *azureAdvice) management() string {
@@ -133,11 +164,12 @@ type azureAdvisorItem struct {
 	} `json:"properties"`
 }
 
-// advisor reads Azure Advisor's cost recommendations; purchase ones are left to the planner.
-func (a *azureAdvice) advisor(ctx context.Context, subscription string) {
+// advisor reads Azure Advisor's cost recommendations; purchase ones are left to the planner. It
+// reports whether it read all of them.
+func (a *azureAdvice) advisor(ctx context.Context, subscription string) bool {
 	endpoint := fmt.Sprintf("%s/subscriptions/%s/providers/Microsoft.Advisor/recommendations?api-version=%s&$filter=%s",
 		a.management(), url.PathEscape(subscription), azureAdvisorAPIVersion, url.QueryEscape("Category eq 'Cost'"))
-	a.get(ctx, spec.AdviceRightsizing, endpoint,
+	_, all := a.getPages(ctx, spec.AdviceRightsizing, endpoint,
 		"Microsoft.Advisor/recommendations/read (Cost Management Reader or Reader)", func(raw json.RawMessage) {
 			var item azureAdvisorItem
 			if json.Unmarshal(raw, &item) == nil {
@@ -146,6 +178,7 @@ func (a *azureAdvice) advisor(ctx context.Context, subscription string) {
 				}
 			}
 		})
+	return all
 }
 
 func advisorRecommendation(item azureAdvisorItem, subscription string) (spec.CostRecommendation, bool) {
@@ -255,74 +288,119 @@ type azureReservationRec struct {
 	SKU      string `json:"sku"`
 }
 
-// reservationOptions reads Azure's reservation recommendations per term and look-back. Azure
-// charges the same whether paid monthly or upfront, so both payments get the same numbers.
-func (a *azureAdvice) reservationOptions(ctx context.Context, subscription string) {
+// azurePurchase adds up what Azure recommends to each subscription for one term and look-back, in
+// one currency. Amounts cover the look-back period.
+type azurePurchase struct {
+	currency                       string
+	without, with, savings, hourly int64
+	// used and covered are percentages weighted by the commitment and by the cost they are of.
+	used, covered float64
+	lines         []spec.PurchaseLine
+}
+
+// azurePurchases holds a purchase per currency: subscriptions of one management group can be billed
+// in different ones, and those can't be added up.
+type azurePurchases map[string]*azurePurchase
+
+func (p azurePurchases) in(currency string) *azurePurchase {
+	purchase, ok := p[currency]
+	if !ok {
+		purchase = &azurePurchase{currency: currency}
+		p[currency] = purchase
+	}
+	return purchase
+}
+
+// option is the purchase with the most savings; lines beyond the largest maxPurchaseLines are left out.
+func (p azurePurchases) option(kind, term string, days int) (spec.PurchaseOption, *azurePurchase) {
+	best := &azurePurchase{}
+	saving := 0
+	for _, currency := range slices.Sorted(maps.Keys(p)) {
+		if p[currency].savings > 0 {
+			saving++
+		}
+		if p[currency].savings > best.savings {
+			best = p[currency]
+		}
+	}
+	option := spec.PurchaseOption{Type: kind, Term: term, LookbackDays: days, Offered: true}
+	if best.savings <= 0 {
+		option.Reason = "No purchase recommended for this usage"
+		return option, best
+	}
+	if saving > 1 {
+		option.Reason = "Only the subscriptions billed in " + best.currency +
+			": the others are billed in another currency"
+	}
+	option.Currency = best.currency
+	option.MonthlySavingsMicros = monthlyFrom(best.savings, days)
+	option.OnDemandMonthlyMicros = monthlyFrom(best.without, days)
+	option.MonthlyRecurringMicros = monthlyFrom(best.with, days)
+	if best.without > 0 {
+		option.SavingsPercent = float64(best.savings) * 100 / float64(best.without)
+	}
+	slices.SortStableFunc(best.lines, func(a, b spec.PurchaseLine) int {
+		return cmp.Compare(b.MonthlySavingsMicros, a.MonthlySavingsMicros)
+	})
+	option.Lines = best.lines[:min(len(best.lines), maxPurchaseLines)]
+	return option, best
+}
+
+// reservationOptions reads Azure's reservation recommendations per term and look-back, added up
+// over the subscriptions. Azure charges the same whether paid monthly or upfront, so both payments
+// get the same numbers.
+func (a *azureAdvice) reservationOptions(ctx context.Context, subscriptions []string) {
 	for _, term := range azureTerms {
 		for _, days := range spec.AdviceLookbacks {
 			filter := fmt.Sprintf("properties/scope eq 'Single' AND properties/lookBackPeriod eq 'Last%dDays' "+
 				"AND properties/term eq '%s'", days, term.api)
-			endpoint := fmt.Sprintf(
-				"%s/subscriptions/%s/providers/Microsoft.Consumption/reservationRecommendations?api-version=%s&$filter=%s",
-				a.management(),
-				url.PathEscape(subscription),
-				azureReservationRecsVersion,
-				url.QueryEscape(filter),
-			)
-			option := spec.PurchaseOption{Type: spec.CommitAzureReserve, Term: term.term, LookbackDays: days,
-				Offered: true}
-			var noReservations, withReservations, savings int64
-			ok := a.get(ctx, spec.AdvicePlanner, endpoint, "Microsoft.Consumption/reservationRecommendations/read "+
-				"(Cost Management Reader)", func(raw json.RawMessage) {
-				var rec azureReservationRec
-				if json.Unmarshal(raw, &rec) != nil {
+			purchases := azurePurchases{}
+			for _, subscription := range subscriptions {
+				endpoint := fmt.Sprintf(
+					"%s/subscriptions/%s/providers/Microsoft.Consumption/reservationRecommendations?api-version=%s&$filter=%s",
+					a.management(),
+					url.PathEscape(subscription),
+					azureReservationRecsVersion,
+					url.QueryEscape(filter),
+				)
+				if !a.get(ctx, spec.AdvicePlanner, endpoint, "Microsoft.Consumption/reservationRecommendations/read "+
+					"(Cost Management Reader)", func(raw json.RawMessage) {
+					purchases.addReservation(raw, subscription, days)
+				}) {
 					return
 				}
-				p := rec.Properties
-				option.Currency = firstNonEmptyString(option.Currency, p.CostWithNoReservedInstances.Currency,
-					p.CurrencyCode)
-				noReservations += microsOf(p.CostWithNoReservedInstances.Value)
-				withReservations += microsOf(p.TotalCostWithReservedInstances.Value)
-				lineSavings := microsOf(p.NetSavings.Value)
-				savings += lineSavings
-				sku := firstNonEmptyString(p.SKUName, rec.SKU, p.NormalizedSize, "reservation")
-				location := firstNonEmptyString(p.Location, rec.Location)
-				if len(option.Lines) < 50 {
-					option.Lines = append(option.Lines, spec.PurchaseLine{
-						Description: fmt.Sprintf(
-							"%s × %s",
-							strconv.FormatFloat(p.RecommendedQuantity, 'f', -1, 64),
-							sku,
-						),
-						Account:              subscription,
-						Region:               location,
-						Quantity:             strconv.FormatFloat(p.RecommendedQuantity, 'f', -1, 64),
-						MonthlySavingsMicros: monthlyFrom(lineSavings, days),
-					})
-				}
-			})
-			if !ok {
-				return
 			}
-			// The amounts cover the look-back period.
-			option.MonthlySavingsMicros = monthlyFrom(savings, days)
-			option.OnDemandMonthlyMicros = monthlyFrom(noReservations, days)
-			option.MonthlyRecurringMicros = monthlyFrom(withReservations, days)
-			if noReservations > 0 {
-				option.SavingsPercent = float64(savings) * 100 / float64(noReservations)
-			}
-			switch {
-			case savings <= 0:
-				option.Reason = "No purchase recommended for this usage"
-				option.Lines = nil
-			case len(option.Lines) == 1:
-				option.Commitment = option.Lines[0].Description + " in " + option.Lines[0].Region
+			option, purchase := purchases.option(spec.CommitAzureReserve, term.term, days)
+			switch len(purchase.lines) {
+			case 0:
+			case 1:
+				option.Commitment = purchase.lines[0].Description + " in " + purchase.lines[0].Region
 			default:
-				option.Commitment = fmt.Sprintf("%d reservations", len(option.Lines))
+				option.Commitment = fmt.Sprintf("%d reservations", len(purchase.lines))
 			}
 			a.addBothPayments(option)
 		}
 	}
+}
+
+func (p azurePurchases) addReservation(raw json.RawMessage, subscription string, days int) {
+	var rec azureReservationRec
+	if json.Unmarshal(raw, &rec) != nil {
+		return
+	}
+	props := rec.Properties
+	purchase := p.in(firstNonEmptyString(props.CostWithNoReservedInstances.Currency, props.CurrencyCode))
+	savings := microsOf(props.NetSavings.Value)
+	purchase.without += microsOf(props.CostWithNoReservedInstances.Value)
+	purchase.with += microsOf(props.TotalCostWithReservedInstances.Value)
+	purchase.savings += savings
+	quantity := strconv.FormatFloat(props.RecommendedQuantity, 'f', -1, 64)
+	sku := firstNonEmptyString(props.SKUName, rec.SKU, props.NormalizedSize, "reservation")
+	purchase.lines = append(purchase.lines, spec.PurchaseLine{
+		Description: quantity + " × " + sku, Account: subscription,
+		Region: firstNonEmptyString(props.Location, rec.Location), Quantity: quantity,
+		MonthlySavingsMicros: monthlyFrom(savings, days),
+	})
 }
 
 type azureBenefitRec struct {
@@ -342,51 +420,72 @@ type azureBenefitRec struct {
 	} `json:"properties"`
 }
 
-// savingsPlanOptions reads Azure's savings plan recommendations per term and look-back.
-func (a *azureAdvice) savingsPlanOptions(ctx context.Context, subscription string) {
+// savingsPlanOptions reads Azure's savings plan recommendations per term and look-back, added up over
+// the subscriptions. Single: by default Azure answers for the whole billing scope each time, which
+// would count the same usage once per subscription.
+func (a *azureAdvice) savingsPlanOptions(ctx context.Context, subscriptions []string) {
 	for _, term := range azureTerms {
 		for _, days := range spec.AdviceLookbacks {
-			filter := fmt.Sprintf(
-				"properties/lookBackPeriod eq 'Last%dDays' AND properties/term eq '%s'",
-				days,
-				term.api,
-			)
-			endpoint := fmt.Sprintf(
-				"%s/subscriptions/%s/providers/Microsoft.CostManagement/benefitRecommendations?api-version=%s&$filter=%s",
-				a.management(),
-				url.PathEscape(subscription),
-				azureBenefitRecsVersion,
-				url.QueryEscape(filter),
-			)
-			option := spec.PurchaseOption{Type: spec.CommitAzureSP, Term: term.term, LookbackDays: days, Offered: true}
-			ok := a.get(ctx, spec.AdvicePlanner, endpoint, "Microsoft.CostManagement/benefitRecommendations/read "+
-				"(Cost Management Reader)", func(raw json.RawMessage) {
-				var rec azureBenefitRec
-				if json.Unmarshal(raw, &rec) != nil || option.HourlyCommitmentMicros > 0 {
+			filter := fmt.Sprintf("properties/scope eq 'Single' AND properties/lookBackPeriod eq 'Last%dDays' "+
+				"AND properties/term eq '%s'", days, term.api)
+			purchases := azurePurchases{}
+			for _, subscription := range subscriptions {
+				endpoint := fmt.Sprintf(
+					"%s/subscriptions/%s/providers/Microsoft.CostManagement/benefitRecommendations?api-version=%s&$filter=%s",
+					a.management(),
+					url.PathEscape(subscription),
+					azureBenefitRecsVersion,
+					url.QueryEscape(filter),
+				)
+				first := true
+				if !a.get(ctx, spec.AdvicePlanner, endpoint, "Microsoft.CostManagement/benefitRecommendations/read "+
+					"(Cost Management Reader)", func(raw json.RawMessage) {
+					// The first is the best; others are alternatives to it, not more to buy.
+					if first {
+						first = !purchases.addSavingsPlan(raw, subscription, days)
+					}
+				}) {
 					return
 				}
-				p, details := rec.Properties, rec.Properties.RecommendationDetails
-				option.Currency = p.CurrencyCode
-				option.HourlyCommitmentMicros = microsOf(details.CommitmentAmount)
-				// Amounts cover the look-back period.
-				option.MonthlySavingsMicros = monthlyFrom(microsOf(details.SavingsAmount), days)
-				option.OnDemandMonthlyMicros = monthlyFrom(microsOf(p.CostWithoutBenefit), days)
-				option.MonthlyRecurringMicros = option.HourlyCommitmentMicros * hoursPerMonth
-				option.SavingsPercent = details.SavingsPercentage
-				option.CoveragePercent = details.CoveragePercentage
-				option.AverageUtilization = details.AverageUtilizationPercentage
-			})
-			if !ok {
-				return
 			}
-			if option.HourlyCommitmentMicros <= 0 || option.MonthlySavingsMicros <= 0 {
-				option.Reason = "No purchase recommended for this usage"
-			} else {
-				option.Commitment = decimalText(option.HourlyCommitmentMicros) + " an hour"
+			option, purchase := purchases.option(spec.CommitAzureSP, term.term, days)
+			if purchase.hourly > 0 {
+				option.HourlyCommitmentMicros = purchase.hourly
+				option.MonthlyRecurringMicros = purchase.hourly * hoursPerMonth
+				option.AverageUtilization = purchase.used / float64(purchase.hourly)
+				option.Commitment = decimalText(purchase.hourly) + " an hour"
+			}
+			if purchase.without > 0 {
+				option.CoveragePercent = purchase.covered / float64(purchase.without)
+			}
+			if len(purchase.lines) == 1 {
+				option.Lines = nil
 			}
 			a.addBothPayments(option)
 		}
 	}
+}
+
+// addSavingsPlan reports whether it was a plan worth buying.
+func (p azurePurchases) addSavingsPlan(raw json.RawMessage, subscription string, days int) bool {
+	var rec azureBenefitRec
+	if json.Unmarshal(raw, &rec) != nil {
+		return false
+	}
+	details := rec.Properties.RecommendationDetails
+	hourly, savings := microsOf(details.CommitmentAmount), microsOf(details.SavingsAmount)
+	if hourly <= 0 || savings <= 0 {
+		return false
+	}
+	purchase, without := p.in(rec.Properties.CurrencyCode), microsOf(rec.Properties.CostWithoutBenefit)
+	purchase.hourly += hourly
+	purchase.savings += savings
+	purchase.without += without
+	purchase.used += details.AverageUtilizationPercentage * float64(hourly)
+	purchase.covered += details.CoveragePercentage * float64(without)
+	purchase.lines = append(purchase.lines, spec.PurchaseLine{Description: decimalText(hourly) + " an hour",
+		Account: subscription, MonthlySavingsMicros: monthlyFrom(savings, days)})
+	return true
 }
 
 func (a *azureAdvice) addBothPayments(option spec.PurchaseOption) {
@@ -401,6 +500,7 @@ func (a *azureAdvice) addBothPayments(option spec.PurchaseOption) {
 			}
 			copied.UpfrontMicros = option.MonthlyRecurringMicros * termMonths
 			copied.MonthlyRecurringMicros = 0
+			copied.BreakEvenMonths = breakEven(copied.UpfrontMicros, copied.MonthlySavingsMicros, float64(termMonths))
 		}
 		a.c.addOption(copied)
 	}
@@ -419,12 +519,29 @@ func (a *azureAdvice) checks(ctx context.Context) {
 	if !ok {
 		state, reason := spec.AdviceError, "the idle resources query failed"
 		if result := t.result(); result.State == spec.UseNeedsPermission {
-			state, reason = spec.AdviceNeedsPermission, "Reader role"
+			state, reason = spec.AdviceNeedsPermission, azureReaderRole
 		} else if errs := t.errorList(); len(errs) > 0 {
 			reason = errs[0]
 		}
 		a.c.section(spec.AdviceChecks, state, reason)
 		return
+	}
+	// Only the subscriptions the identity can still read count as checked: elsewhere a disk that isn't
+	// found would look deleted, and its saving made.
+	ids, ok := azureSubscriptions(ctx, a.connection, a.options, a.token, t)
+	switch {
+	case ok && len(ids) == 0:
+		a.c.section(spec.AdviceChecks, spec.AdviceNeedsPermission, azureReaderRole)
+	case ok && len(rows) < maxAzureResources:
+		unreadable := azureUnreadable(ctx, a.options, a.token, azureEach(ids, azureIdleTypes))
+		for _, id := range ids {
+			if err := unreadable[id].err; err != nil {
+				state, reason := azureAccessAdvice(err)
+				a.c.failed(id, spec.AdviceChecks, state, reason)
+				continue
+			}
+			a.c.readAll(spec.AdviceChecks, id, nil)
+		}
 	}
 	for _, row := range rows {
 		rec := spec.CostRecommendation{Source: spec.RecommendFromObzly, Kind: spec.RecommendIdle,

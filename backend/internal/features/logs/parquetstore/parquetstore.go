@@ -44,6 +44,7 @@ type LogParquetStore struct {
 	// rollupUploaders upload the logs stream's rollups (logs_1m and the
 	// tiers derived from it, built by the compactor); none for other streams.
 	rollupUploaders []*logs_uploader.LogUploader
+	aliases         patternAliases
 }
 
 type Option func(*options)
@@ -193,7 +194,9 @@ func (s *LogParquetStore) ExecuteQueryForProject(
 	if err := logs_core.CheckStorageQueryComplexity(request.Query); err != nil {
 		return nil, err
 	}
-	return s.querier.ExecuteQuery(projectID, request)
+	resolved := *request
+	resolved.Query = s.withPatternAliases(context.Background(), projectID, request.Query)
+	return s.querier.ExecuteQuery(projectID, &resolved)
 }
 
 func (s *LogParquetStore) StreamQueryForProject(
@@ -205,7 +208,9 @@ func (s *LogParquetStore) StreamQueryForProject(
 	if err := logs_core.CheckStorageQueryComplexity(request.Query); err != nil {
 		return nil, err
 	}
-	return s.querier.ExecuteQueryStream(ctx, projectID, request, emit)
+	resolved := *request
+	resolved.Query = s.withPatternAliases(ctx, projectID, request.Query)
+	return s.querier.ExecuteQueryStream(ctx, projectID, &resolved, emit)
 }
 
 func (s *LogParquetStore) ExecuteSQLQuery(
@@ -215,7 +220,9 @@ func (s *LogParquetStore) ExecuteSQLQuery(
 	if err := logs_core.CheckStorageQueryComplexity(request.Filter); err != nil {
 		return nil, err
 	}
-	return s.querier.ExecuteSQLQuery(projectID, request)
+	resolved := *request
+	resolved.Filter = s.withPatternAliases(context.Background(), projectID, request.Filter)
+	return s.querier.ExecuteSQLQuery(projectID, &resolved)
 }
 
 func (s *LogParquetStore) ExecuteQueryForProjectContext(
@@ -226,7 +233,9 @@ func (s *LogParquetStore) ExecuteQueryForProjectContext(
 	if err := logs_core.CheckStorageQueryComplexity(request.Query); err != nil {
 		return nil, err
 	}
-	return s.querier.ExecuteQueryContext(ctx, projectID, request)
+	resolved := *request
+	resolved.Query = s.withPatternAliases(ctx, projectID, request.Query)
+	return s.querier.ExecuteQueryContext(ctx, projectID, &resolved)
 }
 
 func (s *LogParquetStore) ExecuteSQLQueryContext(
@@ -237,7 +246,9 @@ func (s *LogParquetStore) ExecuteSQLQueryContext(
 	if err := logs_core.CheckStorageQueryComplexity(request.Filter); err != nil {
 		return nil, err
 	}
-	return s.querier.ExecuteSQLQueryContext(ctx, projectID, request)
+	resolved := *request
+	resolved.Filter = s.withPatternAliases(ctx, projectID, request.Filter)
+	return s.querier.ExecuteSQLQueryContext(ctx, projectID, &resolved)
 }
 
 func (s *LogParquetStore) ExecutePatternsContext(
@@ -248,7 +259,9 @@ func (s *LogParquetStore) ExecutePatternsContext(
 	if err := logs_core.CheckStorageQueryComplexity(request.Query); err != nil {
 		return nil, err
 	}
-	return s.querier.ExecutePatternsContext(ctx, projectID, request)
+	resolved := *request
+	resolved.Query = s.withPatternAliases(ctx, projectID, request.Query)
+	return s.querier.ExecutePatternsContext(ctx, projectID, &resolved)
 }
 
 func (s *LogParquetStore) ExecuteScopedSQL(
@@ -263,12 +276,15 @@ func (s *LogParquetStore) ExecuteCounts(
 	projectID uuid.UUID,
 	request *logs_core.CountsRequestDTO,
 ) ([]int64, error) {
-	for _, node := range request.Queries {
+	resolved := *request
+	resolved.Queries = make([]*logs_core.QueryNode, len(request.Queries))
+	for i, node := range request.Queries {
 		if err := logs_core.CheckStorageQueryComplexity(node); err != nil {
 			return nil, err
 		}
+		resolved.Queries[i] = s.withPatternAliases(ctx, projectID, node)
 	}
-	return s.querier.ExecuteCounts(ctx, projectID, request)
+	return s.querier.ExecuteCounts(ctx, projectID, &resolved)
 }
 
 func (s *LogParquetStore) ExecuteAggregation(
@@ -279,7 +295,9 @@ func (s *LogParquetStore) ExecuteAggregation(
 	if err := logs_core.CheckStorageQueryComplexity(request.Query); err != nil {
 		return nil, err
 	}
-	return s.querier.ExecuteAggregation(ctx, projectID, request)
+	resolved := *request
+	resolved.Query = s.withPatternAliases(ctx, projectID, request.Query)
+	return s.querier.ExecuteAggregation(ctx, projectID, &resolved)
 }
 
 func (s *LogParquetStore) ExecutePatterns(
@@ -289,7 +307,9 @@ func (s *LogParquetStore) ExecutePatterns(
 	if err := logs_core.CheckStorageQueryComplexity(request.Query); err != nil {
 		return nil, err
 	}
-	return s.querier.ExecutePatterns(projectID, request)
+	resolved := *request
+	resolved.Query = s.withPatternAliases(context.Background(), projectID, request.Query)
+	return s.querier.ExecutePatterns(projectID, &resolved)
 }
 
 func (s *LogParquetStore) ExecuteFieldValues(
@@ -300,7 +320,9 @@ func (s *LogParquetStore) ExecuteFieldValues(
 	if err := logs_core.CheckStorageQueryComplexity(request.Query); err != nil {
 		return nil, err
 	}
-	return s.querier.ExecuteFieldValues(ctx, projectID, request)
+	resolved := *request
+	resolved.Query = s.withPatternAliases(ctx, projectID, request.Query)
+	return s.querier.ExecuteFieldValues(ctx, projectID, &resolved)
 }
 
 func (s *LogParquetStore) StreamAggregation(
@@ -312,7 +334,9 @@ func (s *LogParquetStore) StreamAggregation(
 	if err := logs_core.CheckStorageQueryComplexity(request.Query); err != nil {
 		return nil, err
 	}
-	return s.querier.StreamAggregation(ctx, projectID, request, emit)
+	resolved := *request
+	resolved.Query = s.withPatternAliases(ctx, projectID, request.Query)
+	return s.querier.StreamAggregation(ctx, projectID, &resolved, emit)
 }
 
 func (s *LogParquetStore) ExecutePatternChanges(
@@ -323,7 +347,9 @@ func (s *LogParquetStore) ExecutePatternChanges(
 	if err := logs_core.CheckStorageQueryComplexity(request.Query); err != nil {
 		return nil, err
 	}
-	return s.querier.ExecutePatternChanges(ctx, projectID, request)
+	resolved := *request
+	resolved.Query = s.withPatternAliases(ctx, projectID, request.Query)
+	return s.querier.ExecutePatternChanges(ctx, projectID, &resolved)
 }
 
 func (s *LogParquetStore) ExecuteGroupWindows(
@@ -334,7 +360,9 @@ func (s *LogParquetStore) ExecuteGroupWindows(
 	if err := logs_core.CheckStorageQueryComplexity(request.Query); err != nil {
 		return nil, err
 	}
-	return s.querier.ExecuteGroupWindows(ctx, projectID, request)
+	resolved := *request
+	resolved.Query = s.withPatternAliases(ctx, projectID, request.Query)
+	return s.querier.ExecuteGroupWindows(ctx, projectID, &resolved)
 }
 
 func (s *LogParquetStore) ExecutePatternSamples(
@@ -345,7 +373,9 @@ func (s *LogParquetStore) ExecutePatternSamples(
 	if err := logs_core.CheckStorageQueryComplexity(request.Query); err != nil {
 		return nil, err
 	}
-	return s.querier.ExecutePatternSamples(ctx, projectID, request)
+	resolved := *request
+	resolved.Query = s.withPatternAliases(ctx, projectID, request.Query)
+	return s.querier.ExecutePatternSamples(ctx, projectID, &resolved)
 }
 
 func (s *LogParquetStore) ExecuteDeploys(
@@ -356,7 +386,9 @@ func (s *LogParquetStore) ExecuteDeploys(
 	if err := logs_core.CheckStorageQueryComplexity(request.Query); err != nil {
 		return nil, err
 	}
-	return s.querier.ExecuteDeploys(ctx, projectID, request)
+	resolved := *request
+	resolved.Query = s.withPatternAliases(ctx, projectID, request.Query)
+	return s.querier.ExecuteDeploys(ctx, projectID, &resolved)
 }
 
 func (s *LogParquetStore) ExecuteContext(
@@ -367,11 +399,17 @@ func (s *LogParquetStore) ExecuteContext(
 	if err := logs_core.CheckStorageQueryComplexity(request.Query); err != nil {
 		return nil, err
 	}
-	return s.querier.ExecuteContext(ctx, projectID, request)
+	resolved := *request
+	resolved.Query = s.withPatternAliases(ctx, projectID, request.Query)
+	return s.querier.ExecuteContext(ctx, projectID, &resolved)
 }
 
 func (s *LogParquetStore) DiscoverFields(ctx context.Context, projectID uuid.UUID) ([]string, error) {
 	return s.querier.DiscoverFields(ctx, projectID)
+}
+
+func (s *LogParquetStore) FirstLogTime(projectID uuid.UUID) (time.Time, error) {
+	return s.querier.FirstLogTime(projectID)
 }
 
 func (s *LogParquetStore) GetProjectLogStats(projectID uuid.UUID) (*logs_core.LogsStatsDTO, error) {
@@ -400,6 +438,11 @@ func (s *LogParquetStore) DeleteLogsByProject(projectID uuid.UUID) error {
 			Exec("DELETE FROM log_source_index WHERE project_id = ?", projectID).
 			Error; err != nil {
 			return fmt.Errorf("failed to delete project log sources: %w", err)
+		}
+		if err := storage.GetDb().
+			Exec("DELETE FROM log_pattern_aliases WHERE project_id = ?", projectID).
+			Error; err != nil {
+			return fmt.Errorf("failed to delete project pattern aliases: %w", err)
 		}
 	}
 	return nil

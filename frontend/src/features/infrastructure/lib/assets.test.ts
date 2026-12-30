@@ -1,7 +1,14 @@
 import { describe, expect, it } from 'vitest';
 
 import type { SiteAsset } from '../../../entity/inventory';
-import { assetTableScroll, buildTree, iconFor, logsSearchFor, since } from './assets';
+import {
+  assetTableScroll,
+  buildTree,
+  describeChange,
+  iconFor,
+  logsSearchFor,
+  since,
+} from './assets';
 import { chartQueries } from './charts';
 
 const asset = (overrides: Partial<SiteAsset>): SiteAsset => ({
@@ -74,6 +81,35 @@ describe('logsSearchFor', () => {
   });
 });
 
+describe('describeChange', () => {
+  it('says why an asset left', () => {
+    const change = { change: 'state' as const, from: 'active', to: 'terminated' };
+    expect(describeChange({ ...change, detail: 'Terminated in AWS' })).toBe(
+      'Active → Terminated: Terminated in AWS',
+    );
+    expect(describeChange({ ...change, detail: '' })).toBe('Active → Terminated');
+    expect(
+      describeChange({ change: 'health', from: 'healthy', to: 'critical', detail: 'CPU at 99%' }),
+    ).toBe('Critical: CPU at 99%');
+  });
+});
+
+describe('hosts that share a name', () => {
+  const host = (attributes: Record<string, string>) =>
+    asset({ kind: 'host', node: 'web', name: 'web', attributes });
+
+  it('are told apart by their id in charts and logs, others go by name alone', () => {
+    const shared = host({ host_id: 'i-0a', host_name_shared: 'true' });
+    for (const chart of chartQueries(shared)) {
+      expect(chart.lines[0].query).toContain('host_id="i-0a"');
+    }
+    expect(logsSearchFor(shared)).toBe('host_name=web AND host_id=i-0a');
+    const [cpu] = chartQueries(host({ host_id: 'i-0a' }));
+    expect(cpu.lines[0].query).not.toContain('host_id');
+    expect(logsSearchFor(host({ host_id: 'i-0a' }))).toBe('host_name=web');
+  });
+});
+
 describe('chartQueries', () => {
   it("quotes label values so a name can't break the query", () => {
     const [cpu] = chartQueries(asset({ kind: 'pod', name: 'web"1' }));
@@ -104,5 +140,21 @@ describe('assetTableScroll', () => {
 
   it('leaves the paged flat layout as it was', () => {
     expect(assetTableScroll('flat', 1000)).toEqual({ virtual: false, scroll: { x: 1640 } });
+  });
+});
+
+describe('clusters that share a name', () => {
+  it("shows no agent charts or logs of another account's cluster", () => {
+    const theirs = asset({
+      kind: 'cluster',
+      key: 'cluster:cloud/210987654321/us-east-1/prd',
+      name: 'prd',
+      sources: ['cloud'],
+    });
+    expect(chartQueries(theirs)).toEqual([]);
+    expect(logsSearchFor(theirs)).toBeUndefined();
+    const ours = { ...theirs, key: 'cluster:prd' };
+    expect(chartQueries(ours)).not.toEqual([]);
+    expect(logsSearchFor(ours)).toBe('k8s_cluster_name=prd');
   });
 });

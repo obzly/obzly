@@ -8,7 +8,8 @@ import {
   type QueryNode,
   queryApi,
 } from '../../../entity/query';
-import { type Baseline, baselineRange } from '../lib/anomalies';
+import { type Baseline, baselineRange, listedOf } from '../lib/anomalies';
+import { INCOMPLETE_COUNTS, NOT_ENOUGH_HISTORY } from '../lib/logInsights';
 import { LevelPillComponent } from './LevelPillComponent';
 import type { TimeRange } from './TimeRangePickerComponent';
 
@@ -110,6 +111,13 @@ export const LogAnomaliesComponent = ({
             {change.pattern || change.hash}
           </span>
         </Tooltip>
+        {change.usual && (
+          <Tooltip title="It changes like this at this time on other days too, as a scheduled job does">
+            <span className="shrink-0 rounded-full bg-gray-200 px-2 py-0.5 text-gray-600 dark:bg-gray-700 dark:text-gray-300">
+              usual at this time
+            </span>
+          </Tooltip>
+        )}
         <span className="shrink-0 text-right text-gray-500 tabular-nums dark:text-gray-400">
           {change.current.toLocaleString()} vs {change.baseline.toLocaleString()}
         </span>
@@ -148,6 +156,8 @@ export const LogAnomaliesComponent = ({
           Message patterns of the last search, against the baseline scaled to the same length.
         </div>
         {error && <Alert type="error" showIcon message={error} />}
+        {data?.incomplete && <Alert type="warning" showIcon message={INCOMPLETE_COUNTS} />}
+        {data?.notEnoughHistory && <Alert type="info" showIcon message={NOT_ENOUGH_HISTORY} />}
         {data?.patternVersionSince && (
           <Alert
             type="info"
@@ -161,6 +171,7 @@ export const LogAnomaliesComponent = ({
           </div>
         )}
         {data &&
+          !data.notEnoughHistory &&
           SECTIONS.map((section) => {
             const changes = data.changes.filter((c) => c.change === section.kind);
             return (
@@ -170,7 +181,9 @@ export const LogAnomaliesComponent = ({
               >
                 <div className="mb-2 text-sm font-semibold text-gray-800 dark:text-gray-100">
                   {section.title}{' '}
-                  <span className="font-normal text-gray-400">· {changes.length}</span>
+                  <span className="font-normal text-gray-400">
+                    · {listedOf(changes.length, data, section.kind)}
+                  </span>
                 </div>
                 {changes.length === 0 ? (
                   <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={section.empty} />

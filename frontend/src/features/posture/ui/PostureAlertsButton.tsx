@@ -5,7 +5,7 @@ import { useEffect, useState } from 'react';
 import { type ProjectChannel, costApi } from '../../../entity/cost';
 import { type PostureAlertSettings, postureApi } from '../../../entity/posture';
 import { type ProjectResponse, projectApi, splitSystemProject } from '../../../entity/projects';
-import type { CostSite } from '../../cost';
+import { type CostSite, loadCurrent } from '../../cost';
 
 // Where new and reopened findings are sent: per project, on its Site.
 export const PostureAlertsButton = ({ sites }: { sites: CostSite[] }) => {
@@ -15,40 +15,53 @@ export const PostureAlertsButton = ({ sites }: { sites: CostSite[] }) => {
   const [projects, setProjects] = useState<ProjectResponse[]>([]);
   const [projectId, setProjectId] = useState<string>();
   const [channels, setChannels] = useState<ProjectChannel[]>([]);
-  const [settings, setSettings] = useState<PostureAlertSettings>({
-    channelIds: [],
-    minSeverity: 'high',
-  });
+  // Undefined until the selected project's have loaded: only those may be saved.
+  const [settings, setSettings] = useState<PostureAlertSettings>();
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     if (!open) return;
-    (siteId ? projectApi.getProjectsOnSite(siteId) : projectApi.getProjects())
-      .then((response) => {
-        const regular = splitSystemProject(response.projects).regular;
-        setProjects(regular);
-        setProjectId(regular[0]?.id);
-      })
-      .catch((reason: Error) => message.error(reason.message));
+    setProjects([]);
+    setProjectId(undefined);
+    return loadCurrent(
+      () => (siteId ? projectApi.getProjectsOnSite(siteId) : projectApi.getProjects()),
+      {
+        loaded: (response) => {
+          const regular = splitSystemProject(response.projects).regular;
+          setProjects(regular);
+          setProjectId(regular[0]?.id);
+        },
+        failed: (reason) => message.error(reason.message),
+      },
+    );
   }, [open, siteId, message]);
 
   useEffect(() => {
+    setChannels([]);
+    setSettings(undefined);
     if (!open || !projectId) return;
-    Promise.all([costApi.channels(siteId, projectId), postureApi.alertSettings(siteId, projectId)])
-      .then(([channelList, current]) => {
-        setChannels(channelList);
-        setSettings(current);
-      })
-      .catch((reason: Error) => message.error(reason.message));
+    return loadCurrent(
+      () =>
+        Promise.all([
+          costApi.channels(siteId, projectId),
+          postureApi.alertSettings(siteId, projectId),
+        ]),
+      {
+        loaded: ([channelList, current]) => {
+          setChannels(channelList);
+          setSettings(current);
+        },
+        failed: (reason) => message.error(reason.message),
+      },
+    );
   }, [open, siteId, projectId, message]);
 
   const save = async () => {
-    if (!projectId) return;
+    if (!projectId || !settings) return;
     setSaving(true);
     try {
       const saved = await postureApi.updateAlertSettings(siteId, projectId, settings);
-      setSettings(saved);
-      message.success(saved.channelIds.length ? 'Finding alerts on' : 'Finding alerts off');
+      message.success(saved.channelIds.length ? 'Posture alerts on' : 'Posture alerts off');
       setOpen(false);
     } catch (reason) {
       message.error((reason as Error).message);
@@ -64,22 +77,24 @@ export const PostureAlertsButton = ({ sites }: { sites: CostSite[] }) => {
       </Button>
       <Modal
         open={open}
-        title="Alert on new findings"
+        title="Posture alerts"
         okText="Save"
         confirmLoading={saving}
-        okButtonProps={{ disabled: !projectId }}
+        okButtonProps={{ disabled: !settings }}
         onOk={save}
         onCancel={() => setOpen(false)}
       >
         <div className="flex flex-col gap-3">
           <span className="text-sm text-gray-500 dark:text-gray-400">
-            A finding alerts once when it opens or reopens; suppressed findings never do. Alerts
-            belong to the project the connection delivers findings to.
+            A finding alerts once when it opens or reopens; suppressed findings never do. The same
+            channels hear when a connection can&apos;t be read: it needs a permission, or was not
+            refreshed for 3 days. Alerts belong to the project the connection delivers findings to.
           </span>
           {sites.length > 1 && (
             <Select
               value={siteId}
               onChange={setSiteId}
+              disabled={saving}
               options={sites.map((site) => ({ value: site.siteId, label: site.siteName }))}
             />
           )}
@@ -87,12 +102,15 @@ export const PostureAlertsButton = ({ sites }: { sites: CostSite[] }) => {
             placeholder="Project"
             value={projectId}
             onChange={setProjectId}
+            disabled={saving}
             options={projects.map((project) => ({ value: project.id, label: project.name }))}
           />
           <Select
-            value={settings.minSeverity}
+            value={settings?.minSeverity}
+            disabled={!settings}
+            placeholder="Severity"
             onChange={(minSeverity: PostureAlertSettings['minSeverity']) =>
-              setSettings((current) => ({ ...current, minSeverity }))
+              setSettings((current) => current && { ...current, minSeverity })
             }
             options={[
               { value: 'critical', label: 'Critical only' },
@@ -105,9 +123,10 @@ export const PostureAlertsButton = ({ sites }: { sites: CostSite[] }) => {
             mode="multiple"
             allowClear
             placeholder="No channel (alerts off)"
-            value={settings.channelIds}
+            value={settings?.channelIds}
+            disabled={!settings}
             onChange={(channelIds: string[]) =>
-              setSettings((current) => ({ ...current, channelIds }))
+              setSettings((current) => current && { ...current, channelIds })
             }
             options={channels.map((channel) => ({
               value: channel.id,

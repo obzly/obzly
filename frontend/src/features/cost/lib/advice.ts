@@ -144,6 +144,75 @@ export const mergePlans = (outcomes: SiteOutcome<PlannerResponse>[]): SitePlan[]
 export const isActive = (item: CostRecommendation) =>
   item.status === 'open' || item.status === 'planned';
 
+/**
+ * One item per resource, the one with the largest amount: a resource that can be stopped or made
+ * smaller saves one of the two, not both. Stale items count nowhere.
+ */
+export const oncePerResource = <T extends CostRecommendation>(
+  items: T[],
+  amount: (item: T) => number | null | undefined,
+  group: (item: T) => string = () => '',
+): T[] => {
+  const best = new Map<string, T>();
+  for (const item of items) {
+    if (item.stale) continue;
+    const key = `${item.projectId}|${item.resourceKey || item.key}|${group(item)}`;
+    const current = best.get(key);
+    if (!current || (amount(item) ?? -1) > (amount(current) ?? -1)) best.set(key, item);
+  }
+  return [...best.values()];
+};
+
+/**
+ * Done items to add up. Changes to one resource on one day were measured together, so each has the
+ * same measured amount.
+ */
+export const realizedOnce = <T extends CostRecommendation>(items: T[]): T[] =>
+  oncePerResource(
+    items.filter((item) => item.status === 'done').map((item) => ({ ...item, stale: false })),
+    (item) =>
+      item.realizedMonthly === null || item.realizedMonthly === undefined
+        ? null
+        : Math.max(0, item.expectedMonthly ?? item.monthlySavings ?? 0),
+    (item) => item.doneAt?.slice(0, 10) ?? '',
+  );
+
+export interface DoneCounts {
+  /** All done items: the sum of the others. */
+  done: number;
+  measured: number;
+  /** Measured in another currency than the one asked for. */
+  otherCurrency: number;
+  waiting: number;
+  unmeasured: number;
+}
+
+/** Every done item once, by whether its saving is known: the same number on every tab. */
+export const doneCounts = (items: CostRecommendation[], currency?: string): DoneCounts => {
+  const counts = { done: 0, measured: 0, otherCurrency: 0, waiting: 0, unmeasured: 0 };
+  for (const item of items) {
+    if (item.status !== 'done') continue;
+    counts.done += 1;
+    if (item.realizedMonthly === null || item.realizedMonthly === undefined) {
+      counts[item.measuredAt ? 'unmeasured' : 'waiting'] += 1;
+    } else {
+      counts[currency && item.currency !== currency ? 'otherCurrency' : 'measured'] += 1;
+    }
+  }
+  return counts;
+};
+
+/** "1 measured, 1 waiting for cost data", of what is done. */
+export const doneText = (counts: DoneCounts): string =>
+  [
+    counts.measured > 0 && `${counts.measured} measured`,
+    counts.otherCurrency > 0 && `${counts.otherCurrency} measured in another currency`,
+    counts.waiting > 0 && `${counts.waiting} waiting for cost data`,
+    counts.unmeasured > 0 && `${counts.unmeasured} without enough cost data`,
+  ]
+    .filter(Boolean)
+    .join(', ');
+
 export interface CurrencyTotal {
   currency: string;
   amount: number;
@@ -187,6 +256,10 @@ export const optionAt = (plan: Plan, term: PurchaseOption['term'], payment: stri
 /** The option to show first: the lowest-risk one that saves anything, else the first. */
 export const defaultOption = (plan: Plan): PurchaseOption | undefined =>
   plan.options.find((option) => option.labels.includes('lowest_risk')) ?? plan.options[0];
+
+/** What to do before buying a reservation for usage that open or planned recommendations change. */
+export const openChangesText = (changes: number): string =>
+  `Rightsize first, then read this again: ${changes} open or planned ${changes === 1 ? 'change affects' : 'changes affect'} this usage.`;
 
 /** The console steps to buy an option; Obzly never buys. */
 export const howToBuy = (plan: Plan, option: PurchaseOption): string[] => {

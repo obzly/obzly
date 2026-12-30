@@ -16,7 +16,7 @@ func Test_ExecutePatterns_GroupsByTemplate_AndHashFiltersBack(t *testing.T) {
 	projectID, querier := seedProject(t, []*logs_core.LogItem{
 		{Timestamp: now, Level: logs_core.LogLevelInfo, Message: `10.0.0.1 "GET /healthz HTTP/1.1" 200`},
 		{Timestamp: now, Level: logs_core.LogLevelInfo, Message: `10.0.0.2 "GET /healthz HTTP/1.1" 200`},
-		{Timestamp: now, Level: logs_core.LogLevelInfo, Message: `10.0.0.3 "GET /healthz HTTP/1.1" 503`},
+		{Timestamp: now, Level: logs_core.LogLevelInfo, Message: `10.0.0.3 "GET /healthz HTTP/1.1" 204`},
 		{Timestamp: now, Level: logs_core.LogLevelError, Message: "Converting currency"},
 	})
 	from, to := now.Add(-time.Hour), now.Add(time.Hour)
@@ -28,7 +28,7 @@ func Test_ExecutePatterns_GroupsByTemplate_AndHashFiltersBack(t *testing.T) {
 	require.Len(t, response.Patterns, 2)
 
 	top := response.Patterns[0]
-	assert.Equal(t, `<ip> "GET <path>" <num>`, top.Pattern)
+	assert.Equal(t, `<ip> "GET <health>" 2xx`, top.Pattern)
 	assert.Equal(t, int64(3), top.Count)
 	assert.Contains(t, top.Sample, "GET /healthz")
 	assert.Equal(t, logs_core.PatternHash(top.Sample), top.Hash)

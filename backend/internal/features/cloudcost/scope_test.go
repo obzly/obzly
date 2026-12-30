@@ -29,6 +29,11 @@ func Test_CostAndAdviceReceivers_WithAKeyWithoutTheCloudScope_Return403NamingThe
 		http.StatusForbidden)
 	assert.Contains(t, answer["error"], `"cloud" scope`)
 
+	f.progress(t, http.MethodGet, "?connection="+connection.String(), ingestOnly.Token, nil, http.StatusForbidden)
+	f.progress(t, http.MethodPut, "", ingestOnly.Token,
+		spec.CostProgress{ConnectionID: connection.String(), Retired: true}, http.StatusForbidden)
+	assert.Zero(t, f.count(t, "cloud_cost_retired"), "a refused key retires nothing")
+
 	recorder := postAdvice(f, ingestOnly.Token, adviceBatch(connection, testNow, allOK(), instanceRec()))
 	require.Equal(t, http.StatusForbidden, recorder.Code, recorder.Body.String())
 	assert.Contains(t, recorder.Body.String(), `\"cloud\" scope`)

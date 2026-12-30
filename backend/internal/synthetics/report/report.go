@@ -36,6 +36,8 @@ const RunAttribute = "synthetics_run"
 type Sender struct {
 	Client  *http.Client
 	Version string
+	// sleep is replaced by tests.
+	sleep func(ctx context.Context, wait time.Duration) error
 }
 
 // StatusError is a destination's answer other than 200.
@@ -43,6 +45,8 @@ type StatusError struct {
 	URL    string
 	Status int
 	Body   string
+	// RetryAfter is what the answer asked for, 0 without it.
+	RetryAfter time.Duration
 }
 
 // NewClient is the client a Sender should use. It doesn't follow redirects, which would carry the

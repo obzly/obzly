@@ -25,7 +25,6 @@ import (
 	"obzly/internal/telemetry"
 	"obzly/internal/util/attrnames"
 	rate_limit "obzly/internal/util/rate_limit"
-	obzly_sampling "obzly/internal/util/sampling"
 	time_parser "obzly/internal/util/time"
 
 	"github.com/google/uuid"
@@ -149,7 +148,12 @@ func (s *LogReceivingService) submitAuthorized(
 
 	// A project already over its limit is refused before any item is
 	// converted: a throttled sender retries the same batch until it fits.
-	if err := s.precheckRateLimit(project, withMessages(request.Logs)); err != nil {
+	rules := projects_services.GetRetentionPolicyService().LogSampleRules(projectID)
+	least := withMessages(request.Logs)
+	if rules.Dropping() {
+		least = rateLimitCost(0, least)
+	}
+	if err := s.precheckRateLimit(project, least); err != nil {
 		return nil, err
 	}
 
@@ -162,15 +166,15 @@ func (s *LogReceivingService) submitAuthorized(
 		return nil, err
 	}
 
-	if err := s.takeRateLimit(project, len(validLogs)); err != nil {
-		return nil, err
-	}
-
 	// Sampled-out logs still count as accepted: dropping them is policy,
 	// not an error the sender should retry.
 	accepted := len(validLogs)
 	sent := validLogs
-	validLogs = sampleLogs(validLogs, projects_services.GetRetentionPolicyService().LogSampleRules(projectID))
+	validLogs, sampled := sampleLogs(validLogs, rules)
+	kept := len(validLogs)
+	if err := s.takeRateLimit(project, rateLimitCost(kept, accepted-kept)); err != nil {
+		return nil, err
+	}
 	validLogs = aicontent.PrepareLogs(projectID, validLogs)
 	validLogs, encoded, tooLarge, err := s.queueValidLogs(validLogs, project)
 	if err != nil {
@@ -190,6 +194,8 @@ func (s *LogReceivingService) submitAuthorized(
 	}
 	// What the source sent, sampled-out logs included.
 	ingestion.GetTracker().ObserveLogs(projectID, sent)
+	telemetry.LogsSampledOut.Add(float64(len(sent) - kept))
+	ingestion.GetTracker().LogsSampled(projectID, rules, sampled)
 	system_metrics.RecordIngestion(len(validLogs), acceptedBytes)
 	telemetry.IngestAcceptedRows.WithLabelValues(telemetry.SignalLogs).Add(float64(len(validLogs)))
 	telemetry.IngestRejectedRows.WithLabelValues(telemetry.SignalLogs).Add(float64(len(errors) + tooLarge))
@@ -863,29 +869,4 @@ func withoutAIEvents(items []*logs_core.LogItem, encoded [][]byte) ([]*logs_core
 		}
 	}
 	return result, resultEncoded
-}
-
-// sampleLogs applies the project's log sampling rules: the first rule matching
-// a log's service, level and pattern sets the rate, decided by trace id when present
-// (so a trace's logs go together, as with trace sampling), else by log id.
-func sampleLogs(logs []*logs_core.LogItem, rules projects_models.LogSampleRules) []*logs_core.LogItem {
-	if len(rules) == 0 {
-		return logs
-	}
-	kept := logs[:0:0]
-	for _, log := range logs {
-		service, _ := log.Fields["service_name"].(string)
-		rate := rules.RateFor(service, string(log.Level), func() []string {
-			return log.PatternHashes()
-		})
-		key := log.TraceID
-		if key == "" {
-			key = log.ID.String()
-		}
-		if rate >= 1 || obzly_sampling.Keep(key, rate) {
-			kept = append(kept, log)
-		}
-	}
-	telemetry.LogsSampledOut.Add(float64(len(logs) - len(kept)))
-	return kept
 }

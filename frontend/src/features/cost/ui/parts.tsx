@@ -1,5 +1,6 @@
 import { LoadingOutlined } from '@ant-design/icons';
 import { Spin, Tooltip } from 'antd';
+import dayjs from 'dayjs';
 import type { ComponentProps, ReactNode } from 'react';
 
 import type { Coverage } from '../../../entity/cost';
@@ -37,6 +38,15 @@ export const CoverageMark = ({ coverage }: { coverage: Coverage }) =>
       />
     </Tooltip>
   ) : null;
+
+/** Marks a row whose connection stopped reading it; it's in no total. */
+export const NotReadSince = ({ at }: { at?: string }) => (
+  <Tooltip title="Not read for 30 days, so it's left out of the totals. Check the cloud connection.">
+    <span className="text-xs text-amber-700 dark:text-amber-400">
+      {at ? `Not read since ${dayjs(at).format('MMM D')}` : 'Not read for 30 days'}
+    </span>
+  </Tooltip>
+);
 
 /** Sites that didn't answer, named beside the figures they're missing from. */
 export const SiteErrors = ({ outcomes }: { outcomes: SiteOutcome<unknown>[] }) => {

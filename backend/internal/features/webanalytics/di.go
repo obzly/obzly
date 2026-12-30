@@ -1,11 +1,13 @@
 package webanalytics
 
 import (
+	"sync"
 	"time"
 
 	"obzly/internal/cache"
 	"obzly/internal/features/audit_logs"
 	logs_core "obzly/internal/features/logs/core"
+	"obzly/internal/storage/segments"
 	"obzly/internal/util/geoip"
 	"obzly/internal/util/logger"
 )
@@ -16,10 +18,13 @@ var geo = geoip.GetCountryDB()
 
 var splits = newSharedSplitMemory(cache.GetCache)
 
-var builder = &Builder{repo, logs_core.GetLogCoreRepository, geo, logger.GetLogger(), utcNow, splits}
+var retries = newHourRetries(cache.GetCache)
+
+var builder = &Builder{repo, logs_core.GetLogCoreRepository, geo, logger.GetLogger(), utcNow, splits,
+	(&segments.SegmentRepository{}).ListSlimBetween, retries, newSliceCache(cache.GetCache), time.Time{}}
 
 var service = &Service{repo, logs_core.GetLogCoreRepository, geo, audit_logs.GetAuditLogService(), utcNow,
-	newLiveCache(utcNow), splits, newSliceCache(cache.GetCache)}
+	newLiveCache(utcNow), splits, newSliceCache(cache.GetCache), retries, &sync.Map{}}
 
 var controller = &Controller{service}
 

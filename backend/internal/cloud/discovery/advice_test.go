@@ -116,6 +116,9 @@ func Test_CollectAdvice_AWS_NotOptedIn_AndCostExplorerDenied(t *testing.T) {
 	assert.Contains(t, sections[spec.AdvicePlanner].Reason, "ce:GetSavingsPlansPurchaseRecommendation")
 	assert.Equal(t, 2, fake.ceCalls(), "a denial stops its section: each call would cost money")
 	assert.Zero(t, fake.calls["GetEC2InstanceRecommendations"])
+	require.NotNil(t, result.Retry)
+	assert.Equal(t, []string{spec.AdviceRightsizing}, result.Retry.Sections,
+		"opting in shows within a day; Cost Explorer waits for the week, each call is charged")
 	assert.Equal(t, "LINKED", fake.scope)
 }
 
@@ -127,6 +130,9 @@ func Test_CollectAdvice_Azure_ReadsAdvisorPurchaseRecommendationsAndIdleResource
 	var mu sync.Mutex
 	filters := map[string]int{}
 	management := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if refusedGetBody(w, r) {
+			return
+		}
 		mu.Lock()
 		defer mu.Unlock()
 		filter := r.URL.Query().Get("$filter")
@@ -160,6 +166,8 @@ func Test_CollectAdvice_Azure_ReadsAdvisorPurchaseRecommendationsAndIdleResource
 				`{"value":[{"properties":{"currencyCode":"EUR","costWithoutBenefit":600,"commitmentGranularity":"Hourly",
 				"recommendationDetails":{"commitmentAmount":0.5,"savingsAmount":60,"savingsPercentage":10,"coveragePercentage":80,"averageUtilizationPercentage":95}}}]}`,
 			)
+		case strings.HasSuffix(r.URL.Path, "/Microsoft.Authorization/permissions"):
+			fmt.Fprint(w, azureReaderRoles)
 		case strings.HasSuffix(r.URL.Path, "/Microsoft.Capacity/reservations"):
 			w.WriteHeader(http.StatusForbidden)
 			fmt.Fprint(w, `{"error":{"code":"AuthorizationFailed","message":"no access"}}`)
@@ -319,6 +327,9 @@ func (f *fakeAdviceAWS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			<item><publicIp>198.51.100.8</publicIp><allocationId>eipalloc-0b2</allocationId><associationId>eipassoc-1</associationId><domain>vpc</domain></item>
 			</addressesSet></DescribeAddressesResponse>`,
 		)
+	case "DescribeInstances": // does the Organization block the region?
+		w.Header().Set("Content-Type", "text/xml")
+		fmt.Fprint(w, `<DescribeInstancesResponse><reservationSet/></DescribeInstancesResponse>`)
 	default:
 		f.t.Errorf("unexpected call %q", action)
 		w.WriteHeader(http.StatusBadRequest)

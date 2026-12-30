@@ -3,7 +3,9 @@ package users_controllers
 import (
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -126,6 +128,36 @@ func Test_RefreshSession_WhenTwoTabsRefreshTogether_BothSucceed(t *testing.T) {
 	_, other := refreshSession(t, router, first.Value, "", http.StatusOK)
 
 	refreshSession(t, router, other.Value, "", http.StatusOK)
+}
+
+// At the very same moment, each reads the cookie's token as unused.
+func Test_RefreshSession_WhenManyTabsRefreshAtTheSameMoment_AllSucceed(t *testing.T) {
+	router := createUserTestRouter()
+	user := users_testing.CreateTestUser(users_enums.UserRoleMember)
+	_, cookie := refreshSession(t, router, "", "Bearer "+user.Token, http.StatusOK)
+
+	for range 5 {
+		codes := make([]int, 8)
+		start := make(chan struct{})
+		var tabs sync.WaitGroup
+		for i := range codes {
+			tabs.Go(func() {
+				req := httptest.NewRequest(http.MethodPost, "/api/v1/users/session/refresh", nil)
+				req.Header.Set(users_middleware.SessionModeHeader, "cookie")
+				req.Header.Set("Cookie", users_middleware.RefreshCookieName+"="+cookie.Value)
+				recorder := httptest.NewRecorder()
+				<-start
+				router.ServeHTTP(recorder, req)
+				codes[i] = recorder.Code
+			})
+		}
+		close(start)
+		tabs.Wait()
+		for _, code := range codes {
+			require.Equal(t, http.StatusOK, code)
+		}
+		_, cookie = refreshSession(t, router, cookie.Value, "", http.StatusOK)
+	}
 }
 
 // Signing out, and signing out everywhere, end the cookie session too.

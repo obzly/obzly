@@ -215,3 +215,18 @@ func Test_Call_GzipResponseInflatingPastTheCap_FailsCleanly(t *testing.T) {
 	require.Less(t, compressed.Len(), maxResponseBytes)
 	require.ErrorIs(t, err, errResponseTooLarge)
 }
+
+// What was read of a broken-off answer must not pass for the whole.
+func Test_Call_ResponseBrokenOffHalfway_IsAnErrorNotAShortAnswer(t *testing.T) {
+	engine := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"items":[]}`))
+		panic(http.ErrAbortHandler)
+	})
+
+	var out map[string]any
+	err := (&apiExecutor{engine: engine}).siteCall(context.Background(), &users_models.User{ID: uuid.New()}, "",
+		http.MethodGet, "/projects", nil, nil, &out)
+
+	require.ErrorIs(t, err, errResponseCut)
+	assert.Empty(t, out)
+}

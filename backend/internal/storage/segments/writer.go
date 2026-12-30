@@ -98,6 +98,11 @@ func WithMaxAge(d time.Duration) Option { return func(w *Writer) { w.maxAge = d 
 // keeping its rows would write them twice.
 func WithRequeueOnFlushFailure() Option { return func(w *Writer) { w.requeueFailed = true } }
 
+// WithoutMetrics leaves the writer out of the segment flush metrics and the
+// health check's lost rows. For the query tail: its files are temporary, and
+// their rows still in the brokers.
+func WithoutMetrics() Option { return func(w *Writer) { w.metrics = uncountedWriterMetrics() } }
+
 type projectBuffer struct {
 	mu           sync.Mutex
 	rows         [][]any
@@ -386,6 +391,17 @@ func newWriterMetrics(stream string) writerMetrics {
 		flushDuration: telemetry.SegmentFlushDuration.WithLabelValues(stream),
 		flushSize:     telemetry.SegmentFlushSize.WithLabelValues(stream),
 		flushLag:      telemetry.SegmentFlushLag.WithLabelValues(stream),
+	}
+}
+
+func uncountedWriterMetrics() writerMetrics {
+	counter := prometheus.NewCounter(prometheus.CounterOpts{Name: "uncounted"})
+	gauge := prometheus.NewGauge(prometheus.GaugeOpts{Name: "uncounted"})
+	observer := prometheus.ObserverFunc(func(float64) {})
+	return writerMetrics{
+		appendedRows: counter, appendedBytes: counter, bufferedRows: gauge, bufferedBytes: gauge,
+		flushOK: counter, flushError: counter, flushedRows: counter, lostRows: counter, droppedRows: counter,
+		flushDuration: observer, flushSize: observer, flushLag: observer,
 	}
 }
 

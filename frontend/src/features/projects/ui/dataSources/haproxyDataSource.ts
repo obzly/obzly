@@ -15,6 +15,12 @@ import {
 } from './otelCollectorCommon';
 import type { DataSourceDefinition } from './types';
 
+// client:port [accept date] frontend backend/server timers status bytes ... "METHOD path protocol"
+const HTTP_LOG_REGEX =
+  'haproxy\\[\\d+\\]: (?P<remote_addr>\\S+):\\d+ \\[[^\\]]+\\] \\S+ \\S+ ' +
+  '[-+\\d/]*/\\+?(?P<duration_ms>\\d+) (?P<status>\\d{3}) \\+?(?P<bytes_sent>\\d+) .*' +
+  '"(?P<method>[A-Z]+) (?P<path>\\S+)(?: (?P<protocol>HTTP/[^"]+))?"';
+
 export const haproxyDataSource: DataSourceDefinition = {
   id: 'haproxy',
   name: 'HAProxy',
@@ -50,15 +56,21 @@ export const haproxyDataSource: DataSourceDefinition = {
 ${readerRetryYaml('    ')}
     operators:
       - type: regex_parser
-        regex: '^(?P<time>\\w+\\s+\\d+ \\d{2}:\\d{2}:\\d{2}) \\S+ haproxy\\[\\d+\\]: .* (?P<status>\\d{3}) '
+        regex: '^(?P<time>\\w+\\s+\\d+ \\d{2}:\\d{2}:\\d{2}) \\S+ haproxy\\[\\d+\\]: '
         timestamp:
           parse_from: attributes.time
           layout: '%b %d %H:%M:%S'
+      # Requests, as "option httplog" writes them (Web analytics reads these
+      # fields). Other lines, such as server up/down, pass as they are.
+      - type: regex_parser
+        regex: '${HTTP_LOG_REGEX}'
+        on_error: send_quiet
       - type: severity_parser
+        if: 'attributes.status != nil'
         parse_from: attributes.status
+        overwrite_text: true
         mapping:
-          info: 2xx
-          info2: 3xx
+          info: [2xx, 3xx]
           warn: 4xx
           error: 5xx
 

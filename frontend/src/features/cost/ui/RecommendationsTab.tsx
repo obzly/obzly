@@ -17,10 +17,14 @@ import {
   type SitePlan,
   type SiteRecommendation,
   type SiteSection,
+  doneCounts,
+  doneText,
   isActive,
   mergeCommitments,
   mergePlans,
   mergeRecommendations,
+  oncePerResource,
+  realizedOnce,
   sectionProblems,
   totalsByCurrency,
 } from '../lib/advice';
@@ -32,7 +36,7 @@ import { IconLabel, ProviderMark, ServiceIcon } from './CloudIcon';
 import { CommitmentsPanel } from './CommitmentsPanel';
 import { PlannerPanel } from './PlannerPanel';
 import { RecommendationDrawer } from './RecommendationDrawer';
-import { Loading, SiteErrors, TileRow, TipTile } from './parts';
+import { Loading, NotReadSince, SiteErrors, TileRow, TipTile } from './parts';
 
 interface Props {
   sites: CostSite[];
@@ -131,20 +135,27 @@ export const RecommendationsTab = ({ sites, refresh }: Props) => {
 
   if (!data) return <Loading />;
 
-  const active = data.items.filter(isActive);
+  const active = data.items.filter((item) => isActive(item) && !item.stale);
   const openTotals = totalsByCurrency(
-    active.filter((item) => item.status === 'open'),
+    oncePerResource(
+      active.filter((item) => item.status === 'open'),
+      (item) => item.monthlySavings,
+    ),
     (item) => item.monthlySavings,
     (item) => item.currency,
   );
   const plannedTotals = totalsByCurrency(
-    active.filter((item) => item.status === 'planned'),
+    oncePerResource(
+      active.filter((item) => item.status === 'planned'),
+      (item) => item.monthlySavings,
+    ),
     (item) => item.monthlySavings,
     (item) => item.currency,
   );
   const done = data.items.filter((item) => item.status === 'done');
+  const doneBy = doneText(doneCounts(done));
   const realizedTotals = totalsByCurrency(
-    done,
+    realizedOnce(done),
     (item) => item.realizedMonthly,
     (item) => item.currency,
   );
@@ -190,8 +201,9 @@ export const RecommendationsTab = ({ sites, refresh }: Props) => {
       <TileRow label="Summary">
         <TipTile
           label="Open savings / month"
+          tooltip="Not started yet; planned ones are apart. The largest saving per resource, so two changes to one resource aren't counted twice"
           value={<Totals {...openTotals} />}
-          note={`${active.filter((item) => item.status === 'open').length} recommendations${openTotals.unknown ? `, ${openTotals.unknown} without a figure yet` : ''}`}
+          note={`${active.filter((item) => item.status === 'open').length} not started${openTotals.unknown ? `, ${openTotals.unknown} without a figure yet` : ''}`}
         />
         <TipTile
           label="Planned / month"
@@ -206,7 +218,7 @@ export const RecommendationsTab = ({ sites, refresh }: Props) => {
               <Totals {...realizedTotals} />
             </span>
           }
-          note={`${done.length} done in the last 180 days`}
+          note={`${done.length} done in the last 180 days${doneBy ? `: ${doneBy}` : ''}`}
         />
         <TipTile
           label="Commitments to check"
@@ -389,6 +401,7 @@ export const RecommendationsTab = ({ sites, refresh }: Props) => {
                         {[item.owner?.split('@')[0], item.dueDate].filter(Boolean).join(' · ')}
                       </span>
                     )}
+                    {item.stale && <NotReadSince at={item.refreshedAt} />}
                   </span>
                 ),
               },

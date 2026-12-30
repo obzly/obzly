@@ -343,6 +343,20 @@ export const CloudWizard = ({
   const templateUses = cost.scope === 'via' ? uses.filter((use) => use !== 'cost') : uses;
   const probe = probes.find((item) => item.id === probeId);
   const externalId = connection?.externalId || setup?.externalId || '';
+  // The AWS role this connection already uses: the script then updates it.
+  const existing =
+    connection?.provider === 'aws' &&
+    connection.access !== 'probe' &&
+    connection.identity &&
+    connection.scope === scope &&
+    connection.scopeId === scopeId.trim()
+      ? {
+          access: connection.access,
+          probeGroup: connection.probe.id,
+          roleArn: connection.identity,
+        }
+      : undefined;
+  const keepsProbeRole = existing?.access === 'role';
   const needsIdentity = access === 'role' || access === 'federated' || access === 'workload';
 
   const pickProvider = (next: CloudProvider) => {
@@ -388,6 +402,7 @@ export const CloudWizard = ({
                       storageAccount: cost.storageAccount,
                       resourceGroup: cost.resourceGroup,
                     },
+              existing,
             },
             format,
           )
@@ -407,6 +422,7 @@ export const CloudWizard = ({
       resourceGroup,
       clusterIssuer,
       serviceAccount,
+      existing,
       format,
     ],
   );
@@ -450,7 +466,7 @@ export const CloudWizard = ({
       case 'cost':
         return !!provider && costDraftReady(cost, provider);
       case 'access':
-        return access !== 'role' || !!probeRoleArn.trim() || editing;
+        return access !== 'role' || !!probeRoleArn.trim() || keepsProbeRole;
       case 'template':
         return ran && (!needsIdentity || !!identity.trim());
       default:
@@ -713,7 +729,7 @@ export const CloudWizard = ({
             {provider === 'aws' && access === 'role' && (
               <Field
                 label="The probe group's IAM role ARN"
-                hint={`The role the read-only role trusts, with external ID ${externalId}`}
+                hint={`The role the read-only role trusts, with external ID ${externalId}.${keepsProbeRole ? ' Leave it empty to keep the one trusted now.' : ''}`}
               >
                 <Input
                   className="font-mono"
@@ -1048,7 +1064,7 @@ const TestResult = ({
             key={use}
             type={style.type}
             showIcon
-            title={`${USE_NAME[use] ?? use}: ${style.label}${use === 'inventory' && result.state !== 'error' ? `, ${scan.resources} resources${scan.regions?.length ? ` in ${scan.regions.length} regions` : ''}` : ''}`}
+            title={`${USE_NAME[use] ?? use}: ${style.label}${use === 'inventory' && result.state !== 'error' ? `, ${scan.resources} resources${scan.regions?.length ? ` in ${scan.regions.length} region${scan.regions.length === 1 ? '' : 's'}` : ''}` : ''}`}
             description={
               result.message || result.missing?.length ? (
                 <span className="text-xs">

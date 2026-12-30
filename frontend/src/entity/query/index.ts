@@ -54,4 +54,6 @@ export type {
   PatternTrendsResponse,
   VolumeResponse,
   VolumeSeries,
+  VolumeService,
 } from './model/LogInsights';
+export { isWidePattern } from './model/patternShape';

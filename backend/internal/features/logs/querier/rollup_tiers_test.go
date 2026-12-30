@@ -455,6 +455,15 @@ func (f tieredFixture) windowRequests() map[string]*logs_core.GroupWindowsReques
 			Windows:    []logs_core.CountWindowDTO{{From: ragged, To: end.Add(-time.Minute - 3*time.Second)}},
 			Selections: top,
 		},
+		"sources, ragged": {
+			GroupField: logs_core.SourceField,
+			Windows:    []logs_core.CountWindowDTO{{From: ragged, To: end.Add(-time.Minute - 3*time.Second)}},
+			Selections: top,
+		},
+		"pattern, source and level per hour": {
+			GroupField: logs_core.JoinGroupFields(logs_core.PatternHashField, logs_core.SourceField, "level"),
+			Windows:    hourly, Selections: top,
+		},
 		"pods in one namespace": {
 			Query:      condition("k8s_namespace_name", logs_core.ConditionOperatorEquals, "shop"),
 			GroupField: "k8s_pod_name", Windows: hourly, Selections: top,

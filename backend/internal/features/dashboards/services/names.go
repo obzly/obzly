@@ -28,6 +28,10 @@ func NormalizeDashboardNames(dashboard *dashboards_models.Dashboard) bool {
 			variable.MetricLabelName = normal
 			changed = true
 		}
+		if normal := attrnames.Normalize(variable.LogFieldName); normal != variable.LogFieldName {
+			variable.LogFieldName = normal
+			changed = true
+		}
 	}
 	return changed
 }

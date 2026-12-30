@@ -17,6 +17,7 @@ import (
 	"obzly/internal/synthetics/checks"
 	"obzly/internal/synthetics/spec"
 	"obzly/internal/util/egress"
+	"obzly/internal/util/recovery"
 )
 
 const (
@@ -64,6 +65,10 @@ type probe struct {
 type scheduled struct {
 	fingerprint string
 	cancel      context.CancelFunc
+	// A cloud connection's inventory: where it goes, and retire to tell
+	// that Site when it no longer does (nil: no inventory).
+	destinationID string
+	retire        func(context.Context)
 }
 
 type cachedConfig struct {
@@ -156,11 +161,18 @@ func (p *probe) apply(ctx context.Context, config *spec.ProbeConfig, etag string
 			go p.loop(checkCtx, check, destination, config.Probe)
 		}
 		p.scheduleCloud(ctx, config, destinations, wanted)
+		p.scheduleRetiredPosture(ctx, config, destinations, wanted)
+		p.scheduleRetiredCost(ctx, config, destinations, wanted)
 	}
 	for id, current := range p.checks {
 		if !wanted[id] {
 			current.cancel()
 			delete(p.checks, id)
+			// Not on shutdown or a refused token (no config): the connection
+			// is still there.
+			if config != nil && current.retire != nil {
+				go current.retire(ctx)
+			}
 		}
 	}
 }
@@ -201,9 +213,17 @@ func (p *probe) loop(ctx context.Context, check spec.ProbeCheck, destination spe
 		// A restart or shutdown doesn't cut a started run short: its result would be a false
 		// failure, and the restarted loop only runs from the next slot. Retries end by the next
 		// slot, so runs never overlap.
-		result := runner.RunWithRetries(context.WithoutCancel(ctx), check, next)
-		result.IntervalSeconds = int(interval / time.Second)
+		var result spec.RunResult
+		err := recovery.Error(p.log, "monitor "+check.ID, func() error {
+			result = runner.RunWithRetries(context.WithoutCancel(ctx), check, next)
+			return nil
+		})
 		<-slots
+		if err != nil {
+			p.running.Add(-1)
+			continue
+		}
+		result.IntervalSeconds = int(interval / time.Second)
 		p.settleBrowserRun(result)
 		storeScreenshot(context.WithoutCancel(ctx), p.sender.out, destination, &result, p.log)
 		p.sender.add(destination, info, result)
@@ -387,8 +407,15 @@ func (p *probe) runTask(ctx context.Context, task spec.Task) {
 	runner := p.runner(info)
 	// The editor shows the page as it was, passing or not; nothing is stored.
 	runner.AlwaysScreenshot = true
-	result := runner.Run(ctx, task.Check)
+	var result spec.RunResult
+	err := recovery.Error(p.log, "monitor test", func() error {
+		result = runner.Run(ctx, task.Check)
+		return nil
+	})
 	<-slots
+	if err != nil {
+		return
+	}
 	p.settleBrowserRun(result)
 	if err := p.api.postResult(ctx, task.ID, result); err != nil {
 		p.log.Warn("Failed to report a test result", "task", task.ID, "error", err)

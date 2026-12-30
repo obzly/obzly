@@ -44,6 +44,10 @@ const maxResponseBytes = 32 << 20
 var errResponseTooLarge error = &callError{kind: kindTooLarge,
 	message: "the result is too large to return - narrow the window or add filters"}
 
+// errResponseCut: the handler broke its response off halfway.
+var errResponseCut error = &callError{kind: kindInternal,
+	message: "the answer broke off before its end - try again"}
+
 // querySlotWait is how long a call waits for one of the user's log query
 // slots, which the browser shares and refuses at once when all are taken, or
 // for one of their query jobs to end: agents call tools in parallel (a
@@ -330,7 +334,7 @@ func (e *apiExecutor) serveOnce(
 		req.RemoteAddr = remote
 	}
 	recorder := &cappedRecorder{ResponseRecorder: httptest.NewRecorder(), limit: maxResponseBytes}
-	if err := e.serve(ctx, recorder, req); err != nil {
+	if err := e.serve(ctx, recorder, req); err != nil && (!errors.Is(err, errResponseCut) || !recorder.overflow) {
 		return nil, err
 	}
 	if recorder.overflow {
@@ -387,6 +391,9 @@ func (e *apiExecutor) serve(ctx context.Context, recorder http.ResponseWriter, r
 	}()
 	select {
 	case recovered := <-done:
+		if recovered == http.ErrAbortHandler { //nolint:errorlint // recover() returns the panic value itself
+			return errResponseCut
+		}
 		if recovered != nil {
 			callLogger().Error("mcp tool call panicked", "path", pathStart(req.URL.Path, 5),
 				"panic", panicText(recovered))

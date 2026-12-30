@@ -8,6 +8,7 @@ import (
 	projects_repositories "obzly/internal/features/projects/repositories"
 	users_services "obzly/internal/features/users/services"
 	cache_utils "obzly/internal/util/cache"
+	"obzly/internal/util/logger"
 
 	"sync"
 
@@ -34,6 +35,7 @@ var retentionPolicyService = &RetentionPolicyService{
 	projectService,
 	&projects_repositories.RetentionPolicyRepository{},
 	audit_logs.GetAuditLogService(),
+	logger.GetLogger(),
 	sync.Map{},
 	singleflight.Group{},
 }

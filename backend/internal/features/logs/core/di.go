@@ -250,6 +250,10 @@ func (unavailableRepository) ExecutePatternSamples(
 	return nil, errRepositoryUnavailable
 }
 
+func (unavailableRepository) FirstLogTime(uuid.UUID) (time.Time, error) {
+	return time.Time{}, errRepositoryUnavailable
+}
+
 func (unavailableRepository) ExecuteDeploys(
 	context.Context,
 	uuid.UUID,

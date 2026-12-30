@@ -47,6 +47,8 @@ import {
   SearchQuerySyntaxError,
   parseSearchQuery,
   splitTopLevelAndClauses,
+  withClauses,
+  withFilterClause,
 } from '../lib/searchQueryParser';
 import { FieldSidebarComponent } from './FieldSidebarComponent';
 import { FilterChipsComponent } from './FilterChipsComponent';
@@ -86,6 +88,8 @@ interface Props {
   user?: UserProfile;
   /** Show a log's trace on the Traces page. */
   onOpenTrace?: (traceId: string, timestamp: string) => void;
+  /** Whether the user may change the project's sampling and alert rules. */
+  canManage: boolean;
   /** Opens Alerts › New rule prefilled from a chart; omit to hide "Create alert". */
   onCreateAlert?: (draft: Partial<RuleRequest>) => void;
   /** Open the Infrastructure page (from the Health map). */
@@ -139,6 +143,7 @@ export const QueryComponentComponent = ({
   contentHeight,
   user,
   onOpenTrace,
+  canManage,
   onCreateAlert,
   onOpenInfrastructure,
   initialSearch,
@@ -189,7 +194,10 @@ export const QueryComponentComponent = ({
   const [frozenTimeRange, setFrozenTimeRange] = useState<TimeRange | null>(null);
   const [pageSize] = useState(200);
   const [hasSearched, setHasSearched] = useState(false);
-  const [isInitialLoad, setIsInitialLoad] = useState(true);
+  // Whose search the state holds: until the project's own is loaded, it is
+  // neither run nor saved.
+  const [loadedProjectId, setLoadedProjectId] = useState<string | null>(null);
+  const isInitialLoad = loadedProjectId !== projectId;
   const [project, setProject] = useState<Project | undefined>();
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [histogramRefreshToken, setHistogramRefreshToken] = useState(0);
@@ -324,20 +332,20 @@ export const QueryComponentComponent = ({
     return null;
   };
 
-  const loadProject = async () => {
+  const loadProject = async (isCurrent: () => boolean) => {
     try {
       const projectData = await projectApi.getProject(projectId);
-      setProject(projectData);
+      if (isCurrent()) setProject(projectData);
     } catch (error: unknown) {
       const errorMessage = error instanceof Error ? error.message : 'Failed to load project';
       message.error(errorMessage);
     }
   };
 
-  const loadQueryableFields = async () => {
+  const loadQueryableFields = async (isCurrent: () => boolean) => {
     try {
       const response = await queryApi.getQueryableFields(projectId);
-      setQueryableFields(response.fields);
+      if (isCurrent()) setQueryableFields(response.fields);
     } catch (error: unknown) {
       const errorMessage =
         error instanceof Error ? error.message : 'Failed to load queryable fields';
@@ -906,22 +914,18 @@ export const QueryComponentComponent = ({
     }
   }, [liveTailEnabled, canEnableLiveTail]);
 
-  // Toggles a clause in a flat AND search, replacing its opposite
-  // (field:value <-> -field:value) so repeat clicks don't stack. Other
-  // searches (OR/NOT/parens) just get it appended.
-  const applyFilterClause = (clause: string, opposite: string) => {
+  const applyFilterClause = (clause: string, opposite: string, toggle = true) => {
     setMode('simple');
     setShowAdvancedBuilder(false);
-    setSearchText((prev) => {
-      const trimmed = prev.trim();
-      const existing = splitTopLevelAndClauses(trimmed);
-      if (existing) {
-        if (existing.includes(clause)) return existing.filter((c) => c !== clause).join(' AND ');
-        return [...existing.filter((c) => c !== opposite), clause].join(' AND ');
-      }
-      return trimmed ? `${trimmed} AND ${clause}` : clause;
-    });
+    setSearchText((prev) => withFilterClause(prev, clause, opposite, { toggle }));
     requestRun();
+  };
+
+  // For links into the search from elsewhere: the filter stays when it is on already.
+  const addFilterOnce = (fieldName: string, fieldValue: string, exclude = false) => {
+    const clause = `${fieldName}:${quoteIfNeeded(fieldValue)}`;
+    if (exclude) applyFilterClause(`-${clause}`, clause, false);
+    else applyFilterClause(clause, `-${clause}`, false);
   };
 
   const handleAddFilter = (fieldName: string, fieldValue: string) => {
@@ -1162,8 +1166,11 @@ export const QueryComponentComponent = ({
   };
 
   useEffect(() => {
+    let left = false;
+    const isCurrent = () => !left;
     const initializeProject = async () => {
-      await Promise.all([loadProject(), loadQueryableFields()]);
+      await Promise.all([loadProject(isCurrent), loadQueryableFields(isCurrent)]);
+      if (left) return;
       setRecentQueries(getRecentQueries(projectId));
       setSavedSearches(getSavedSearches(projectId));
 
@@ -1197,22 +1204,39 @@ export const QueryComponentComponent = ({
         setSortOrder('desc');
       }
 
-      setQueryResults([]);
-      setTotalResults(0);
-      setSqlResponse(null);
-      setHasExecuted(false);
-      setHasMoreResults(false);
-      nextCursorRef.current = undefined;
-      setFrozenTimeRange(null);
-      setHasSearched(false);
-      setResultSummary(null);
-      setLiveTailEnabled(false);
-
-      setIsInitialLoad(false);
+      setLoadedProjectId(projectId);
     };
 
-    initializeProject();
+    // Nothing of another project stays while this one loads.
+    handleStop();
+    setQueryableFields([]);
+    setSearchText('');
+    setSqlText('');
+    setCurrentQuery(null);
+    setQueryResults([]);
+    setTotalResults(0);
+    setSqlResponse(null);
+    setHasExecuted(false);
+    // The other views filter by these too: not by another project's search.
+    setExecutedQueries({
+      effective: null,
+      base: null,
+      hiddenLevels: new Set(),
+      timeRange: null,
+    });
+    setHiddenLevels(new Set());
+    setHasMoreResults(false);
+    nextCursorRef.current = undefined;
+    setFrozenTimeRange(null);
+    setHasSearched(false);
+    setResultSummary(null);
+    setLiveTailEnabled(false);
+
+    void initializeProject();
     clearValueSuggestions();
+    return () => {
+      left = true;
+    };
   }, [projectId]);
 
   // Search bar value completion: a field's top values in the newest logs.
@@ -1392,11 +1416,20 @@ export const QueryComponentComponent = ({
   );
   const isSearchView = logsView === LOGS_SEARCH_VIEW;
   const activeExplain = explain?.run === executedQueries ? explain : null;
+  // What narrows the other views besides the search text they show.
+  const otherFilters = [
+    ...(executedQueries.base && !simpleText.trim() ? ['matching the Advanced filter'] : []),
+    ...(executedQueries.hiddenLevels.size > 0
+      ? [`without the levels ${[...executedQueries.hiddenLevels].sort().join(', ')}`]
+      : []),
+  ];
+
   // Back to Search from another view, over that view's range (undone with Zoom out).
-  const showInSearch = (range: TimeRange) => {
+  const showInSearch = (range: TimeRange, endLiveTail = false) => {
     setLogsView(LOGS_SEARCH_VIEW);
+    if (endLiveTail) setLiveTailEnabled(false);
     const helpers = timeRangeHelpersRef.current;
-    if (helpers && !liveTailEnabled) {
+    if (helpers && (!liveTailEnabled || endLiveTail)) {
       setZoomStack((stack) => [...stack, helpers.getSelection()]);
       helpers.applyCustomRange(range);
     }
@@ -1562,37 +1595,54 @@ export const QueryComponentComponent = ({
         onClose={() => setIsAnomaliesOpen(false)}
         onShowPattern={(hash) => {
           setIsAnomaliesOpen(false);
-          handleAddFilter(PATTERN_HASH_FIELD, hash);
+          addFilterOnce(PATTERN_HASH_FIELD, hash);
         }}
       />
 
       {!isSearchView && (
         <LogsInsightViewComponent
+          // Nothing of another project stays on screen while this one loads.
+          key={projectId}
           view={logsView}
           projectId={projectId}
           query={mode === 'simple' ? executedQueries.effective : null}
           searchText={mode === 'simple' && hasExecuted ? simpleText : ''}
+          otherFilters={mode === 'simple' ? otherFilters : []}
+          onClearFilters={() => {
+            setCurrentQuery(null); // the Advanced builder's
+            handleClearAllFilters();
+          }}
+          canManage={canManage}
+          onCreateAlert={onCreateAlert}
           onPatternFilter={(hash, exclude, range) => {
             showInSearch(range);
-            (exclude ? handleExcludeFilter : handleAddFilter)(PATTERN_HASH_FIELD, hash);
+            addFilterOnce(PATTERN_HASH_FIELD, hash, exclude);
           }}
           onOpenLogs={(clauses, range) => {
-            showInSearch(range);
+            // The map counts what this search finds; Volume and Web analytics
+            // count every level over their own range, whatever it hides.
+            const usesSearch = logsView === 'health' && mode === 'simple';
+            showInSearch(range, !usesSearch);
+            if (!usesSearch && hiddenLevels.size > 0) setHiddenLevels(new Set());
             setMode('simple');
             setShowAdvancedBuilder(false);
-            setSearchText(clauses.join(' AND '));
+            setSearchText((prev) =>
+              usesSearch ? withClauses(prev, clauses) : clauses.join(' AND '),
+            );
             requestRun();
           }}
           onFilter={(field, value, exclude, range) => {
             showInSearch(range);
-            (exclude ? handleExcludeFilter : handleAddFilter)(field, value);
+            addFilterOnce(field, value, exclude);
           }}
           onOpenInfrastructure={onOpenInfrastructure}
         />
       )}
 
       {mode === 'simple' ? (
-        <div className={`flex w-full items-start gap-4 ${isSearchView ? '' : 'hidden'}`}>
+        <div
+          className={`flex w-full items-start gap-4 max-[820px]:flex-col ${isSearchView ? '' : 'hidden'}`}
+        >
           {showFieldsPanel && (
             <FieldSidebarComponent
               projectId={projectId}
@@ -1610,7 +1660,7 @@ export const QueryComponentComponent = ({
               onHide={() => updateViewSettings({ showFields: false })}
             />
           )}
-          <div className="relative min-w-0 flex-1 space-y-4">
+          <div className="relative min-w-0 flex-1 space-y-4 max-[820px]:w-full max-[820px]:flex-none">
             {hasExecuted && executedQueries.timeRange && !liveTailEnabled && (
               // Kept drawn, off the page, when the chart is off: it also
               // supplies the total and the level counts.
@@ -1675,7 +1725,7 @@ export const QueryComponentComponent = ({
                 onSetRange={handleSetChartRange}
                 onFilterPattern={(hash) => {
                   changeResultsView('lines');
-                  handleAddFilter(PATTERN_HASH_FIELD, hash);
+                  addFilterOnce(PATTERN_HASH_FIELD, hash);
                 }}
                 onCreateAlert={onCreateAlert}
               />

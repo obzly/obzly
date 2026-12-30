@@ -5,10 +5,13 @@ import React, { useEffect, useState } from 'react';
 import { type Variable } from '../../../entity/dashboards';
 import { metricApi } from '../../../entity/metrics';
 import { traceApi } from '../../../entity/traces';
+import type { TimeRange } from '../../query';
+import { LogFieldVariableSelect } from './LogFieldVariableSelect';
 
 interface Props {
   projectId: string;
   variables: Variable[];
+  timeRange: TimeRange;
   values: Record<string, string>;
   onChange: (values: Record<string, string>) => void;
 }
@@ -18,6 +21,7 @@ interface Props {
 export const VariableBarComponent = ({
   projectId,
   variables,
+  timeRange,
   values,
   onChange,
 }: Props): React.JSX.Element | null => {
@@ -45,30 +49,43 @@ export const VariableBarComponent = ({
 
   if (variables.length === 0) return null;
 
+  const select = (key: string, value: string | undefined) => {
+    const next = { ...values };
+    if (value) {
+      next[key] = value;
+    } else {
+      delete next[key];
+    }
+    onChange(next);
+  };
+
   return (
     <div role="group" aria-label="Variables" className="flex flex-wrap items-center gap-2">
       <FunctionOutlined className="text-gray-500 dark:text-gray-400" />
-      {variables.map((variable) => (
-        <Select
-          size="small"
-          key={variable.key}
-          allowClear
-          showSearch
-          placeholder={variable.label || variable.key}
-          className="w-40"
-          value={values[variable.key]}
-          onChange={(value) => {
-            const next = { ...values };
-            if (value) {
-              next[variable.key] = value;
-            } else {
-              delete next[variable.key];
-            }
-            onChange(next);
-          }}
-          options={(options[variable.key] ?? []).map((v) => ({ value: v, label: v }))}
-        />
-      ))}
+      {variables.map((variable) =>
+        variable.source === 'logField' ? (
+          <LogFieldVariableSelect
+            key={JSON.stringify([projectId, variable, timeRange.from, timeRange.to])}
+            projectId={projectId}
+            variable={variable}
+            timeRange={timeRange}
+            value={values[variable.key]}
+            onChange={(value) => select(variable.key, value)}
+          />
+        ) : (
+          <Select
+            size="small"
+            key={variable.key}
+            allowClear
+            showSearch
+            placeholder={variable.label || variable.key}
+            className="w-40"
+            value={values[variable.key]}
+            onChange={(value) => select(variable.key, value)}
+            options={(options[variable.key] ?? []).map((v) => ({ value: v, label: v }))}
+          />
+        ),
+      )}
     </div>
   );
 };

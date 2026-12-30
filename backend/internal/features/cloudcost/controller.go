@@ -29,12 +29,15 @@ type Controller struct {
 // with the destination project's API key, like OTLP, and is never proxied.
 func (c *Controller) RegisterReceiver(router gin.IRouter) {
 	router.POST(report.CostPath, c.Receive)
+	router.GET(report.CostPath, c.GetProgress)
+	router.PUT(report.CostPath, c.SaveProgress)
 	router.POST(report.AdvicePath, c.ReceiveAdvice)
 }
 
 func (c *Controller) RegisterRoutes(router *gin.RouterGroup) {
 	router.GET("/cloud-cost/summary", c.GetSummary)
 	router.GET("/cloud-cost/sources", c.ListSources)
+	router.DELETE("/cloud-cost/connections/:id", c.RemoveConnection)
 	router.POST("/cloud-cost/explore", c.Explore)
 	router.POST("/cloud-cost/facets", c.Facets)
 	router.GET("/cloud-cost/resource", c.GetResource)
@@ -60,30 +63,22 @@ func (c *Controller) RegisterRoutes(router *gin.RouterGroup) {
 // @Accept json
 // @Produce json
 // @Param X-API-Key header string true "An API key of the destination project with the cloud scope"
-// @Success 200 {object} map[string]any
+// @Success 200 {object} cloudstaging.Result
 // @Failure 400 {object} map[string]string
 // @Failure 401 {object} map[string]string
 // @Failure 403 {object} map[string]string
+// @Failure 413 {object} map[string]string
 // @Failure 429 {object} map[string]string
 // @Router /v1/cloud/cost [post]
 func (c *Controller) Receive(ctx *gin.Context) {
-	resolved, err := api_keys.GetApiKeyService().ResolveProjectFromApiKey(ctx.GetHeader("X-API-Key"))
-	if err != nil {
-		ctx.JSON(http.StatusServiceUnavailable, gin.H{"error": api_keys.LookupUnavailableMessage})
-		return
-	}
-	if resolved == nil || !resolved.IsValid {
-		ctx.JSON(http.StatusUnauthorized, gin.H{"error": "invalid API key"})
-		return
-	}
-	if !resolved.HasScope(api_keys.ScopeCloud) {
-		ctx.JSON(http.StatusForbidden, gin.H{"error": api_keys.MissingCloudScopeMessage})
+	projectID, ok := projectOfKey(ctx)
+	if !ok {
 		return
 	}
 	if retryAfter, err := cloudstaging.Admit(
 		ctx.Request.Context(),
 		cloudstaging.CostTable,
-		resolved.ProjectID,
+		projectID,
 	); err != nil {
 		cloudstaging.Refuse(ctx, retryAfter, err)
 		return
@@ -98,16 +93,149 @@ func (c *Controller) Receive(ctx *gin.Context) {
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid cost batch JSON"})
 		return
 	}
-	applied, err := c.service.Receive(ctx.Request.Context(), resolved.ProjectID, batch)
+	result, err := c.service.Receive(ctx.Request.Context(), projectID, batch)
 	switch {
+	case errors.Is(err, cloudstaging.ErrStagingFull), errors.Is(err, cloudstaging.ErrTooLarge):
+		cloudstaging.Refuse(ctx, 0, err)
 	case errors.Is(err, ErrInvalidBatch):
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 	case err != nil:
 		c.service.log.Error("Storing a cost batch failed", "error", err)
 		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "couldn't store the cost batch"})
 	default:
-		ctx.JSON(http.StatusOK, gin.H{"applied": applied})
+		ctx.JSON(http.StatusOK, result)
 	}
+}
+
+// GetProgress
+// @Summary How far a connection's cost was read
+// @Description For obzly-probe: what it saved after its last cost refresh, so another instance goes on from there instead of paying for the same billing API calls again; state is null when nothing is saved
+// @Tags cloud-cost
+// @Produce json
+// @Param X-API-Key header string true "An API key of the destination project with the cloud scope"
+// @Param connection query string true "The cloud connection's ID"
+// @Success 200 {object} spec.CostProgress
+// @Failure 400 {object} map[string]string
+// @Failure 401 {object} map[string]string
+// @Failure 403 {object} map[string]string
+// @Failure 429 {object} map[string]string
+// @Router /v1/cloud/cost [get]
+func (c *Controller) GetProgress(ctx *gin.Context) {
+	projectID, ok := projectOfKey(ctx)
+	if !ok {
+		return
+	}
+	if retryAfter, err := cloudstaging.Allow(projectID); err != nil {
+		cloudstaging.Refuse(ctx, retryAfter, err)
+		return
+	}
+	connectionID, err := uuid.Parse(ctx.Query("connection"))
+	if err != nil {
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": "connection must be a UUID"})
+		return
+	}
+	state, err := c.service.Progress(ctx.Request.Context(), projectID, connectionID)
+	if err != nil {
+		c.service.log.Error("Reading cost progress failed", "error", err)
+		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "couldn't read the connection's progress"})
+		return
+	}
+	ctx.JSON(http.StatusOK, spec.CostProgress{ConnectionID: connectionID.String(), State: state})
+}
+
+// SaveProgress
+// @Summary Save how far a connection's cost was read
+// @Description For obzly-probe: saves its state after a cost refresh, or with retired says the connection no longer reads cost into this project (its days are then removed where another connection has them too)
+// @Tags cloud-cost
+// @Accept json
+// @Produce json
+// @Param X-API-Key header string true "An API key of the destination project with the cloud scope"
+// @Param request body spec.CostProgress true "The connection and its state"
+// @Success 200 {object} map[string]bool
+// @Failure 400 {object} map[string]string
+// @Failure 401 {object} map[string]string
+// @Failure 403 {object} map[string]string
+// @Failure 429 {object} map[string]string
+// @Router /v1/cloud/cost [put]
+func (c *Controller) SaveProgress(ctx *gin.Context) {
+	projectID, ok := projectOfKey(ctx)
+	if !ok {
+		return
+	}
+	if retryAfter, err := cloudstaging.Allow(projectID); err != nil {
+		cloudstaging.Refuse(ctx, retryAfter, err)
+		return
+	}
+	var progress spec.CostProgress
+	if !bind(ctx, &progress) {
+		return
+	}
+	err := c.service.SaveProgress(ctx.Request.Context(), projectID, progress)
+	switch {
+	case errors.Is(err, ErrInvalidBatch):
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+	case err != nil:
+		c.service.log.Error("Saving cost progress failed", "error", err)
+		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "couldn't save the connection's progress"})
+	default:
+		ctx.JSON(http.StatusOK, gin.H{"saved": true})
+	}
+}
+
+// projectOfKey is the project of the request's API key; without a key for cloud data it answers
+// itself.
+func projectOfKey(ctx *gin.Context) (uuid.UUID, bool) {
+	resolved, err := api_keys.GetApiKeyService().ResolveProjectFromApiKey(ctx.GetHeader("X-API-Key"))
+	switch {
+	case err != nil:
+		ctx.JSON(http.StatusServiceUnavailable, gin.H{"error": api_keys.LookupUnavailableMessage})
+	case resolved == nil || !resolved.IsValid:
+		ctx.JSON(http.StatusUnauthorized, gin.H{"error": "invalid API key"})
+	case !resolved.HasScope(api_keys.ScopeCloud):
+		ctx.JSON(http.StatusForbidden, gin.H{"error": api_keys.MissingCloudScopeMessage})
+	default:
+		return resolved.ProjectID, true
+	}
+	return uuid.Nil, false
+}
+
+// RemoveConnection
+// @Summary Remove a connection's cost data
+// @Description Project managers. For a connection that was deleted or replaced: its cost, forecasts, anomalies and recommendations in this project go within a few minutes and can't be brought back; audit-logged
+// @Tags cloud-cost
+// @Produce json
+// @Security BearerAuth
+// @Param id path string true "The cloud connection's ID"
+// @Param projectId query string true "The project that holds the data"
+// @Success 200 {object} map[string]bool
+// @Failure 400 {object} map[string]string
+// @Failure 403 {object} map[string]string
+// @Failure 404 {object} map[string]string
+// @Router /cloud-cost/connections/{id} [delete]
+func (c *Controller) RemoveConnection(ctx *gin.Context) {
+	user, ok := currentUser(ctx)
+	if !ok {
+		return
+	}
+	connectionID, ok := pathUUID(ctx, "id")
+	if !ok {
+		return
+	}
+	projectID, err := uuid.Parse(ctx.Query("projectId"))
+	if err != nil {
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": "projectId is required"})
+		return
+	}
+	if decision, err := authz.Authorize(ctx, user, authz.ProjectManage, authz.Project(projectID)); err != nil ||
+		!decision.Allowed {
+		respond(ctx, nil, ErrForbidden)
+		return
+	}
+	respond(
+		ctx,
+		gin.H{"removing": true},
+		c.service.RemoveConnection(ctx.Request.Context(), user, projectID, connectionID),
+	)
 }
 
 // GetSummary

@@ -3,11 +3,13 @@ package logs_querier
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	logs_core "obzly/internal/features/logs/core"
+	"obzly/internal/storage/segments"
 
 	"github.com/stretchr/testify/require"
 )
@@ -75,6 +77,50 @@ func Test_ExecuteSQLQuery_StatementNotDecomposable_RunsInTheSandbox(t *testing.T
 		require.NoError(t, err, statement)
 		require.Zero(t, runs.Load(), "not on the queriers: %s", statement)
 	}
+}
+
+// An alert rule can be judged as of a while ago: the current time in its SQL is
+// that time, with the type and column name it has by the clock.
+func Test_ExecuteSQLQuery_CurrentTimeInAnAlertRule_IsTheTimeItIsJudgedAt(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	projectID := seedMeasureSegments(t, now)
+	_, spread, runs := spreadQueriers(t, projectID)
+	from, at := now.Add(-2*time.Hour), now.Add(-50*time.Hour).Add(123456*time.Microsecond)
+	run := func(ctx context.Context, sql string) *logs_core.SQLQueryResponseDTO {
+		response, err := spread.ExecuteSQLQueryContext(ctx, projectID, &logs_core.ExecuteSQLQueryRequestDTO{
+			SQL: sql, TimeRange: &logs_core.TimeRangeDTO{From: &from, To: &now}})
+		require.NoError(t, err, sql)
+		return response
+	}
+	rule := segments.WithTailRead(context.Background(), &segments.TailRead{At: at})
+	utc := "strftime(CAST(%s AS TIMESTAMPTZ) AT TIME ZONE 'UTC', '%%Y-%%m-%%d %%H:%%M:%%S.%%f')"
+
+	for expression, want := range map[string]string{
+		"now()": utc, "NOW()": utc, "current_timestamp": utc, "get_current_timestamp()": utc,
+		"transaction_timestamp()": utc, "localtimestamp": utc, "current_localtimestamp()": utc,
+		"today()": "", "current_date": "", "current_date()": "", "localtime": "", "current_localtime()": "",
+		"current_time": "", "get_current_time()": "",
+	} {
+		clock, pinned := run(context.Background(), "SELECT "+expression), run(rule, "SELECT "+expression)
+		require.Equal(t, clock.Columns, pinned.Columns, expression)
+		require.Equal(t, clock.ColumnTypes, pinned.ColumnTypes, expression)
+		require.NotEqual(t, clock.Rows, pinned.Rows, expression)
+		if want != "" {
+			require.Equal(t, at.Format("2006-01-02 15:04:05.000000"),
+				run(rule, "SELECT "+fmt.Sprintf(want, expression)).Rows[0][0], expression)
+		}
+	}
+
+	// The queriers' clock is the real one.
+	recent := "SELECT count(*) AS value FROM logs WHERE timestamp > CAST(now() AS TIMESTAMP) + to_days(1)"
+	runs.Store(0)
+	require.EqualValues(t, 0, run(context.Background(), recent).Rows[0][0])
+	require.Positive(t, runs.Load())
+	runs.Store(0)
+	require.Positive(t, run(rule, recent).Rows[0][0])
+	require.Zero(t, runs.Load())
+	run(rule, "SELECT count(*) AS value FROM logs")
+	require.Positive(t, runs.Load(), "other statements still run there")
 }
 
 func Test_DecomposeSQL_UnlistedFunction_IsNotDecomposable(t *testing.T) {

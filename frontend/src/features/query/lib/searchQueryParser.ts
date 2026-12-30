@@ -97,6 +97,40 @@ export function splitTopLevelAndClauses(input: string): string[] | null {
   return clauses;
 }
 
+/**
+ * The search with clause added and its opposite (field:value <-> -field:value)
+ * taken out. A clause that is there already is removed when toggling (a
+ * repeated click on a value), else kept (a link that opens a filtered search).
+ */
+export function withFilterClause(
+  search: string,
+  clause: string,
+  opposite: string,
+  { toggle }: { toggle: boolean },
+): string {
+  const trimmed = search.trim();
+  const existing = splitTopLevelAndClauses(trimmed);
+  if (!existing) {
+    if (trimmed.endsWith(` AND ${clause}`)) return trimmed;
+    // AND binds tighter than OR.
+    return `(${trimmed}) AND ${clause}`;
+  }
+  if (existing.includes(clause)) {
+    return toggle ? existing.filter((c) => c !== clause).join(' AND ') : trimmed;
+  }
+  return [...existing.filter((c) => c !== opposite), clause].join(' AND ');
+}
+
+/** The search with the clauses it doesn't have yet added. */
+export function withClauses(search: string, clauses: string[]): string {
+  // At once for a search with OR, which gets brackets each time.
+  const parts = splitTopLevelAndClauses(search) ? clauses : [clauses.join(' AND ')];
+  return parts.reduce(
+    (text, clause) => withFilterClause(text, clause, `-${clause}`, { toggle: false }),
+    search,
+  );
+}
+
 function tokenize(input: string, offset = 0): Token[] {
   const tokens: Token[] = [];
   let i = 0;

@@ -8,11 +8,14 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
 	"obzly/internal/cloud/discovery"
+	"obzly/internal/synthetics/report"
 	"obzly/internal/synthetics/spec"
+	"obzly/internal/util/recovery"
 )
 
 const (
@@ -26,6 +29,8 @@ const (
 	// cloudTokenMargin: a cached federated token is replaced this long
 	// before it expires, so an exchange never gets one about to.
 	cloudTokenMargin = 2 * time.Minute
+	cloudRetireTries = 5
+	cloudRetireRetry = time.Minute
 )
 
 // cloudTokenCache keeps the control plane's federated tokens until shortly
@@ -41,6 +46,8 @@ type cloudState struct {
 	Scope       string               `json:"scope"`
 	InventoryAt time.Time            `json:"inventoryAt"`
 	Resources   []discovery.Resource `json:"resources"`
+	// Reads: what that discovery listed completely.
+	Reads []discovery.Read `json:"reads,omitempty"`
 }
 
 // cloudKey keeps cloud connections apart from checks in the schedule and
@@ -69,10 +76,47 @@ func (p *probe) scheduleCloud(ctx context.Context, config *spec.ProbeConfig,
 				continue
 			}
 			current.cancel()
+			if current.retire != nil &&
+				(current.destinationID != destination.ID || !hasUse(connection, spec.UseInventory)) {
+				go current.retire(ctx)
+			}
 		}
 		loopCtx, cancel := context.WithCancel(ctx)
-		p.checks[key] = &scheduled{fingerprint: fingerprint, cancel: cancel}
+		p.checks[key] = &scheduled{fingerprint: fingerprint, cancel: cancel, destinationID: destination.ID}
+		if hasUse(connection, spec.UseInventory) {
+			info := config.Probe
+			p.checks[key].retire = func(ctx context.Context) { p.retireCloud(ctx, connection, destination, info) }
+		}
 		go p.cloudLoop(loopCtx, connection, destination, config.Probe)
+	}
+}
+
+// retireCloud tells a project's Site that connection no longer lists its
+// resources there (it was deleted, stopped listing or reports elsewhere),
+// so they leave the inventory instead of turning not reporting.
+func (p *probe) retireCloud(ctx context.Context, connection spec.CloudConnection, destination spec.Destination,
+	info spec.ProbeInfo,
+) {
+	if !p.owns(cloudKey(connection.ID)) {
+		return
+	}
+	at := time.Now().UTC()
+	for try := range cloudRetireTries {
+		if try > 0 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(cloudRetireRetry):
+			}
+		}
+		sendCtx, cancel := context.WithTimeout(ctx, cloudReportTimeout)
+		err := p.sender.out.SendGauges(sendCtx, destination, info, time.Now().UTC(),
+			[]report.Gauge{discovery.RemovedGauge(connection, at)})
+		cancel()
+		if err == nil {
+			return
+		}
+		p.log.Warn("Failed to tell the Site a cloud connection is gone", "connection", connection.Name, "error", err)
 	}
 }
 
@@ -86,6 +130,9 @@ func (p *probe) cloudLoop(ctx context.Context, connection spec.CloudConnection, 
 	}
 	if hasUse(connection, spec.UsePosture) {
 		go p.postureLoop(ctx, connection, destination)
+	} else {
+		// Its Site closes the findings now: turned on again, it must not wait for the old interval.
+		_ = os.Remove(p.postureStatePath(connection))
 	}
 	if !hasUse(connection, spec.UseInventory) {
 		<-ctx.Done()
@@ -126,10 +173,10 @@ func (p *probe) cloudLoop(ctx context.Context, connection spec.CloudConnection, 
 		if !p.owns(cloudKey(connection.ID)) {
 			continue
 		}
-		var failed bool
-		state, failed = run.inventory(ctx, state)
+		var again bool
+		state, again = run.inventory(ctx, state)
 		health.Reset(healthEvery)
-		if failed {
+		if again {
 			// Don't wait hours after a failed sign-in or listing (a role not
 			// deployed yet): try again at the health interval.
 			inventory.Reset(healthEvery)
@@ -152,8 +199,10 @@ type cloudRun struct {
 }
 
 // inventory discovers everything, keeping what a failed or partial scan missed, then
-// health-scans the result; failed means it found nothing and didn't work.
+// health-scans the result; true means it's worth looking again soon: it found nothing and didn't
+// work, or known resources just became unreadable.
 func (r *cloudRun) inventory(ctx context.Context, previous *cloudState) (*cloudState, bool) {
+	defer recovery.Log(r.p.log, "cloud discovery")
 	inventoryEvery, _ := cloudIntervals(r.connection)
 	scanCtx, cancel := context.WithTimeout(ctx, scanTimeout(inventoryEvery, 5*time.Minute, 2*time.Hour))
 	result := discovery.Discover(scanCtx, r.connection, r.options(false))
@@ -175,19 +224,28 @@ func (r *cloudRun) inventory(ctx context.Context, previous *cloudState) (*cloudS
 		switch {
 		case failed:
 			// Signing in or listing failed: keep the last inventory.
+			previous.Resources = discovery.MarkUnread(previous.Resources)
 			return r.health(ctx, previous), true
 		case result.Scan.Partial:
 			found = discovery.Merge(previous.Resources, found)
+			result.Reads = previous.Reads
+		default:
+			found = discovery.KeepUnread(previous.Resources, result)
 		}
 		found = discovery.CarryHealth(previous.Resources, found)
 	}
-	state := &cloudState{Scope: cloudScope(r.connection), InventoryAt: result.Scan.StartedAt, Resources: found}
-	return r.health(ctx, state), false
+	state := &cloudState{
+		Scope: cloudScope(r.connection), InventoryAt: result.Scan.StartedAt, Resources: found, Reads: result.Reads,
+	}
+	state = r.health(ctx, state)
+	return state, discovery.AnyJustUnread(state.Resources, r.healthEvery)
 }
 
-// health refreshes state's resources, sends those still there to the
-// destination and saves the state.
+// health refreshes state's resources, sends them to the destination (but
+// not those it hasn't been able to read for a while; the deleted ones as
+// terminated), with what the last discovery read, and saves the state.
 func (r *cloudRun) health(ctx context.Context, state *cloudState) *cloudState {
+	defer recovery.Log(r.p.log, "cloud health scan")
 	scanCtx, cancel := context.WithTimeout(ctx, scanTimeout(r.healthEvery, 2*time.Minute, 30*time.Minute))
 	result := discovery.CheckHealth(scanCtx, r.connection, state.Resources, r.options(false))
 	cancel()
@@ -195,21 +253,25 @@ func (r *cloudRun) health(ctx context.Context, state *cloudState) *cloudState {
 		return state
 	}
 	result.Scan.Probe = r.p.instance
-	if len(result.Resources) > 0 {
-		// A fresh context: the scan's may have run out, and what it found
-		// is still worth sending.
-		sendCtx, cancelSend := context.WithTimeout(ctx, cloudSendTimeout)
-		points := discovery.Gauges(r.connection, result.Resources, int(r.healthEvery/time.Second))
-		err := r.p.sender.out.SendGauges(sendCtx, r.destination, r.info, time.Now().UTC(), points)
-		cancelSend()
-		if err != nil {
-			result.Scan.Errors = append(result.Scan.Errors, "sending to the destination: "+err.Error())
-		}
+	refresh := int(r.healthEvery / time.Second)
+	points := discovery.Gauges(r.connection, discovery.Reporting(result.Resources, r.healthEvery), refresh)
+	points = append(points, discovery.Gauges(r.connection, result.Gone, refresh)...)
+	// Last: true only once everything above arrived.
+	points = append(points, discovery.ReadGauges(r.connection, state.Reads)...)
+	// A fresh context: the scan's may have run out, and what it found is
+	// still worth sending.
+	sendCtx, cancelSend := context.WithTimeout(ctx, cloudSendTimeout)
+	err := r.p.sender.out.SendGauges(sendCtx, r.destination, r.info, time.Now().UTC(), points)
+	cancelSend()
+	if err != nil {
+		result.Scan.Errors = append(result.Scan.Errors, "sending to the destination: "+err.Error())
 	}
 	r.report(ctx, result.Scan)
+	// A deleted resource stays terminated until the next discovery, also if a
+	// scan before that can't read it.
 	updated := &cloudState{
-		Scope: state.Scope, InventoryAt: state.InventoryAt,
-		Resources: discovery.Merge(state.Resources, result.Resources),
+		Scope: state.Scope, InventoryAt: state.InventoryAt, Reads: state.Reads,
+		Resources: discovery.Merge(state.Resources, slices.Concat(result.Resources, result.Gone)),
 	}
 	r.saved = r.p.saveCloudState(r.connection, updated, r.saved)
 	return updated
@@ -233,6 +295,7 @@ func (r *cloudRun) options(sample bool) discovery.Options {
 // runCloudTask is the wizard's Test access: a dry scan of the first account and a couple of
 // regions, nothing sent to a Site. The connection isn't saved, so its token is issued for the task.
 func (p *probe) runCloudTask(ctx context.Context, task spec.Task) {
+	defer recovery.Log(p.log, "cloud test access")
 	scanCtx, cancel := context.WithTimeout(ctx, cloudTestTimeout)
 	defer cancel()
 	options := p.cloudOptions(*task.Cloud, true)
@@ -314,6 +377,7 @@ func (p *probe) loadCloudState(connection spec.CloudConnection) *cloudState {
 	if json.Unmarshal(data, &state) != nil || state.Scope != cloudScope(connection) {
 		return nil
 	}
+	discovery.UpgradeIDs(state.Resources)
 	return &state
 }
 

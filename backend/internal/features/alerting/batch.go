@@ -36,28 +36,38 @@ type batchKey struct {
 
 // evaluateBatch evaluates rules, reading the counts of a batch of log
 // count rules in one scan at one time. If that scan fails each rule is
-// evaluated on its own, so one bad rule's error stays its own.
-func (e *Evaluator) evaluateBatch(ctx context.Context, rules []*AlertRule) {
+// evaluated on its own, so one bad rule's error stays its own. It returns the
+// rules not judged, as some of their rows couldn't be read.
+func (e *Evaluator) evaluateBatch(ctx context.Context, rules []*AlertRule, plan readPlan) (missed []*AlertRule) {
 	if len(rules) > 1 {
-		now := e.now()
-		counts, err := e.batchCounts(ctx, rules, now)
+		at, wall := plan.times(e.now())
+		readCtx, read := plan.context(ctx)
+		counts, err := e.batchCounts(readCtx, rules, at)
+		if ctx.Err() != nil || read.Missed() {
+			return rules
+		}
 		if err == nil {
 			for i, rule := range rules {
 				samples := []sample{{labels: Labels{}, value: float64(counts[i])}}
-				if err := e.record(rule, samples, nil, now); err != nil {
+				if err := e.record(rule, samples, nil, plan, wall); err != nil {
 					e.log.Error("alert rule evaluation failed", "ruleId", rule.ID, "error", err)
 				}
 			}
-			return
+			return nil
 		}
 		e.log.Warn("batched alert rule query failed; evaluating the rules one by one",
 			"projectId", rules[0].ProjectID, "rules", len(rules), "error", err)
 	}
 	for _, rule := range rules {
-		if err := e.Evaluate(ctx, rule); err != nil {
+		judged, err := e.evaluate(ctx, rule, plan)
+		if err != nil {
 			e.log.Error("alert rule evaluation failed", "ruleId", rule.ID, "error", err)
 		}
+		if !judged {
+			missed = append(missed, rule)
+		}
 	}
+	return missed
 }
 
 func (e *Evaluator) batchCounts(ctx context.Context, rules []*AlertRule, now time.Time) ([]int64, error) {

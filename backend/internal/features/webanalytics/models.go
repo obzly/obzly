@@ -25,8 +25,8 @@ const (
 )
 
 // Settings is a project's Web analytics configuration. A row exists once
-// someone opened Web analytics for the project, which is also what makes
-// the worker summarise its hours.
+// someone opened Web analytics for the project. The worker summarises its
+// hours while BuildEnabled and LastOpenedAt is within openedWindow.
 type Settings struct {
 	ProjectID        uuid.UUID `gorm:"column:project_id;primaryKey"`
 	IPMode           string    `gorm:"column:ip_mode"`
@@ -37,6 +37,9 @@ type Settings struct {
 	GeoEnabled       bool      `gorm:"column:geo_enabled"`
 	CreatedAt        time.Time `gorm:"column:created_at"`
 	UpdatedAt        time.Time `gorm:"column:updated_at"`
+	BuildEnabled     bool      `gorm:"column:build_enabled"`
+	// LastOpenedAt is only written by repository.noteOpened.
+	LastOpenedAt time.Time `gorm:"column:last_opened_at"`
 }
 
 func (Settings) TableName() string { return "web_analytics_settings" }
@@ -53,6 +56,8 @@ type Source struct {
 	Format       string          `gorm:"column:format"`
 	FirstSeen    time.Time       `gorm:"column:first_seen"`
 	LastSeen     time.Time       `gorm:"column:last_seen"`
+	// CountInTotals: the source is counted when none is picked.
+	CountInTotals bool `gorm:"column:count_in_totals"`
 }
 
 func (Source) TableName() string { return "web_analytics_sources" }
@@ -65,6 +70,11 @@ type Build struct {
 	BuiltAt     time.Time `gorm:"column:built_at"`
 	DurationMs  int64     `gorm:"column:duration_ms"`
 	RowsRead    int64     `gorm:"column:rows_read"`
+	// SegmentsHash and LogRows are the hour's segments and number of logs
+	// (of any kind) when its build started, to notice logs that arrive
+	// later. Nil: not known (days, and hours built before v1.3.11).
+	SegmentsHash *string `gorm:"column:segments_hash"`
+	LogRows      *int64  `gorm:"column:log_rows"`
 }
 
 func (Build) TableName() string { return "web_analytics_builds" }
@@ -96,6 +106,8 @@ type TotalsRow struct {
 	WithHost     int64     `gorm:"column:with_host"`
 	WithProtocol int64     `gorm:"column:with_protocol"`
 	VisitorsHLL  []byte    `gorm:"column:visitors_hll"`
+	// PageViews is nil for buckets summarised before v1.3.11.
+	PageViews *int64 `gorm:"column:page_views"`
 }
 
 func (TotalsRow) TableName() string { return "web_analytics_totals" }
@@ -122,15 +134,19 @@ func (KeyRow) TableName() string { return "web_analytics_keys" }
 
 // totalsRowOf is the stored form of one totals aggregate.
 func totalsRowOf(projectID uuid.UUID, granularity string, key bucketKey, totals *totalsAgg) TotalsRow {
+	var pageViews *int64
+	if !totals.viewsUnknown {
+		pageViews = &totals.pageViews
+	}
 	return TotalsRow{
 		ProjectID: projectID, Granularity: granularity, BucketStart: key.bucket.UTC(), SourceKey: key.src,
-		Host: key.host, Format: totals.format, Requests: totals.requests, Bytes: totals.bytes,
+		Host: key.host, Format: totals.formatText(), Requests: totals.requests, Bytes: totals.bytes,
 		Status2xx: totals.s2, Status3xx: totals.s3, Status4xx: totals.s4, Status5xx: totals.s5,
 		StatusOther: totals.sOther, NotFound: totals.notFound, BotRequests: totals.bots,
 		DurationHist: encodeHist(totals.hist), WithClient: totals.with[withClient], WithBytes: totals.with[withBytes],
 		WithReferer: totals.with[withReferer], WithUA: totals.with[withUA], WithDuration: totals.with[withDuration],
 		WithTLS: totals.with[withTLS], WithHost: totals.with[withHost], WithProtocol: totals.with[withProtocol],
-		VisitorsHLL: totals.visitors.Encode(),
+		VisitorsHLL: totals.visitors.Encode(), PageViews: pageViews,
 	}
 }
 
@@ -148,6 +164,11 @@ func (row TotalsRow) aggregate() *totalsAgg {
 	if visitors, err := sketch.ParseHLL(row.VisitorsHLL, totalPrecision); err == nil {
 		totals.visitors = visitors
 	}
+	if row.PageViews != nil {
+		totals.pageViews = *row.PageViews
+	} else {
+		totals.viewsUnknown = true
+	}
 	totals.format, totals.formatWeight = row.Format, row.Requests
 	return totals
 }
@@ -156,7 +177,7 @@ func keyRowOf(projectID uuid.UUID, granularity string, bucket time.Time, sh srcH
 	agg *keyAgg) KeyRow {
 	row := KeyRow{
 		ProjectID: projectID, Granularity: granularity, BucketStart: bucket.UTC(), SourceKey: sh.src, Host: sh.host,
-		Dim: int16(dim), Key: strings.ReplaceAll(key, "\x00", ""), Hits: agg.hits, Bytes: agg.bytes, Errors5xx: agg.e5,
+		Dim: int16(dim), Key: storedText(key, maxKeyBytes), Hits: agg.hits, Bytes: agg.bytes, Errors5xx: agg.e5,
 		Referred: agg.referred, Extra: agg.extra,
 	}
 	if !agg.lastSeen.IsZero() {

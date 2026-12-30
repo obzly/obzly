@@ -38,7 +38,7 @@ func Test_PatternTrends_ReturnsSeriesAndChangesAgainstYesterday(t *testing.T) {
 	logs.add(from.Add(-24*time.Hour), 6, logs_core.LogLevelInfo, "request %d served", map[string]any{"service_name": "web"})
 	logs.add(from.Add(-24*time.Hour), 10, logs_core.LogLevelInfo, "cache %d warmed", map[string]any{"service_name": "catalog"})
 	logs.add(from.Add(-24*time.Hour), 1, logs_core.LogLevelWarn, "retry %d scheduled", map[string]any{"service_name": "payments"})
-	logs.add(from, 6, logs_core.LogLevelWarn, "retry %d scheduled", map[string]any{"service_name": "payments"})
+	logs.add(from, 16, logs_core.LogLevelWarn, "retry %d scheduled", map[string]any{"service_name": "payments"})
 	logs.submit(t, router, project.ID, owner.Token)
 
 	var response logs_core.PatternTrendsResponseDTO
@@ -49,7 +49,7 @@ func Test_PatternTrends_ReturnsSeriesAndChangesAgainstYesterday(t *testing.T) {
 			BucketMs:  (10 * time.Minute).Milliseconds(),
 		}, http.StatusOK, &response)
 
-	assert.Equal(t, int64(20), response.Total)
+	assert.Equal(t, int64(30), response.Total)
 	assert.Equal(t, 3, response.Distinct)
 	assert.Equal(t, 1, response.NewCount, "payment")
 	assert.Equal(t, 1, response.SpikeCount, "retry")

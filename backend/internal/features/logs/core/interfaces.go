@@ -58,6 +58,8 @@ type LogRepository interface {
 	ExecuteGroupWindows(
 		ctx context.Context, projectID uuid.UUID, request *GroupWindowsRequestDTO,
 	) (*GroupWindowsResponseDTO, error)
+	// FirstLogTime is the time of the project's oldest stored log, zero without one.
+	FirstLogTime(projectID uuid.UUID) (time.Time, error)
 	ExecuteDeploys(
 		ctx context.Context, projectID uuid.UUID, request *DeploysRequestDTO,
 	) (*DeploysResponseDTO, error)

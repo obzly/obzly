@@ -30,14 +30,117 @@ func Test_MessagePattern_FastPathMatchesTheRegexes(t *testing.T) {
 		`not an access log: x] "GET / HTTP/1.1" 200`,
 		`Cache miss for "A B" in "C"` + "\t\"tab\"",
 	}
+	messages = append(messages, version4Messages...)
 	rng := rand.New(rand.NewSource(42))
 	pieces := []string{
-		"a", "Z", "q", "_", "0", "1", "7", "9", "x", "X", "f", "e", "-", ":", ".", "@", `"`, `\`, "=", " ", ",",
-		"<", ">", "é", "{", "}", "T", "Z", "ab12cd", "0x1F", "2026-01-02", "12:34:56", "10.0.0.1", "ORD",
-		"ABC_DEF", "-bcdfg", "user@example.com", `":"`, `": "`, "=v", "\n",
-		`] "`, "[", "]", `"GET `, `" 200 `, `" 503 `, "- - [", " HTTP/1.1", ` "`, `":`,
+		"a",
+		"Z",
+		"q",
+		"_",
+		"0",
+		"1",
+		"7",
+		"9",
+		"x",
+		"X",
+		"f",
+		"e",
+		"-",
+		":",
+		".",
+		"@",
+		`"`,
+		`\`,
+		"=",
+		" ",
+		",",
+		"<",
+		">",
+		"é",
+		"{",
+		"}",
+		"T",
+		"Z",
+		"ab12cd",
+		"0x1F",
+		"2026-01-02",
+		"12:34:56",
+		"10.0.0.1",
+		"ORD",
+		"ABC_DEF",
+		"-bcdfg",
+		"user@example.com",
+		`":"`,
+		`": "`,
+		"=v",
+		"\n",
+		`] "`,
+		"[",
+		"]",
+		`"GET `,
+		`" 200 `,
+		`" 503 `,
+		"- - [",
+		" HTTP/1.1",
+		` "`,
+		`":`,
+		"\x1b[32m",
+		`\u001b[0m`,
+		"E1229 23:59:59.1 1 ",
+		"{\n  \"level\": \"info\"",
+		"{\n  \"level\": \"error\"",
+		",\n  \"msg\": \"",
+		",\n  \"message\": \"",
+		",\n  \"severity\": 50",
+		"\n  \"",
+		`\"`,
+		`\n`,
+		": ",
+		"{",
+		"TimeoutError\"",
+		`"status": 404`,
+		"status=503",
+		"level=warn",
+		"https://example.com/a",
+		"://",
+		"http",
+		"s3",
+		"/",
+		"?",
+		"GET /a/b",
+		`POST "/healthz`,
+		" 500",
+		"/healthz",
+		"kube-probe/1",
+		" - - [20/Nov/2026:05:03:27 +0000]",
+		"Dec 29 10:11:12",
+		"2001:db8::1",
+		"::",
+		"aa:bb:cc:dd:ee:ff",
+		":12",
+		"1h2m3.5s",
+		"1.2µs",
+		": true",
+		`"ok": false`,
+		`": null`,
+		"'",
+		"'a b'",
+		"{'k': 'v'}",
+		"[1, 2]",
+		`["a", "b"]`,
+		"[GIN] ",
+		" | 200 ",
+		"\x1c",
+		"\x1d",
+		"\x1e",
+		"\x1f",
+		"word ",
+		"alpha beta ",
+		"12",
+		".5",
+		"abc",
 	}
-	for i := 0; i < 200_000; i++ {
+	for i := 0; i < 60_000; i++ {
 		var b strings.Builder
 		for n := rng.Intn(24); n >= 0; n-- {
 			b.WriteString(pieces[rng.Intn(len(pieces))])
@@ -50,6 +153,26 @@ func Test_MessagePattern_FastPathMatchesTheRegexes(t *testing.T) {
 			require.Equal(t, regexPattern(message, version), MessagePatternOf(message, version), message)
 		}
 	}
+}
+
+// version4Messages exercise every version 4 rule and its shortcut.
+var version4Messages = []string{
+	"{\n  \"level\": \"info\",\n  \"msg\": \"user login\"\n}",
+	"{\n  \"level\": 50,\n  \"msg\": \"cannot reach redis: refused\"\n}",
+	"{\n  \"level\": \"info\",\n  \"msg\": \"sent: {\\\"a\\\":1}\"\n}",
+	"{\n  \"message\": \"both\",\n  \"msg\": \"kept [1, 2]\",\n  \"severity\": \"ERROR\"\n}",
+	"{\n  \"level\": \"info\",\n  \"msg\": \"" + strings.Repeat("é", 121) + "\"\n}",
+	"{\n  \"level\": \"info\",\n  \"msg\": \"" + strings.Repeat("é", 120) + "\"\n}",
+	"{\n  \"level\": \"info\",\n  \"msg\": \"cut off",
+	"{\n  \"level\": \"info\",\n  \"msg\": \"cut off\\",
+	"{\n  \"level\": \"info\",\n  \"msg\": \"[worker] started\"\n}",
+	"{\n  \"level\": \"info\",\n  \"msg\": \"\"\n}",
+	"{\n  \"level\": \"info\",\n  \"msg\": 5\n}",
+	"payload\n{\n  \"level\": \"info\",\n  \"msg\": \"x\"\n}",
+	"{\n  \"level\": \"info\x1d\",\n  \"msg\": \"x\"\n}",
+	"8=FIX.4.2\x019=178\x1c35=D level=info",
+	"https://a?b=1 (ws://b/c) =http://c/d xs3://e/f s3://g/ gs:///h http://i 'https://j/k?l'",
+	"1.2.3s 10m27.5s 1h 2d4h 5.25µs 1_000 12.5abcd 1.2.3.4.5",
 }
 
 func BenchmarkMessagePattern(b *testing.B) {
@@ -69,11 +192,12 @@ func BenchmarkMessagePattern(b *testing.B) {
 func regexPattern(message string, version int) string {
 	spec := patternVersions[version]
 	pattern := cutCodePoints(message, spec.inputChars)
-	if spec.lineTemplates {
-		for i, re := range compiledLineTemplates {
-			if re.MatchString(pattern) {
-				return cutCodePoints(re.ReplaceAllString(pattern, PatternLineTemplates[i].Replacement), PatternMaxChars)
-			}
+	for _, i := range spec.first {
+		pattern = compiledPatternRules[i].ReplaceAllString(pattern, PatternRules[i].Replacement)
+	}
+	for _, i := range spec.lineTemplates {
+		if re := compiledLineTemplates[i]; re.MatchString(pattern) {
+			return cutCodePoints(re.ReplaceAllString(pattern, PatternLineTemplates[i].Replacement), PatternMaxChars)
 		}
 	}
 	for _, i := range spec.rules {

@@ -1,72 +1,94 @@
 import { describe, expect, it } from 'vitest';
 
-import type { WebAnalyticsSource } from '../../../entity/webAnalytics';
-import { logsPresetFor, logsQueryFor, quoteValue, targetClause } from './logsQuery';
+import {
+  type LogsPanel,
+  type LogsReport,
+  type LogsTarget,
+  logsPresetFor,
+  logsSearchFor,
+  quoteValue,
+} from './logsQuery';
+import { and, or, searchSize, searchText } from './searchNode';
 
-const source = (key: string, identity: [string, string][]): WebAnalyticsSource => ({
-  key,
-  name: key,
-  defaultName: key,
-  identifiedBy: 'service',
-  identity: identity.map(([name, value]) => ({ name, value })),
-  kind: 'Nginx',
-  format: 'combined',
-  fields: {},
-  where: '',
-  hosts: [],
-  requests: 0,
-  share: 0,
-  hasReferrer: true,
-  hasUserAgent: true,
-  hasDuration: false,
-  hasTls: false,
-  mergedFrom: [],
-  firstSeen: '',
-  lastSeen: '',
+// The reports come from logs the backend's logs_clicks_test.go stored, and that test runs these
+// very searches over them and compares the counts. See there for how to write the file again.
+interface Scenario {
+  name: string;
+  host: string;
+  report: LogsReport & { requests: number; failed: number };
+  clicks: { name: string; hits: number; query: string; notes: string[] }[];
+}
+
+const PANELS: LogsPanel[] = [
+  'pages',
+  'notFound',
+  'static',
+  'status',
+  'referrers',
+  'ips',
+  'browsers',
+  'crawlers',
+  'vhosts',
+  'methods',
+  'protocols',
+  'tls',
+];
+
+const clicksOf = ({ report, host }: Scenario): Scenario['clicks'] => {
+  const targets: [string, number, LogsTarget][] = [
+    ['all', report.requests, { kind: 'all' }],
+    ['failed', report.failed, { kind: 'failed' }],
+    ...PANELS.flatMap((panel) =>
+      (report.panels[panel] ?? []).map((row): [string, number, LogsTarget] => [
+        `${panel} ${row.key}`,
+        row.hits,
+        { kind: 'row', panel, key: row.key },
+      ]),
+    ),
+  ];
+  return targets.map(([name, hits, target]) => {
+    const search = logsSearchFor(target, report, host);
+    return { name, hits, query: search?.query ?? '', notes: search?.notes ?? [] };
+  });
+};
+
+describe('logsSearchFor', () => {
+  it('opens the searches the backend test proves', async () => {
+    const { process } = globalThis as unknown as {
+      process: { cwd: () => string; env: Record<string, string | undefined> };
+    };
+    const fsModule: string = 'node:fs';
+    const fs = await import(/* @vite-ignore */ fsModule);
+    const path = `${process.cwd()}/../backend/internal/features/webanalytics/testdata/logs_clicks.json`;
+    const scenarios: Scenario[] = JSON.parse(fs.readFileSync(path, 'utf8'));
+    if (process.env.UPDATE_LOGS_CLICKS) {
+      const lines = (items: unknown[]) => items.map((item) => JSON.stringify(item)).join(',\n');
+      const updated = scenarios.map((scenario) => {
+        const clicks = clicksOf(scenario);
+        const rest = JSON.stringify({ ...scenario, clicks: undefined });
+        return `${rest.slice(0, -1)},"clicks":[\n${lines(clicks)}\n]}`;
+      });
+      fs.writeFileSync(path, `[\n${updated.join(',\n')}\n]\n`);
+      return;
+    }
+    expect(scenarios.length).toBeGreaterThan(10);
+    for (const scenario of scenarios)
+      expect(clicksOf(scenario), scenario.name).toEqual(scenario.clicks);
+  });
 });
 
-describe('targetClause', () => {
-  it('matches a status under every server name and in raw lines', () => {
-    expect(targetClause({ kind: 'equals', field: 'status', value: '404' })).toBe(
-      '(http_response_status_code=404 OR status=404 OR response_code=404 OR DownstreamStatus=404 OR sc_status=404 OR "\\" 404 ")',
-    );
-  });
-
-  it('matches grouped paths by their fixed start', () => {
-    const clause = targetClause({ kind: 'equals', field: 'path', value: '/catalog/:id' });
-    expect(clause).toContain('url_path:/catalog/');
-    expect(clause).toContain('" /catalog/"');
-  });
-
-  it('compares failed requests numerically', () => {
-    expect(targetClause({ kind: 'atLeast', field: 'status', value: 400 })).toContain('status>=400');
-  });
-});
-
-describe('logsQueryFor', () => {
-  const nginx = source('a', [
-    ['service_name', 'nginx'],
-    ['host_name', 'web 1'],
-  ]);
-  const edge = source('b', [['obzly_source', 'envoy-edge']]);
-
-  it('leaves the scope out when every source is selected', () => {
-    expect(logsQueryFor({ kind: 'all' }, [nginx, edge], true)).not.toContain('service_name');
-  });
-
-  it('scopes to the selected sources, quoting values', () => {
-    expect(
-      logsQueryFor({ kind: 'equals', field: 'method', value: 'POST' }, [nginx, edge], false),
-    ).toBe(
-      '((service_name=nginx AND host_name="web 1") OR obzly_source=envoy-edge) AND ' +
-        '(http_request_method=POST OR method=POST OR RequestMethod=POST OR cs_method=POST OR request_method=POST)',
-    );
-    expect(logsQueryFor({ kind: 'all' }, [edge], false)).toMatch(/^obzly_source=envoy-edge AND \(/);
-  });
-
+describe('quoteValue', () => {
   it('quotes operators and escapes quotes', () => {
     expect(quoteValue('a"b')).toBe('"a\\"b"');
     expect(quoteValue('plain')).toBe('plain');
+  });
+});
+
+describe('searchText', () => {
+  it('splits a group of more than 20 and counts what that adds', () => {
+    const names = Array.from({ length: 21 }, (_, i) => `a=${i}`);
+    expect(searchSize(or(...names))).toBe(23);
+    expect(searchText(and('b=1', or('a=1', 'a=2'))!)).toBe('b=1 AND (a=1 OR a=2)');
   });
 });
 

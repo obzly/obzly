@@ -15,6 +15,7 @@ import (
 	"obzly/internal/storage"
 	"obzly/internal/storage/segments"
 	"obzly/internal/telemetry"
+	"obzly/internal/util/recovery"
 
 	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
@@ -84,7 +85,8 @@ func StartReporter(ctx context.Context, log *slog.Logger) {
 				return
 			case <-ticker.C:
 			}
-			if err := reporter.report(time.Now().UTC()); err != nil {
+			err := recovery.Error(log, "site-health-report", func() error { return reporter.report(time.Now().UTC()) })
+			if err != nil {
 				log.Warn("Site health: failed to report this replica", "error", err)
 			}
 		}

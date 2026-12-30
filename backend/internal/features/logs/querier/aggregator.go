@@ -109,7 +109,7 @@ func (q *LogQuerier) executeAggregation(
 	if err != nil {
 		return nil, fmt.Errorf("failed to list segments for project: %w", err)
 	}
-	tail, ordered := q.searchInputs(ctx, projectID, records, from, to, false)
+	tail, ordered, complete := q.searchInputsNoting(ctx, projectID, records, from, to, false)
 	if len(tail) == 0 && len(ordered) == 0 {
 		return empty, nil
 	}
@@ -134,11 +134,11 @@ func (q *LogQuerier) executeAggregation(
 	if partitionable(request.Measure) && partitionedAggregationFits(request, from, to, tail, ordered) {
 		streamed := emit != nil && request.Measure.IsCount()
 		if request.BucketMs > 0 && (q.partitionCache != nil || q.rollupsApply(request) || streamed) {
-			return q.aggregateByPartition(ctx, projectID, request, from, to, tail, ordered,
+			return q.aggregateByPartition(ctx, projectID, request, from, to, tail, complete, ordered,
 				whereClause, whereArgs, partitionPlan(request, builder), limit, emit)
 		}
 		if request.BucketMs <= 0 && q.partitionCache != nil {
-			return q.aggregateWholeByPartition(ctx, projectID, request, from, to, tail, ordered,
+			return q.aggregateWholeByPartition(ctx, projectID, request, from, to, tail, complete, ordered,
 				whereClause, whereArgs, builder, limit, emit)
 		}
 	}

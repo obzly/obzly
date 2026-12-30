@@ -1,5 +1,6 @@
 import React from 'react';
 
+import type { RuleRequest } from '../../../entity/alerting';
 import type { QueryNode } from '../../../entity/query';
 import { PageSpinner } from '../../../shared/ui/LazyBoundary';
 import { lazyComponent } from '../../../shared/ui/lazyComponent';
@@ -22,9 +23,15 @@ interface Props {
   /** The search on screen (null: every log). */
   query: QueryNode | null;
   searchText: string;
+  /** Set when the search also comes from the Advanced builder or hides levels. */
+  otherFilters?: string[];
+  onClearFilters: () => void;
+  /** Whether the user may change the project's sampling and alert rules. */
+  canManage: boolean;
+  onCreateAlert?: (draft: Partial<RuleRequest>) => void;
   /** Back to Search showing (exclude: hiding) a pattern over range. */
   onPatternFilter: (hash: string, exclude: boolean, range: TimeRange) => void;
-  /** Back to Search on these clauses over range. */
+  /** Back to Search on these clauses over range; the health map adds them to its search. */
   onOpenLogs: (clauses: string[], range: TimeRange) => void;
   /** Back to Search over range with "field = value" (exclude: "≠") added. */
   onFilter: (field: string, value: string, exclude: boolean, range: TimeRange) => void;
@@ -37,6 +44,10 @@ export const LogsInsightViewComponent = ({
   projectId,
   query,
   searchText,
+  otherFilters,
+  onClearFilters,
+  canManage,
+  onCreateAlert,
   onPatternFilter,
   onOpenLogs,
   onFilter,
@@ -49,17 +60,29 @@ export const LogsInsightViewComponent = ({
           projectId={projectId}
           query={query}
           searchText={searchText}
+          otherFilters={otherFilters}
+          onClearFilters={onClearFilters}
+          canManage={canManage}
+          onCreateAlert={onCreateAlert}
           onPatternFilter={onPatternFilter}
         />
       );
     case 'volume':
-      return <LogVolumeTabComponent projectId={projectId} />;
+      return (
+        <LogVolumeTabComponent
+          projectId={projectId}
+          canManage={canManage}
+          onOpenLogs={onOpenLogs}
+        />
+      );
     case 'health':
       return (
         <LogHealthMapTabComponent
           projectId={projectId}
           query={query}
           searchText={searchText}
+          otherFilters={otherFilters}
+          onClearFilters={onClearFilters}
           onOpenLogs={onOpenLogs}
           onFilter={onFilter}
           onOpenInfrastructure={onOpenInfrastructure}

@@ -21,6 +21,7 @@ import { projectApi } from '../../../entity/projects';
 import { queryApi } from '../../../entity/query';
 import { maintenanceApi, syntheticsApi } from '../../../entity/synthetics';
 import { traceApi } from '../../../entity/traces';
+import type { UserRole } from '../../../entity/users';
 import { useVisibleInterval } from '../../../shared/lib';
 import { useTheme } from '../../../shared/theme';
 import { lazyComponent } from '../../../shared/ui/lazyComponent';
@@ -79,6 +80,8 @@ interface Props {
   projectName: string;
   /** The Site the project is on ('' on a standalone Site). */
   siteId: string;
+  /** The user's role on the Site: only administrators may read its disk usage. */
+  userRole: UserRole | undefined;
   contentHeight: number;
   /** Opens a page; serviceName filters Traces to one service. */
   onNavigate: (target: OverviewTarget, options?: { serviceName?: string }) => void;
@@ -106,6 +109,7 @@ export const OverviewComponent = ({
   projectId,
   projectName,
   siteId,
+  userRole,
   contentHeight,
   onNavigate,
 }: Props) => {
@@ -177,9 +181,9 @@ export const OverviewComponent = ({
     () =>
       Promise.all([
         traceApi.getProjectStats(projectId).catch(() => undefined),
-        diskApi.getDiskUsage(),
+        diskApi.getDiskUsage(userRole),
       ]),
-    deps,
+    [...deps, userRole],
   );
   const logQuota = useMemo(
     () => combineLoaded([project, logStats], logQuotaGauge),

@@ -1,4 +1,5 @@
 import type { SiteAsset } from '../../../entity/inventory';
+import { isNamesakeCluster, sharedHostId } from './assets';
 
 export interface ChartLine {
   query: string;
@@ -70,9 +71,10 @@ export const chartQueries = (asset: SiteAsset): ChartQuery[] => {
       ];
     }
     case 'host': {
-      const m = matchers({ host_name: asset.node });
-      const idle = matchers({ host_name: asset.node, state: 'idle' });
-      const used = matchers({ host_name: asset.node, state: 'used' });
+      const host = { host_name: asset.node, host_id: sharedHostId(asset) };
+      const m = matchers(host);
+      const idle = matchers({ ...host, state: 'idle' });
+      const used = matchers({ ...host, state: 'used' });
       return [
         {
           key: 'cpu',
@@ -161,6 +163,7 @@ export const chartQueries = (asset: SiteAsset): ChartQuery[] => {
       ];
     }
     case 'cluster': {
+      if (isNamesakeCluster(asset)) return [];
       const m = matchers({ k8s_cluster_name: cluster });
       return [
         {
@@ -191,7 +194,11 @@ export const chartQueries = (asset: SiteAsset): ChartQuery[] => {
       ];
     }
     case 'docker_container': {
-      const m = matchers({ host_name: asset.node || undefined, container_name: asset.name });
+      const m = matchers({
+        host_name: asset.node || undefined,
+        host_id: sharedHostId(asset),
+        container_name: asset.name,
+      });
       return [
         {
           key: 'cpu',

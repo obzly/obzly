@@ -1,16 +1,27 @@
 import { describe, expect, it } from 'vitest';
 
-import type { ExploreResponse } from '../../../entity/cost';
+import type { CurrencySummary, ExploreResponse } from '../../../entity/cost';
+import { THEMES, chartPalette } from '../../../shared/theme/themes';
 import {
+  STACKED_GROUPS,
   activeDimensions,
   drillNext,
   exploreCsvRows,
   scopeLine,
   setFilterValues,
+  stackGroups,
   valueLabel,
 } from './explorer';
 import { formatChange, formatMoney } from './format';
-import { mergeCoverage, mergeExplore, mergeFacets, mergeSummary } from './merge';
+import {
+  failuresBySite,
+  mergeCoverage,
+  mergeExplore,
+  mergeFacets,
+  mergeSummary,
+  noneAnswered,
+  settle,
+} from './merge';
 import { allowedGranularities, fitGranularity, resolveRange, spanDays } from './ranges';
 
 const site = (siteId: string) => ({ siteId, siteName: siteId });
@@ -170,6 +181,92 @@ describe('merging Sites', () => {
   });
 });
 
+describe('forecasts and comparisons of several Sites', () => {
+  const summary = (overrides: Partial<CurrencySummary>) => ({
+    today: '2026-11-10',
+    currencies: [
+      {
+        currency: 'USD',
+        monthToDate: 100,
+        lastMonth: 300,
+        lastMonthSameDays: 90,
+        daily: [],
+        ...overrides,
+      },
+    ],
+    sources: [],
+    openAnomalies: 0,
+  });
+  const merge = (...parts: Partial<CurrencySummary>[]) =>
+    mergeSummary(parts.map((part, index) => ({ site: site(String(index)), value: summary(part) })))
+      .currencies[0];
+
+  it('says how the total was projected', () => {
+    expect(merge({ forecast: 200, forecastMethod: 'run-rate' }).forecastMethod).toBe('run-rate');
+    const mixed = merge({ forecast: 200, forecastMethod: 'run-rate' }, { forecast: 100 });
+    expect(mixed.forecast).toBe(300);
+    expect(mixed.forecastMethod).toBe('mixed');
+  });
+
+  it('is not held back by a Site without cost this month', () => {
+    expect(merge({ forecast: 200 }, { monthToDate: 0 }).forecast).toBe(200);
+    expect(merge({ forecast: 200 }, { monthToDate: 5 }).forecast).toBeUndefined();
+  });
+
+  it('compares only when every Site can, up to the earliest day', () => {
+    const a = { through: '2026-11-08', monthToDate: 80, lastMonth: 70 };
+    const b = { through: '2026-11-06', monthToDate: 20, lastMonth: 30 };
+    expect(merge({ compared: a }, { compared: b }).compared).toEqual({
+      through: '2026-11-06',
+      monthToDate: 100,
+      lastMonth: 100,
+    });
+    expect(merge({ compared: a }, {}).compared).toBeUndefined();
+  });
+});
+
+describe('Sites that did not answer', () => {
+  it('are named once, with the parts that are missing', () => {
+    const failed = (id: string, error: string) => ({ site: site(id), error });
+    const answered = (id: string) => ({ site: site(id), value: [] });
+    const lines = failuresBySite([
+      { name: 'cost', outcomes: [answered('eu'), failed('us', 'unavailable'), answered('ap')] },
+      {
+        name: 'recommendations',
+        outcomes: [failed('eu', 'timeout'), failed('us', 'unavailable'), answered('ap')],
+      },
+      {
+        name: 'budgets',
+        outcomes: [failed('eu', 'timeout'), failed('eu', 'refused'), failed('us', 'unavailable')],
+      },
+    ]);
+    expect(lines.map((line) => [line.site.siteId, line.error])).toEqual([
+      ['eu', 'recommendations, budgets: timeout; budgets: refused'],
+      ['us', 'unavailable'],
+    ]);
+  });
+
+  it('leave a figure unknown only when none answered', () => {
+    expect(noneAnswered([{ site: site('eu'), error: 'timeout' }])).toBe(true);
+    expect(
+      noneAnswered([
+        { site: site('eu'), error: 'timeout' },
+        { site: site('us'), value: [] },
+      ]),
+    ).toBe(false);
+    expect(noneAnswered([])).toBe(false);
+  });
+
+  it('keep their error from a failed call', async () => {
+    const failed = await settle(site('eu'), () => Promise.reject(new Error('timeout')));
+    expect(failed).toEqual({ site: site('eu'), error: 'timeout' });
+    expect(await settle(site('us'), () => Promise.resolve([]))).toEqual({
+      site: site('us'),
+      value: [],
+    });
+  });
+});
+
 describe('explorer filters', () => {
   it('sets and clears dimension and tag filters', () => {
     let filters = setFilterValues({}, 'provider', ['azure']);
@@ -191,6 +288,29 @@ describe('explorer filters', () => {
       'Contoso-Prod (111122223333)',
     );
     expect(valueLabel('tag:env', '')).toBe('(untagged)');
+  });
+
+  it('stacks no more groups than any theme has different chart colours, and adds up the rest', () => {
+    const block = {
+      currency: 'USD',
+      rows: Array.from({ length: 8 }, (_, i) => ({
+        key: `s${i}`,
+        values: [10 - i, 1],
+        total: 11 - i,
+      })),
+      other: { key: '', label: '3 more', values: [2, 0], total: 2 },
+      totals: [],
+      total: 0,
+    };
+    const { top, rest } = stackGroups(block, 2);
+    expect(top.map((row) => row.key)).toEqual(['s0', 's1', 's2', 's3', 's4', 's5']);
+    expect(rest).toEqual([4 + 3 + 2, 2]);
+    for (const theme of Object.values(THEMES)) {
+      for (const colorBlindSafe of [false, true]) {
+        const colors = new Set(chartPalette(theme, colorBlindSafe));
+        expect(colors.size, theme.id).toBeGreaterThanOrEqual(STACKED_GROUPS);
+      }
+    }
   });
 
   it('exports one currency as CSV rows', () => {

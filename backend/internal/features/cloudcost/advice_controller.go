@@ -9,7 +9,6 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"obzly/internal/authz"
-	"obzly/internal/features/api_keys"
 	"obzly/internal/features/cloudstaging"
 	"obzly/internal/features/otlp"
 	"obzly/internal/synthetics/spec"
@@ -22,30 +21,22 @@ import (
 // @Accept json
 // @Produce json
 // @Param X-API-Key header string true "An API key of the destination project with the cloud scope"
-// @Success 200 {object} map[string]any
+// @Success 200 {object} cloudstaging.Result
 // @Failure 400 {object} map[string]string
 // @Failure 401 {object} map[string]string
 // @Failure 403 {object} map[string]string
+// @Failure 413 {object} map[string]string
 // @Failure 429 {object} map[string]string
 // @Router /v1/cloud/advice [post]
 func (c *Controller) ReceiveAdvice(ctx *gin.Context) {
-	resolved, err := api_keys.GetApiKeyService().ResolveProjectFromApiKey(ctx.GetHeader("X-API-Key"))
-	if err != nil {
-		ctx.JSON(http.StatusServiceUnavailable, gin.H{"error": api_keys.LookupUnavailableMessage})
-		return
-	}
-	if resolved == nil || !resolved.IsValid {
-		ctx.JSON(http.StatusUnauthorized, gin.H{"error": "invalid API key"})
-		return
-	}
-	if !resolved.HasScope(api_keys.ScopeCloud) {
-		ctx.JSON(http.StatusForbidden, gin.H{"error": api_keys.MissingCloudScopeMessage})
+	projectID, ok := projectOfKey(ctx)
+	if !ok {
 		return
 	}
 	if retryAfter, err := cloudstaging.Admit(
 		ctx.Request.Context(),
 		cloudstaging.AdviceTable,
-		resolved.ProjectID,
+		projectID,
 	); err != nil {
 		cloudstaging.Refuse(ctx, retryAfter, err)
 		return
@@ -60,15 +51,17 @@ func (c *Controller) ReceiveAdvice(ctx *gin.Context) {
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid advice batch JSON"})
 		return
 	}
-	applied, err := c.service.ReceiveAdvice(ctx.Request.Context(), resolved.ProjectID, batch)
+	result, err := c.service.ReceiveAdvice(ctx.Request.Context(), projectID, batch)
 	switch {
+	case errors.Is(err, cloudstaging.ErrStagingFull), errors.Is(err, cloudstaging.ErrTooLarge):
+		cloudstaging.Refuse(ctx, 0, err)
 	case errors.Is(err, ErrInvalidAdvice):
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 	case err != nil:
 		c.service.log.Error("Storing an advice batch failed", "error", err)
 		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "couldn't store the advice batch"})
 	default:
-		ctx.JSON(http.StatusOK, gin.H{"applied": applied})
+		ctx.JSON(http.StatusOK, result)
 	}
 }
 
@@ -123,7 +116,7 @@ func (c *Controller) UpdateRecommendation(ctx *gin.Context) {
 }
 
 // GetResourceRecommendations
-// @Summary One resource's open cost recommendations
+// @Summary One resource's open and planned cost recommendations
 // @Description For the asset drawer: open and planned recommendations for the resource named by its cloud ID
 // @Tags cloud-cost
 // @Produce json

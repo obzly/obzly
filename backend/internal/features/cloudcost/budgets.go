@@ -23,8 +23,6 @@ const (
 	// commitmentRuleInterval: end dates are days away; checking hourly is plenty.
 	commitmentRuleInterval = 3600
 	anomalyAlertLookback   = 36 * time.Hour
-	// runRateDays: a filtered budget projects its month from the last days' average.
-	runRateDays = 7
 
 	BudgetOK   = "ok"
 	BudgetNear = "near"
@@ -48,8 +46,12 @@ type BudgetDTO struct {
 	Projected float64 `json:"projected"`
 	Percent   float64 `json:"percent"`
 	Status    string  `json:"status"`
-	// Method: forecast (the provider's, for an unfiltered budget) or run-rate (the last days' average).
+	// Method: forecast (the provider's, for an unfiltered budget), run-rate (the last days' average) or
+	// mixed (some connections have a forecast, others don't).
 	Method string `json:"method"`
+	// Coverage says whether this month's days are known for the budget's filters: with none, Spent 0
+	// means not available (PeriodDTO).
+	Coverage string `json:"coverage"`
 }
 
 // AlertSettingsDTO is where a project's new cost anomalies are sent.
@@ -253,48 +255,55 @@ func (s *Service) EvaluateRule(
 	}}, nil
 }
 
-// budgetStatus is this month's spend and projection: the provider's forecast for an unfiltered
-// budget, else the last runRateDays' average for the days left.
+// budgetStatus is this month's spend and where it is heading (projectMonth). The providers' forecasts
+// are for all cost, so a filtered budget goes by the last days alone.
 func (s *Service) budgetStatus(ctx context.Context, budget Budget, now time.Time) (BudgetDTO, error) {
 	today := utcDay(now)
-	monthStart := time.Date(today.Year(), today.Month(), 1, 0, 0, 0, 0, time.UTC)
-	monthEnd := monthStart.AddDate(0, 1, -1)
+	monthStart := monthOf(today)
+	// The last days' average can start before the month.
+	from := monthStart.AddDate(0, 0, -2*runRateDays)
 	projects := []uuid.UUID{budget.ProjectID}
-	db := storage.GetDb().WithContext(ctx)
-	sum := func(from, to time.Time) (float64, error) {
-		where, args := filterSQL(projects, from, to, budget.Filters, "", len(budget.Filters.Resource) > 0)
-		var total float64
-		err := db.Raw("SELECT COALESCE(SUM(effective), 0)::float8 FROM cloud_cost_daily WHERE "+where+
-			" AND currency = ?", append(args, budget.Currency)...).Scan(&total).Error
-		return total, err
-	}
 	dto := BudgetDTO{Budget: budget}
-	spent, err := sum(monthStart, today)
+	exportOnly := needsExport("", budget.Filters)
+	where, args := filterSQL(projects, from, today, budget.Filters, "", exportOnly)
+	var rows []struct {
+		ConnectionID uuid.UUID
+		Day          time.Time
+		Amount       float64
+	}
+	if err := storage.GetDb().WithContext(ctx).Raw("SELECT connection_id, day, SUM(effective)::float8 AS amount "+
+		"FROM cloud_cost_daily WHERE "+where+" AND currency = ? GROUP BY 1, 2", append(args, budget.Currency)...).
+		Scan(&rows).Error; err != nil {
+		return dto, err
+	}
+	costs := connectionCosts{}
+	for _, row := range rows {
+		day := utcDay(row.Day)
+		costs.add(row.ConnectionID, day, row.Amount)
+		if !day.Before(monthStart) {
+			dto.Spent += row.Amount
+		}
+	}
+	delivered, err := s.deliveredDays(ctx, projects, budget.Filters, exportOnly, from, today)
 	if err != nil {
 		return dto, err
 	}
-	dto.Spent, dto.Projected = spent, spent
+	var forecasts map[uuid.UUID]monthForecast
 	if budget.Filters.empty() {
-		var remaining *float64
-		err := db.Raw(`SELECT SUM(remaining)::float8 FROM cloud_cost_forecasts WHERE project_id = ? AND month = ?
-			AND currency = ? AND updated_at > ?`, budget.ProjectID, monthStart.Format(dayLayout), budget.Currency,
-			now.Add(-72*time.Hour)).Scan(&remaining).Error
+		all, err := s.monthForecasts(ctx, projects, now)
 		if err != nil {
 			return dto, err
 		}
-		if remaining != nil {
-			dto.Projected, dto.Method = spent+*remaining, "forecast"
-		}
+		forecasts = all[budget.Currency]
 	}
-	if dto.Method == "" {
-		dto.Method = "run-rate"
-		recent, err := sum(today.AddDate(0, 0, -runRateDays), today.AddDate(0, 0, -1))
-		if err != nil {
-			return dto, err
-		}
-		left := int(monthEnd.Sub(today)/(24*time.Hour)) + 1
-		dto.Projected = spent + recent/runRateDays*float64(left)
+	month := projectMonth(delivered, costs, forecasts, today)
+	dto.Projected, dto.Method = month.amount, month.method
+	// The last days are always on their way.
+	through := today.AddDate(0, 0, -estimatedDays-1)
+	if through.Before(monthStart) {
+		through = today
 	}
+	dto.Coverage = coverageOf(delivered, monthStart, through)
 	if budget.Amount > 0 {
 		dto.Percent = dto.Projected / budget.Amount * 100
 	}

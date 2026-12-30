@@ -14,6 +14,7 @@ const SOURCE_OPTIONS: { value: VariableSource; label: string }[] = [
   { value: 'static', label: 'Static list' },
   { value: 'metricLabel', label: 'Metric label values' },
   { value: 'services', label: 'Trace services' },
+  { value: 'logField', label: 'Log field values' },
 ];
 
 const emptyVariable = (): Variable => ({
@@ -43,6 +44,7 @@ export const VariableEditorModalComponent = ({
     (v) =>
       /^[A-Za-z_][A-Za-z0-9_]*$/.test(v.key) &&
       (v.source !== 'metricLabel' || (v.metricLabelName ?? '').trim() !== '') &&
+      (v.source !== 'logField' || (v.logFieldName ?? '').trim() !== '') &&
       (v.source !== 'static' || (v.staticValues ?? []).length > 0),
   );
   const hasDuplicateKeys = new Set(draft.map((v) => v.key)).size !== draft.length;
@@ -60,7 +62,9 @@ export const VariableEditorModalComponent = ({
         Reference a variable in any panel&apos;s query as{' '}
         <code className="rounded bg-gray-100 px-1 dark:bg-gray-800">${'{key}'}</code>. Its selected
         value (from the dropdown bar above the panel grid) gets substituted in before the query
-        runs.
+        runs. Nothing selected means all: in PromQL write it as{' '}
+        <code className="rounded bg-gray-100 px-1 dark:bg-gray-800">=~&quot;${'{key}'}&quot;</code>,
+        and a log filter whose value is only the variable is left out.
       </p>
 
       {hasDuplicateKeys && (
@@ -104,6 +108,22 @@ export const VariableEditorModalComponent = ({
                 value={variable.metricLabelName ?? ''}
                 onChange={(e) => update(index, { metricLabelName: e.target.value })}
               />
+            )}
+            {variable.source === 'logField' && (
+              <div className="flex gap-2">
+                <Input
+                  placeholder="Log field (e.g. webaclId)"
+                  aria-label="Log field"
+                  value={variable.logFieldName ?? ''}
+                  onChange={(e) => update(index, { logFieldName: e.target.value })}
+                />
+                <Input
+                  placeholder="Only from this service (optional)"
+                  aria-label="Only from this service"
+                  value={variable.logServiceName ?? ''}
+                  onChange={(e) => update(index, { logServiceName: e.target.value || undefined })}
+                />
+              </div>
             )}
             {variable.source === 'static' && (
               <Select

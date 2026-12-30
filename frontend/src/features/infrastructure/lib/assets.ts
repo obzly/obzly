@@ -1,4 +1,10 @@
-import type { AssetHealth, AssetKind, AssetState, SiteAsset } from '../../../entity/inventory';
+import type {
+  AssetChange,
+  AssetHealth,
+  AssetKind,
+  AssetState,
+  SiteAsset,
+} from '../../../entity/inventory';
 
 /** The Synthetics colours: green, amber, red, blue inactive, grey unknown. */
 export const HEALTH_COLOR: Record<AssetHealth, string> = {
@@ -175,6 +181,27 @@ export const since = (iso: string, now = Date.now()) => {
   return `${Math.round(minutes / (24 * 60))} d`;
 };
 
+/** The machine's ID when another machine has the same host name (inventory's host_name_shared). */
+export const sharedHostId = (asset: Pick<SiteAsset, 'attributes'>): string | undefined =>
+  asset.attributes.host_name_shared === 'true' ? asset.attributes.host_id || undefined : undefined;
+
+/**
+ * A managed cluster whose name another cluster has too, in another account or region: what
+ * agents report under that name is the other one's.
+ */
+export const isNamesakeCluster = (asset: Pick<SiteAsset, 'kind' | 'key'>) =>
+  asset.kind === 'cluster' && asset.key.startsWith('cluster:cloud/');
+
+/** A state or health change in words, with why when the Site knows. */
+export const describeChange = (change: Pick<AssetChange, 'change' | 'from' | 'to' | 'detail'>) => {
+  const why = change.detail ? `: ${change.detail}` : '';
+  if (change.change === 'health') {
+    return `${HEALTH_LABEL[change.to as AssetHealth] ?? change.to}${why}`;
+  }
+  const label = (state: string) => STATE_LABEL[state as AssetState] ?? state;
+  return `${label(change.from)} → ${label(change.to)}${why}`;
+};
+
 /** The search text that opens this asset's logs. */
 export const logsSearchFor = (asset: SiteAsset): string | undefined => {
   const quote = (value: string) => (/^[\w.-]+$/.test(value) ? value : JSON.stringify(value));
@@ -201,9 +228,10 @@ export const logsSearchFor = (asset: SiteAsset): string | undefined => {
       break;
     case 'host':
       add('host_name', asset.node);
+      add('host_id', sharedHostId(asset));
       break;
     case 'cluster':
-      add('k8s_cluster_name', asset.cluster);
+      if (!isNamesakeCluster(asset)) add('k8s_cluster_name', asset.cluster);
       break;
     case 'service':
       add('service_name', asset.name);

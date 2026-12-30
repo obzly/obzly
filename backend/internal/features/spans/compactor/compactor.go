@@ -170,7 +170,7 @@ func (c *SpanCompactor) CompactSmallSegments(
 			continue
 		}
 		if sampled {
-			var inputRows int64
+			inputRows := -merged.RepeatedRows // copies aren't sampled out
 			for _, record := range group {
 				inputRows += record.RowCount
 			}

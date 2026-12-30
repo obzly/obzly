@@ -15,7 +15,7 @@ import {
   Tooltip,
 } from 'antd';
 import dayjs from 'dayjs';
-import { useCallback, useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import {
   type CostAnomaly,
@@ -30,13 +30,14 @@ import type { ProjectResponse } from '../../../entity/projects';
 import { useTheme } from '../../../shared/theme';
 import { Card } from '../../../shared/ui/v2';
 import { type CloudMatch, dimensionIcon, guessProvider } from '../lib/cloudIcons';
-import { type BaseDimension, DIMENSION_LABEL, valueLabel } from '../lib/explorer';
-import { formatMoney } from '../lib/format';
+import { type BaseDimension, DIMENSION_LABEL, scopeLine, valueLabel } from '../lib/explorer';
+import { PROJECTION_NOTE, formatMoney } from '../lib/format';
+import { loadCurrent } from '../lib/loadCurrent';
 import { type CostSite, mergeFacets } from '../lib/merge';
 import { addDays, resolveRange } from '../lib/ranges';
 import { fanOut } from '../lib/sites';
 import { CloudMark, IconLabel, ServiceIcon } from './CloudIcon';
-import { Loading, SiteErrors } from './parts';
+import { CoverageMark, Loading, SiteErrors } from './parts';
 
 interface Props {
   sites: CostSite[];
@@ -47,6 +48,19 @@ type SiteAnomaly = CostAnomaly & CostSite;
 
 const BUDGET_DIMENSIONS: BaseDimension[] = ['provider', 'account', 'region', 'service'];
 const today = () => new Date().toISOString().slice(0, 10);
+
+/** Tags are in the exports only, and some billing APIs give no region: not known is not zero. */
+const NotCovered = ({ budget }: { budget: CostBudget }) => (
+  <Tooltip
+    title={
+      Object.values(budget.filters.tags ?? {}).some((values) => values.length > 0)
+        ? 'Tags need a billing export; none has delivered this month'
+        : 'No connection has delivered cost for this scope this month'
+    }
+  >
+    <span className="text-gray-400 dark:text-gray-500">n/a</span>
+  </Tooltip>
+);
 
 export const BudgetsTab = ({ sites, refresh }: Props) => {
   const { message } = App.useApp();
@@ -61,7 +75,9 @@ export const BudgetsTab = ({ sites, refresh }: Props) => {
   const [projectId, setProjectId] = useState<string>();
   const [budgets, setBudgets] = useState<CostBudget[]>();
   const [channels, setChannels] = useState<ProjectChannel[]>([]);
-  const [anomalyChannels, setAnomalyChannels] = useState<string[]>([]);
+  // Undefined until the selected project's have loaded: a change saves the whole list.
+  const [anomalyChannels, setAnomalyChannels] = useState<string[]>();
+  const [reloads, setReloads] = useState(0);
   const [error, setError] = useState<string>();
   const [editing, setEditing] = useState<CostBudget | 'new'>();
   const [anomalies, setAnomalies] = useState<{
@@ -74,38 +90,56 @@ export const BudgetsTab = ({ sites, refresh }: Props) => {
   useEffect(() => {
     setProjects(undefined);
     setProjectId(undefined);
-    (siteId ? projectApi.getProjectsOnSite(siteId) : projectApi.getProjects())
-      .then((response) => {
-        const regular = splitSystemProject(response.projects).regular;
-        setProjects(regular);
-        setProjectId(regular[0]?.id);
-      })
-      .catch((reason: Error) => {
-        setProjects([]);
-        setError(reason.message);
-      });
+    return loadCurrent(
+      () => (siteId ? projectApi.getProjectsOnSite(siteId) : projectApi.getProjects()),
+      {
+        loaded: (response) => {
+          const regular = splitSystemProject(response.projects).regular;
+          setProjects(regular);
+          setProjectId(regular[0]?.id);
+        },
+        failed: (reason) => {
+          setProjects([]);
+          setError(reason.message);
+        },
+      },
+    );
   }, [siteId]);
 
-  const loadBudgets = useCallback(() => {
+  const selected = `${siteId}/${projectId ?? ''}`;
+  const selectedNow = useRef(selected);
+  useEffect(() => {
+    selectedNow.current = selected;
+    setBudgets(undefined);
+    setChannels([]);
+    setAnomalyChannels(undefined);
+  }, [selected]);
+
+  const loadBudgets = () => setReloads((value) => value + 1);
+
+  useEffect(() => {
     if (!projectId) return;
     setError(undefined);
-    Promise.all([
-      costApi.budgets(siteId, projectId),
-      costApi.channels(siteId, projectId),
-      costApi.alertSettings(siteId, projectId),
-    ])
-      .then(([list, channelList, settings]) => {
-        setBudgets(list);
-        setChannels(channelList);
-        setAnomalyChannels(settings.anomalyChannelIds);
-      })
-      .catch((reason: Error) => {
-        setBudgets([]);
-        setError(reason.message);
-      });
-  }, [siteId, projectId]);
-
-  useEffect(loadBudgets, [loadBudgets, refresh]);
+    return loadCurrent(
+      () =>
+        Promise.all([
+          costApi.budgets(siteId, projectId),
+          costApi.channels(siteId, projectId),
+          costApi.alertSettings(siteId, projectId),
+        ]),
+      {
+        loaded: ([list, channelList, settings]) => {
+          setBudgets(list);
+          setChannels(channelList);
+          setAnomalyChannels(settings.anomalyChannelIds);
+        },
+        failed: (reason) => {
+          setBudgets([]);
+          setError(reason.message);
+        },
+      },
+    );
+  }, [siteId, projectId, refresh, reloads]);
 
   useEffect(() => {
     const day = today();
@@ -127,7 +161,7 @@ export const BudgetsTab = ({ sites, refresh }: Props) => {
       const saved = await costApi.updateAlertSettings(siteId, projectId, {
         anomalyChannelIds: ids,
       });
-      setAnomalyChannels(saved.anomalyChannelIds);
+      if (selectedNow.current === selected) setAnomalyChannels(saved.anomalyChannelIds);
       message.success(ids.length ? 'Anomaly alerts on' : 'Anomaly alerts off');
     } catch (reason) {
       message.error((reason as Error).message);
@@ -275,33 +309,35 @@ export const BudgetsTab = ({ sites, refresh }: Props) => {
               },
               {
                 title: 'Spent',
-                render: (_, budget) => (
-                  <div className="w-48">
-                    <Progress
-                      size="small"
-                      percent={Math.min(100, Math.round((budget.spent / budget.amount) * 100))}
-                      strokeColor={statusColor[budget.status]}
-                      format={() => formatMoney(budget.spent, budget.currency)}
-                    />
-                  </div>
-                ),
+                render: (_, budget) =>
+                  budget.coverage === 'none' ? (
+                    <NotCovered budget={budget} />
+                  ) : (
+                    <div className="flex w-52 items-center">
+                      <Progress
+                        size="small"
+                        status="normal"
+                        percent={Math.min(100, Math.round((budget.spent / budget.amount) * 100))}
+                        strokeColor={statusColor[budget.status]}
+                        format={() => formatMoney(budget.spent, budget.currency)}
+                      />
+                      <CoverageMark coverage={budget.coverage ?? ''} />
+                    </div>
+                  ),
               },
               {
                 title: 'Projected',
-                render: (_, budget) => (
-                  <Tooltip
-                    title={
-                      budget.method === 'forecast'
-                        ? 'The providers’ forecast for the month'
-                        : 'This month so far plus the last days’ average for the rest'
-                    }
-                  >
-                    <span style={{ color: statusColor[budget.status] }} className="tabular-nums">
-                      {formatMoney(budget.projected, budget.currency)} ({Math.round(budget.percent)}
-                      %)
-                    </span>
-                  </Tooltip>
-                ),
+                render: (_, budget) =>
+                  budget.coverage === 'none' ? (
+                    <NotCovered budget={budget} />
+                  ) : (
+                    <Tooltip title={PROJECTION_NOTE[budget.method]}>
+                      <span style={{ color: statusColor[budget.status] }} className="tabular-nums">
+                        {formatMoney(budget.projected, budget.currency)} (
+                        {Math.round(budget.percent)}%)
+                      </span>
+                    </Tooltip>
+                  ),
               },
               {
                 title: 'Budget',
@@ -376,7 +412,7 @@ export const BudgetsTab = ({ sites, refresh }: Props) => {
               mode="multiple"
               className="min-w-56"
               placeholder="No channel (off)"
-              disabled={!projectId}
+              disabled={!anomalyChannels}
               value={anomalyChannels}
               onChange={saveAnomalyChannels}
               options={channelOptions}
@@ -443,7 +479,13 @@ export const BudgetsTab = ({ sites, refresh }: Props) => {
               align: 'right',
               render: (_, anomaly) => (
                 <Tooltip
-                  title={`Why flagged: ${anomaly.score.toFixed(1)} robust deviations from the median of the same weekday over 8 weeks, and the change is large enough to matter`}
+                  title={
+                    anomaly.expected === 0
+                      ? 'Why flagged: new spend, with nothing like it in the 8 weeks before'
+                      : anomaly.actual === 0
+                        ? 'Why flagged: the spend stopped, after cost on this weekday in the weeks before'
+                        : `Why flagged: ${anomaly.score.toFixed(1)} robust deviations from the median of the same weekday over 8 weeks, and the change is large enough to matter`
+                  }
                 >
                   <span className="font-semibold text-red-600 tabular-nums dark:text-red-400">
                     {formatMoney(anomaly.actual, anomaly.currency)}
@@ -533,13 +575,7 @@ const scopeIcon = (budget: CostBudget): CloudMatch => {
   return {};
 };
 
-const budgetScope = (budget: CostBudget): string =>
-  BUDGET_DIMENSIONS.filter((dimension) => budget.filters[dimension]?.length)
-    .map(
-      (dimension) =>
-        `${DIMENSION_LABEL[dimension]}: ${budget.filters[dimension]!.map((value) => valueLabel(dimension, value)).join(', ')}`,
-    )
-    .join(' · ');
+const budgetScope = (budget: CostBudget): string => scopeLine(budget.filters);
 
 interface EditorProps {
   siteId: string;
@@ -585,7 +621,13 @@ const BudgetEditor = ({
     );
     setSaving(true);
     try {
-      const request = { ...values, filters, channelIds: values.channelIds ?? [] };
+      // The form has no tags or resources: a budget made through the API keeps its own.
+      const { tags, resource } = budget?.filters ?? {};
+      const request = {
+        ...values,
+        filters: { ...filters, tags, resource },
+        channelIds: values.channelIds ?? [],
+      };
       if (budget) await costApi.updateBudget(siteId, projectId, budget.id, request);
       else await costApi.createBudget(siteId, projectId, request);
       message.success(budget ? 'Budget saved' : 'Budget created');
@@ -622,7 +664,7 @@ const BudgetEditor = ({
             label="Monthly amount"
             rules={[{ required: true, type: 'number', min: 0.01 }]}
           >
-            <InputNumber className="w-full" min={0.01} />
+            <InputNumber style={{ width: '100%' }} min={0.01} />
           </Form.Item>
           <Form.Item
             name="currency"

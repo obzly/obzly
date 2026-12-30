@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { WebAnalyticsSource } from '../../../entity/webAnalytics';
-import { sourceGaps, sourceLabel } from './sources';
+import { defaultSources, sourceGaps, sourceLabel, sourceSelection } from './sources';
 
 const source = (key: string, overrides: Partial<WebAnalyticsSource> = {}): WebAnalyticsSource => ({
   key,
@@ -32,6 +32,20 @@ describe('sourceGaps', () => {
     expect(
       sourceGaps(source('b', { hasUserAgent: false, hasDuration: false, hasTls: false })),
     ).toEqual(['no referrer/browser', 'no response time', 'no TLS']);
+  });
+});
+
+describe('sources left out of totals', () => {
+  const list = [source('balancer'), source('ingress', { countInTotals: false })];
+  it('count only when picked', () => {
+    expect(defaultSources(list)).toEqual(['balancer']);
+    expect(sourceLabel(list, [])).toBe('balancer');
+    expect(sourceSelection(list, ['balancer'])).toEqual([]);
+    expect(sourceSelection(list, ['balancer', 'ingress'])).toEqual(['balancer', 'ingress']);
+  });
+  it('count all when every one is left out', () => {
+    const none = list.map((s) => ({ ...s, countInTotals: false }));
+    expect(defaultSources(none)).toEqual(['balancer', 'ingress']);
   });
 });
 

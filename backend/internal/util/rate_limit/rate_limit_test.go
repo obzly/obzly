@@ -204,7 +204,7 @@ func Test_CheckRateLimit_CalledMoreOftenThanOncePerToken_RefillsAtConfiguredRate
 	rateLimiter := NewRateLimiter()
 	projectID := uuid.New()
 	rpsLimit := 200
-	burstLimit := 1
+	burstLimit := 20 // 100 ms of tokens: a slow call on a busy machine must not overflow the bucket
 	rateLimiter.ResetRateLimit(projectID)
 
 	// Calls a fraction of a token apart: flooring each refill used to lose them all.

@@ -250,6 +250,15 @@ export function buildEchartsOption(
     else pointsByGroup.set(groupKey, [[bucket.timestamp, bucket.value]]);
   }
 
+  // ECharts stacks bars on a time axis by position, not by time, so every group needs a
+  // point for every interval or its bars stand on another interval's.
+  const times = seriesType === 'bar' ? [...new Set(data.buckets.map((b) => b.timestamp))] : [];
+  const pointsOf = (points: [string | undefined, number][]) => {
+    if (points.length === times.length || times.length === 0) return points;
+    const values = new Map(points);
+    return times.map((time) => [time, values.get(time) ?? 0]);
+  };
+
   return {
     color: c.series,
     tooltip: {
@@ -276,7 +285,7 @@ export function buildEchartsOption(
       stack: seriesType === 'bar' ? 'total' : undefined,
       smooth: seriesType === 'line',
       showSymbol: false,
-      data: points,
+      data: pointsOf(points),
     })),
   };
 }

@@ -4,6 +4,7 @@ import type {
   CostFilters,
   CostMetric,
   ExploreResponse,
+  ExploreRow,
   Granularity,
 } from '../../../entity/cost';
 import type { DayRange, RangePreset } from './ranges';
@@ -116,6 +117,23 @@ export const scopeLine = (filters: CostFilters, except?: CostDimension): string 
           .join(', ')}`,
     )
     .join(' · ');
+
+/** Groups stacked in the chart: as many as every theme has chart colours, so none comes twice. */
+export const STACKED_GROUPS = 6;
+
+/** The largest groups for the chart, and all others added up per period. */
+export const stackGroups = (
+  block: ExploreResponse['currencies'][number],
+  periods: number,
+): { top: ExploreRow[]; rest: number[] } => {
+  const smaller = [...block.rows.slice(STACKED_GROUPS), ...(block.other ? [block.other] : [])];
+  return {
+    top: block.rows.slice(0, STACKED_GROUPS),
+    rest: Array.from({ length: periods }, (_, index) =>
+      smaller.reduce((total, row) => total + (row.values[index] ?? 0), 0),
+    ),
+  };
+};
 
 /** One currency's pivot as CSV rows: a header, a row per group, the other groups and a total. */
 export const exploreCsvRows = (

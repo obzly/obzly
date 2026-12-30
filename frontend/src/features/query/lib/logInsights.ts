@@ -8,6 +8,11 @@ import type {
   PatternTrendsResponse,
   QueryNode,
 } from '../../../entity/query';
+import {
+  isFailedRequest,
+  isHealthCheck,
+  isWidePattern,
+} from '../../../entity/query/model/patternShape';
 
 // Pure helpers for the Logs page's Patterns, Volume & noise and Health map
 // tabs and the "Explain this spike" panel.
@@ -32,7 +37,8 @@ export const KEEP_CHOICES = [0, 10, 25, 50] as const;
 export const ERROR_LEVELS = ['fatal', 'critical', 'error'];
 export const WARN_LEVELS = ['warn', 'warning'];
 
-const DAYS_PER_MONTH = 30;
+// Savings are counted over at most this many days of stored logs.
+const MAX_SAVING_DAYS = 30;
 // Patterns within this of their earlier count read as steady.
 const STEADY_BAND = 0.2;
 
@@ -45,6 +51,13 @@ export const formatCount = (value: number): string => {
   if (abs >= 1e4) return `${Math.round(value / 1e3)} k`;
   if (abs >= 1e3) return `${(value / 1e3).toFixed(1)} k`;
   return Math.round(value).toLocaleString('en-US');
+};
+
+/** 12 per second, or per minute or hour when that would round to 0. */
+export const formatRate = (perSecond: number): string => {
+  if (perSecond >= 1 || perSecond <= 0) return `${formatCount(perSecond)} per second`;
+  if (perSecond * 60 >= 1) return `${formatCount(perSecond * 60)} per minute`;
+  return `${formatCount(perSecond * 3600)} per hour`;
 };
 
 /** 1.4 GB, 600 MB, 12 KB; "n/a" when unknown. */
@@ -62,22 +75,23 @@ export const formatBytes = (bytes: number | null): string => {
 
 /** A pattern's change pill: new, ×ratio, −percent, or steady / ±percent. */
 export const trendChangeBadge = (
-  pattern: Pick<PatternTrend, 'change' | 'count' | 'yesterday' | 'level'>,
+  pattern: Pick<PatternTrend, 'change' | 'count' | 'yesterday' | 'level' | 'expected'>,
 ): { text: string; tone: InsightTone } => {
-  const { change, count, yesterday } = pattern;
+  const { change, count } = pattern;
+  const expected = pattern.expected ?? pattern.yesterday;
   if (change === 'new') return { text: 'new', tone: 'bad' };
   if (change === 'spike') {
-    const ratio = yesterday > 0 ? count / yesterday : 0;
+    const ratio = expected > 0 ? count / expected : 0;
     return {
       text: `×${ratio.toFixed(ratio < 100 ? 1 : 0)}`,
       tone: ERROR_LEVELS.includes(pattern.level) ? 'bad' : 'warn',
     };
   }
   if (change === 'drop') {
-    return { text: `−${Math.round((1 - count / yesterday) * 100)}%`, tone: 'info' };
+    return { text: `−${Math.round((1 - count / expected) * 100)}%`, tone: 'info' };
   }
-  if (yesterday === 0) return { text: count > 0 ? 'no baseline' : 'n/a', tone: 'neutral' };
-  const delta = count / yesterday - 1;
+  if (expected === 0) return { text: count > 0 ? 'no baseline' : 'n/a', tone: 'neutral' };
+  const delta = count / expected - 1;
   if (Math.abs(delta) <= STEADY_BAND) return { text: 'steady', tone: 'neutral' };
   return {
     text: `${delta > 0 ? '+' : '−'}${Math.round(Math.abs(delta) * 100)}%`,
@@ -99,19 +113,85 @@ export const sortTrends = (patterns: PatternTrend[]): PatternTrend[] => {
   );
 };
 
-/** When a pattern was first seen, as far as the 7-day lookback tells. */
+/** When a pattern was first seen, as far as the counts of the 7 days before tell. */
 export const firstSeenText = (
   pattern: PatternTrend,
   buckets: string[],
   formatTime: (iso: string) => string,
 ): string => {
-  if (pattern.previousWeek > 0) return 'over 7 d ago';
-  if (pattern.change === 'new') {
-    const first = pattern.series.findIndex((count) => count > 0);
-    return first >= 0 && buckets[first] ? formatTime(buckets[first]) : 'in range';
+  if (pattern.previousWeek > 0 || pattern.yesterday > 0) return 'before this range';
+  const first = pattern.series.findIndex((count) => count > 0);
+  if (first >= 0 && buckets[first]) return formatTime(buckets[first]);
+  return pattern.count > 0 ? 'in this range' : 'n/a';
+};
+
+const DAY_MS = 86_400_000;
+
+/**
+ * What a pattern's lines are compared with: the same time whole days earlier,
+ * or the 7 days before the range. earlier follows a count ("120 24 h earlier").
+ */
+export const comparedWith = (
+  response: Pick<PatternTrendsResponse, 'comparedFrom' | 'comparedTo' | 'notEnoughHistory'>,
+  range: { from: number; to: number },
+): { note: string; earlier: string; from: number; to: number } => {
+  if (response.notEnoughHistory) {
+    return { note: 'not enough earlier logs to compare with', earlier: '', from: 0, to: 0 };
   }
-  if (pattern.yesterday > 0) return 'in the last 7 d';
-  return pattern.count > 0 ? 'in range' : 'n/a';
+  const from = response.comparedFrom ? Date.parse(response.comparedFrom) : range.from - DAY_MS;
+  const to = response.comparedTo ? Date.parse(response.comparedTo) : range.to - DAY_MS;
+  const days = Math.max(1, Math.round((range.from - from) / DAY_MS));
+  // Its end is the last moment, not the next one.
+  if (Math.abs(to - from - (range.to - range.from)) > 60_000) {
+    return {
+      note: 'against the 7 days before, for the same length',
+      earlier: 'in the 7 days before',
+      from,
+      to,
+    };
+  }
+  return days === 1
+    ? { note: 'against the same time yesterday', earlier: '24 h earlier', from, to }
+    : {
+        note: `against the same time ${days} days earlier`,
+        earlier: `${days} days earlier`,
+        from,
+        to,
+      };
+};
+
+/** Shown when some of the newest logs couldn't be read. */
+export const INCOMPLETE_COUNTS =
+  'The newest logs could not be read just now, so these counts are too low. Refresh in a few seconds.';
+
+/** Shown instead of changes while there is little to compare with. */
+export const NOT_ENOUGH_HISTORY =
+  "This project's logs start too late to tell what is new, spiking or dropped. Changes show up once there is more history.";
+
+/** What a rule's service starts with for logs that go by their pods' workload. */
+export const WORKLOAD_PREFIX = 'k8s_workload=';
+
+const workloadSource = (workload: string): string => WORKLOAD_PREFIX + workload;
+
+/**
+ * What a sampling rule for a pattern covers and saves: of every service when
+ * several log it, as its count is over all of them. Lines without a service
+ * name go by their pods' workload.
+ */
+export const patternSamplingScope = (
+  pattern: Pick<PatternTrend, 'services' | 'workloads' | 'count'>,
+  range: { from: number; to: number },
+  rangeText: string,
+  isFiltered: boolean,
+): { service: string; perDay: number; basis: string } => {
+  const hours = Math.max((range.to - range.from) / 3_600_000, 1 / 60);
+  const sources =
+    pattern.services.length > 0 ? pattern.services : (pattern.workloads ?? []).map(workloadSource);
+  return {
+    service: sources.length === 1 ? sources[0] : '',
+    perDay: (pattern.count / hours) * 24,
+    basis: `the ${rangeText}${isFiltered ? ' (only the lines that match the search)' : ''}, scaled to a day,`,
+  };
 };
 
 /**
@@ -138,35 +218,58 @@ export const stackPatterns = (
   ];
 };
 
-/** "new" when the value had no lines in the baseline, else ×(share ratio). */
+/** "new" without lines in the baseline, "gone" without any now, else ×(share ratio). */
 export const explainLift = (field: ExplainField): string => {
   if (field.baseline === 0 || field.baselineShare === 0) return 'new';
+  if (field.current === 0) return 'gone';
   const ratio = field.currentShare / field.baselineShare;
   return `×${ratio.toFixed(ratio < 100 ? 1 : 0)}`;
 };
 
-/** A strong lift (new, or more than doubled) is called out. */
+/** A strong lift (new, more than doubled or halved) is called out. */
 export const isStrongLift = (field: ExplainField): boolean =>
-  field.baselineShare === 0 || field.currentShare / field.baselineShare > 2;
+  field.baselineShare === 0 ||
+  field.currentShare / field.baselineShare > 2 ||
+  field.currentShare / field.baselineShare < 0.5;
 
 const percent = (share: number): string => `${Math.round(share * 100)}%`;
 
-/** One sentence summing up the explanation from its biggest field and pattern changes. */
+const MAX_QUOTED_PATTERN = 120;
+
+/** One sentence summing up the explanation from its biggest field and message changes. */
 export const explainHeadline = (
   fields: ExplainField[],
   patterns: PatternChange[],
+  shrank = false,
 ): { headline: string; detail: string } | null => {
   const top = fields[0];
-  if (!top) return null;
-  const headline = `Most of the extra lines carry ${top.field} = ${top.value}.`;
+  const message = patterns.find((p) => (p.change === 'drop') === shrank);
+  if (!top && !message) return null;
+  const parts: string[] = [];
+  let headline = '';
+  if (top) {
+    headline = shrank
+      ? `Most of the missing lines carried ${top.field} = ${top.value}.`
+      : `Most of the extra lines carry ${top.field} = ${top.value}.`;
+    parts.push(
+      top.baseline === 0
+        ? `${top.value} appears only in this range: ${percent(top.currentShare)} of its lines.`
+        : `${percent(top.currentShare)} of the lines in the range against ${percent(top.baselineShare)} before.`,
+    );
+  }
+  if (message) {
+    const text = message.pattern || message.sample || message.hash;
+    const quoted =
+      text.length > MAX_QUOTED_PATTERN ? `${text.slice(0, MAX_QUOTED_PATTERN)}…` : text;
+    const said = `The message "${quoted}" went from ${message.baseline.toLocaleString('en-US')} to ${message.current.toLocaleString('en-US')} lines.`;
+    if (headline) parts.push(said);
+    else headline = said;
+  }
   const newOnes = patterns.filter((p) => p.change === 'new').length;
-  const parts = [
-    top.baseline === 0
-      ? `${top.value} appears only in this range: ${percent(top.currentShare)} of its lines.`
-      : `${percent(top.currentShare)} of the lines in the range against ${percent(top.baselineShare)} before.`,
-  ];
   if (newOnes > 0) {
-    parts.push(`${newOnes} new message pattern${newOnes === 1 ? '' : 's'} appear with it.`);
+    parts.push(
+      newOnes === 1 ? '1 message pattern is new.' : `${newOnes} message patterns are new.`,
+    );
   }
   return { headline, detail: parts.join(' ') };
 };
@@ -215,26 +318,55 @@ export const mixHex = (from: string, to: string, t: number): string => {
     .join('')}`;
 };
 
-/** A noisy pattern's suggestion by level: error lines are always kept. */
+// As ingest knows them: such lines are kept whatever the rules say.
+const FAILURE = /\b5xx\b|panic|fatal|traceback|exception/i;
+
+/** A noisy pattern's suggestion by level and text; none for errors and failures. */
 export const samplingSuggestion = (
-  pattern: Pick<NoisyPattern, 'level'>,
+  pattern: Pick<NoisyPattern, 'level'> & Partial<Pick<NoisyPattern, 'pattern'>>,
 ): { label: string; keep: number | null; tone: InsightTone } => {
   const level = pattern.level.toLowerCase();
   if (ERROR_LEVELS.includes(level)) return { label: 'keep (errors)', keep: null, tone: 'neutral' };
+  const template = pattern.pattern ?? '';
+  if (FAILURE.test(template)) return { label: 'keep (failures)', keep: null, tone: 'neutral' };
+  if (isHealthCheck(template)) {
+    return isFailedRequest(template)
+      ? { label: 'keep (failing check)', keep: null, tone: 'neutral' }
+      : { label: 'health check: drop', keep: 0, tone: 'info' };
+  }
+  // Would take every message of the service with these keys.
+  if (isWidePattern(template)) return { label: 'too broad', keep: null, tone: 'neutral' };
   if (level === 'debug' || level === 'trace') return { label: 'drop', keep: 0, tone: 'info' };
   if (WARN_LEVELS.includes(level)) return { label: 'sample 25%', keep: 25, tone: 'warn' };
   return { label: 'sample 10%', keep: 10, tone: 'info' };
 };
 
-/** Lines kept per day and stored bytes saved per month when keeping keepPercent. */
+/** The days of logs a saving is counted over: no more than are kept. */
+export const savingDays = (retentionDays?: number): number =>
+  retentionDays ? Math.min(retentionDays, MAX_SAVING_DAYS) : MAX_SAVING_DAYS;
+
+/** "at 7 days retention", or "over 30 days" when logs are kept longer. */
+export const savingDaysText = (retentionDays?: number): string => {
+  const days = savingDays(retentionDays);
+  return days === retentionDays
+    ? `at ${days} day${days === 1 ? '' : 's'} retention`
+    : `over ${days} days`;
+};
+
+/**
+ * Lines kept per day and stored bytes saved when keeping keepPercent of the
+ * lines sent. storedPerDay is what is stored of them now, less than sent when
+ * a rule already applies.
+ */
 export const samplingPreview = (
-  perDay: number,
+  lines: { sentPerDay: number; storedPerDay: number },
   keepPercent: number,
   bytesPerLine: number,
-): { keptPerDay: number; savedBytesPerMonth: number | null } => {
-  const keptPerDay = Math.round((perDay * keepPercent) / 100);
-  const savedLines = (perDay - keptPerDay) * DAYS_PER_MONTH;
-  return { keptPerDay, savedBytesPerMonth: bytesPerLine > 0 ? savedLines * bytesPerLine : null };
+  retentionDays?: number,
+): { keptPerDay: number; savedBytes: number | null } => {
+  const keptPerDay = Math.round((lines.sentPerDay * keepPercent) / 100);
+  const savedLines = Math.max(lines.storedPerDay - keptPerDay, 0) * savingDays(retentionDays);
+  return { keptPerDay, savedBytes: bytesPerLine > 0 ? savedLines * bytesPerLine : null };
 };
 
 /**
@@ -249,22 +381,6 @@ export const withSampleRule = (rules: LogSampleRule[], rule: LogSampleRule): Log
       !(r.service === rule.service && r.level === rule.level && (r.pattern ?? '') === rule.pattern),
   ),
 ];
-
-/** The keep rate (0-1) a pattern's lines get now: the first matching rule's, else 1. */
-export const currentSampleRate = (
-  rules: LogSampleRule[],
-  service: string,
-  level: string,
-  hash: string,
-): number => {
-  const match = rules.find(
-    (r) =>
-      (!r.service || r.service === service) &&
-      (!r.level || r.level.toLowerCase() === level.toLowerCase()) &&
-      (!r.pattern || r.pattern === hash),
-  );
-  return match ? match.rate : 1;
-};
 
 /** ANDs nodes (nulls skipped); null when none. */
 export const andNodes = (...nodes: (QueryNode | null | undefined)[]): QueryNode | null => {

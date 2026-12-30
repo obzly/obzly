@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"sort"
@@ -35,8 +36,12 @@ type Resource struct {
 	Health string `json:",omitempty"`
 	// Attributes become labels: host_id, k8s_cluster_name, instance_type...
 	Attributes map[string]string
-	// Targets: a load balancer's targets by health (healthy, unhealthy...).
+	// Targets: a load balancer's targets by health (healthy, unhealthy...);
+	// nil when they weren't read.
 	Targets map[string]int
+	// UnreadSince is when scans stopped being able to read it; zero while they
+	// can.
+	UnreadSince time.Time `json:",omitzero"`
 }
 
 // TokenSource fetches the control plane's federated token.
@@ -68,6 +73,10 @@ type Options struct {
 type Result struct {
 	Resources []Resource
 	Scan      spec.CloudScan
+	// Reads: what a discovery listed completely.
+	Reads []Read
+	// Gone: the known resources a health scan found deleted.
+	Gone []Resource
 }
 
 // A resource's health from a health scan.
@@ -101,13 +110,18 @@ func Discover(ctx context.Context, connection spec.CloudConnection, options Opti
 	default:
 		tracker.fail(fmt.Errorf("unknown provider %q", connection.Provider))
 	}
-	return finish(ctx, spec.ScanInventory, connection, filterTypes(connection, resources), tracker, stats, started)
+	result := finish(ctx, spec.ScanInventory, connection, filterTypes(connection, resources), tracker, stats, started)
+	if !options.Sample && !result.Scan.Partial {
+		result.Reads = tracker.complete(connection.Provider, started)
+	}
+	return result
 }
 
 // CheckHealth re-reads the state and health of known, the resources the
 // last discovery found; resources it doesn't know wait for the next one.
 // Result.Resources are the known resources still there, updated; those
-// whose type couldn't be read come back as they were.
+// that couldn't be read come back as they were, with UnreadSince.
+// Result.Gone are the ones that are deleted.
 func CheckHealth(ctx context.Context, connection spec.CloudConnection, known []Resource, options Options) Result {
 	started := time.Now().UTC()
 	ctx, stats := withStats(ctx)
@@ -122,7 +136,13 @@ func CheckHealth(ctx context.Context, connection spec.CloudConnection, known []R
 	default:
 		tracker.fail(fmt.Errorf("unknown provider %q", connection.Provider))
 	}
-	return finish(ctx, spec.ScanHealth, connection, resources, tracker, stats, started)
+	result := finish(ctx, spec.ScanHealth, connection, resources, tracker, stats, started)
+	if result.Scan.Partial && tracker.answered() {
+		// It ran out of time; that isn't lost access.
+		restoreUnread(known, result.Resources)
+	}
+	result.Gone = goneSince(known, resources)
+	return result
 }
 
 // Merge is updates followed by the resources of base not among them.
@@ -142,17 +162,19 @@ func Merge(base, updates []Resource) []Resource {
 }
 
 // CarryHealth gives found the health previous had for the same resources,
-// until the next health scan reads it again.
+// until the next health scan reads it again, and load balancers whose
+// targets weren't read their last ones.
 func CarryHealth(previous, found []Resource) []Resource {
-	health := map[string]string{}
+	last := make(map[string]Resource, len(previous))
 	for _, resource := range previous {
-		if resource.Health != "" {
-			health[resource.ID] = resource.Health
-		}
+		last[resource.ID] = resource
 	}
 	for i := range found {
-		if found[i].Health == "" {
-			found[i].Health = health[found[i].ID]
+		switch {
+		case found[i].Type == awsLoadBalancerType:
+			found[i] = keepTargets(found[i], last[found[i].ID])
+		case found[i].Health == "":
+			found[i].Health = last[found[i].ID].Health
 		}
 	}
 	return found
@@ -187,7 +209,11 @@ func finish(
 	}
 	sort.Strings(scan.Regions)
 	use := tracker.result()
+	if note := tracker.blockedNote(); note != "" && use.Message == "" {
+		use.Message = note
+	}
 	scan.Errors = tracker.errorList()
+	scan.Incomplete = tracker.incomplete()
 	if scan.Partial {
 		use = spec.UseResult{
 			State: spec.UseError, Missing: use.Missing,
@@ -202,7 +228,9 @@ func finish(
 
 // Gauges turns resources into cloud_resource_info (1 per resource, its
 // identity, state, health and attributes as labels) and cloud_lb_targets
-// (per target health). refresh is how often they're resent, in seconds.
+// (per target health; healthy and unhealthy also at 0, so a load balancer
+// whose last target left doesn't keep its old counts). refresh is how
+// often they're resent, in seconds.
 func Gauges(connection spec.CloudConnection, resources []Resource, refresh int) []report.Gauge {
 	points := make([]report.Gauge, 0, len(resources))
 	for _, resource := range resources {
@@ -232,7 +260,12 @@ func Gauges(connection spec.CloudConnection, resources []Resource, refresh int) 
 			labels["cloud_refresh_seconds"] = strconv.Itoa(refresh)
 		}
 		points = append(points, report.Gauge{Name: "cloud_resource_info", Value: 1, Labels: labels})
-		for health, count := range resource.Targets {
+		targets := resource.Targets
+		if targets != nil {
+			targets = map[string]int{"healthy": 0, "unhealthy": 0}
+			maps.Copy(targets, resource.Targets)
+		}
+		for health, count := range targets {
 			targetLabels := map[string]string{"health": health}
 			for key, value := range identity {
 				targetLabels[key] = value
@@ -273,14 +306,26 @@ func wants(connection spec.CloudConnection, kind string) bool {
 type tracker struct {
 	mu        sync.Mutex
 	calls     int
+	succeeded bool
 	missing   map[string]bool
 	failed    map[string]bool
 	errors    []string
 	fatal     error
 	fatalPerm bool
+	// wrongAccount: it signed in to another account than the connection's.
+	wrongAccount error
+	// reads are the scopes listed completely; capped: the listing stopped
+	// at a limit.
+	reads  []Read
+	capped bool
+	// blocked: regions an Organization's policy keeps the account out of.
+	blocked  map[string]bool
+	accounts coveredAccounts
 }
 
-func newTracker() *tracker { return &tracker{missing: map[string]bool{}, failed: map[string]bool{}} }
+func newTracker() *tracker {
+	return &tracker{missing: map[string]bool{}, failed: map[string]bool{}, blocked: map[string]bool{}}
+}
 
 // call records one API call: denied adds action to the missing ones.
 func (t *tracker) call(action string, err error, denied bool) bool {
@@ -289,6 +334,8 @@ func (t *tracker) call(action string, err error, denied bool) bool {
 	t.calls++
 	if err != nil {
 		t.failed[action] = true
+	} else {
+		t.succeeded = true
 	}
 	switch {
 	case err == nil:
@@ -322,7 +369,19 @@ func (t *tracker) failPermission(err error, missing ...string) {
 	}
 }
 
+// result grades the use. A connection that reads another account than it
+// says still sends what it finds, but as an error.
 func (t *tracker) result() spec.UseResult {
+	use := t.callsResult()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.fatal == nil && t.wrongAccount != nil {
+		use.State, use.Message = spec.UseError, t.wrongAccount.Error()
+	}
+	return use
+}
+
+func (t *tracker) callsResult() spec.UseResult {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	missing := make([]string, 0, len(t.missing))
@@ -343,10 +402,26 @@ func (t *tracker) result() spec.UseResult {
 	case len(t.errors) > 0 && len(t.errors) == t.calls:
 		return spec.UseResult{State: spec.UseError, Message: t.errors[0]}
 	case len(t.errors) > 0:
-		return spec.UseResult{State: spec.UseOK, Message: fmt.Sprintf("%d calls failed; see errors", len(t.errors))}
+		return spec.UseResult{
+			State: spec.UseOK, Message: fmt.Sprintf("not everything could be read: %d errors", len(t.errors)),
+		}
 	default:
 		return spec.UseResult{State: spec.UseOK}
 	}
+}
+
+// answered: some call worked.
+func (t *tracker) answered() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.succeeded
+}
+
+// incomplete: something the connection covers wasn't read.
+func (t *tracker) incomplete() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.fatal != nil || t.capped || len(t.failed) > 0
 }
 
 // failedAny: some call of these actions failed, so what they list is
@@ -369,11 +444,15 @@ func (t *tracker) merge(sub *tracker) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.calls += sub.calls
+	t.succeeded = t.succeeded || sub.succeeded
 	for action := range sub.missing {
 		t.missing[action] = true
 	}
 	for action := range sub.failed {
 		t.failed[action] = true
+	}
+	for region := range sub.blocked {
+		t.blocked[region] = true
 	}
 	for _, message := range sub.errors {
 		if len(t.errors) < 20 {

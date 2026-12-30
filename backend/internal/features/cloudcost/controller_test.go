@@ -46,7 +46,7 @@ type fixture struct {
 
 func newFixture(t *testing.T, name string) *fixture {
 	t.Helper()
-	service := &Service{slog.Default(), func() time.Time { return testNow }}
+	service := newService(slog.Default(), func() time.Time { return testNow })
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 	controller := &Controller{service}

@@ -530,6 +530,22 @@ func Test_SQLOverResult_WhatTheDriverCannotDo_IsABadRequest(t *testing.T) {
 	}
 }
 
+func Test_SQLOverResult_ComparingTimestampWithNow_Works(t *testing.T) {
+	site := newSite(t)
+	owner, projectID := site.seededProject(t, 2)
+	job := site.start(t, owner, projectID, StartJobRequestDTO{
+		Kind: KindSearch, MaxRows: 2, WaitSeconds: 20,
+		Search: &logs_core.LogQueryRequestDTO{TimeRange: lastHour()},
+	})
+	require.Equal(t, StatusDone, job.Status, job.Error)
+
+	answer := test_utils.MakePostRequest(t, site.replicas[0].router, jobsPath(projectID)+"/"+job.ID+"/sql",
+		"Bearer "+owner.Token,
+		ResultSQLRequestDTO{SQL: "SELECT count(*) FROM result WHERE timestamp > now() - INTERVAL 1 HOUR"}, http.StatusOK)
+
+	assert.Contains(t, string(answer.Body), "[2]")
+}
+
 func Test_SQLOverResult_StatementThatTakesTooLong_IsATimeoutNotAnInvalidQuery(t *testing.T) {
 	site := newSite(t)
 	owner, projectID := site.seededProject(t, 2)

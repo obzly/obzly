@@ -15,6 +15,7 @@ import (
 
 	control_plane_services "obzly/internal/features/control_plane/services"
 	"obzly/internal/features/synthetics"
+	"obzly/internal/storage"
 	"obzly/internal/synthetics/spec"
 	test_utils "obzly/internal/util/testing"
 )
@@ -283,6 +284,92 @@ func Test_TestAccess_Federated_TheProbeGetsATokenForItsOwnTaskOnly(t *testing.T)
 		http.StatusOK, &test)
 	probeRequest(t, router, probe.Token, "POST", "/api/v1/synthetics/probe/tasks/"+test.ID+"/cloud-token", nil, nil,
 		http.StatusNotFound)
+}
+
+func Test_CloudConnection_ScanMessages_AreForAdminsOnly(t *testing.T) {
+	router, admin, _ := setup(t)
+	destination := createDestination(t, router, admin, "cloud")
+	reader := readerFor(t, destination)
+	probe := createProbe(t, router, admin, "probe-apac-01", "aws-ap-south-1")
+	var created synthetics.CloudConnectionView
+	test_utils.MakePostRequestAndUnmarshal(t, router, "/api/v1/cloud-connections", bearer(admin),
+		awsRequest(probe.Probe.ID, destination.ID), http.StatusOK, &created)
+	const secret = "arn:aws:iam::123456789012:role/obzly-readonly"
+	denied := "couldn't sign in: not authorized to perform sts:AssumeRole on " + secret
+	for kind, use := range map[string]string{
+		spec.ScanInventory: spec.UseInventory, spec.ScanHealth: spec.UseInventory, spec.ScanCost: spec.UseCost,
+		spec.ScanPosture: spec.UsePosture,
+	} {
+		probeRequest(t, router, probe.Token, "POST", "/api/v1/synthetics/probe/cloud/"+created.ID.String()+"/scan",
+			spec.CloudScan{Kind: kind, StartedAt: time.Now().UTC(), Resources: 7, Errors: []string{denied, denied},
+				Uses: map[string]spec.UseResult{
+					use:       {State: spec.UseNeedsPermission, Message: denied, Missing: []string{"sts:AssumeRole"}},
+					"failed":  {State: spec.UseError, Message: denied},
+					"partial": {State: spec.UseOK, Message: denied},
+					"fine":    {State: spec.UseOK},
+				}}, nil, http.StatusOK)
+	}
+
+	path := "/api/v1/cloud-connections/" + created.ID.String()
+	list := test_utils.MakeGetRequest(t, router, "/api/v1/cloud-connections", bearer(reader), http.StatusOK)
+	single := test_utils.MakeGetRequest(t, router, path, bearer(reader), http.StatusOK)
+	for _, body := range []string{string(list.Body), string(single.Body)} {
+		require.NotContains(t, body, secret)
+		require.NotContains(t, body, "couldn't sign in")
+	}
+	var view synthetics.CloudConnectionView
+	require.NoError(t, json.Unmarshal(single.Body, &view))
+	for _, scan := range []*spec.CloudScan{view.Status.LastScan, view.Status.LastHealth, view.Status.LastCost,
+		view.Status.LastPosture} {
+		require.NotNil(t, scan)
+		require.Equal(t, 7, scan.Resources)
+		require.Len(t, scan.Errors, 1)
+		require.Contains(t, scan.Uses["failed"].Message, "An admin can see the details")
+		require.Equal(t, "Not everything was covered. An admin can see the details.", scan.Uses["partial"].Message)
+		require.Empty(t, scan.Uses["fine"].Message)
+	}
+	use := view.Status.LastScan.Uses[spec.UseInventory]
+	require.Equal(t, spec.UseNeedsPermission, use.State)
+	require.Equal(t, []string{"sts:AssumeRole"}, use.Missing)
+
+	test_utils.MakeGetRequestAndUnmarshal(t, router, path, bearer(admin), http.StatusOK, &view)
+	require.Equal(t, denied, view.Status.LastScan.Uses[spec.UseInventory].Message)
+	require.Len(t, view.Status.LastScan.Errors, 2)
+}
+
+func Test_CloudConnection_ARoleOfAnotherAccount_IsRefused_UnlessItWasSavedBefore(t *testing.T) {
+	router, admin, _ := setup(t)
+	destination := createDestination(t, router, admin, "cloud")
+	probe := createProbe(t, router, admin, "probe-apac-01", "aws-ap-south-1")
+	const other = "arn:aws:iam::210987654321:role/obzly-readonly"
+	wrong := awsRequest(probe.Probe.ID, destination.ID)
+	wrong.Identity = other
+	for _, access := range []string{spec.AccessRole, spec.AccessFederated} {
+		wrong.Access = access
+		for _, path := range []string{"/api/v1/cloud-connections", "/api/v1/cloud-connections/test"} {
+			response := test_utils.MakePostRequest(t, router, path, bearer(admin), wrong, http.StatusBadRequest)
+			require.Contains(t, string(response.Body), "the role is in account 210987654321")
+		}
+	}
+
+	organization := wrong
+	organization.Name, organization.Scope, organization.ScopeID = "Contoso", "organization", "o-a1b2c3d4e5"
+	test_utils.MakePostRequest(t, router, "/api/v1/cloud-connections", bearer(admin), organization, http.StatusOK)
+
+	var created synthetics.CloudConnectionView
+	test_utils.MakePostRequestAndUnmarshal(t, router, "/api/v1/cloud-connections", bearer(admin),
+		awsRequest(probe.Probe.ID, destination.ID), http.StatusOK, &created)
+	path := "/api/v1/cloud-connections/" + created.ID.String()
+	changed := awsRequest(probe.Probe.ID, destination.ID)
+	changed.Version, changed.Identity = created.Version, other
+	test_utils.MakePutRequest(t, router, path, bearer(admin), changed, http.StatusBadRequest)
+
+	require.NoError(t, storage.GetDb().Exec("UPDATE cloud_connections SET identity = ? WHERE id = ?", other,
+		created.ID).Error)
+	changed.Regions = []string{"eu-west-1"}
+	test_utils.MakePutRequest(t, router, path, bearer(admin), changed, http.StatusOK)
+	changed.Version, changed.ScopeID = created.Version+1, "111122223333"
+	test_utils.MakePutRequest(t, router, path, bearer(admin), changed, http.StatusBadRequest)
 }
 
 func Test_ReportCloudScan_OversizedLists_AreTrimmed(t *testing.T) {

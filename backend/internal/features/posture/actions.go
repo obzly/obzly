@@ -153,27 +153,32 @@ type CostLink struct {
 
 // Action is one ranked change.
 type Action struct {
-	Key            string          `json:"key"`
-	ProjectID      uuid.UUID       `json:"projectId"`
-	Kind           string          `json:"kind"`
-	Title          string          `json:"title"`
-	Detail         string          `json:"detail,omitempty"`
-	ConnectionName string          `json:"connectionName,omitempty"`
-	Provider       string          `json:"provider,omitempty"`
-	Account        string          `json:"account,omitempty"`
-	Region         string          `json:"region,omitempty"`
-	Severity       string          `json:"severity,omitempty"`
-	Effort         string          `json:"effort"`
-	Rank           float64         `json:"rank"`
-	Findings       []ActionFinding `json:"findings"`
-	Prevents       []string        `json:"prevents,omitempty"`
-	Scopes         []string        `json:"scopes,omitempty"`
-	Steps          []string        `json:"steps,omitempty"`
-	CostLinks      []CostLink      `json:"costLinks,omitempty"`
-	Status         string          `json:"status"`
-	Planned        bool            `json:"planned"`
-	Dismissed      bool            `json:"dismissed"`
-	DismissReason  string          `json:"dismissReason,omitempty"`
+	Key            string    `json:"key"`
+	ProjectID      uuid.UUID `json:"projectId"`
+	Kind           string    `json:"kind"`
+	Title          string    `json:"title"`
+	Detail         string    `json:"detail,omitempty"`
+	ConnectionName string    `json:"connectionName,omitempty"`
+	Provider       string    `json:"provider,omitempty"`
+	Account        string    `json:"account,omitempty"`
+	Region         string    `json:"region,omitempty"`
+	Severity       string    `json:"severity,omitempty"`
+	Effort         string    `json:"effort"`
+	Rank           float64   `json:"rank"`
+	// Findings: the first maxActionFindings of them; FindingCount is how many there are.
+	Findings      []ActionFinding `json:"findings"`
+	FindingCount  int             `json:"findingCount"`
+	Prevents      []string        `json:"prevents,omitempty"`
+	Scopes        []string        `json:"scopes,omitempty"`
+	Steps         []string        `json:"steps,omitempty"`
+	CostLinks     []CostLink      `json:"costLinks,omitempty"`
+	Status        string          `json:"status"`
+	Planned       bool            `json:"planned"`
+	Dismissed     bool            `json:"dismissed"`
+	DismissReason string          `json:"dismissReason,omitempty"`
+
+	// findingIDs: every one of its findings.
+	findingIDs []uuid.UUID
 }
 
 // SimulatedScore is a standard's score now, with the plan done and with every action done.
@@ -227,13 +232,16 @@ func (s *Service) Actions(ctx context.Context, projects []uuid.UUID) (*ActionsDT
 	if err := db.Where("project_id IN ?", projects).Find(&runs).Error; err != nil {
 		return nil, err
 	}
+	since := s.now().Add(-notCountedAfter)
+	counted := countedFindings(runs, since)
+	runs = slices.DeleteFunc(runs, func(run scopeRun) bool { return !run.ScannedAt.After(since) })
 	var states []actionState
 	if err := db.Where("project_id IN ?", projects).Find(&states).Error; err != nil {
 		return nil, err
 	}
 	rails := guardrailActions(open)
 	actions := append(coverageActions(runs), append(withoutGuardedFixes(fixActions(open), rails), rails...)...)
-	if err := attachCostLinks(db, projects, actions); err != nil {
+	if err := attachCostLinks(db, projects, since, actions); err != nil {
 		return nil, err
 	}
 	stateOf := map[string]actionState{}
@@ -278,16 +286,14 @@ func (s *Service) Actions(ctx context.Context, projects []uuid.UUID) (*ActionsDT
 		if action.Dismissed || action.Kind == ActionCoverage || action.Status != ActionOpen {
 			continue
 		}
-		for _, finding := range action.Findings {
-			if finding.Suppressed {
-				continue
-			}
-			fixedByAll[finding.ID] = true
+		for _, id := range action.findingIDs {
+			fixedByAll[id] = true
 			if action.Planned {
-				fixedByPlan[finding.ID] = true
+				fixedByPlan[id] = true
 			}
 		}
 	}
+	open = slices.DeleteFunc(open, func(finding Finding) bool { return !counted(&finding) })
 	return &ActionsDTO{Actions: actions, Standards: simulate(runs, open, fixedByPlan, fixedByAll)}, nil
 }
 
@@ -321,10 +327,7 @@ func (s *Service) UpdateAction(ctx context.Context, user *users_models.User, upd
 		state.Planned = *update.Planned
 		verb = map[bool]string{true: "Planned", false: "Took out of the plan"}[state.Planned]
 		if state.Planned && action.Status == ActionOpen {
-			state.FindingIDs = uuidList{}
-			for _, finding := range action.Findings {
-				state.FindingIDs = append(state.FindingIDs, finding.ID)
-			}
+			state.FindingIDs = append(uuidList{}, action.findingIDs...)
 		}
 	}
 	if update.Dismissed != nil {
@@ -428,7 +431,7 @@ func newFixAction(group []Finding, key string) Action {
 		Provider: first.Provider, Account: first.Account, Status: ActionOpen, Effort: "low"}
 	var worth float64
 	for _, finding := range group {
-		action.Findings = appendFinding(action.Findings, finding)
+		action.addFinding(finding)
 		worth += severityWeight[finding.Severity]
 		if effortCost[effortOf(finding.Control)] > effortCost[action.Effort] {
 			action.Effort = effortOf(finding.Control)
@@ -446,13 +449,13 @@ func newFixAction(group []Finding, key string) Action {
 func withoutGuardedFixes(fixes, rails []Action) []Action {
 	closed := map[uuid.UUID]bool{}
 	for _, rail := range rails {
-		for _, finding := range rail.Findings {
-			closed[finding.ID] = true
+		for _, id := range rail.findingIDs {
+			closed[id] = true
 		}
 	}
 	return slices.DeleteFunc(fixes, func(action Action) bool {
-		return len(action.Findings) > 0 && !slices.ContainsFunc(action.Findings,
-			func(finding ActionFinding) bool { return !closed[finding.ID] })
+		return len(action.findingIDs) > 0 && !slices.ContainsFunc(action.findingIDs,
+			func(id uuid.UUID) bool { return !closed[id] })
 	})
 }
 
@@ -488,7 +491,7 @@ func guardrailActions(open []Finding) []Action {
 			}
 			// Only the guardrail's own control closes; the rest stop coming back on new resources.
 			if closes {
-				action.Findings = appendFinding(action.Findings, finding)
+				action.addFinding(finding)
 			}
 			action.Rank += severityWeight[finding.Severity] / 2
 		}
@@ -519,7 +522,8 @@ func coverageActions(runs []scopeRun) []Action {
 	byKey := map[string]*Action{}
 	var order []string
 	for _, run := range runs {
-		if run.Result == spec.PostureRunOK {
+		// Nothing to do about a region the Organization keeps the account out of.
+		if run.Result == spec.PostureRunOK || run.Reason == spec.PostureBlockedReason {
 			continue
 		}
 		scope := run.ProjectID.String() + "|" + run.ConnectionID.String() + "|" + run.Account + "|" + run.Region
@@ -586,8 +590,13 @@ func coverageText(run scopeRun) (string, []string) {
 				"read actions posture uses.",
 		}
 	case run.Result == spec.PostureRunNeedsPermission:
-		return "Assign Security Reader to " + run.ConnectionName, []string{
-			"az role assignment create --role \"Security Reader\" --assignee <the connection's client ID> " +
+		// The baseline reads the resources themselves, Defender only its own assessments.
+		role := "Security Reader"
+		if run.Source == spec.PostureSourceBaseline {
+			role = "Reader"
+		}
+		return "Assign " + role + " to " + run.ConnectionName, []string{
+			"az role assignment create --role \"" + role + "\" --assignee <the connection's client ID> " +
 				"--scope /subscriptions/<subscription>",
 		}
 	}
@@ -605,13 +614,16 @@ func plannedOutcomes(db *gorm.DB, planned []actionState) ([]Action, error) {
 	for _, state := range planned {
 		ids = append(ids, state.FindingIDs...)
 	}
-	var findings []Finding
-	if err := db.Omit(listOmits...).Where("id IN ?", ids).Find(&findings).Error; err != nil {
-		return nil, err
-	}
 	byID := map[uuid.UUID]Finding{}
-	for _, finding := range findings {
-		byID[finding.ID] = finding
+	// A statement takes 65,535 parameters.
+	for chunk := range slices.Chunk(ids, 5000) {
+		var findings []Finding
+		if err := db.Omit(listOmits...).Where("id IN ?", chunk).Find(&findings).Error; err != nil {
+			return nil, err
+		}
+		for _, finding := range findings {
+			byID[finding.ID] = finding
+		}
 	}
 	var actions []Action
 	for _, state := range planned {
@@ -624,7 +636,7 @@ func plannedOutcomes(db *gorm.DB, planned []actionState) ([]Action, error) {
 			if !ok {
 				continue
 			}
-			action.Findings = appendFinding(action.Findings, finding)
+			action.addFinding(finding)
 			action.ConnectionName, action.Provider, action.Account = finding.ConnectionName, finding.Provider,
 				finding.Account
 			switch {
@@ -645,8 +657,8 @@ func plannedOutcomes(db *gorm.DB, planned []actionState) ([]Action, error) {
 }
 
 // attachCostLinks adds open cost recommendations on the resources an action touches (e.g. an
-// idle, unencrypted volume is both a finding and a saving).
-func attachCostLinks(db *gorm.DB, projects []uuid.UUID, actions []Action) error {
+// idle, unencrypted volume is both a finding and a saving), read since then.
+func attachCostLinks(db *gorm.DB, projects []uuid.UUID, since time.Time, actions []Action) error {
 	resources := map[string]bool{}
 	for _, action := range actions {
 		for _, finding := range action.Findings {
@@ -668,8 +680,9 @@ func attachCostLinks(db *gorm.DB, projects []uuid.UUID, actions []Action) error 
 			r.monthly_savings::float8 AS monthly_savings
 		FROM cost_recommendations r
 		LEFT JOIN cost_recommendation_states st ON st.project_id = r.project_id AND st.key = r.key
-		WHERE r.project_id IN ? AND r.resource_key IN ? AND COALESCE(st.status, 'open') IN ('open', 'planned')`,
-		projects, slices.Collect(maps.Keys(resources))).Scan(&rows).Error
+		WHERE r.project_id IN ? AND r.resource_key IN ? AND r.refreshed_at > ?
+			AND COALESCE(st.status, 'open') IN ('open', 'planned')`,
+		projects, slices.Collect(maps.Keys(resources)), since).Scan(&rows).Error
 	if err != nil {
 		return err
 	}
@@ -691,8 +704,8 @@ func attachCostLinks(db *gorm.DB, projects []uuid.UUID, actions []Action) error 
 	return nil
 }
 
-// simulate scores each standard as standardScores does, now, with the plan's findings fixed and
-// with every action's findings fixed.
+// simulate scores each standard as standardScores does, from the runs and open findings that count:
+// now, with the plan's findings fixed and with every action's findings fixed.
 func simulate(runs []scopeRun, open []Finding, byPlan, byAll map[uuid.UUID]bool) []SimulatedScore {
 	evaluated := map[string]map[string]bool{}
 	for _, run := range runs {
@@ -736,11 +749,13 @@ func simulate(runs []scopeRun, open []Finding, byPlan, byAll map[uuid.UUID]bool)
 	return scores
 }
 
-func appendFinding(list []ActionFinding, finding Finding) []ActionFinding {
-	if len(list) >= maxActionFindings {
-		return list
+func (a *Action) addFinding(finding Finding) {
+	a.findingIDs = append(a.findingIDs, finding.ID)
+	a.FindingCount++
+	if len(a.Findings) >= maxActionFindings {
+		return
 	}
-	return append(list, ActionFinding{ID: finding.ID, Control: finding.Control, Title: finding.Title,
+	a.Findings = append(a.Findings, ActionFinding{ID: finding.ID, Control: finding.Control, Title: finding.Title,
 		Severity: finding.Severity, ResourceKey: finding.ResourceKey, Status: finding.Status,
 		Suppressed: finding.Suppressed})
 }

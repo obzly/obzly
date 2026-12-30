@@ -5,11 +5,11 @@ import { useState } from 'react';
 
 import type { WebAnalyticsSource } from '../../../entity/webAnalytics';
 import { formatShare } from '../lib/format';
-import { sourceGaps, sourceLabel } from '../lib/sources';
+import { defaultSources, sourceGaps, sourceLabel, sourceSelection } from '../lib/sources';
 
 interface Props {
   sources: WebAnalyticsSource[];
-  /** Keys in the report; empty means every source. */
+  /** Keys in the report; empty means every source counted in totals. */
   selected: string[];
   onApply: (keys: string[]) => void;
 }
@@ -18,7 +18,7 @@ interface Props {
 export const SourcePicker = ({ sources, selected, onApply }: Props): JSX.Element => {
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState<string[]>([]);
-  const current = selected.length === 0 ? sources.map((s) => s.key) : selected;
+  const current = selected.length === 0 ? defaultSources(sources) : selected;
 
   const toggle = (key: string) =>
     setDraft((d) => (d.includes(key) ? d.filter((k) => k !== key) : [...d, key]));
@@ -104,11 +104,29 @@ export const SourcePicker = ({ sources, selected, onApply }: Props): JSX.Element
                 >
                   {gaps.length ? gaps.join(' · ') : 'all fields'}
                 </span>
+                {source.privateClients && (
+                  <span className="text-xs text-gray-500 dark:text-gray-400">
+                    These are your load balancer’s addresses, so visitors and countries are wrong.
+                    Log the forwarded address (X-Forwarded-For), or set up the realip module in
+                    Nginx.
+                  </span>
+                )}
+                {source.countInTotals === false && (
+                  <span className="text-xs text-gray-500 dark:text-gray-400">
+                    Left out of totals in settings; counted when you pick it
+                  </span>
+                )}
               </span>
             </button>
           );
         })}
       </div>
+      {draft.length > 1 && (
+        <span className="text-xs text-gray-500 dark:text-gray-400">
+          A request logged by two of these sources, such as a load balancer and the server behind
+          it, counts twice. Leave one out here, or for everyone in settings.
+        </span>
+      )}
       {draft.length === 0 && (
         <span className="text-xs text-red-600 dark:text-red-400">Pick at least one source.</span>
       )}
@@ -127,7 +145,7 @@ export const SourcePicker = ({ sources, selected, onApply }: Props): JSX.Element
             type="primary"
             disabled={draft.length === 0}
             onClick={() => {
-              onApply(draft.length === sources.length ? [] : draft);
+              onApply(sourceSelection(sources, draft));
               setOpen(false);
             }}
           >

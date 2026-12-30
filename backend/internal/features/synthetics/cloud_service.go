@@ -123,6 +123,7 @@ const (
 	maxScanRegions     = 200
 	maxScanTypes       = 100
 	maxScanUses        = 10
+	maxScanCurrencies  = 10
 	maxScanMissing     = 100
 	maxScanProbeLength = 128
 )
@@ -268,16 +269,25 @@ func (s *Service) UpdateCloudConnection(
 		return nil, err
 	}
 	connection.Version, connection.UpdatedAt = existing.Version+1, s.now()
-	result := storage.GetDb().Model(&CloudConnection{}).Where("id = ? AND version = ?", id, existing.Version).
-		Select("*").Omit("id", "created_at", "created_by", "status").Updates(connection)
-	if result.Error != nil {
-		if isUniqueViolation(result.Error) {
-			return nil, fmt.Errorf("a cloud connection named %q already exists", connection.Name)
+	err = storage.GetDb().Transaction(func(tx *gorm.DB) error {
+		result := tx.Model(&CloudConnection{}).Where("id = ? AND version = ?", id, existing.Version).
+			Select("*").Omit("id", "created_at", "created_by", "status").Updates(connection)
+		if result.Error != nil {
+			return result.Error
 		}
-		return nil, result.Error
+		if result.RowsAffected != 1 {
+			return ErrConflict
+		}
+		if err := s.retirePosture(tx, existing, connection); err != nil {
+			return err
+		}
+		return s.retireCost(tx, existing, connection)
+	})
+	if isUniqueViolation(err) {
+		return nil, fmt.Errorf("a cloud connection named %q already exists", connection.Name)
 	}
-	if result.RowsAffected != 1 {
-		return nil, ErrConflict
+	if err != nil {
+		return nil, err
 	}
 	s.audit(user, fmt.Sprintf("Cloud connection %q updated", connection.Name))
 	return s.cloudConnectionView(id)
@@ -298,7 +308,15 @@ func (s *Service) DeleteCloudConnection(user *users_models.User, id uuid.UUID) e
 	if len(readers) > 0 {
 		return fmt.Errorf("%w: %s", ErrCostReadThrough, strings.Join(readers, ", "))
 	}
-	if err := storage.GetDb().Where("id = ?", id).Delete(&CloudConnection{}).Error; err != nil {
+	if err := storage.GetDb().Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("id = ?", id).Delete(&CloudConnection{}).Error; err != nil {
+			return err
+		}
+		if err := s.retirePosture(tx, connection, nil); err != nil {
+			return err
+		}
+		return s.retireCost(tx, connection, nil)
+	}); err != nil {
 		return err
 	}
 	s.audit(user, fmt.Sprintf("Cloud connection %q deleted", connection.Name))
@@ -644,7 +662,9 @@ func (s *Service) cloudConnectionFrom(
 	c.ScanTypes = uses
 	switch c.Provider {
 	case spec.ProviderAWS:
-		err = validateAWS(c)
+		if err = validateAWS(c); err == nil {
+			err = checkRoleAccount(c, existing)
+		}
 	case spec.ProviderAzure:
 		err = validateAzure(c)
 	default:
@@ -708,6 +728,22 @@ func validateAWS(c *CloudConnection) error {
 		c.ExternalID = ""
 	default:
 		return errors.New("access for AWS must be probe, role or federated")
+	}
+	return nil
+}
+
+// checkRoleAccount refuses a role of another account than the connection's,
+// whose resources would show under the wrong one. One saved like that before
+// can still be edited; its scans report it.
+func checkRoleAccount(c, existing *CloudConnection) error {
+	if c.Scope != "account" || c.Identity == "" {
+		return nil
+	}
+	if account := strings.Split(c.Identity, ":")[4]; account != c.ScopeID &&
+		(existing == nil || existing.Scope != c.Scope || existing.ScopeID != c.ScopeID ||
+			existing.Identity != c.Identity) {
+		return fmt.Errorf("the role is in account %s, but the connection is for account %s: "+
+			"use a role in that account, or correct the account ID", account, c.ScopeID)
 	}
 	return nil
 }
@@ -834,8 +870,6 @@ func (s *Service) issuedExternalID(value string) bool {
 	return false
 }
 
-// cloudSummary is a connection as non-admins see it: what and where it
-// scans and how that went, not who it signs in as.
 // cloudReader keeps the connections whose results go to a project user can read.
 func (s *Service) cloudReader(user *users_models.User) (func(*CloudConnection) bool, error) {
 	destinations, err := s.destinationsByID()
@@ -849,9 +883,41 @@ func (s *Service) cloudReader(user *users_models.User) (func(*CloudConnection) b
 	return func(connection *CloudConnection) bool { return canRead(destinations[connection.DestinationID]) }, nil
 }
 
+// cloudSummary is a connection as non-admins see it: what and where it
+// scans and how that went, not who it signs in as.
 func cloudSummary(view CloudConnectionView) CloudConnectionView {
 	view.Identity, view.ExternalID, view.TenantID = "", "", ""
+	view.Status.LastScan = scanSummary(view.Status.LastScan)
+	view.Status.LastHealth = scanSummary(view.Status.LastHealth)
+	view.Status.LastCost = scanSummary(view.Status.LastCost)
+	view.Status.LastPosture = scanSummary(view.Status.LastPosture)
 	return view
+}
+
+// scanSummary replaces a scan's messages with general ones: the providers'
+// errors name the role, client ID or tenant.
+func scanSummary(scan *spec.CloudScan) *spec.CloudScan {
+	if scan == nil {
+		return nil
+	}
+	summary := *scan
+	summary.Uses = make(map[string]spec.UseResult, len(scan.Uses))
+	for name, use := range scan.Uses {
+		switch {
+		case use.State == spec.UseNeedsPermission:
+			use.Message = "Some permissions are missing. An admin can see the details."
+		case use.State != spec.UseOK:
+			use.Message = "The last scan failed. An admin can see the details."
+		case use.Message != "":
+			// Failed calls, or what posture doesn't cover.
+			use.Message = "Not everything was covered. An admin can see the details."
+		}
+		summary.Uses[name] = use
+	}
+	if len(scan.Errors) > 0 {
+		summary.Errors = []string{"Some calls failed. An admin can see the details."}
+	}
+	return &summary
 }
 
 func (s *Service) cloudConnectionView(id uuid.UUID) (*CloudConnectionView, error) {
@@ -912,6 +978,13 @@ func boundedScan(scan spec.CloudScan) spec.CloudScan {
 		cost.LastFile, cost.Source, cost.From, cost.To = clip(cost.LastFile), clip(cost.Source), clip(cost.From),
 			clip(cost.To)
 		cost.FinalThrough = clip(cost.FinalThrough)
+		if len(cost.MovedMicros) > maxScanCurrencies {
+			kept := make(map[string]int64, maxScanCurrencies)
+			for _, currency := range slices.Sorted(maps.Keys(cost.MovedMicros))[:maxScanCurrencies] {
+				kept[currency] = cost.MovedMicros[currency]
+			}
+			cost.MovedMicros = kept
+		}
 		scan.Cost = &cost
 	}
 	scan.Posture = boundedPosture(scan.Posture)

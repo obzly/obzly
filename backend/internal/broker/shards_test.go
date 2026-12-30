@@ -102,6 +102,47 @@ func Test_OwnsProject_FollowsTheRegisteredRunnersLeases(t *testing.T) {
 	require.InDelta(t, 200, owned, 60, "about half the projects once a second worker joins")
 }
 
+// The sink tells a second delivery from a new batch by both.
+func Test_ShardRunner_Batch_ComesWithItsSequenceAndStoreTime(t *testing.T) {
+	client := startTestClient(t, 64<<20)
+	handler := &ackHandler{got: make(chan Ack, 1)}
+	startRunner(t, client, uuid.NewString(), handler)
+	next := func() Ack {
+		select {
+		case ack := <-handler.got:
+			return ack
+		case <-time.After(20 * time.Second):
+			t.Fatal("no batch came")
+			return Ack{}
+		}
+	}
+	projectID := uuid.New()
+	require.NoError(t, client.PublishIngest(context.Background(), SignalLogs, projectID, [][]byte{[]byte("x")}))
+	first := next()
+
+	firstID, ok := first.Batch()
+	require.True(t, ok)
+	require.InDelta(t, time.Now().UnixNano(), firstID.stored, float64(time.Minute))
+	require.NoError(t, client.PublishIngest(context.Background(), SignalLogs, projectID, [][]byte{[]byte("y")}))
+	second := next()
+	require.Equal(t, first.Seq()+1, second.Seq())
+	secondID, _ := second.Batch()
+	require.Greater(t, secondID.stored, firstID.stored)
+}
+
+// ackHandler passes on each batch's ack.
+type ackHandler struct {
+	got chan Ack
+}
+
+func (h *ackHandler) Handle(_ int, _ uuid.UUID, _ []byte, ack Ack) error {
+	h.got <- ack
+	return ack.Ack()
+}
+
+func (h *ackHandler) Tick(context.Context, int)    {}
+func (h *ackHandler) Release(context.Context, int) {}
+
 func newRecordingHandler() *recordingHandler {
 	return &recordingHandler{received: map[uuid.UUID]int{}, pending: map[int][]Ack{}, released: map[int]int{}}
 }

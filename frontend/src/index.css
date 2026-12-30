@@ -381,3 +381,27 @@ html {
   font-weight: 600;
   margin-bottom: 2px;
 }
+
+/* Printing a page marked data-print-page (Web analytics): only that page, and all of it.
+   On screen it is a fixed-height scrolling box, which would print as one page. */
+@media print {
+  *:has([data-print-page]) {
+    display: block !important;
+    height: auto !important;
+    overflow: visible !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+  *:has([data-print-page]) > *:not([data-print-page], :has([data-print-page])),
+  [data-print-page] :is(.ant-btn, .ant-segmented) {
+    display: none !important;
+  }
+  [data-print-page] {
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+  [data-print-page] section:not(:has(section)),
+  [data-print-page] section[aria-label] > * {
+    break-inside: avoid;
+  }
+}

@@ -48,6 +48,36 @@ var patternCorpus = []string{
 	`convert fromCurrency=EUR toCurrency=USD amount=104.41 psp=fabrikam-acquiring method=POST`,
 	`{"action": "QUERY_DONE", "detail": "took long`,
 	strings.Repeat("a", 30) + ` {"note":"` + strings.Repeat("free text ", 500) + `"} end`,
+	// Version 4's: JSON messages as ingest indents them.
+	"{\n  \"level\": \"info\",\n  \"msg\": \"user login\",\n  \"user\": \"ada\"\n}",
+	"{\n  \"level\": 50,\n  \"msg\": \"cannot reach redis: connection refused\",\n  \"pid\": 1\n}",
+	"{\n  \"level\": 30,\n  \"msg\": \"job 12 done: ada@example.com\"\n}",
+	"{\n  \"level\": \"info\",\n  \"message\": \"payload {\\\"id\\\":1}\",\n  \"msg\": \"sent \\\"it\\\" {\"\n}",
+	"{\n  \"level\": \"warn\",\n  \"msg\": \"ids [1, 2] and [worker] tag\"\n}",
+	"{\n  \"level\": \"info\",\n  \"msg\": \"[worker] started\"\n}",
+	"{\n  \"level\": \"info\",\n  \"msg\": \"" + strings.Repeat("é", 121) + "\"\n}",
+	"{\n  \"level\": \"info\",\n  \"msg\": \"" + strings.Repeat("word ", 1700),
+	"{\n  \"level\": \"info\x1d\",\n  \"msg\": \"marks \x1c \x1e \x1f\"\n}",
+	"8=FIX.4.2\x1c35=D\x1d49=A\x1e56=B\x1flevel=info",
+	"{\n  \"cached\": true,\n  \"error\": {\n    \"type\": \"TimeoutError\"\n  },\n  \"none\": null,\n  \"ok\": false,\n  \"status\": 502,\n  \"tags\": [\n    \"a\",\n    \"b c\"\n  ]\n}",
+	`saved {"http.status_code":"404","list":[],"ids":[1, 2],"response_code": 200}`,
+	"\x1b[32mINFO\x1b[0m listening on 8080", `\u001b[1;31mERROR\u001b[0m failed`,
+	"E1229 23:59:59.123456   12345 dns.go:153] \"Nameserver limits exceeded\" err=\"x\"",
+	`203.0.113.7, 10.0.0.1 - - [29/Dec/2026:10:11:12 +0000] "GET /a?b=1 HTTP/1.1" 404 5 "-" "UA"`,
+	`shop.example.com:443 203.0.113.7 - - [29/Dec/2026:10:11:12 +0000] "GET /healthz HTTP/1.1" 200 5 "-" "UA"`,
+	`203.0.113.7 - - [29/Dec/2026:10:11:12 +0000] "GET / HTTP/1.1" 503 5 "-" "ELB-HealthChecker/2.0"`,
+	`[GIN] 2026/12/29 - 10:11:12 | 200 |  1.234ms |  203.0.113.7 | GET      "/api/health"`,
+	`[GIN] 2026/12/29 - 10:11:12 | 500 |  1.234ms |  203.0.113.7 | POST     "/orders/12"`,
+	`INFO:     203.0.113.7:51234 - "GET /orders/12 HTTP/1.1" 500 Internal Server Error`,
+	`INFO:     203.0.113.7:51234 - "GET /livez HTTP/1.1" 200 OK`,
+	`GET /orders/12 404 1.2 ms - 15`, `GET /ping 200 1.2 ms`, `Started GET "/orders/12" for 203.0.113.7`, `POST /-/ready done`,
+	`level=error method=GET path=/a status=503 took=1m2.5s code="200"`,
+	`fetch https://api.example.com/v1/orders/12?x=1 url=https://example.com/a (ws://b/c) s3://bucket/key`,
+	`at Tue, 29 Dec 2026 10:11:12 GMT and Dec 29 10:11:12 and Mon Dec 29 10:11:12 UTC 2026, 29/Dec/2026:10:11:12 +0000`,
+	`from 2001:db8::1 fe80::aa:1%eth0 [fd00::]:80 2001:db8:0:0:1:2:3:4 mac aa:bb:cc:dd:ee:ff std::vector 10:11:12`,
+	`took 1h2m3.5s and 12.5µs and 3μs, 2d4h, 5m`,
+	`user 'ada' has {'name': 'Ada', 'on': True, 'x': None} but don't 'quote`,
+	`IN (1, 2, 3) and ('a', 'b') or [1, -2] ["a", "b"] [x] []`,
 }
 
 // Test_PatternTemplate_AgreesWithDuckDB guards against drift between the Go
@@ -58,10 +88,11 @@ func Test_PatternTemplate_AgreesWithDuckDB(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 
+	expression := logs_core.PatternTemplateSQL("m") + ", " + logs_core.PatternHashSQL("m")
 	for _, message := range patternCorpus {
 		var sqlTemplate, sqlHash string
 		row := db.QueryRow(
-			"SELECT "+logs_core.PatternTemplateSQL("m")+", "+logs_core.PatternHashSQL("m")+" FROM (SELECT ?::VARCHAR AS m)",
+			"SELECT "+expression+" FROM (SELECT ?::VARCHAR AS m)",
 			message,
 		)
 		require.NoError(t, row.Scan(&sqlTemplate, &sqlHash), message)
@@ -75,7 +106,7 @@ func Test_MessagePattern_MasksVariableParts(t *testing.T) {
 	cases := map[string]string{
 		`192.168.67.250 - - [10/Feb/2026 14:48:12] "GET /convert?from=USD&to=GBP HTTP/1.1" 200 -`: `<ip> - - [<ts>] "GET <path>" 2xx`,
 		`request 3f2b1c9e-8a7d-4e6f-9b0a-1c2d3e4f5a6b took 12.5ms`:                                `request <uuid> took <num>`,
-		`2026-09-23T02:01:19.599Z level=info rows=1042`:                                           `<ts> level=<v> rows=<num>`,
+		`2026-09-23T02:01:19.599Z level=info rows=1042`:                                           `<ts> level=info rows=<num>`,
 		`trace 4bf92f3577b34da6a3ce929d0e0e4736 span 00f067aa0ba902b7`:                            `trace <hex> span <hex>`,
 		`pointer 0xDEADbeef freed`:                                                                `pointer <hex> freed`,
 		`user_42 logged in`:                                                                       `<id> logged in`,
@@ -168,12 +199,12 @@ func Test_WithoutRegrouped_DropsRegroupedNewAndRetiredDroppedPatterns(t *testing
 	assert.Equal(t, steady, keptFalling[0].Sample)
 }
 
-// reachEveryPatternVersion records versions 2 and 3 as started an hour and a
-// day ago and returns a baseline start before both.
+// reachEveryPatternVersion records versions 2 to 4 as started within a day and
+// returns a baseline start before them.
 func reachEveryPatternVersion(t *testing.T) time.Time {
 	t.Helper()
 	now := time.Now().UTC()
-	logs_core.SetPatternVersionStartsForTest(map[int]time.Time{2: now.Add(-24 * time.Hour), 3: now.Add(-time.Hour)})
+	logs_core.SetPatternVersionStartsForTest(map[int]time.Time{2: now.Add(-24 * time.Hour), 3: now.Add(-time.Hour), 4: now.Add(-30 * time.Minute)})
 	t.Cleanup(func() { logs_core.SetPatternVersionSinceForTest(time.Time{}) })
 	return now.Add(-48 * time.Hour)
 }
@@ -185,7 +216,7 @@ func Test_MessagePattern_Version3_AccessLogsKeepMethodAndStatusClass(t *testing.
 		`[2026-11-20T05:03:27.123Z] "GET /healthz HTTP/1.1" 200 - 0 2 1 1 "-" "kube-probe/1.33" "4bf92f35" "checkout:8080" "10.42.0.9:8080"`:                                        `[<ts>] "GET <path>" 2xx`,
 	}
 	for message, want := range cases {
-		assert.Equal(t, want, logs_core.MessagePattern(message), message)
+		assert.Equal(t, want, logs_core.MessagePatternOf(message, 3), message)
 	}
 	// Another path, size, referrer and agent: the same pattern; another
 	// status class: another.
@@ -204,7 +235,7 @@ func Test_MessagePattern_Version3_MasksQuotedValuesButNotJSONKeys(t *testing.T) 
 		`level=info msg="payment authorized" said "hello"`:                   `level=<v> msg="payment authorized" said "<str>"`,
 	}
 	for message, want := range cases {
-		assert.Equal(t, want, logs_core.MessagePatternOf(message, logs_core.PatternVersion), message)
+		assert.Equal(t, want, logs_core.MessagePatternOf(message, 3), message)
 	}
 	assert.Equal(t,
 		logs_core.PatternHash(`Cache miss for product "Alpine Denim Scarf" in category "Footwear"`),

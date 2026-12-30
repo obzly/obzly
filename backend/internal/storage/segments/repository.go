@@ -534,6 +534,18 @@ func (r *SegmentRepository) ListOldestCovering(
 	return records, err
 }
 
+// OldestTime is the oldest row's time in a project/stream's segments, zero
+// without any.
+func (r *SegmentRepository) OldestTime(projectID uuid.UUID, stream string) (time.Time, error) {
+	var oldest sql.NullTime
+	err := storage.GetDb().Raw("SELECT min(min_time) FROM stream_segments WHERE project_id = ? AND stream = ?",
+		projectID, stream).Row().Scan(&oldest)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("failed to read the oldest segment's time: %w", err)
+	}
+	return oldest.Time.UTC(), nil
+}
+
 // ListNewest returns up to limit of a project/stream's segments with the
 // newest rows, newest first.
 func (r *SegmentRepository) ListNewest(projectID uuid.UUID, stream string, limit int) ([]*SegmentRecord, error) {

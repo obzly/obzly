@@ -92,7 +92,7 @@ func Test_Scan_WhenAnHourIsMostlyHostLogs_CountsTheAccessLinesExactlyWithinATiny
 					"k8s_namespace_name": "ingress-nginx", "k8s_daemonset_name": "ingress-nginx-controller"})
 			case i%100 == 2:
 				jsonAccess++
-				item = accessLog(at, fmt.Sprintf(`{"status":201,"method":"POST","path":"/api/v1/items/%d",`+
+				item = accessLog(at, fmt.Sprintf(`{"status":201,"method":"GET","path":"/api/v1/items/%d",`+
 					`"remote_addr":"192.0.2.%d"}`, i, i%250), map[string]any{"service_name": "api", "host_name": "app-1"})
 			case i%10 == 3:
 				// JSON app logs that aren't access logs, one with a status but no request.

@@ -86,6 +86,24 @@ type AdviceBatch struct {
 	Commitments     []Commitment         `json:"commitments,omitempty"`
 	Coverage        []CommitmentCoverage `json:"coverage,omitempty"`
 	Options         []PurchaseOption     `json:"options,omitempty"`
+	// Scoped: Read says which accounts and regions were read completely. The Site stores every
+	// recommendation sent and takes missing ones as acted on only there. Without it (probes before
+	// v1.3.11) a section counts as a whole.
+	Scoped bool         `json:"scoped,omitempty"`
+	Read   []AdviceRead `json:"read,omitempty"`
+	// Accounts is every account the connection covers, when all could be listed: what the Site has
+	// of others is of an account or region that is gone.
+	Accounts []CloudAccount `json:"accounts,omitempty"`
+	// Retried instead of Sections: only what the last refresh couldn't read was read again. A Site
+	// before v1.3.11 sees no section and changes nothing.
+	Retried []AdviceSection `json:"retried,omitempty"`
+}
+
+// AdviceRead is an account's regions a section read completely; no regions is the whole account.
+type AdviceRead struct {
+	Section string   `json:"section"`
+	Account string   `json:"account"`
+	Regions []string `json:"regions,omitempty"`
 }
 
 // CostRecommendation is one change that saves money on one resource. Key is stable across

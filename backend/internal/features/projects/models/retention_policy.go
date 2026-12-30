@@ -1,13 +1,16 @@
 package projects_models
 
 import (
+	"crypto/sha256"
 	"database/sql/driver"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"obzly/internal/features/orgplan"
 
@@ -43,6 +46,9 @@ type RetentionPolicy struct {
 	// SampleRules (logs): head sampling at ingest, first match wins.
 	SampleRules LogSampleRules `json:"sampleRules" gorm:"column:sample_rules"`
 	UpdatedAt   time.Time      `json:"updatedAt"   gorm:"column:updated_at"`
+	// SampleStats: what the logs rules removed lately; only read, and null for
+	// the other signals or when it couldn't be read.
+	SampleStats []LogSampleStats `json:"sampleStats" gorm:"-"`
 }
 
 func (RetentionPolicy) TableName() string {
@@ -52,6 +58,8 @@ func (RetentionPolicy) TableName() string {
 // LogSampleRule keeps Rate of the logs of Service (any if empty) at Level
 // (any if empty) with message pattern Pattern (any if empty).
 type LogSampleRule struct {
+	// Service: a service_name, or the source of logs without one
+	// (logs_core.SourceField: "k8s_workload=<name>", "(no service)").
 	Service string `json:"service"`
 	Level   string `json:"level"`
 	// Pattern: a message pattern's pattern_hash; PatternText its template,
@@ -59,6 +67,21 @@ type LogSampleRule struct {
 	Pattern     string  `json:"pattern,omitempty"`
 	PatternText string  `json:"patternText,omitempty"`
 	Rate        float64 `json:"rate"`
+}
+
+// LogSampleStats is what the rule for Service, Level and Pattern did in the
+// last 24 hours.
+type LogSampleStats struct {
+	Service string `json:"service"`
+	Level   string `json:"level"`
+	Pattern string `json:"pattern,omitempty"`
+	// Matched: lines the rule applied to; Removed: those it dropped.
+	Matched int64 `json:"matched"`
+	Removed int64 `json:"removed"`
+	// OlderPattern: some matched by an earlier pattern version's hash, whose
+	// pattern can be wider than the one it is called now.
+	OlderPattern  bool      `json:"olderPattern"`
+	LastMatchedAt time.Time `json:"lastMatchedAt"`
 }
 
 const (
@@ -122,7 +145,7 @@ func (p *RetentionPolicy) Validate() error {
 		if len(rule.Pattern) > maxPatternHashLength || strings.Trim(rule.Pattern, "0123456789abcdef") != "" {
 			return errors.New("a rule's pattern must be a pattern hash")
 		}
-		if len(rule.PatternText) > maxPatternTextLength {
+		if utf8.RuneCountInString(rule.PatternText) > maxPatternTextLength {
 			return errors.New("a rule's pattern text is at most 500 characters")
 		}
 	}
@@ -143,28 +166,51 @@ func (p *Project) EffectiveRetentionDays(policy RetentionPolicy) int {
 	return orgplan.Stricter(days, orgplan.Current().MaxLogsLifeDays)
 }
 
-// RateFor is the share of logs of service at level to keep: the first
-// matching rule's, else 1. level is matched case-insensitively;
-// patternHashes (the log's pattern_hash under each pattern version, so a
-// rule made before a version regrouped its pattern still matches) is only
-// called when a rule has a pattern.
-func (r LogSampleRules) RateFor(service, level string, patternHashes func() []string) float64 {
+// Key identifies the logs a rule is for, whatever its rate, for the counts of
+// what it dropped.
+func (r LogSampleRule) Key() string {
+	sum := sha256.Sum256([]byte(r.Service + "\x1f" + strings.ToLower(r.Level) + "\x1f" + r.Pattern))
+	return hex.EncodeToString(sum[:8])
+}
+
+// SampledLog is a log as the sampling rules see it. The functions are only
+// called when a rule needs them.
+type SampledLog struct {
+	Service, Level string
+	// IsSource: a log whose Service is empty has this source.
+	IsSource func(source string) bool
+	// PatternHashes is the log's pattern_hash under each pattern version,
+	// newest first, so a rule made before a version regrouped its pattern
+	// still matches.
+	PatternHashes func() []string
+}
+
+// Match is the first rule matching log, -1 for none, and whether only an
+// earlier pattern version's hash matched it. Levels match case-insensitively.
+func (r LogSampleRules) Match(log SampledLog) (index int, olderPattern bool) {
 	var hashes []string
 	hashed := false
-	for _, rule := range r {
-		if (rule.Service != "" && rule.Service != service) ||
-			(rule.Level != "" && !strings.EqualFold(rule.Level, level)) {
+	for i, rule := range r {
+		if rule.Level != "" && !strings.EqualFold(rule.Level, log.Level) {
 			continue
 		}
-		if rule.Pattern != "" {
-			if !hashed {
-				hashes, hashed = patternHashes(), true
-			}
-			if !slices.Contains(hashes, rule.Pattern) {
-				continue
-			}
+		if rule.Service != "" && rule.Service != log.Service && (log.Service != "" || !log.IsSource(rule.Service)) {
+			continue
 		}
-		return rule.Rate
+		if rule.Pattern == "" {
+			return i, false
+		}
+		if !hashed {
+			hashes, hashed = log.PatternHashes(), true
+		}
+		if at := slices.Index(hashes, rule.Pattern); at >= 0 {
+			return i, at > 0
+		}
 	}
-	return 1
+	return -1, false
+}
+
+// Dropping reports whether a rule can drop anything.
+func (r LogSampleRules) Dropping() bool {
+	return slices.ContainsFunc(r, func(rule LogSampleRule) bool { return rule.Rate < 1 })
 }

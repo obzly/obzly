@@ -9,8 +9,10 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -117,6 +119,19 @@ func Test_PostureBatches_OpenResolveAndReopenFindings_OnlyWhereAScopeWasReadAgai
 		http.StatusOK, &resource)
 	require.Len(t, resource, 1)
 	assert.Equal(t, "EC2.8", resource[0].Control)
+}
+
+func Test_PostureBatch_LongTextInAnyScript_IsCutBetweenCharacters(t *testing.T) {
+	f := newFixture(t, "Posture long text")
+	long := finding("S3.8", bucketA, spec.SeverityHigh)
+	long.Title = "a" + strings.Repeat("バケット", 400)
+	long.Evidence = map[string]string{"owner": strings.Repeat("ü", 8000), "nul": "a\x00b"}
+
+	f.send(t, f.batch(testNow.Add(-time.Hour), []spec.PostureRun{nativeRun("eu-west-1", nil, []string{"S3.8"})}, long))
+
+	detail := f.detail(t, f.find(t, "S3.8").ID)
+	assert.Less(t, len(detail.Title), len(long.Title))
+	assert.True(t, strings.HasPrefix(long.Title, detail.Title) && utf8.ValidString(detail.Title))
 }
 
 func Test_PostureSummary_ExplainsEachStandardsSource_FromTheScopesReads(t *testing.T) {
@@ -246,14 +261,14 @@ func Test_PostureFacets_FollowTheOtherFilters_AndBadBatchesAreRefused(t *testing
 	assert.Equal(t, []FacetValue{{Value: "medium", Count: 1}}, facets.Dimensions["severity"])
 	assert.Len(t, facets.Dimensions["standard"], 2, "a filter's own values aren't narrowed by it")
 
-	bad := f.batch(testNow, nil, spec.PostureFinding{Control: "", ResourceKey: bucketA})
+	bad := f.batch(testNow, []spec.PostureRun{{Account: "111122223333"}})
 	f.post(t, f.apiKey, bad, http.StatusBadRequest)
 	f.post(t, "not-a-key", f.batch(testNow, nil), http.StatusUnauthorized)
 }
 
-func newFixture(t *testing.T, name string) *fixture {
+func newFixture(t testing.TB, name string) *fixture {
 	t.Helper()
-	service := &Service{slog.Default(), func() time.Time { return testNow }}
+	service := newService(slog.Default(), func() time.Time { return testNow })
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 	controller := &Controller{service}

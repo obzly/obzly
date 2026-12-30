@@ -292,6 +292,22 @@ replacement of the structured builder, which stays available as an "Advanced fil
   to the current range's length, so only the listed patterns and the counts reach Go; new (none in the baseline), spiking (at least 2x) and dropping (at
   most half) patterns, each with its template, newest log and level (read newest-first until every
   listed pattern is found); a row filters the search to its pattern.
+- **What counts as a change** (`logs_core.PatternComparison`, shared by Anomalies, Patterns, Explain and
+  log pattern alerts). Besides the factor of 2, a spike or drop must be more than 3 standard deviations from
+  the expected count (counts vary by about their square root), so 2 lines becoming 5 is no spike. Lists are
+  ordered by extra (missing) lines, not by ratio. The baseline is scaled by the time the project had logs in
+  it (`BaselineScale`, from the oldest segment's `min_time`); with less than a fifth of it covered (at most a
+  day is asked for) nothing is marked and the answer says `notEnoughHistory`. When the newest rows couldn't be
+  read from the brokers the answer says `incomplete`, leaves drops out and is cached for 10 s only.
+  A listed pattern that does the same at this time on 2 of the last 7 days, or a week ago, is marked `usual`
+  (`UsualPatternsOf`, a little early or late counts too; not for a search that reads raw logs).
+- **Patterns' compared window.** Up to a day: the same time 24 h earlier. Up to 7 days: moved back by the
+  range rounded up to whole days, so it never overlaps the range. Longer, or for a younger project: the 7 days
+  before the range, scaled. A pattern without lines there is compared with its 7-day rate, so a burst of one
+  seen earlier in the week is a spike.
+- **Explain.** Alongside the fields it names up to 5 changed message patterns. When the range has clearly fewer
+  lines (at most 80%, and more than by chance) it lists what shrank instead: values whose share fell, patterns
+  that dropped.
 - **Log to trace.** A log with a `trace_id` shows it (and `span_id`) in the detail drawer and the
   context panel, with "Open trace": the Traces tab opens that trace, read from an hour either side
   of the log.
@@ -312,18 +328,32 @@ replacement of the structured builder, which stays available as an "Advanced fil
   per returned row. Export downloads the loaded rows as CSV (visible columns) or JSON.
 - **Message patterns (`pattern_hash`).** `logs_core.PatternRules` masks UUIDs, timestamps, IPs, hex
   ids and numbers (with an optional unit, so `12.5ms` and `3s` match) in a fixed order (version 1),
-  then (version 2, `PatternVersion`) emails, words of 6+ characters with a digit (`<id>`),
+  then (version 2) emails, words of 6+ characters with a digit (`<id>`),
   Kubernetes pod suffixes, JSON string values and `key=value` values unless they are upper-case
   constants with an underscore. Version 2 masks a message's first 4,096 characters and then keeps the
   template's first 1,024 (`PatternMaxChars`: the start tells a message's kind apart; version 1 cut the
   message first, so the cut moved with the values before it; a 4 KB pretty-printed JSON message took
   ~0.35 ms against ~14 µs for a typical line). The hash is the first 12 hex chars of the MD5 of the
-  template, so a template version 2 doesn't change keeps its version 1 hash. Stored logs keep the
-  hash they were written with: `log_pattern_versions` records when version 2 started on a Site (only
-  if it already had logs), and comparisons whose baseline reaches before it (Patterns' 24 h and 7 day
-  baselines, pattern changes, the Anomalies badge, log pattern alerts) drop new patterns whose sample
-  `PatternRegrouped` and dropped ones whose sample now hashes differently; a CountOnly answer counts
-  neither. Sampling rules match a log's hash under both versions (`PatternHashes`). The ingester stores it once per log in a
+  template, so a template a later version doesn't change keeps its hash.
+  Version 4 (`PatternVersion`, `pattern_v4.go`) keeps the message of a JSON log that has a level (`msg`,
+  `message`, up to a colon; long or quoted text stays masked, so chat payloads and escaped JSON don't make a
+  pattern a line), masks klog prefixes, colour codes, month names, URLs, method and path, IPv6 and MAC
+  addresses, compound durations, booleans and single-quoted text, keeps the status class (`2xx`) of any
+  access log format, and gives health checks a template of their own (`<health>`). Its rules run behind
+  cheap byte checks (`patternRuleNeeds`); a randomized test holds them equal to the plain regexes.
+- **Pattern versions.** Stored logs keep the
+  hash they were written with: `log_pattern_versions` records when a version started on a Site (only
+  if it already had logs). Comparisons whose baseline reaches before it (Patterns' 24 h and 7 day
+  baselines, pattern changes, the Anomalies badge, log pattern alerts) use `PatternHistoryOf`: samples of the
+  retired patterns are hashed under the current version, their counts are added to the pattern they became, and
+  what can't be told apart is left out of new and dropping. When the version started inside the baseline, a
+  pattern with no lines from before it only counts as spiking if it also rose against the baseline's part since
+  then (`SpikesAcross`), else a steady pattern's new hash would alert for hours after an upgrade; a log pattern
+  alert that is firing on such a pattern stays as it is until that can be told. Sampling rules match a log's hash under every version
+  (`PatternHashes`), and so does Live Tail. A structured filter on an older hash (saved search, dashboard,
+  alert) also matches what the pattern is called now: `parquetstore/pattern_aliases.go` reads the pattern's last
+  hour of logs once and stores the answer in `log_pattern_aliases`; hashes in user-written SQL are not extended.
+  The ingester stores the hash once per log in a
   `pattern_hash` column (`rowFor`, every write path); rows of segments written before that column
   read it as NULL, and queries use `COALESCE(pattern_hash, <computed>)`
   (`logs_core.StoredPatternHashSQL`, a `systemFieldColumns` entry, so `pattern_hash:<h>` filters and
@@ -332,6 +362,15 @@ replacement of the structured builder, which stays available as an "Advanced fil
   regexps for ingest and Live Tail's matcher; a parity test requires identical templates and hashes.
   `POST /logs/query/patterns/{projectId}` groups by the hash and derives each template from the
   group's sample message, for the sidebar's `pattern_hash` facet (sampled, `sampleRows`).
+  The Patterns table shows patterns that differ in one word as one row that opens
+  (`patternGroups.ts`; same level, services and change, at least 10 different words, never words that tell
+  what happened such as failed); this is display only, hashes don't change.
+- **Stack traces from container logs.** The generated Kubernetes collector file joins a trace's lines into
+  one log (`dataSources/stackTraces.ts`, a wizard switch, on by default): `file_log` operators drop blank
+  lines, then two `recombine` steps join continuation lines per log file and output stream, at most 1,200
+  lines or 64 KiB a log and one second of waiting each. The exporter's queue then splits requests at 5 MB,
+  under the receiver's 10 MB. After that `transform/severity` sets the level, also `error` for exceptions,
+  tracebacks and panics printed as plain text.
 - **Scope**: SQL mode's own result table is generic (dynamic columns), so the histogram and field sidebar
   — which assume "this is a filter over log rows" — only apply in Search mode, not SQL mode; a SQL query's
   own `GROUP BY`/aggregates already are the power-user version of both. The search-bar text and the
@@ -748,7 +787,7 @@ New subsystem, not tied to one signal:
   variables}` (`dashboardExport.ts`); importing it with format `obzly` (`import_obzly.go`) keeps every
   query, and runs the same tab, panel and variable checks as a save, so a broken file is refused rather
   than stored. An export from a newer Obzly imports with a warning: settings this version doesn't know
-  are dropped by the JSON decoder.
+  are dropped by the JSON decoder. A Site before v1.3.11 refuses a file with a `logField` variable.
 - **SQL panels run two at a time (v1.3.3).** Each logs_sql panel opens its own DuckDB sandbox, which
   loads the project's whole range before the query runs. A tab of them at once outran the memory gate
   (it waits 10 s for room, then answers 429) and the AWS WAF preset's SQL tab failed on a busy project.
@@ -801,9 +840,9 @@ New subsystem, not tied to one signal:
 - **Keep fast (v1.3.3).** A dashboard's `keep_warm` has the Site compute its logs panels every 10
   minutes over the last day, ending on the last hour the cache takes, with the buckets the browser
   picks for 24 hours (`Warmer`, leader-locked, on replicas serving the API, which hold the cache).
-  Each pass computes only the hours not yet cached. Panels with variables, a distinct count or a
-  percentile are skipped. The AWS WAF preset turns it on. SQL, span and metric panels run after each
-  5-minute result-cache step (`WarmSharedOnce`). Since v1.3.8 a pass stops after half a step, runs a
+  Each pass computes only the hours not yet cached. A distinct count or a percentile is skipped, and so
+  is a panel whose query still has a variable once the unset ones are left out (see variables below).
+  The AWS WAF preset turns it on. SQL, span and metric panels run after each 5-minute result-cache step (`WarmSharedOnce`). Since v1.3.8 a pass stops after half a step, runs a
   query once however many panels ask for it, and starts with the quickest: how long each takes is kept
   in Valkey (`warmCosts`), and one that doesn't fit in what is left is skipped. One that fails or is
   cut off waits 10 minutes, twice as long after each further failure, up to 6 hours. Since v1.3.10 its
@@ -845,7 +884,23 @@ New subsystem, not tied to one signal:
   headers first, so heartbeats cover materializing the range. The frontend draws it with the SQL results
   card's shape inference (`shared/lib/sqlResultShape.ts`): a time column and numbers for a line, a label
   and a number for a ranked list or donut, the first number of the first row for a stat. Dashboard
-  variables and filters are not substituted into SQL.
+  variables and filters are not substituted into SQL, but a variable works in the panel's pre-filter,
+  where a value is a bound parameter and can't change the statement.
+- **Dashboard variables** (`dashboards.variables`) take their values from a fixed list, a metric label,
+  the trace services or, since v1.3.11, a log field (`logField`: `logFieldName`, optionally the logs of
+  one `logServiceName`; read when the dropdown opens, over the dashboard's range). The browser puts the
+  selected value into the panels. In a log filter an unset variable means "all": a condition whose whole
+  value is `${key}` is left out, and a group with one condition left becomes that condition. In PromQL it
+  becomes `.*`. The rule exists twice and must stay the same, or Keep fast warms queries nobody asks for:
+  `applyVariablesToPanel` in the browser and `WithoutUnsetConditions` on the Site. The Site uses it for
+  Keep fast, for MCP, and for a saved panel that arrives with `${key}` still in it, which is what an older
+  control plane sends. A Site before v1.3.11 refuses the `logField` source.
+- **The AWS WAF preset (v1.3.11)** asks which service the WAF logs have (`AwsWafPresetModalComponent`),
+  as accounts and regions in one project should send different names. It offers the services whose logs
+  have a `webaclId` (last hour, else the last day up to the first ones found). The name is written into
+  each panel's filter and SQL, so Keep fast still works; the web ACL is a `logField` variable. On an older
+  Site the dashboard is created without that variable. Dashboards made from the preset before stay as
+  they are.
 
 ## Runtime packaging (Phase 2h)
 
@@ -1115,7 +1170,9 @@ covering many sources, per `frontend/src/features/projects/ui/dataSources/`.
   files include its IAM policy. CloudWatch Logs are read through the API (`aws_cloudwatch`, with a
   `delay` because CloudWatch delivers late, and stored offsets). S3 files are read as they arrive
   through an SQS queue (`aws_s3`), whose queue policy is generated too. CloudWatch metrics name
-  their statistics: without them the receiver sends Summary metrics, which Obzly skips. ALB lines
+  their statistics: without them the receiver sends Summary metrics, which Obzly skips. WAF records
+  hold the request's headers, so the WAF collector replaces the values of the ones that carry sign-ins
+  and keys before it exports anything (`WAF_SECRET_HEADERS`, v1.3.11). ALB lines
   are stored under the OpenTelemetry HTTP names, so Web analytics reads them. CloudTrail files go
   through the streaming `aws_logs_encoding` decoder, as one file can hold many thousands of events,
   and each event's JSON is rebuilt as its message. S3 access log lines get the same HTTP names as
@@ -1237,6 +1294,12 @@ equivalent "disable response buffering + don't apply a short idle timeout" setti
 
 ## High availability
 
+**A handler that panics** (`util/requestlog`, every mode): `Recovery` runs inside gzip and answers a 500,
+which a recovery outside gzip can't (the compressor had already sent an empty 200). When part of the
+response is out, `CutUnfinished` breaks the connection, so clients, SSE readers and the control plane's
+proxy see an error instead of a short answer that looks complete. The request log and metrics count a 500.
+The OTLP gRPC server answers `Internal` for one, where it used to end the process.
+
 The Storage architecture section above notes single-node mode as the current default and an HA/cluster
 mode (separate ingester/compactor/querier processes via NATS, a DataFusion query-engine sidecar) as a
 later, optional evolution. **Status (2026-09-30):** that evolution is now designed in ["Scale
@@ -1329,6 +1392,10 @@ stale owner's release can't steal back a lease someone else has since taken over
   `obzly:leaderlock:last-run:<task>`, expiring 1/20 of the interval early) and runs only if no run
   claimed it yet, so the pass runs about once per interval across all replicas;
   `obzly_leader_task_runs_total{result="ok"}` summed over replicas is that rate.
+  A panic in a pass is logged with its stack and fails that pass only (`internal/util/recovery`):
+  uncaught, it would end the process, and again at every try. The other periodic loops, the workers
+  that passes start and the probe's cloud loops and monitors use the same helper. The ingest, broker and segment
+  write paths don't: a panic there may leave a lock held, so a restart is safer.
 - **Migrations** (`runMigrations` in `cmd/main.go`) now run `goose up` inside
   `leaderlock.RunExclusiveBlocking` - unlike the workers above, every replica *must* eventually run this
   (goose's own version tracking makes a second run a no-op, not a skip), so a replica that loses the race
@@ -1500,8 +1567,12 @@ embedded in `api` replicas in HA.
   `Retry-After: 5`, and nothing of the batch counts as accepted. A batch's row ids come from a
   digest of the request (`ingest.RowIDs`) and each message's `Nats-Msg-Id` from its rows' ids, so a
   sender resending a batch JetStream stored but never answered (a publish timeout while a broker
-  stalls) is dropped by the duplicate window, even through another client IP, and a later copy by
-  compaction's one row per id; a batch with a line lacking a timestamp gets random ids, since that
+  stalls) is dropped by the duplicate window, even through another client IP (while the leader still has
+  the first attempt "in process", error 10158, the publisher asks again under the same id until its 4 s are
+  over; only an ack counts as stored), and a later copy by compaction's one row per id. A leader change can
+  leave ids "in process" on a leader that lost their messages, for the whole window. A leader stores in order,
+  so when a message sent after such a refusal is stored and the id is still refused, it is lost: the client
+  then asks for another stream leader, at most once a minute (`broker/stuckids.go`); a batch with a line lacking a timestamp gets random ids, since that
   line is stamped on arrival and the same request sent again is new data. The project's logs per
   second limit decides per batch (`RateLimiter.TakeBatch`, one Valkey call): past it the whole batch
   gets 429 / `RESOURCE_EXHAUSTED` with a Retry-After for the shortfall, a batch larger than the
@@ -1554,10 +1625,15 @@ embedded in `api` replicas in HA.
   redelivers what a live worker holds. A buffer only a project's extra lanes carry is flushed
   after a minute without batches (its lane was dropped) instead of waiting for max-age. Giving a shard away flushes,
   waits for its background uploads, and uploads and acks what is left first. Delivery is at-least-once: a worker lost between upload and ack, or a
-  flush failure, redelivers after AckWait and writes those rows twice. Acks wait for JetStream's
+  flush failure, redelivers after AckWait and writes those rows twice; merges leave the copies out
+  (see "Rows stored twice" under compaction). Acks wait for JetStream's
   confirmation (`broker.AckAll`, one inbox for a flush's acks) and unconfirmed ones are retried
   every tick, up to AckWait: a plain ack is a publish a restarting broker drops, which in the lab
-  wrote a rollout's in-flight batches twice (14,000 duplicate lines in one minute). A batch delivered 50 times and
+  wrote a rollout's in-flight batches twice (14,000 duplicate lines in one minute). A consumer that changes
+  leader can forget what it delivered and send a batch again while the worker still holds its first copy, so
+  the sink knows the stream sequences it holds, or wrote in the last 15 minutes, with the time the stream stored
+  each (a stream made again gives sequences out a second time, to other batches), and only acks a second
+  delivery (`Sink.alreadyHere`, v1.3.11; a drill had stored 4,650 rows twice). A batch delivered 50 times and
   published over a day ago is terminated instead, logged and counted in
   `obzly_ingest_terminated_messages_total` (the consumer's own `MaxDeliver` stays unlimited: it counts
   deliveries only, and an outage of a few hours would reach it). The metrics label index is
@@ -1641,6 +1717,14 @@ embedded in `api` replicas in HA.
   (`INGEST_L0_MAX_AGE`, 10 minutes by default). So log aggregations and web analytics slices over a range
   that ended 1 to 20 hours ago are cached for 30 minutes at most (`segments.CacheTTL`); an older one keeps
   `QUERY_CACHE_TTL_HOURS`. If the brokers don't answer, the query reads the tail.
+  A `worker` has the tail too since v1.3.11, for its alert rules only (`segments.OnRequest`; see "Alerting"):
+  rollups, inventory and correlation share its repositories and wait for the segments. It is built for a small
+  pod (`ingest.WithWorkerLimits`): one signal refreshes at a time, with one writer, 4 MB chunks and no merger,
+  up to `INGEST_L0_TARGET_BYTES` (at least 64 MB) of new payload. No tail's files count in the segment flush
+  metrics or as lost rows (`segments.WithoutMetrics`). Refreshing 60 MB of logs grew a test process
+  by about 170 MB and took 0.9 s, against 550 MB and 0.5 s as on an API replica (M-series Mac, brokers in the
+  same process). Finished hours of log counts are cached (`QUERY_CACHE_TTL_HOURS`) only when no pending row
+  could be missing from them.
 - **Built (14-B, item 1): date-prefixed object keys, segment levels, batch deletes.** New uploads
   go to `<stream>/<project>/<yyyy>/<mm>/<dd>/<level>/<id>.parquet`, dated by the segment's newest
   row (UTC), so a bucket lifecycle rule on a date prefix (expire, or move to a colder storage class)
@@ -1669,7 +1753,9 @@ embedded in `api` replicas in HA.
   span days, so a 24-hour search that touched a 3-day L2 had to read all of it; listing segments
   newest first for newest-first searches - `LogQuerier.newestFirstFiles` - cut that from 3.5 s to
   0.3 s, and hour-first, one-day files fix it at the source.) The compactor's DuckDB
-  handle is limited to 1 GB, 1 thread and `preserve_insertion_order = false`, and its merges cap
+  handle is limited to a fifth of the container (200 MB to 1 GB; 1 GB everywhere until v1.3.11, with the raw input of a sorting merge
+  and the row groups below scaled down on small pods, and only as many cold merges at once as have 250 MB each:
+  `streamingWeight`), 1 thread and `preserve_insertion_order = false`, and its merges cap
   Parquet row groups at 64 MB (`ROW_GROUP_SIZE_BYTES`, which DuckDB allows only with insertion
   order off, so writer flushes don't use it; a sort on several threads ignores it, so since v1.3.10
   `rowGroupRows` also sets that sort's `ROW_GROUP_SIZE` from the average raw row, for the row groups of
@@ -1685,6 +1771,26 @@ embedded in `api` replicas in HA.
   fed by the registered shard runners) - one shard key and one lease for ingest and compaction - so
   compaction throughput scales with workers; without it, the per-stream cluster-wide lease remains.
   A handoff overlap is safe: `ReplaceSegments` refuses a swap whose sources are already gone.
+- **Rows stored twice.** A redelivered batch keeps its row ids (`segments.CompactionUniqueColumn`), and
+  every merge keeps one row per id; rows without an id are all kept. Up to v1.3.10 only the sorting L1
+  merges did, but the copies are flushed 5 to 15 minutes apart, so on all but quiet projects they first
+  meet in the cold merge. Since v1.3.11 that one compares ids too (`copyWithoutRepeatedIDs`): in parts of
+  up to 4 million rows cut by minute, as both copies have the same time, and by the id's hash within a
+  denser minute. Without repeats, nearly always, it then concatenates as before. With repeats it lists the
+  exact extra rows (file, row number, id hash) and concatenates without them, alone on its handle. What
+  the check misses is kept, and when it fails the merge logs a warning and keeps every row, so nothing is
+  lost and no day is stuck. Copies aren't counted as sampled-out spans, and `logs_1m` is then built from
+  the merged file instead of its sources' counts. DuckDB's part of a merge, measured on a laptop: 5.75
+  million logs in 497 MB took 5.9 s instead of 5.3 s, both with 265 MB at most; 20 million metric samples
+  in 592 MB, the worst case as their rows are small, 7.3 s with 166 MB instead of 5 s with 135 MB.
+  With repeats the list needs memory too: of the metric samples 0.6 GB when one of five files is stored
+  twice, and 1.2 GB, more than the handle's limit, when all of four files are (16 million copies, 15 s).
+  A crash normally repeats a few flushes, far less.
+  **Limit:** copies that go into two cold files both stay until retention, as cold files are never read
+  again to compare them. A cold file closes at 512 MB to 1 GB, so this depends on how long a project
+  takes to store 512 MB of one signal, against those 5 to 15 minutes. Simulated with `PlanCompaction`:
+  under 1% of the redelivered batches at 1 GB a day (stored size), 3% at 3 GB, 10% at 10 GB, 40% at 30 GB
+  and nearly all at 100 GB. An L1 file begun before midnight splits a pair too, in under 1% of the cases.
 - **Compaction in HA.** Leveled compaction L0 → L1 (128 MB) → L2 (512 MB–1 GB), promoting by age as
   well as size (older than ~1 day merges into L1 regardless of bytes). A fixed shard count per stream
   (e.g. 64) with one renewable `leaderlock` per shard replaces today's one lease per stream, so
@@ -1946,8 +2052,9 @@ the audit columns with their consumers (items 6, 10c).
   a root span's start, its duration bucket and whether its trace has an ERROR span, the number of
   root spans, overall and per service in their trace, joined within the segment by trace id (spans
   of the trace in another segment are missed, as for edges). The joins run in parts of whole traces
-  (hash of trace id, 2M spans a part), so a cold segment of 20M spans builds within the compactor's
-  memory. `spans_1h` and `spans_1h_traces` are derived from each `spans_1m` and
+  (hash of trace id, 2M spans a part, fewer on a small worker), so a cold segment of 20M spans builds within the
+  compactor's memory. Any log or span rollup statement that still runs out is run again in 4, then 16 parts of the
+  segment's time (`writeGrouped`). `spans_1h` and `spans_1h_traces` are derived from each `spans_1m` and
   `spans_1m_traces` file, so a 30-day count reads whole hours. Stats queries (`spans_querier/stats.go`) are written once over spans_1m's columns
   and run per input, as sources of one coordinator query: whole hours from `spans_1h` (when the
   query's buckets are whole hours), other whole minutes from `spans_1m`, partial minutes, segments
@@ -1973,8 +2080,14 @@ the audit columns with their consumers (items 6, 10c).
   keys a comparison flags (new, spiking, dropping) with how many matched. Go holds those rows, never
   every group: reading every group of every hour back for a top N OOM-killed API pods on
   high-cardinality patterns and pods. The Patterns tab checks the 7 days before the range only for
-  the patterns it needs (an IN list); Health map groups pods into workloads in SQL. Top Ns are not
+  the patterns it needs (an IN list), and a 7-day range reads 14 days to compare; Health map groups pods into workloads in SQL. Top Ns are not
   partition-cached (per-partition group lists are the unbounded part).
+- **Volume & noise (`logs_querying/volume.go`).** Lines are counted by source (`logs_core.SourceField`: the
+  service, else the pod's workload; grouped by service and pod first, so the workload's regexes run once a
+  pod): six sources in the chart, the top 50 listed with their last 7 full days against the 7 before. A noisy
+  pattern's lines a day are its last 24 hours, held against the days before (`usualPerDay`, absent while
+  those days have another pattern version). Counts have no sizes: a line's size is rough, from the raw size of
+  about 200,000 of the newest lines by source, pattern and level, scaled by how well the project's logs compress.
 - **Streamed aggregations.** `POST /projects/dashboards/{projectId}/query/stream` answers a panel
   query as NDJSON frames (after OpenObserve's streaming search): a time-bucketed logs panel reads
   its uncached partitions in groups newest first - one partition, then 4, 16... - and sends each
@@ -2261,10 +2374,22 @@ spans agree at one rate):
   its every merge; it is now left out, and since it may have held a trace's only error, every trace
   with a readable span overlapping that file's time is kept (for a cold file, up to the whole day).
   `obzly_spans_sampled_out_total`.
-- Logs (`sample_rules`: `[{service, level, rate}]`, first match wins, unmatched kept): head
+- Logs (`sample_rules`: `[{service, level, pattern, rate}]`, first match wins, unmatched kept): head
   sampling at ingest before the broker publish, by trace id when present (else the log id);
   sampled-out logs still count as accepted. Rules are cached 30 s per replica.
-  `obzly_logs_sampled_out_total`.
+  `obzly_logs_sampled_out_total`. `receiving/sampling.go`:
+  - A rule never drops AI events, nor a line that tells of a failure (`tellsOfFailure`): a status of 500
+    or more in its access log text or in a field whose name ends in status or status code, an exception
+    field, or panic, fatal, traceback or exception in its message. The check runs only for a line a rule is about to drop.
+  - A rule's `service` is a log's source (`logs_core/log_source.go`): its `service_name` or, without one,
+    `k8s_workload=<workload of its pod>`, else `(no service)`. A Site from before v1.3.11 compares it with
+    `service_name` only, so it matches nothing there and the logs are kept. Empty means any service.
+  - A dropped line costs a tenth of a kept one against the rate limit: it was parsed, but isn't stored.
+  - What each rule matched and removed is counted per project, rule (a hash of service, level and
+    pattern) and hour in memory and flushed with the ingestion status counts to `log_sampling_counts`
+    (kept 7 days). `GET .../retention-policies` returns the last 24 hours as `sampleStats`, shown in
+    settings and on Volume & noise. `olderPattern` marks a rule that matched by an earlier pattern version's hash.
+  - Every added, removed or changed rule is named in the audit log.
 
 Object tags for lifecycle rules (6a): every upload in the date-prefixed layout is tagged
 `obzly-stream`, `obzly-project`, `obzly-level` (from its key; S3 only). Prefix rules cover stream-,
@@ -2369,7 +2494,10 @@ design, project-scoped), `alert_states` (per rule and label fingerprint), `notif
   logs matching a query - usually errors - that is new against the baseline before the window, an
   hour to 7 days, or whose rate rose to at least the threshold times the baseline's; the value is
   that ratio, a very large number for a new pattern; `minCount` skips rare ones;
-  `ExecutePatternChanges` underneath), `logs_sql` (`query.sql`, one SELECT over SQL mode's `logs`
+  `ExecutePatternChanges` underneath; an active alert keeps the labels it started with, found by its
+  `pattern_hash` or an older version's hash, so new becoming spike is one alert; a pattern that does the same
+  at this time on other days starts none; without enough history the rule waits and says so in `last_error`),
+  `logs_sql` (`query.sql`, one SELECT over SQL mode's `logs`
   table for the window, validated on save like a SQL panel: each result row is a series, its value the
   column named `value` or else the last numeric one, its labels the other columns as text; with a time
   column only each label set's latest row counts; at most 100 series, and a result past the row cap is
@@ -2379,12 +2507,39 @@ design, project-scoped), `alert_states` (per rule and label fingerprint), `notif
   a summary. A preview endpoint (project owners and admins) runs the query once without changing
   anything. Logs, log-pattern, logs SQL and trace rules run under the `QUERY_MAX_SCAN_GB` budget.
 - Evaluation: `ALERT_EVAL_SHARDS` loops in `worker`/`all`, each under leader lock
-  `alert-eval-<n>-of-<shards>` (renewed while a pass runs; a pass that loses it is cancelled),
-  ticking every 10 s and running the shard's due rules (`fnv(rule id) % shards`), 8 at once. Each
-  rule is claimed first by a compare-and-set on `last_eval_at`, so overlapping passes never
-  evaluate it twice. The Prometheus state machine (pending after the condition holds,
-  firing after `for`, resolved when it stops; a pending series that stops is dropped) writes states
-  and outbox rows in one transaction; a failed query records `last_error` and changes no state.
+  `alert-eval-<n>-of-<shards>` (kept between passes, 30 s, so the same worker's tails are used again; a pass
+  that loses it is cancelled, and stopping releases it), ticking every 10 s and running the shard's due rules
+  (`fnv(rule id) % shards`), 8 at once. Each rule is claimed first by a compare-and-set on `last_eval_at`, so
+  overlapping passes never evaluate it twice. The Prometheus state machine (pending after the condition holds,
+  firing after `for`, resolved when it stops; a pending series that stops is dropped) writes states and outbox
+  rows in one transaction; a failed query records `last_error` and changes no state.
+  With JetStream (v1.3.11, `alerting/pending.go`) a rule on logs, traces or metrics is judged as of a time for
+  which every accepted row can be read, so rows no segment holds yet aren't taken for silence. A worker acks a
+  batch only once its segment can be read, so everything that arrived before the project's oldest pending
+  batch is stored. Nothing pending: now. Oldest batch no older than a minute (or the rule's interval): 2 s
+  before it arrived, which spares busy projects the tail. Older: 2 s ago, with the tail, refreshed once per
+  project and signal before its rules run. Tail not complete within 10 s, or over its budget (then not tried
+  again for a minute, twice as long each time in a row, at most 5): 2 s before the oldest batch, and
+  `last_error` says so. So that slow brokers don't make a pass long, projects known to have only recent batches go first, the others are asked about 8 at once for
+  at most 10 s (the rest wait for the next pass), and a refresh that fails slowly is the pass's last. A project's
+  signal that took more than 3 s to read or query, or is over its budget, is evaluated beside the passes, which
+  go on every tick for the others (`runShard`). A project
+  with lanes on several workers can have more than one refresh's budget pending in normal operation, as each
+  buffers up to `INGEST_L0_TARGET_BYTES`; its rules are then judged late. `SERVICE_MODE=all` uses its
+  API's tail and doesn't look back. A rule never goes back in time: if all that can be read is older than what
+  it was judged at before, or the brokers don't answer, it keeps its state, notes why in `last_error` and
+  stays due. That time is known only to the worker that judged it (it checks that `last_eval_at` is still its
+  own); another one takes `last_eval_at` for it, the latest it can be. A query lists its segments before it
+  reads the tail, so if batches that its segments don't hold
+  were acked, and left the tail, since it started, it is run again. In a logs SQL rule the current time
+  (`now()`) is the time judged at. A worker whose brokers don't answer for any signal gives up its shards for
+  30 s, so another takes them; if only one signal's stream is silent, that signal's rules wait. With more than
+  one shard nothing spreads them: the first worker up may hold them all. `for` goes by the times judged at,
+  notifications by the clock, and a silence covering
+  either mutes.
+  `obzly_alert_evaluations_total{read}` counts `stored`, `tail`, `behind` and `postponed`.
+  Missed instants aren't evaluated later: when a rule's time jumps, up to about a minute is in no window of a
+  rule whose window is no longer than its interval.
   Alerts are labelled with the rule's labels, the series' and `alertname`.
 - Delivery: the outbox is claimed `FOR UPDATE SKIP LOCKED` every 5 s by any worker, 50 rows a
   batch, with a 5-minute lease committed before sending, so no transaction is held across a send
@@ -2998,11 +3153,19 @@ Diagram: `docs/ARCHITECTURE.drawio`, page "Synthetics and cloud" (`docs/ARCHITEC
   minutes from what is already stored (series first/last seen, instant PromQL, the log rollups,
   trace services, firing alerts), and appends state and health changes to `inventory_changes`.
 - From v0.56.0 it also reads `cloud_resource_info` and `cloud_lb_targets`: an EC2 instance or
-  Azure VM joins the agent host with the same `host_id`, an EKS or AKS cluster the cluster of its
-  name, and load balancers, databases, buckets, functions and scaling groups become assets of their
+  Azure VM joins the agent host with the same `host_id` (also once its agent is silent), an EKS or
+  AKS cluster the cluster of its name (a second one of that name gets a key of its own, as do hosts
+  that share a name), and load balancers, databases, buckets, functions and scaling groups become assets of their
   own (`inventory/derive_cloud.go`). A resource only the cloud reports is "not reporting" after
   three of its connection's health scans plus 5 minutes (`cloud_refresh_seconds`; 50 minutes at the
   default 15) instead of 10, and `cloud_health` from the cloud's status checks feeds its health.
+- What is gone from the cloud (v1.3.11): the probe sends deleted resources as `terminated` and
+  `cloud_inventory_read_timestamp_seconds` for the scopes its last discovery read completely (or
+  that a connection was removed). The build drops what a newer complete reading no longer has, with
+  a "Terminated" change, instead of waiting for others in the same account and region to report
+  (`inventory/cloud_reads.go`). When those values can't be read, nothing is dropped. What a scan
+  couldn't read (a denied account, region or type) isn't gone: the probe keeps it (`UnreadSince`),
+  sends it for three more health scans, then stops, so it shows as not reporting.
 - The control plane stores no inventory: its Infrastructure tab reads each reachable Site through
   the proxy (`/api/v1/inventory`) and merges the results in the browser.
 
@@ -3021,9 +3184,17 @@ Diagram: `docs/ARCHITECTURE.drawio`, page "Synthetics and cloud" (`docs/ARCHITEC
   checks, load balancer targets, Azure Resource Health), so new resources appear after the next
   discovery. One health scan follows each discovery and only health scans send
   `cloud_resource_info` gauges to the connection's destination. Each scan reports its outcome per
-  use (`ok`, `needs_permission` with the missing actions, `error`), its kind, throttled calls and
-  whether it hit its time limit to `POST /api/v1/synthetics/probe/cloud/{id}/scan`. Test access
-  from the wizard is a probe task answered on `.../tasks/{id}/cloud-result`.
+  use (`ok`, `needs_permission` with the missing actions, `error`), its kind, throttled calls,
+  whether something couldn't be read (`incomplete`) and whether it hit its time limit to
+  `POST /api/v1/synthetics/probe/cloud/{id}/scan`. Test access from the wizard is a probe task answered on `.../tasks/{id}/cloud-result`. Users who aren't
+  admins get general texts instead of the providers' messages, which name the role or client ID.
+- **One AWS account:** the role must be in the connection's account (checked on save), and a probe
+  that signs in to another one fails Test access and reports an error on its scans.
+- **What goes away:** cost advice and posture batches say which accounts and regions the connection
+  covers and which it read in full, so the Site removes what is gone and keeps what only couldn't be
+  read. A connection that is deleted, moved or no longer reads posture is kept in
+  `cloud_posture_retirements` and told to the Site by the probe for 90 days; the Site then resolves
+  its findings. Details in [docs/CLOUD_COST_POSTURE.md](docs/CLOUD_COST_POSTURE.md).
 - **Throttling:** calls are paced per account and API endpoint (10/s, Resource Graph 3/s); an
   endpoint stands down for as long as the cloud asks (`Retry-After`, Azure's quota-reset headers,
   up to 5 min) before the call is retried, and the AWS SDK runs in adaptive retry mode. A scan
@@ -3036,6 +3207,17 @@ Diagram: `docs/ARCHITECTURE.drawio`, page "Synthetics and cloud" (`docs/ARCHITEC
   exchanges for credentials. Entra supports only RS256 for external issuers, so these tokens use a
   separate RSA key (`cloud_federation_keys`) published in the same JWKS as the ES256 signing keys;
   Sites accept only ES256, so a federation token can't be replayed against a Site.
+
+- **Cost, posture and advice batches** ([docs/CLOUD_COST_POSTURE.md](docs/CLOUD_COST_POSTURE.md)):
+  the probe posts them in chunks straight to the Site, which stages them in Postgres and applies a
+  complete batch in one transaction, outside the request and one chunk in memory at a time
+  (`internal/features/cloudstaging`). A per-minute sweep under a leader lock applies what a stopped
+  pod left and drops what will never be complete. How far each connection's cost was read is kept on
+  the Site (`cloud_cost_progress`), so another probe instance goes on from there; a deleted, moved or
+  replaced connection is passed from the control plane through the probe to the Site, which removes
+  only the account days another connection has too (`cloud_cost_retired`). The month's projection and
+  its comparison with last month are worked out per connection from the days it has delivered
+  (`cloudcost/projection.go`), the same way for the Overview and budgets.
 
 ### Obzly settings (v0.56.0)
 
@@ -3131,6 +3313,37 @@ the Data Sources "Claude Code" entry, which generates the env vars (or a `manage
   them. An evaluation reads the closed days from Valkey and only the open days live (all of
   them when Valkey fails). Every budget query has the `QUERY_MAX_SCAN_GB` limit; over it, the
   rule records the error instead of alerting.
+
+## Web analytics (access logs)
+
+`features/webanalytics` turns a project's access logs into requests, visitors, page views and top lists.
+
+- **Scan** (`schema.go`, `scan.go`): one DuckDB statement per 5-minute slice. It reads fields under many
+  names (OpenTelemetry, Nginx, Envoy, Traefik, Caddy, CloudFront, HAProxy, IIS, common middlewares), JSON
+  bodies, and combined, common and Envoy text lines. A slice that runs out of memory is split.
+- **Visitor address**: the connection's address, unless it is private. Only then is the last public
+  address of `X-Forwarded-For` used, because anyone can send that header.
+- **Pages** are `GET` requests without static files, redirects and 404s. Ids in paths become `:id`.
+  Crawlers (`util/useragent`, shared with RUM) are counted apart.
+- **Summaries**: the leader worker writes closed hours to Postgres and merges them into UTC days. It does
+  so for projects whose report was opened in the last 30 days (`last_opened_at`, written at most every 10
+  minutes) and that did not switch it off (`build_enabled`).
+- **Late logs**: each built hour keeps a hash of its segments and its number of logs. When the segments
+  changed and the hour has at least 0.1% more logs, it is built again: at most 2 hours per project and
+  pass, for the last 7 days. A failed hour waits 15 minutes, 1 hour, then 6 hours (Valkey).
+- **The live hour** is read from raw logs within 20 seconds. For busy projects
+  opened in the last 24 hours the worker reads its finished slices ahead into Valkey, so a report reads
+  only the newest ones.
+- **Sources** can log the same request twice (a load balancer and the server behind it). They look the
+  same as two replicas, so people merge a source or leave it out of totals (`count_in_totals`).
+- **Clicks into Logs** (`frontend/src/features/webAnalytics/lib/logsQuery.ts`): a click opens a search for
+  the requests its number counted. The report says under which names each source logs each field
+  (`allFields`, collected by the scan as bits) and what merged sources are identified by. A search holds 50
+  conditions, so what doesn't fit is left out with a message, and rows no search can find aren't links.
+  `logs_clicks_test.go` runs the page's searches (kept in `testdata/logs_clicks.json`, which the frontend's
+  test makes) over stored logs and compares the counts: change both sides together.
+- **Not logged is not 0**: `bytesKnown` is false when no selected source logs a response size, and the
+  heatmap has a 0 only for summarised hours. Day bars are UTC days; other times use the display time zone.
 
 ## Real user monitoring ([docs/RUM.md](docs/RUM.md))
 

@@ -50,6 +50,9 @@ func newAWSCostReader(
 		}
 		return nil
 	}
+	if !checkAccount(connection, account.id, options, t) {
+		return nil
+	}
 	return &awsCostReader{connection: connection, account: account, t: t, info: info,
 		pathStyle: options.AWSEndpoint != ""}
 }
@@ -172,6 +175,9 @@ func (r *awsCostReader) accountCost(
 		}
 		for _, period := range output.ResultsByTime {
 			day := aws.ToString(period.TimePeriod.Start)
+			if period.Estimated {
+				a.estimatedFrom = earliest(a.estimatedFrom, day)
+			}
 			for _, group := range period.Groups {
 				service, region := "", ""
 				if len(group.Keys) > 0 {

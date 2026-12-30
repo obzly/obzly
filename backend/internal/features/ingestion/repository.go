@@ -140,7 +140,8 @@ func (r *repository) write(ctx context.Context, projectID uuid.UUID, entries map
 }
 
 // prune drops counts past minuteRetention, sources unseen for
-// sourceRetention and refusals past refusalRetention, a batch at a time.
+// sourceRetention, refusals past refusalRetention and log sampling counts past
+// sampledRetention, a batch at a time.
 // Replicas before v1.3.10 stored each run of a CronJob as a source of its own;
 // those go once they would read as stopped, as the CronJob has its own row.
 func (r *repository) prune(ctx context.Context, now time.Time) error {
@@ -156,6 +157,7 @@ func (r *repository) prune(ctx context.Context, now time.Time) error {
 			[]any{now.Add(-stoppedAfter), IdentifiedByWorkload, kindJob, oldestRun, newestRun}},
 		{"ingestion_refusals", "hour < ?", []any{now.Add(-refusalRetention)}},
 		{"ingestion_refusal_sources", "hour < ?", []any{now.Add(-refusalRetention)}},
+		{"log_sampling_counts", "hour < ?", []any{now.Add(-sampledRetention)}},
 	} {
 		if _, err := retention.DeleteBatched(ctx, old.table, old.where, old.args...); err != nil {
 			return fmt.Errorf("failed to prune ingestion status: %w", err)

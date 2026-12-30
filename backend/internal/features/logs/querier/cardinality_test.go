@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"math"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -240,11 +241,13 @@ func Test_PatternChanges_OverManyPatterns_MatchAFullCount(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// The classification as it ran in Go over every pattern before.
+	// The classification in Go over every pattern: twice (half) the expected
+	// lines, and three standard deviations of the square roots apart.
 	full := f.naiveWindows(t, "pattern_hash", []logs_core.CountWindowDTO{
 		{From: curFrom, To: curTo}, {From: baseFrom, To: baseTo},
 	})
 	scale := float64(curTo.Sub(curFrom)) / float64(baseTo.Sub(baseFrom))
+	apart := func(more, less float64) bool { return 2*(more-less)/math.Sqrt(1+scale) >= 3 }
 	var newCount, spikeCount, dropCount int
 	var curTotal, baseTotal int64
 	var added, rising []string
@@ -252,14 +255,15 @@ func Test_PatternChanges_OverManyPatterns_MatchAFullCount(t *testing.T) {
 		now, before := counts[0], counts[1]
 		curTotal, baseTotal = curTotal+now, baseTotal+before
 		expected := float64(before) * scale
+		rootNow, rootBefore := math.Sqrt(float64(now)+0.375), math.Sqrt((float64(before)+0.375)*scale)
 		switch {
 		case before == 0 && now >= 5:
 			newCount++
 			added = append(added, hash)
-		case before > 0 && now >= 5 && float64(now) >= 2*expected:
+		case before > 0 && now >= 5 && float64(now) >= 2*expected && apart(rootNow, rootBefore):
 			spikeCount++
 			rising = append(rising, hash)
-		case expected >= 5 && float64(now) <= 0.5*expected:
+		case expected >= 5 && float64(now) <= 0.5*expected && apart(rootBefore, rootNow):
 			dropCount++
 		}
 	}
@@ -276,13 +280,10 @@ func Test_PatternChanges_OverManyPatterns_MatchAFullCount(t *testing.T) {
 		}
 		return added[i] < added[j]
 	})
-	ratio := func(hash string) float64 { return float64(full[hash][0]) / (float64(full[hash][1]) * scale) }
+	extra := func(hash string) float64 { return float64(full[hash][0]) - float64(full[hash][1])*scale }
 	sort.Slice(rising, func(i, j int) bool {
-		if ratio(rising[i]) != ratio(rising[j]) {
-			return ratio(rising[i]) > ratio(rising[j])
-		}
-		if full[rising[i]][0] != full[rising[j]][0] {
-			return full[rising[i]][0] > full[rising[j]][0]
+		if extra(rising[i]) != extra(rising[j]) {
+			return extra(rising[i]) > extra(rising[j])
 		}
 		return rising[i] < rising[j]
 	})

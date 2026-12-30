@@ -401,6 +401,19 @@ func Test_Receive_BotsAndObzlyProbes_AreIgnoredBeforeTheirBodyIsRead(t *testing.
 	assert.Empty(t, f.stored())
 }
 
+// The crawler pattern is shared with Web analytics (util/useragent).
+func Test_Receive_HealthChecksAndAIAgentsAreIgnored_ButACubotPhoneIsAVisitor(t *testing.T) {
+	const phone = "Mozilla/5.0 (Linux; Android 11; CUBOT NOTE 20) AppleWebKit/537.36 (KHTML, like Gecko) " +
+		"Chrome/118.0.0.0 Mobile Safari/537.36"
+	for agent, rows := range map[string]int{
+		"ELB-HealthChecker/2.0": 0, "Mozilla/5.0 (compatible; Claude-User/1.0)": 0, "k6/0.49.0": 0, phone: 1,
+	} {
+		f := newFixture(t, nil)
+		assert.Equal(t, http.StatusNoContent, f.send(sent{body: request(validEvent), agent: agent}).Code, agent)
+		assert.Len(t, f.stored(), rows, agent)
+	}
+}
+
 func Test_Receive_UnsampledSession_IsDropped(t *testing.T) {
 	f := newFixture(t, func(app *rum_core.App) { app.SampleRate = 83 })
 	body := strings.Replace(request(validEvent), `"sid":"`, `"sid":"0123456789abcdef0123456789abcdef","x":"`, 1)

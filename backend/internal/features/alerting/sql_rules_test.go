@@ -66,6 +66,29 @@ func Test_CreateRule_WithInvalidLogsSQL_ReturnsBadRequest(t *testing.T) {
 	}
 }
 
+// The rule editor shows this error as information by its first words.
+func Test_PreviewRule_WithLogPatternsAndTooLittleHistory_SaysItIsWaiting(t *testing.T) {
+	router := projects_testing.CreateTestRouter(projects_controllers.GetProjectController(), alerting.GetController())
+	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
+	project, _ := projects_testing.CreateTestProjectWithToken("Pattern rule preview", owner.Token, router)
+	log := &logs_core.LogItem{
+		ID: uuid.New(), ProjectID: project.ID, Timestamp: time.Now().UTC().Add(-time.Minute),
+		Level: logs_core.LogLevelError, Message: "payment failed",
+	}
+	require.NoError(t, logs_core.GetLogCoreRepository().StoreLogsBatch(
+		map[uuid.UUID][]*logs_core.LogItem{project.ID: {log}}))
+	require.NoError(t, logs_core.GetLogCoreRepository().ForceFlush())
+
+	response := test_utils.MakePostRequest(t, router,
+		"/api/v1/projects/"+project.ID.String()+"/alert-rules/preview", "Bearer "+owner.Token,
+		alerting.RuleRequest{
+			Name: "New patterns", Source: alerting.SourceLogPatterns, Comparison: ">=", Threshold: 3,
+			WindowSeconds: 300, Query: alerting.RuleQuery{BaselineSeconds: 86400, MinCount: 1},
+		}, http.StatusBadRequest)
+
+	assert.Contains(t, string(response.Body), `"error":"waiting for more log history`)
+}
+
 func Test_PreviewRule_WithLogsSQLSource_ReturnsOneSeriesPerRow(t *testing.T) {
 	router := projects_testing.CreateTestRouter(projects_controllers.GetProjectController(), alerting.GetController())
 	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)

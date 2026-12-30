@@ -2082,6 +2082,11 @@ definitions:
         items:
           type: string
         type: array
+      coverage:
+        description: |-
+          Coverage says whether this month's days are known for the budget's filters: with none, Spent 0
+          means not available (PeriodDTO).
+        type: string
       createdAt:
         type: string
       currency:
@@ -2091,8 +2096,9 @@ definitions:
       id:
         type: string
       method:
-        description: 'Method: forecast (the provider''s, for an unfiltered budget)
-          or run-rate (the last days'' average).'
+        description: |-
+          Method: forecast (the provider's, for an unfiltered budget), run-rate (the last days' average) or
+          mixed (some connections have a forecast, others don't).
         type: string
       name:
         type: string
@@ -2156,8 +2162,14 @@ definitions:
         type: string
       provider:
         type: string
+      refreshedAt:
+        type: string
       region:
         type: string
+      stale:
+        description: 'Stale: not read again for 30 days; it isn''t flagged and doesn''t
+          alert.'
+        type: boolean
       startsAt:
         type: string
       term:
@@ -2222,6 +2234,12 @@ definitions:
     type: object
   cloudcost.CurrencySummary:
     properties:
+      compared:
+        allOf:
+        - $ref: '#/definitions/cloudcost.MonthComparison'
+        description: |-
+          Compared: this month against last month over the days that are complete in both; nil when no
+          day of this month is yet, or some weren't delivered.
       currency:
         type: string
       daily:
@@ -2229,9 +2247,13 @@ definitions:
           $ref: '#/definitions/cloudcost.DailyPoint'
         type: array
       forecast:
-        description: 'Forecast: month to date plus the providers'' forecast for the
-          rest (nil without one).'
+        description: |-
+          Forecast is where the month is heading, worked out per connection as ForecastMethod says: the
+          provider's forecast, the last days' average (run-rate), or mixed. Nil when some connection has
+          cost this month but neither.
         type: number
+      forecastMethod:
+        type: string
       lastMonth:
         type: number
       lastMonthFinal:
@@ -2350,6 +2372,15 @@ definitions:
           type: array
         type: object
     type: object
+  cloudcost.MonthComparison:
+    properties:
+      lastMonth:
+        type: number
+      monthToDate:
+        type: number
+      through:
+        type: string
+    type: object
   cloudcost.PeriodDTO:
     properties:
       coverage:
@@ -2375,6 +2406,8 @@ definitions:
         type: integer
       onDemandMonthly:
         type: number
+      openChanges:
+        type: integer
       options:
         items:
           $ref: '#/definitions/cloudcost.PurchaseOptionDTO'
@@ -2385,8 +2418,9 @@ definitions:
         type: string
       rightsizingMonthly:
         description: |-
-          RightsizingMonthly: open rightsizing and idle savings on the usage this type covers;
-          Factor is what the plan was scaled by so the two never count the same saving.
+          RightsizingMonthly: open and planned rightsizing and idle savings on the usage this type covers, on
+          OpenChanges resources; Factor is what the plan was scaled by so the two never count the same
+          saving. Reservations are never scaled: they name instance types, which rightsizing changes.
         type: number
       type:
         type: string
@@ -2520,6 +2554,9 @@ definitions:
         type: string
       source:
         type: string
+      stale:
+        description: 'Stale: not read again for 30 days, so no total counts it.'
+        type: boolean
       status:
         type: string
       target:
@@ -2604,10 +2641,25 @@ definitions:
         type: string
       from:
         type: string
+      missing:
+        description: 'Missing: first and last days between CoveredFrom and CoveredTo
+          that never arrived.'
+        items:
+          items:
+            type: string
+          type: array
+        type: array
       projectId:
         type: string
       provider:
         type: string
+      removing:
+        type: boolean
+      retired:
+        description: |-
+          Retired: the connection was deleted or no longer reads cost here; Removing: an admin had its
+          data removed and that is under way.
+        type: boolean
       rows:
         type: integer
       source:
@@ -2638,6 +2690,13 @@ definitions:
         type: string
       onDemand:
         type: number
+    type: object
+  cloudstaging.Result:
+    properties:
+      applied:
+        type: boolean
+      applying:
+        type: boolean
     type: object
   control_plane_dto.CreateGrantRequestDTO:
     properties:
@@ -3063,7 +3122,8 @@ definitions:
       variables:
         description: |-
           Variables are substituted as ${key} into panel queries by the
-          frontend; the backend only stores them.
+          frontend; the backend stores them, and leaves out conditions on unset
+          ones where it runs a saved panel itself.
         items:
           $ref: '#/definitions/dashboards_models.Variable'
         type: array
@@ -3150,7 +3210,7 @@ definitions:
       sql:
         description: |-
           Logs-SQL-source only: one SELECT over SQL mode's "logs" table.
-          Dashboard variables are not substituted into it.
+          Dashboard variables are not substituted into it, only into Query.
         type: string
       thresholds:
         $ref: '#/definitions/dashboards_models.PanelThresholds'
@@ -3247,6 +3307,13 @@ definitions:
         type: string
       label:
         type: string
+      logFieldName:
+        description: |-
+          LogFieldName is required when Source == logField; LogServiceName
+          limits its values to one service's logs ("": any).
+        type: string
+      logServiceName:
+        type: string
       metricLabelName:
         description: MetricLabelName is required when Source == metricLabel.
         type: string
@@ -3263,11 +3330,13 @@ definitions:
     - static
     - metricLabel
     - services
+    - logField
     type: string
     x-enum-varnames:
     - VariableSourceStatic
     - VariableSourceMetricLabel
     - VariableSourceServices
+    - VariableSourceLogField
   datamigration.StreamStatus:
     properties:
       legacy:
@@ -3952,11 +4021,29 @@ definitions:
       currentTotal:
         type: integer
       fields:
-        description: 'Fields: values whose share grew most, largest gain first.'
+        description: |-
+          Fields: values whose share grew most, largest gain first; when Shrank,
+          those whose share fell most.
         items:
           $ref: '#/definitions/logs_core.ExplainFieldDTO'
         type: array
+      incomplete:
+        description: 'Incomplete: some of the newest logs couldn''t be read, so counts
+          are too low.'
+        type: boolean
       partial:
+        type: boolean
+      patterns:
+        description: |-
+          Patterns: the new or spiking message patterns with the most extra lines;
+          when Shrank, the dropping ones missing the most. At most 5.
+        items:
+          $ref: '#/definitions/logs_core.PatternChangeDTO'
+        type: array
+      shrank:
+        description: |-
+          Shrank: Current has clearly fewer lines than Baseline, so Fields and
+          Patterns tell what went missing.
         type: boolean
     type: object
   logs_core.FieldValueDTO:
@@ -4062,6 +4149,10 @@ definitions:
       hiddenTiles:
         description: 'HiddenTiles: smaller tiles left out to keep the map readable.'
         type: integer
+      incomplete:
+        description: 'Incomplete: some of the newest logs couldn''t be read, so counts
+          are too low.'
+        type: boolean
       partial:
         type: boolean
     type: object
@@ -4319,20 +4410,42 @@ definitions:
     type: object
   logs_core.NoisyPatternDTO:
     properties:
+      bytesPerLine:
+        description: 'BytesPerLine: as VolumeSourceDTO''s, for this pattern''s lines.'
+        type: number
       count:
         type: integer
       hash:
         type: string
+      hashes:
+        description: |-
+          Hashes: Hash, then the sample's hash under each earlier pattern version,
+          which a rule may still have.
+        items:
+          type: string
+        type: array
       level:
         type: string
       pattern:
         type: string
       perDay:
-        description: 'PerDay: Count over the days of the 7 that had logs.'
+        description: 'PerDay: lines in the last 24 hours, 0 for a pattern that stopped.'
         type: number
       sample:
         type: string
       service:
+        type: string
+      source:
+        description: Source is what a sampling rule for these lines names as their
+          service.
+        type: string
+      usualPerDay:
+        description: |-
+          UsualPerDay: lines a day in the 6 days before, absent when that isn't
+          known (logs stored for less than 2 days, or patterns regrouped since).
+        type: number
+      workload:
+        description: 'Workload, for lines without a service name: their pods'' workload.'
         type: string
     type: object
   logs_core.PatternChangeDTO:
@@ -4353,6 +4466,11 @@ definitions:
         type: number
       sample:
         type: string
+      usual:
+        description: |-
+          Usual: it changes like this at this time on other days too, as a nightly
+          job does. Not told for alerts, which leave such patterns out.
+        type: boolean
     type: object
   logs_core.PatternChangesRequestDTO:
     properties:
@@ -4384,8 +4502,8 @@ definitions:
         type: integer
       changes:
         description: |-
-          Changes: new patterns (most logs first), then spikes (largest ratio
-          first), then drops (largest fall first).
+          Changes: new patterns (most logs first), then spikes (most extra logs
+          first), then drops (most missing logs first).
         items:
           $ref: '#/definitions/logs_core.PatternChangeDTO'
         type: array
@@ -4397,15 +4515,25 @@ definitions:
         type: integer
       dropCount:
         type: integer
+      incomplete:
+        description: |-
+          Incomplete: some of the newest logs couldn't be read, so counts are too
+          low and dropping patterns are left out.
+        type: boolean
       newCount:
         description: 'NewCount, SpikeCount, DropCount: how many patterns changed each
           way, before Limit.'
         type: integer
+      notEnoughHistory:
+        description: |-
+          NotEnoughHistory: the project's logs start too late in Baseline to
+          compare with it, so no pattern is listed.
+        type: boolean
       patternVersionSince:
         description: |-
           PatternVersionSince is set when the baseline reaches back before the
-          current pattern version started: patterns it regrouped are left out of
-          the new and dropped ones (a CountOnly answer counts neither).
+          current pattern version started: patterns it regrouped are compared with
+          what their lines were before, or left out when that can't be told.
         type: string
       spikeCount:
         type: integer
@@ -4416,6 +4544,11 @@ definitions:
         type: string
       count:
         type: integer
+      expected:
+        description: |-
+          Expected: lines the range would hold at the compared window's rate, or
+          at the 7 days' for a pattern without any there.
+        type: number
       hash:
         type: string
       level:
@@ -4439,8 +4572,17 @@ definitions:
         items:
           type: string
         type: array
+      workloads:
+        description: |-
+          Workloads, for a pattern without any service name: the workloads of the
+          pods logging it in the last day of the range (at most 5).
+        items:
+          type: string
+        type: array
       yesterday:
-        description: 'Yesterday: lines in the same window 24 h earlier.'
+        description: |-
+          Yesterday: lines in the compared window (ComparedFrom to ComparedTo),
+          for a range up to a day the same time 24 h earlier.
         type: integer
     type: object
   logs_core.PatternTrendsRequestDTO:
@@ -4465,12 +4607,28 @@ definitions:
         items:
           type: string
         type: array
+      comparedFrom:
+        description: |-
+          ComparedFrom and ComparedTo: the window Yesterday counts, the same time
+          whole days earlier; for a range over 7 days, or a project too young for
+          that, the 7 days before the range.
+        type: string
+      comparedTo:
+        type: string
       distinct:
         type: integer
       dropCount:
         type: integer
+      incomplete:
+        description: 'Incomplete: some of the newest logs couldn''t be read, so counts
+          are too low.'
+        type: boolean
       newCount:
         type: integer
+      notEnoughHistory:
+        description: 'NotEnoughHistory: the project''s logs start too late to tell
+          changes.'
+        type: boolean
       other:
         description: 'Other: lines per bucket of the patterns not listed.'
         items:
@@ -4682,19 +4840,37 @@ definitions:
         items:
           type: string
         type: array
+      incomplete:
+        description: 'Incomplete: some of the newest logs couldn''t be read, so counts
+          are too low.'
+        type: boolean
       levels:
         description: 'Levels: lines per level over the last 7 days.'
         items:
           $ref: '#/definitions/logs_core.VolumeCountDTO'
         type: array
       noisy:
+        description: |-
+          Noisy: the patterns with most lines in the last 24 hours, those that take
+          most storage, and the noisy ones of the week that stopped.
         items:
           $ref: '#/definitions/logs_core.NoisyPatternDTO'
         type: array
+      oldestStored:
+        description: |-
+          OldestStored: the first log still stored. Days before it have no lines
+          because they were deleted, or nothing was sent yet.
+        type: string
       partial:
         type: boolean
       rawBytesPerLine:
         type: number
+      retentionDays:
+        description: 'RetentionDays: how long the project''s logs are kept, 0 for
+          ever.'
+        type: integer
+      serviceCount:
+        type: integer
       services:
         items:
           $ref: '#/definitions/logs_core.VolumeSeriesDTO'
@@ -4705,11 +4881,21 @@ definitions:
         description: 'Today: lines since 00:00 UTC; YesterdaySoFar: lines yesterday
           up to the same time.'
         type: integer
+      topServices:
+        description: 'TopServices: the services with most lines (at most 50), of ServiceCount.'
+        items:
+          $ref: '#/definitions/logs_core.VolumeServiceDTO'
+        type: array
       yesterdaySoFar:
         type: integer
     type: object
   logs_core.VolumeSeriesDTO:
     properties:
+      bytesPerLine:
+        description: |-
+          BytesPerLine is a rough stored size, from the raw size of recent lines
+          and how well the project's logs compress.
+        type: number
       counts:
         items:
           type: integer
@@ -4718,8 +4904,42 @@ definitions:
         type: string
       other:
         type: boolean
+      source:
+        description: |-
+          Source is what a sampling rule names it by (SourceField); "" for the
+          other services together.
+        type: string
       total:
         type: integer
+      workload:
+        type: boolean
+    type: object
+  logs_core.VolumeServiceDTO:
+    properties:
+      bytesPerLine:
+        description: |-
+          BytesPerLine is a rough stored size, from the raw size of recent lines
+          and how well the project's logs compress.
+        type: number
+      last7Days:
+        description: |-
+          Last7Days: lines in the last 7 full days; Previous7Days: in the 7 before
+          them, absent when logs aren't stored that far back.
+        type: integer
+      name:
+        type: string
+      previous7Days:
+        type: integer
+      source:
+        description: |-
+          Source is what a sampling rule names it by (SourceField); "" for the
+          other services together.
+        type: string
+      total:
+        description: 'Total: lines over VolumeResponseDTO.Days.'
+        type: integer
+      workload:
+        type: boolean
     type: object
   logs_livetail.TailRequestDTO:
     properties:
@@ -5641,7 +5861,11 @@ definitions:
         type: boolean
       effort:
         type: string
+      findingCount:
+        type: integer
       findings:
+        description: 'Findings: the first maxActionFindings of them; FindingCount
+          is how many there are.'
         items:
           $ref: '#/definitions/posture.ActionFinding'
         type: array
@@ -6023,10 +6247,30 @@ definitions:
       total:
         type: integer
     type: object
+  posture.Received:
+    properties:
+      applied:
+        type: boolean
+      applying:
+        type: boolean
+      skipped:
+        type: integer
+    type: object
+  posture.ScoreCount:
+    properties:
+      evaluated:
+        type: integer
+      passed:
+        type: integer
+    type: object
   posture.ScorePoint:
     properties:
       day:
         type: string
+      evaluated:
+        type: integer
+      passed:
+        type: integer
       percent:
         type: number
     type: object
@@ -6079,6 +6323,11 @@ definitions:
         $ref: '#/definitions/posture.CoverageCounts'
       lastScanAt:
         type: string
+      notRead:
+        description: |-
+          NotRead: open findings left out of Open and Suppressed, as their connection or account hasn't
+          been read for 30 days.
+        type: integer
       open:
         additionalProperties:
           type: integer
@@ -6109,6 +6358,11 @@ definitions:
         type: integer
       resolved:
         type: integer
+      scoreCounts:
+        additionalProperties:
+          $ref: '#/definitions/posture.ScoreCount'
+        description: 'ScoreCounts: the controls behind Scores.'
+        type: object
       scores:
         additionalProperties:
           format: float64
@@ -6265,6 +6519,30 @@ definitions:
       rate:
         type: number
       service:
+        description: |-
+          Service: a service_name, or the source of logs without one
+          (logs_core.SourceField: "k8s_workload=<name>", "(no service)").
+        type: string
+    type: object
+  projects_models.LogSampleStats:
+    properties:
+      lastMatchedAt:
+        type: string
+      level:
+        type: string
+      matched:
+        description: 'Matched: lines the rule applied to; Removed: those it dropped.'
+        type: integer
+      olderPattern:
+        description: |-
+          OlderPattern: some matched by an earlier pattern version's hash, whose
+          pattern can be wider than the one it is called now.
+        type: boolean
+      pattern:
+        type: string
+      removed:
+        type: integer
+      service:
         type: string
     type: object
   projects_models.Project:
@@ -6369,6 +6647,13 @@ definitions:
         description: 'SampleRules (logs): head sampling at ingest, first match wins.'
         items:
           $ref: '#/definitions/projects_models.LogSampleRule'
+        type: array
+      sampleStats:
+        description: |-
+          SampleStats: what the logs rules removed lately; only read, and null for
+          the other signals or when it couldn't be read.
+        items:
+          $ref: '#/definitions/projects_models.LogSampleStats'
         type: array
       signal:
         type: string
@@ -7526,6 +7811,11 @@ definitions:
         items:
           type: string
         type: array
+      incomplete:
+        description: |-
+          Incomplete: some accounts, regions or calls failed or a limit was
+          reached, so not everything the connection covers was read.
+        type: boolean
       kind:
         description: 'Kind: ScanInventory (also Test access) or ScanHealth.'
         type: string
@@ -7584,6 +7874,15 @@ definitions:
       storageAccount:
         type: string
     type: object
+  spec.CostProgress:
+    properties:
+      connectionId:
+        type: string
+      retired:
+        type: boolean
+      state:
+        type: object
+    type: object
   spec.CostScanInfo:
     properties:
       advice:
@@ -7600,6 +7899,20 @@ definitions:
         type: string
       lastFileAt:
         type: string
+      movedLines:
+        description: |-
+          MovedLines and MovedMicros (per currency): export lines dated outside their billing month,
+          booked on its nearest day.
+        type: integer
+      movedMicros:
+        additionalProperties:
+          format: int64
+          type: integer
+        type: object
+      otherAccounts:
+        description: 'OtherAccounts: accounts in the export that aren''t the connection''s
+          own, left out.'
+        type: integer
       requests:
         description: Requests counts billing API calls (Cost Explorer charges per
           call).
@@ -7818,6 +8131,13 @@ definitions:
       start:
         type: string
     type: object
+  spec.PostureLastRead:
+    properties:
+      connectionId:
+        type: string
+      scannedAt:
+        type: string
+    type: object
   spec.PostureScanInfo:
     properties:
       baseline:
@@ -7890,6 +8210,20 @@ definitions:
         type: integer
       probe:
         $ref: '#/definitions/spec.ProbeInfo'
+      retiredCost:
+        description: |-
+          RetiredCost: connections that stopped reading cost, for the probe to tell
+          their Sites (older probes ignore it).
+        items:
+          $ref: '#/definitions/spec.RetiredCost'
+        type: array
+      retiredPosture:
+        description: |-
+          RetiredPosture: connections that stopped reading security posture, for
+          the probe to tell their Sites (older probes ignore it).
+        items:
+          $ref: '#/definitions/spec.RetiredPosture'
+        type: array
     type: object
   spec.ProbeInfo:
     properties:
@@ -7898,6 +8232,24 @@ definitions:
       location:
         type: string
       name:
+        type: string
+    type: object
+  spec.RetiredCost:
+    properties:
+      connectionId:
+        type: string
+      destinationId:
+        type: string
+    type: object
+  spec.RetiredPosture:
+    properties:
+      connectionId:
+        type: string
+      connectionName:
+        type: string
+      destinationId:
+        type: string
+      provider:
         type: string
     type: object
   spec.RunResult:
@@ -10198,6 +10550,26 @@ definitions:
       rowsRead:
         type: integer
     type: object
+  webanalytics.ComparisonDTO:
+    properties:
+      current:
+        $ref: '#/definitions/webanalytics.TotalsDTO'
+      from:
+        type: string
+      hours:
+        description: |-
+          Hours is how many whole hours each side has (0 for ranges under 2
+          hours); fewer than From to To when some aren't summarised.
+        type: integer
+      previous:
+        $ref: '#/definitions/webanalytics.TotalsDTO'
+      previousFrom:
+        type: string
+      previousTo:
+        type: string
+      to:
+        type: string
+    type: object
   webanalytics.GeoDTO:
     properties:
       attribution:
@@ -10243,6 +10615,17 @@ definitions:
       to:
         type: string
     type: object
+  webanalytics.MergedSourceDTO:
+    properties:
+      identifiedBy:
+        type: string
+      identity:
+        items:
+          $ref: '#/definitions/webanalytics.AttributeDTO'
+        type: array
+      key:
+        type: string
+    type: object
   webanalytics.PanelsDTO:
     properties:
       browsers:
@@ -10250,6 +10633,11 @@ definitions:
           $ref: '#/definitions/webanalytics.RowDTO'
         type: array
       countries:
+        items:
+          $ref: '#/definitions/webanalytics.RowDTO'
+        type: array
+      crawlers:
+        description: Crawlers by name; hours summarised before v1.3.11 have none.
         items:
           $ref: '#/definitions/webanalytics.RowDTO'
         type: array
@@ -10307,6 +10695,8 @@ definitions:
       bucketSeconds:
         description: BucketSeconds is the width of a Series bucket.
         type: integer
+      comparison:
+        $ref: '#/definitions/webanalytics.ComparisonDTO'
       excludeBots:
         type: boolean
       from:
@@ -10328,7 +10718,11 @@ definitions:
       panels:
         $ref: '#/definitions/webanalytics.PanelsDTO'
       previous:
-        $ref: '#/definitions/webanalytics.TotalsDTO'
+        allOf:
+        - $ref: '#/definitions/webanalytics.TotalsDTO'
+        description: |-
+          Previous is the period before, rounded to whole hours; only Comparison
+          tells a change, as Totals has the hour in progress.
       rollups:
         $ref: '#/definitions/webanalytics.RollupInfoDTO'
       selected:
@@ -10343,6 +10737,8 @@ definitions:
         items:
           $ref: '#/definitions/webanalytics.SourceDTO'
         type: array
+      summaries:
+        $ref: '#/definitions/webanalytics.SummariesDTO'
       to:
         type: string
       totals:
@@ -10405,10 +10801,18 @@ definitions:
         $ref: '#/definitions/webanalytics.BuildDTO'
       buildDelayMinutes:
         type: integer
+      buildEnabled:
+        description: |-
+          BuildEnabled is the switch for summarising hours; SummariesUntil is
+          when they stop by themselves unless someone opens the report.
+        type: boolean
       canManage:
         type: boolean
       excludeBots:
         type: boolean
+      failedHours:
+        description: FailedHours couldn't be summarised yet and wait for another try.
+        type: integer
       geo:
         $ref: '#/definitions/webanalytics.GeoDTO'
       geoEnabled:
@@ -10431,9 +10835,23 @@ definitions:
         type: string
       storage:
         $ref: '#/definitions/webanalytics.StorageDTO'
+      summariesUntil:
+        type: string
     type: object
   webanalytics.SourceDTO:
     properties:
+      allFields:
+        additionalProperties:
+          items:
+            type: string
+          type: array
+        description: |-
+          AllFields has every name each field was read from, the most used first,
+          and under "forwarded" those a visitor's address behind a proxy came from.
+        type: object
+      countInTotals:
+        description: 'CountInTotals: counted when no source is picked.'
+        type: boolean
       defaultName:
         type: string
       fields:
@@ -10444,6 +10862,8 @@ definitions:
         type: string
       format:
         type: string
+      hasBytes:
+        type: boolean
       hasDuration:
         type: boolean
       hasReferrer:
@@ -10468,6 +10888,11 @@ definitions:
         type: string
       lastSeen:
         type: string
+      merged:
+        description: Merged says what those sources' logs are identified by.
+        items:
+          $ref: '#/definitions/webanalytics.MergedSourceDTO'
+        type: array
       mergedFrom:
         description: MergedFrom lists the keys of sources merged into this one.
         items:
@@ -10477,6 +10902,11 @@ definitions:
         type: string
       name:
         type: string
+      privateClients:
+        description: |-
+          PrivateClients: most client addresses are private and no forwarded one
+          is logged, so they are a load balancer's, not the visitors'.
+        type: boolean
       requests:
         type: integer
       share:
@@ -10491,12 +10921,26 @@ definitions:
       hours:
         type: integer
     type: object
+  webanalytics.SummariesDTO:
+    properties:
+      enabled:
+        type: boolean
+      started:
+        description: 'Started: opening this report started them (again).'
+        type: boolean
+      until:
+        description: Until is when they stop unless someone opens the report again.
+        type: string
+    type: object
   webanalytics.TotalsDTO:
     properties:
       botRequests:
         type: integer
       bytes:
         type: integer
+      bytesKnown:
+        description: BytesKnown is false when no selected source logs a response size.
+        type: boolean
       durationSources:
         items:
           type: string
@@ -10507,6 +10951,8 @@ definitions:
         type: integer
       p95Ms:
         type: number
+      pageViews:
+        type: integer
       requests:
         type: integer
       visitors:
@@ -10514,6 +10960,8 @@ definitions:
     type: object
   webanalytics.UpdateSettingsDTO:
     properties:
+      buildEnabled:
+        type: boolean
       excludeBots:
         type: boolean
       geoEnabled:
@@ -10531,6 +10979,9 @@ definitions:
     type: object
   webanalytics.UpdateSourceDTO:
     properties:
+      countInTotals:
+        description: CountInTotals nil leaves it as it is.
+        type: boolean
       key:
         type: string
       mergedInto:
@@ -12140,6 +12591,54 @@ paths:
       summary: Existing commitments
       tags:
       - cloud-cost
+  /cloud-cost/connections/{id}:
+    delete:
+      description: 'Project managers. For a connection that was deleted or replaced:
+        its cost, forecasts, anomalies and recommendations in this project go within
+        a few minutes and can''t be brought back; audit-logged'
+      parameters:
+      - description: The cloud connection's ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: The project that holds the data
+        in: query
+        name: projectId
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            additionalProperties:
+              type: boolean
+            type: object
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "404":
+          description: Not Found
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Remove a connection's cost data
+      tags:
+      - cloud-cost
   /cloud-cost/explore:
     post:
       consumes:
@@ -12380,7 +12879,7 @@ paths:
             type: object
       security:
       - BearerAuth: []
-      summary: One resource's open cost recommendations
+      summary: One resource's open and planned cost recommendations
       tags:
       - cloud-cost
   /cloud-cost/sources:
@@ -19563,8 +20062,11 @@ paths:
       description: 'Requests, visitors, status codes and top lists for a range: closed
         hours from hourly rollups (built a few minutes after each hour) merged with
         the current hour read from raw logs. Ranges under 2 hours are read from raw
-        logs. The first report of a project starts its rollups (the last 7 days are
-        backfilled).'
+        logs. A range may end in the past. comparison sets the whole hours of the
+        range against the same hours of the period before (24 hours earlier for 24
+        hours, 7 days for 7), and is null with too few hours. The first report of
+        a project starts its rollups (the last 7 days are backfilled); they stop 30
+        days after the last report.'
       parameters:
       - description: Project ID (UUID format)
         in: path
@@ -19579,7 +20081,7 @@ paths:
         in: query
         name: to
         type: string
-      - description: Comma-separated source keys (default all)
+      - description: Comma-separated source keys (default all that count in totals)
         in: query
         name: sources
         type: string
@@ -19672,7 +20174,8 @@ paths:
       - application/json
       description: Project admins only. Visitor IPs (truncate, hash or full), crawlers
         and static extensions apply to hours summarised afterwards. Sources can be
-        renamed or merged into another. Every change is audit-logged.
+        renamed, merged into another or left out of totals (countInTotals). buildEnabled
+        turns the hourly rollups off or on. Every change is audit-logged.
       parameters:
       - description: Project ID (UUID format)
         in: path
@@ -25837,8 +26340,63 @@ paths:
         "200":
           description: OK
           schema:
-            additionalProperties: true
+            $ref: '#/definitions/cloudstaging.Result'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
             type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "413":
+          description: Request Entity Too Large
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "429":
+          description: Too Many Requests
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      summary: Receive cost recommendations from a probe
+      tags:
+      - cloud-cost
+  /v1/cloud/cost:
+    get:
+      description: 'For obzly-probe: what it saved after its last cost refresh, so
+        another instance goes on from there instead of paying for the same billing
+        API calls again; state is null when nothing is saved'
+      parameters:
+      - description: An API key of the destination project with the cloud scope
+        in: header
+        name: X-API-Key
+        required: true
+        type: string
+      - description: The cloud connection's ID
+        in: query
+        name: connection
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/spec.CostProgress'
         "400":
           description: Bad Request
           schema:
@@ -25863,10 +26421,9 @@ paths:
             additionalProperties:
               type: string
             type: object
-      summary: Receive cost recommendations from a probe
+      summary: How far a connection's cost was read
       tags:
       - cloud-cost
-  /v1/cloud/cost:
     post:
       consumes:
       - application/json
@@ -25885,7 +26442,66 @@ paths:
         "200":
           description: OK
           schema:
-            additionalProperties: true
+            $ref: '#/definitions/cloudstaging.Result'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "413":
+          description: Request Entity Too Large
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "429":
+          description: Too Many Requests
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      summary: Receive a cost batch from a probe
+      tags:
+      - cloud-cost
+    put:
+      consumes:
+      - application/json
+      description: 'For obzly-probe: saves its state after a cost refresh, or with
+        retired says the connection no longer reads cost into this project (its days
+        are then removed where another connection has them too)'
+      parameters:
+      - description: An API key of the destination project with the cloud scope
+        in: header
+        name: X-API-Key
+        required: true
+        type: string
+      - description: The connection and its state
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/spec.CostProgress'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            additionalProperties:
+              type: boolean
             type: object
         "400":
           description: Bad Request
@@ -25911,20 +26527,23 @@ paths:
             additionalProperties:
               type: string
             type: object
-      summary: Receive a cost batch from a probe
+      summary: Save how far a connection's cost was read
       tags:
       - cloud-cost
   /v1/cloud/posture:
-    post:
-      consumes:
-      - application/json
-      description: obzly-probe sends scope runs and findings in chunks (gzip JSON,
-        X-API-Key of the destination project); a batch applies once every chunk has
-        arrived
+    get:
+      description: 'For obzly-probe: another instance that takes the connection over
+        waits for the rest of the interval instead of reading it again; scannedAt
+        is left out when this Site has no refresh of it'
       parameters:
       - description: An API key of the destination project with the cloud scope
         in: header
         name: X-API-Key
+        required: true
+        type: string
+      - description: The cloud connection's ID
+        in: query
+        name: connection
         required: true
         type: string
       produces:
@@ -25933,8 +26552,7 @@ paths:
         "200":
           description: OK
           schema:
-            additionalProperties: true
-            type: object
+            $ref: '#/definitions/spec.PostureLastRead'
         "400":
           description: Bad Request
           schema:
@@ -25949,6 +26567,59 @@ paths:
             type: object
         "403":
           description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "429":
+          description: Too Many Requests
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      summary: When a connection's posture was last read
+      tags:
+      - posture
+    post:
+      consumes:
+      - application/json
+      description: obzly-probe sends scope runs and findings in chunks (gzip JSON,
+        X-API-Key of the destination project); a batch applies once every chunk has
+        arrived. Findings without a control, resource, account, region or source are
+        left out and counted in skipped
+      parameters:
+      - description: An API key of the destination project with the cloud scope
+        in: header
+        name: X-API-Key
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/posture.Received'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "413":
+          description: Request Entity Too Large
           schema:
             additionalProperties:
               type: string

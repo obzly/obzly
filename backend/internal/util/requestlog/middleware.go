@@ -47,7 +47,7 @@ const probeTasksPath = "/api/v1/synthetics/probe/tasks"
 var routinePaths = []string{"/"}
 
 // Middleware logs one structured entry per request, replacing gin.Logger(). Use it with
-// gin.New() plus gin.Recovery(). A visitor's request (IsVisitorPath) is logged
+// gin.New() plus Recovery. A visitor's request (IsVisitorPath) is logged
 // without its address and query.
 func Middleware(log *slog.Logger) gin.HandlerFunc {
 	return func(ctx *gin.Context) {
@@ -57,21 +57,21 @@ func Middleware(log *slog.Logger) gin.HandlerFunc {
 
 		ctx.Next()
 
-		took := time.Since(start)
+		took, status := time.Since(start), Status(ctx)
 		if IsVisitorPath(path) {
-			log.Log(ctx.Request.Context(), visitorLevel(ctx.Writer.Status()), "request",
+			log.Log(ctx.Request.Context(), visitorLevel(status), "request",
 				slog.String("method", ctx.Request.Method),
 				slog.String("path", path),
-				slog.Int("status", ctx.Writer.Status()),
+				slog.Int("status", status),
 				slog.Duration("duration", took),
 			)
 			return
 		}
-		log.Log(ctx.Request.Context(), requestLevel(path, ctx.Writer.Status(), took), "request",
+		log.Log(ctx.Request.Context(), requestLevel(path, status, took), "request",
 			slog.String("method", ctx.Request.Method),
 			slog.String("path", path),
 			slog.String("query", query),
-			slog.Int("status", ctx.Writer.Status()),
+			slog.Int("status", status),
 			slog.Duration("duration", took),
 			slog.String("clientIP", ctx.ClientIP()),
 		)
@@ -90,25 +90,6 @@ func IsVisitorPath(path string) bool {
 		path = "/" + afterSite
 	}
 	return path == "/v1/rum" || strings.HasPrefix(path, "/v1/rum/")
-}
-
-// AbortRecovery ends a request quietly when its handler panics with
-// http.ErrAbortHandler: a reverse proxy does that when the client leaves
-// mid-response, and gin.Recovery logged each one with the request's headers
-// (client IPs, referrers) and a stack trace. Use it inside gin.Recovery().
-func AbortRecovery(log *slog.Logger) gin.HandlerFunc {
-	return func(ctx *gin.Context) {
-		defer func() {
-			if recovered := recover(); recovered != nil {
-				if recovered != http.ErrAbortHandler { //nolint:errorlint // recover() returns the panic value itself
-					panic(recovered)
-				}
-				log.Debug("request aborted: the client left mid-response", "path", ctx.Request.URL.Path)
-				ctx.Abort()
-			}
-		}()
-		ctx.Next()
-	}
 }
 
 // requestLevel is Warn for a server error, Debug for a routine request that

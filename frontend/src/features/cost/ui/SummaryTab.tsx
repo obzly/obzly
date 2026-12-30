@@ -26,7 +26,7 @@ import {
 } from '../../../entity/posture';
 import { useTheme } from '../../../shared/theme';
 import { Card, ChangePill, Donut, KpiTile } from '../../../shared/ui/v2';
-import { mergeActions } from '../../posture/lib/actions';
+import { findingCount, mergeActions } from '../../posture/lib/actions';
 import { scoreColor } from '../../posture/lib/format';
 import {
   SEVERITY_COLOR,
@@ -39,16 +39,21 @@ import type { PostureView } from '../../posture/ui/PostureComponent';
 import {
   KIND_LABEL,
   type SiteRecommendation,
+  doneCounts,
+  doneText,
   mergeCommitments,
   mergeRecommendations,
 } from '../lib/advice';
-import { formatChange, formatMoney, formatMoneyCompact } from '../lib/format';
+import { PROJECTION_NOTE, formatChange, formatMoney, formatMoneyCompact } from '../lib/format';
 import {
   type CostSite,
   type MergedSummary,
   type SiteOutcome,
+  failuresBySite,
   mergeExplore,
   mergeSummary,
+  noneAnswered,
+  settle,
 } from '../lib/merge';
 import { addDays, resolveRange } from '../lib/ranges';
 import { fanOut } from '../lib/sites';
@@ -88,13 +93,17 @@ interface Props {
 
 interface Base {
   summary: MergedSummary;
-  outcomes: SiteOutcome<unknown>[];
+  parts: { name: string; outcomes: SiteOutcome<unknown>[] }[];
+  /** What isn't known, mostly because no Site answered: shown as n/a, never as nothing found. */
+  unknown: Record<
+    'cost' | 'anomalies' | 'recommendations' | 'budgets' | 'posture' | 'actions',
+    boolean
+  >;
   anomalies: CostAnomaly[];
   recommendations: SiteRecommendation[];
   coverage: CommitmentCoverage[];
   budgets: CostBudget[];
   posture: PostureSummary;
-  postureOutcomes: SiteOutcome<unknown>[];
   trends?: TrendsResponse;
   actions: PostureAction[];
 }
@@ -103,7 +112,10 @@ interface ByBasis {
   basis: CostBasis;
   daily: ExploreResponse;
   services: ExploreResponse;
-  servicesBefore: ExploreResponse;
+  /** Both months' services up to the last complete day; undefined when there is none. */
+  compared?: { now: ExploreResponse; before: ExploreResponse };
+  parts: Base['parts'];
+  unknown: Record<'daily' | 'services', boolean>;
 }
 
 const BASIS_STORAGE_KEY = 'obzly-cost-summary-basis';
@@ -115,6 +127,8 @@ const readBasis = (): CostBasis => {
     return 'effective';
   }
 };
+
+const NO_ANSWER = 'Not available: no Site answered';
 
 const Meter = ({
   ratio,
@@ -174,10 +188,10 @@ export const SummaryTab = ({
       ]);
       const summary = mergeSummary(summaries);
       const today = summary.today;
-      const projects = new Map<string, { siteId: string; projectId: string }>();
+      const projects = new Map<string, { site: CostSite; projectId: string }>();
       for (const source of summary.sources) {
         projects.set(`${source.siteId}|${source.projectId}`, {
-          siteId: source.siteId,
+          site: { siteId: source.siteId, siteName: source.siteName },
           projectId: source.projectId,
         });
       }
@@ -187,8 +201,8 @@ export const SummaryTab = ({
           fanOut(sites, (siteId) => costApi.recommendations(siteId, signal)),
           fanOut(sites, (siteId) => costApi.commitments(siteId, signal)),
           Promise.all(
-            [...projects.values()].map(({ siteId, projectId }) =>
-              costApi.budgets(siteId, projectId, signal).catch(() => [] as CostBudget[]),
+            [...projects.values()].map(({ site, projectId }) =>
+              settle(site, () => costApi.budgets(site.siteId, projectId, signal)),
             ),
           ),
           fanOut(sites, (siteId) =>
@@ -205,13 +219,31 @@ export const SummaryTab = ({
       const trendOutcomes = trends.filter((outcome) => outcome.value);
       setBase({
         summary,
-        outcomes: summaries,
+        parts: [
+          { name: 'cost', outcomes: summaries },
+          { name: 'security posture', outcomes: postureOutcomes },
+          { name: 'anomalies', outcomes: anomalies },
+          { name: 'recommendations', outcomes: recommendations },
+          { name: 'commitments', outcomes: commitments },
+          { name: 'budgets', outcomes: budgets },
+          { name: 'posture trends', outcomes: trends },
+          { name: 'posture actions', outcomes: actions },
+        ],
+        unknown: {
+          cost: noneAnswered(summaries),
+          anomalies: noneAnswered(anomalies),
+          recommendations: noneAnswered(recommendations),
+          // The forecast of all Sites against some of their budgets would look over budget. Which
+          // projects have any comes from the summaries.
+          budgets: noneAnswered(summaries) || budgets.some((outcome) => outcome.error),
+          posture: noneAnswered(postureOutcomes),
+          actions: noneAnswered(actions),
+        },
         anomalies: anomalies.flatMap((outcome) => outcome.value ?? []),
         recommendations: mergeRecommendations(recommendations).items,
         coverage: mergeCommitments(commitments).coverage,
-        budgets: budgets.flat(),
+        budgets: budgets.flatMap((outcome) => outcome.value ?? []),
         posture: mergePostureSummary(postureOutcomes),
-        postureOutcomes,
         trends: trendOutcomes.length ? mergeTrends(trendOutcomes) : undefined,
         actions: mergeActions(actions).actions,
       });
@@ -221,6 +253,7 @@ export const SummaryTab = ({
   }, [sites, refresh]);
 
   const today = base?.summary.today;
+  const through = base?.summary.currencies[0]?.compared?.through;
   useEffect(() => {
     if (!today) return;
     const controller = new AbortController();
@@ -246,18 +279,32 @@ export const SummaryTab = ({
     void Promise.all([
       explore(dailyRange(today), 'provider', true),
       explore(resolveRange('mtd', today), 'service', false),
-      explore(sameDaysLastMonth(today), 'service', false),
-    ]).then(([daily, services, servicesBefore]) => {
+      through
+        ? Promise.all([
+            explore({ from: monthStart(today), to: through }, 'service', false),
+            explore(sameDaysLastMonth(through), 'service', false),
+          ])
+        : undefined,
+    ]).then(([daily, services, compared]) => {
       if (signal.aborted) return;
       setByBasis({
         basis,
         daily: mergeExplore(daily),
         services: mergeExplore(services),
-        servicesBefore: mergeExplore(servicesBefore),
+        // Half a comparison would show a service as gone or new.
+        compared:
+          compared && !compared.flat().some((outcome) => outcome.error)
+            ? { now: mergeExplore(compared[0]), before: mergeExplore(compared[1]) }
+            : undefined,
+        parts: [
+          { name: 'daily spend', outcomes: daily },
+          { name: 'top services', outcomes: [...services, ...(compared?.flat() ?? [])] },
+        ],
+        unknown: { daily: noneAnswered(daily), services: noneAnswered(services) },
       });
     });
     return () => controller.abort();
-  }, [sites, today, basis, refresh]);
+  }, [sites, today, through, basis, refresh]);
 
   const currency = base?.summary.currencies[0];
   const estimatedDays = useMemo(
@@ -267,19 +314,21 @@ export const SummaryTab = ({
   const totals = useMemo(
     () =>
       byBasis && currency && today
-        ? basisTotals(byBasis.daily, currency.currency, today, estimatedDays)
+        ? basisTotals(byBasis.daily, currency.currency, today, estimatedDays, through)
         : undefined,
-    [byBasis, currency, today, estimatedDays],
+    [byBasis, currency, today, estimatedDays, through],
   );
 
   if (!base) return <Loading />;
-  const { summary, posture } = base;
+  const { summary, posture, unknown } = base;
+  const failures = failuresBySite([...base.parts, ...(byBasis?.parts ?? [])]);
   const hasCost = summary.sources.length > 0 || summary.currencies.length > 0;
   const hasPosture = posture.standards.length > 0;
+  if (unknown.cost && unknown.posture) return <SiteErrors outcomes={failures} />;
   if (!hasCost && !hasPosture) {
     return (
       <>
-        <SiteErrors outcomes={[...base.outcomes, ...base.postureOutcomes]} />
+        <SiteErrors outcomes={failures} />
         <Empty
           className="py-12"
           description="No cloud data yet. Turn on Cost or Security posture for a cloud connection; the probe delivers the first data within minutes."
@@ -303,15 +352,14 @@ export const SummaryTab = ({
     currency && ready
       ? basisForecast(currency.forecast, currency.monthToDate, ready.monthToDate)
       : undefined;
-  const budget = totalBudget(base.budgets, code);
+  const budget = unknown.budgets ? undefined : totalBudget(base.budgets, code);
   const savings = openSavings(base.recommendations, code);
   const realized = realizedSavings(base.recommendations, code);
+  const done = doneCounts(base.recommendations, code);
   const anomaly = topAnomaly(base.anomalies, code, summary.today);
   const coverage = commitmentCoverage(base.coverage);
   const services =
-    byBasis?.basis === basis
-      ? serviceRows(byBasis.services, byBasis.servicesBefore, code)
-      : undefined;
+    byBasis?.basis === basis ? serviceRows(byBasis.services, byBasis.compared, code) : undefined;
   const standards = standardRows(posture, summary.today);
   const severities = severityChanges(posture, base.trends);
   const openTotal = severities.reduce((sum, row) => sum + row.count, 0);
@@ -328,7 +376,9 @@ export const SummaryTab = ({
   const estimated = (currency?.daily ?? []).filter(
     (day) => day.estimated && day.day >= monthStart(summary.today),
   );
-  const change = ready ? formatChange(ready.monthToDate, ready.sameDaysLastMonth) : '';
+  const compared = ready?.compared;
+  const change = compared ? formatChange(compared.monthToDate, compared.lastMonth) : '';
+  const comparedTo = through ? `last month, up to ${dayjs(through).format('MMM D')}` : '';
   const providerColor = (provider: string, index: number) =>
     provider === 'aws'
       ? chartColors[0]
@@ -347,7 +397,7 @@ export const SummaryTab = ({
 
   return (
     <div className="flex flex-col gap-4">
-      <SiteErrors outcomes={[...base.outcomes, ...base.postureOutcomes]} />
+      <SiteErrors outcomes={failures} />
 
       <div className="flex flex-wrap items-center gap-3">
         <span className="min-w-[240px] flex-1 text-sm text-gray-500 dark:text-gray-400">
@@ -423,11 +473,11 @@ export const SummaryTab = ({
             change
               ? {
                   text: change,
-                  tone: ready!.monthToDate > ready!.sameDaysLastMonth ? 'bad' : 'good',
+                  tone: compared!.monthToDate > compared!.lastMonth ? 'bad' : 'good',
                 }
               : undefined
           }
-          note={change ? `${basisLabel} · vs the same days of last month` : basisLabel}
+          note={change ? `${basisLabel} · vs ${comparedTo}` : basisLabel}
           trend={
             ready && ready.days.length > 1
               ? ready.days.slice(-14).map((day) => day.total)
@@ -456,9 +506,15 @@ export const SummaryTab = ({
                 right={budget.thresholdPercent ? `alert at ${budget.thresholdPercent}%` : undefined}
               />
             ) : forecast === undefined ? (
-              'No provider forecast yet'
+              unknown.cost ? (
+                NO_ANSWER
+              ) : (
+                'Too few complete days to go by yet'
+              )
+            ) : unknown.budgets ? (
+              'Budgets not available from every Site'
             ) : (
-              'No whole-account budget set'
+              `${PROJECTION_NOTE[currency?.forecastMethod ?? 'forecast']}; no whole-account budget`
             )
           }
           color={chartColors[1 % chartColors.length]}
@@ -467,18 +523,27 @@ export const SummaryTab = ({
         <KpiTile
           label="Open savings"
           icon={<BulbOutlined />}
-          value={`${money(savings.total)}/mo`}
-          change={{
-            text: `${savings.count} action${savings.count === 1 ? '' : 's'}`,
-            tone: 'neutral',
-          }}
+          value={unknown.recommendations ? 'n/a' : `${money(savings.total)}/mo`}
+          change={
+            unknown.recommendations
+              ? undefined
+              : {
+                  text: `${savings.count} action${savings.count === 1 ? '' : 's'}`,
+                  tone: 'neutral',
+                }
+          }
           note={
-            [
-              savings.topKind && `${KIND_LABEL[savings.topKind].toLowerCase()} leads`,
-              savings.unknown > 0 && `${savings.unknown} not priced yet`,
-            ]
-              .filter(Boolean)
-              .join(' · ') || 'Open and planned recommendations'
+            unknown.recommendations
+              ? NO_ANSWER
+              : [
+                  'Not started yet',
+                  savings.planned > 0 && `${money(savings.planned)}/mo more is planned`,
+                  savings.topKind && `${KIND_LABEL[savings.topKind].toLowerCase()} leads`,
+                  savings.unknown > 0 && `${savings.unknown} without a figure yet`,
+                  savings.otherCurrency > 0 && `${savings.otherCurrency} in another currency`,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')
           }
           color={chartColors[2 % chartColors.length]}
           onClick={() => onView('recommendations')}
@@ -487,20 +552,21 @@ export const SummaryTab = ({
           label="Realized savings"
           icon={<ToolOutlined />}
           value={realized.measured ? `${money(realized.realized)}/mo` : 'n/a'}
-          change={{
-            text: `${realized.measured} measured`,
-            tone: 'neutral',
-          }}
+          change={
+            unknown.recommendations ? undefined : { text: `${done.done} done`, tone: 'neutral' }
+          }
           note={
-            realized.measured && realized.expected > 0 ? (
+            unknown.recommendations ? (
+              NO_ANSWER
+            ) : realized.measured && realized.expected > 0 ? (
               <Meter
                 ratio={realized.realized / realized.expected}
                 color={status.ok}
-                left={`${Math.round((realized.realized / realized.expected) * 100)}% of what was planned`}
-                right={realized.pending ? `${realized.pending} waiting` : undefined}
+                left={`${Math.round((realized.realized / realized.expected) * 100)}% of what was expected`}
+                right={`${done.measured} of ${done.done} measured`}
               />
-            ) : realized.pending ? (
-              `${realized.pending} done, measured after 14 days`
+            ) : done.done ? (
+              doneText(done)
             ) : (
               'Nothing marked done yet'
             )
@@ -535,7 +601,7 @@ export const SummaryTab = ({
           {!ready ? (
             byBasis ? (
               <div className="py-10 text-center text-sm text-gray-500 dark:text-gray-400">
-                No {code} spend this month
+                {unknown.cost || byBasis.unknown.daily ? NO_ANSWER : `No ${code} spend this month`}
               </div>
             ) : (
               <Loading className="py-10" />
@@ -571,6 +637,8 @@ export const SummaryTab = ({
                         {anomaly.service || 'Whole account'}{' '}
                         {anomaly.subAccountName || anomaly.subAccount} {anomalyRise(anomaly)}
                       </button>
+                    ) : unknown.anomalies ? (
+                      'n/a'
                     ) : (
                       'None open this month'
                     )
@@ -587,14 +655,14 @@ export const SummaryTab = ({
 
         <Card
           title="Top services"
-          subtitle={`Month to date, change vs the same days of last month`}
+          subtitle={`Month to date${byBasis?.compared ? `, change vs ${comparedTo}` : ''}`}
           extra={<LinkButton onClick={onExploreServices}>Explorer</LinkButton>}
         >
           {!services ? (
             <Loading className="py-10" />
           ) : services.length === 0 ? (
             <div className="py-10 text-center text-sm text-gray-500 dark:text-gray-400">
-              No spend this month
+              {unknown.cost || byBasis?.unknown.services ? NO_ANSWER : 'No spend this month'}
             </div>
           ) : (
             <div className="flex flex-col gap-3">
@@ -656,7 +724,7 @@ export const SummaryTab = ({
       >
         {standards.length === 0 ? (
           <div className="py-6 text-center text-sm text-gray-500 dark:text-gray-400">
-            No standard evaluated yet
+            {unknown.posture ? NO_ANSWER : 'No standard evaluated yet'}
           </div>
         ) : (
           <div className="grid grid-cols-[repeat(auto-fit,minmax(240px,1fr))] gap-3">
@@ -740,44 +808,50 @@ export const SummaryTab = ({
             )
           }
         >
-          <div className="flex flex-wrap items-center gap-5">
-            <Donut
-              size={150}
-              label={`${openTotal} open findings: ${severities.map((row) => `${row.count} ${row.severity}`).join(', ')}`}
-              parts={severities
-                .filter((row) => row.count > 0)
-                .map((row) => ({
-                  key: row.severity,
-                  value: row.count,
-                  color: SEVERITY_COLOR[row.severity],
-                }))}
-              center={openTotal.toLocaleString()}
-              centerSub="open"
-            />
-            <span className="flex min-w-[160px] flex-1 flex-col gap-2.5">
-              {severities.map((row) => (
-                <span key={row.severity} className="flex items-center gap-2 text-sm">
-                  <span
-                    className="h-2.5 w-2.5 rounded-full"
-                    style={{ background: SEVERITY_COLOR[row.severity] }}
-                  />
-                  <span className="flex-1 text-gray-700 dark:text-gray-200">
-                    {SEVERITY_LABEL[row.severity]}
-                  </span>
-                  <strong className="font-semibold text-gray-900 dark:text-gray-50">
-                    {row.count}
-                  </strong>
-                  {row.change !== undefined && row.change !== 0 && (
-                    <ChangePill
-                      text={`${row.change > 0 ? '+' : '−'}${Math.abs(row.change)}`}
-                      // More open findings is bad news.
-                      tone={row.change > 0 ? 'bad' : 'good'}
+          {unknown.posture ? (
+            <div className="py-6 text-center text-sm text-gray-500 dark:text-gray-400">
+              {NO_ANSWER}
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center gap-5">
+              <Donut
+                size={150}
+                label={`${openTotal} open findings: ${severities.map((row) => `${row.count} ${row.severity}`).join(', ')}`}
+                parts={severities
+                  .filter((row) => row.count > 0)
+                  .map((row) => ({
+                    key: row.severity,
+                    value: row.count,
+                    color: SEVERITY_COLOR[row.severity],
+                  }))}
+                center={openTotal.toLocaleString()}
+                centerSub="open"
+              />
+              <span className="flex min-w-[160px] flex-1 flex-col gap-2.5">
+                {severities.map((row) => (
+                  <span key={row.severity} className="flex items-center gap-2 text-sm">
+                    <span
+                      className="h-2.5 w-2.5 rounded-full"
+                      style={{ background: SEVERITY_COLOR[row.severity] }}
                     />
-                  )}
-                </span>
-              ))}
-            </span>
-          </div>
+                    <span className="flex-1 text-gray-700 dark:text-gray-200">
+                      {SEVERITY_LABEL[row.severity]}
+                    </span>
+                    <strong className="font-semibold text-gray-900 dark:text-gray-50">
+                      {row.count}
+                    </strong>
+                    {row.change !== undefined && row.change !== 0 && (
+                      <ChangePill
+                        text={`${row.change > 0 ? '+' : '−'}${Math.abs(row.change)}`}
+                        // More open findings is bad news.
+                        tone={row.change > 0 ? 'bad' : 'good'}
+                      />
+                    )}
+                  </span>
+                ))}
+              </span>
+            </div>
+          )}
         </Card>
 
         <Card
@@ -787,7 +861,7 @@ export const SummaryTab = ({
         >
           {actions.length === 0 ? (
             <div className="py-6 text-center text-sm text-gray-500 dark:text-gray-400">
-              Nothing open right now
+              {unknown.recommendations || unknown.actions ? NO_ANSWER : 'Nothing open right now'}
             </div>
           ) : (
             <div className="flex flex-col gap-1">
@@ -942,8 +1016,8 @@ const ActionRow = ({
         .filter(Boolean)
         .join(' · ')
     : [
-        action.item.findings.length
-          ? `closes ${action.item.findings.length} finding${action.item.findings.length === 1 ? '' : 's'}`
+        findingCount(action.item)
+          ? `closes ${findingCount(action.item)} finding${findingCount(action.item) === 1 ? '' : 's'}`
           : action.item.detail,
         action.item.account,
         action.item.connectionName,
@@ -971,7 +1045,13 @@ const ActionRow = ({
       </span>
       <span className="flex min-w-0 flex-1 flex-col">
         <span className="truncate text-sm text-gray-800 dark:text-gray-100">
-          {cost && <ProviderMark provider={action.item.provider} size={14} />} {title}
+          {cost ? (
+            <IconLabel icon={<ProviderMark provider={action.item.provider} size={14} />}>
+              {title}
+            </IconLabel>
+          ) : (
+            title
+          )}
         </span>
         <span className="truncate text-xs text-gray-500 dark:text-gray-400">{sub}</span>
       </span>

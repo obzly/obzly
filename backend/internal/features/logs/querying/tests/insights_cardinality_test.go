@@ -22,7 +22,7 @@ import (
 
 // The Patterns tab over hundreds of patterns: the counts of new, spiking and
 // dropping patterns come from the merge (only the listed patterns come back),
-// and a pattern seen 3 days ago isn't new. Volume & noise over nine services
+// and a pattern seen 3 days ago isn't new but spikes. Volume & noise over nine services
 // keeps the six biggest and sums the rest as other.
 func Test_PatternTrends_OverManyPatterns_CountsEveryChangeExactly(t *testing.T) {
 	router, owner, project, uniqueID := SetupBasicQueryTest(t, "Pattern trends cardinality")
@@ -37,8 +37,8 @@ func Test_PatternTrends_OverManyPatterns_CountsEveryChangeExactly(t *testing.T) 
 	}{
 		{"steady", 200, 3, 3, 0},
 		{"fresh", 300, 5, 0, 0},
-		{"spiky", 100, 10, 2, 0},
-		{"fading", 100, 1, 6, 0},
+		{"spiky", 100, 16, 2, 0},
+		{"fading", 100, 1, 12, 0},
 		{"returning", 100, 5, 0, 2},
 	}
 	services := map[string]int64{}
@@ -62,10 +62,10 @@ func Test_PatternTrends_OverManyPatterns_CountsEveryChangeExactly(t *testing.T) 
 			Limit:     30,
 		}, http.StatusOK, &response)
 
-	assert.Equal(t, int64(200*3+300*5+100*10+100*1+100*5), response.Total)
+	assert.Equal(t, int64(200*3+300*5+100*16+100*1+100*5), response.Total)
 	assert.Equal(t, 800, response.Distinct)
 	assert.Equal(t, 300, response.NewCount, "fresh only: returning patterns had lines 3 days ago")
-	assert.Equal(t, 100, response.SpikeCount)
+	assert.Equal(t, 200, response.SpikeCount, "spiky and returning")
 	assert.Equal(t, 100, response.DropCount)
 	assert.False(t, response.Partial)
 	assert.LessOrEqual(t, len(response.Patterns), 4*30)
@@ -79,7 +79,7 @@ func Test_PatternTrends_OverManyPatterns_CountsEveryChangeExactly(t *testing.T) 
 		case "fading":
 			assert.Equal(t, logs_core.PatternChangeDrop, pattern.Change, pattern.Sample)
 		case "returning":
-			assert.Equal(t, "", pattern.Change, pattern.Sample)
+			assert.Equal(t, logs_core.PatternChangeSpike, pattern.Change, pattern.Sample)
 			assert.Equal(t, int64(2), pattern.PreviousWeek, pattern.Sample)
 		}
 	}
@@ -243,12 +243,23 @@ func Test_PatternTrends_WhenTheWeekReachesBeforeThePatternVersion_LeavesRegroupe
 	t.Cleanup(func() { logs_core.SetPatternVersionSinceForTest(time.Time{}) })
 	now := time.Now().UTC().Truncate(10 * time.Minute)
 	from := now.Add(-time.Hour)
+	order := func(name string) string { return `order placed {"customer":"` + name + `","city":"Contoso"}` }
+	names := []string{"Ada Lovelace", "Grace Hopper", "Alan Turing"}
+	logs_core.StoreUnderPatternVersionForTest(1, func() {
+		before := &insightLogs{uniqueID: uniqueID}
+		for _, name := range names {
+			before.addMessages(from.Add(-3*24*time.Hour), 4, order(name), "checkout")
+		}
+		// submit only waits for recent logs.
+		before.addMessages(now.Add(-100*time.Minute), 1, "older version stored", "checkout")
+		before.submit(t, router, project.ID, owner.Token)
+	})
 	logs := &insightLogs{uniqueID: uniqueID}
 	for i := range 20 {
 		logs.addMessages(from, 5, "event fresh "+letters(i)+" happened", "checkout")
 	}
-	for _, name := range []string{"Ada Lovelace", "Grace Hopper", "Alan Turing"} {
-		logs.addMessages(from, 4, `order placed {"customer":"`+name+`","city":"Contoso"}`, "checkout")
+	for _, name := range names {
+		logs.addMessages(from, 4, order(name), "checkout")
 	}
 	logs.submit(t, router, project.ID, owner.Token)
 

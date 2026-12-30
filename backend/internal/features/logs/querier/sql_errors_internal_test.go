@@ -190,7 +190,7 @@ func Test_ExecuteSQLQuery_WrongTextInTheStatement_IsNotToldToUseTryCast(t *testi
 		assert.Equal(t, hint == tryCastHint, strings.Contains(err.Error(), "use TRY_CAST"), where)
 	}
 
-	for _, advised := range []string{"'2026-01-31 10:00:00'", "now() AT TIME ZONE 'UTC' - INTERVAL 1 HOUR"} {
+	for _, advised := range []string{"'2026-01-31 10:00:00'", "now() - INTERVAL 1 HOUR"} {
 		require.Contains(t, timeLiteralHint, advised)
 		response, err := run("timestamp > " + advised)
 		require.NoError(t, err)

@@ -26,6 +26,7 @@ import {
   queueStorageYaml,
   readerRetryYaml,
 } from './dataSources/otelCollectorCommon';
+import { joinStackTracesYaml } from './dataSources/stackTraces';
 
 export interface KubernetesOtelConfigOptions {
   baseUrl: string;
@@ -60,6 +61,8 @@ export interface KubernetesOtelConfigOptions {
   // Adds a PriorityClass, so that a full node evicts other pods to make room for
   // its collector. Those are the customer's own pods, hence opt-in. Default off.
   priorityClass?: boolean;
+  // Stores a stack trace as one log instead of one per line. Default on.
+  joinStackTraces?: boolean;
 }
 
 export type TaintedNodes = 'none' | 'removing' | 'all';
@@ -183,6 +186,16 @@ const LEVEL_NAMES =
   'trace|debug|verbose|info|information|notice|warn|warning|error|err|crit|critical|alert|emerg|emergency|fatal|panic';
 const LEVEL_NAME_PATTERN = `(?i)^(${LEVEL_NAMES})$`;
 
+// The first line of an error that has no level: its type, or what the runtime
+// prints before it (Python, Go, Java, Rust, PHP). In OTTL's string escapes.
+export const ERROR_LINE_PATTERN =
+  '^([\\\\w.$]*(Error|Exception)(:|\\\\n|$)|Traceback \\\\(most recent call last\\\\):|panic: |fatal error: |' +
+  'Exception in thread |thread .+ panicked at |PHP (Fatal|Parse) error: )';
+
+// A batch of 1000 joined stack traces can pass Obzly's 10 MB a request. Half of
+// that, because Obzly also counts the attributes of every log.
+const JOINED_LOGS_REQUEST_BYTES = 5_000_000;
+
 export function buildKubernetesOtelConfig({
   baseUrl,
   apiKey,
@@ -197,6 +210,7 @@ export function buildKubernetesOtelConfig({
   diskQueueGiB = DEFAULT_DISK_QUEUE_GIB,
   taintedNodes = 'removing',
   priorityClass = false,
+  joinStackTraces = true,
 }: KubernetesOtelConfigOptions): string {
   const trimmedClusterName = clusterName?.trim() ?? '';
   // A YAML double-quoted scalar needs its backslashes and quotes escaped.
@@ -385,7 +399,7 @@ ${readerRetryYaml('        ')}
         include_file_name: false
         operators:
           - type: container
-
+${joinStackTraces ? `${joinStackTracesYaml('          ')}\n` : ''}
       # Accepts OTLP pushed directly from app SDKs running in the cluster
       # (logs, traces, and metrics all share this one receiver).
       otlp:
@@ -452,12 +466,13 @@ ${blankLinesFilterYaml('      ')}
       # format but never sets severity, so every tailed line arrived as
       # info. This fills it in, only when missing (SDK-pushed OTLP logs keep
       # theirs), from: JSON level/severity/lvl keys, klog (I/W/E/F prefix),
-      # logfmt level=, [level] brackets (nginx), then a bare uppercase
-      # ERROR/WARN/... token. Only level names count: "level=GOLD" or a JSON
-      # "severity": "HIGH" is the app's data, not a log level. Obzly normalizes
-      # the aliases (notice, WARNING, crit, ...). Lines with no level stay
-      # info. silent: ignore logs a warning for every line that starts with {
-      # but isn't JSON. Tested on otelcol-contrib 0.162.0 and 0.166.0.
+      # logfmt level=, an error's own first line ("TypeError: ...", "Traceback",
+      # "panic: "), [level] brackets (nginx), a bare uppercase ERROR/WARN/...
+      # token, then the frames of a stack trace.
+      # Only level names count: "level=GOLD" or a JSON "severity": "HIGH" is the
+      # app's data, not a log level. Obzly normalizes the aliases (notice,
+      # WARNING, crit, ...). Lines with no level stay info. silent: ignore logs
+      # a warning for every line that starts with { but isn't JSON. Tested on otelcol-contrib 0.162.0 and 0.166.0.
       transform/severity:
         error_mode: silent
         log_statements:
@@ -476,10 +491,12 @@ ${blankLinesFilterYaml('      ')}
               - set(log.severity_text, "fatal") where log.cache["klog"] == "F"
               - merge_maps(log.cache, ExtractPatterns(log.body, "(?i)\\\\blevel=\\"?(?P<logfmt>${LEVEL_NAMES})\\\\b"), "upsert") where log.severity_text == "" and IsString(log.body)
               - set(log.severity_text, log.cache["logfmt"]) where log.severity_text == "" and IsString(log.cache["logfmt"])
+              - 'set(log.severity_text, "error") where log.severity_text == "" and IsString(log.body) and IsMatch(log.body, "${ERROR_LINE_PATTERN}")'
               - merge_maps(log.cache, ExtractPatterns(log.body, "(?i)\\\\[(?P<bracket>trace|debug|info|notice|warn|warning|error|crit|critical|alert|emerg|fatal)\\\\]"), "upsert") where log.severity_text == "" and IsString(log.body)
               - set(log.severity_text, log.cache["bracket"]) where log.severity_text == "" and IsString(log.cache["bracket"])
               - merge_maps(log.cache, ExtractPatterns(log.body, "\\\\b(?P<token>TRACE|DEBUG|INFO|NOTICE|WARN|WARNING|ERROR|CRITICAL|FATAL|PANIC)\\\\b"), "upsert") where log.severity_text == "" and IsString(log.body)
               - set(log.severity_text, log.cache["token"]) where log.severity_text == "" and IsString(log.cache["token"])
+              - set(log.severity_text, "error") where log.severity_text == "" and IsString(log.body) and IsMatch(log.body, "\\\\n[ \\\\t]+at .*(\\\\)|:\\\\d+)")
       # Cloud/host resource attributes (cloud.*, host.id, host.name, os.type)
       # that Infrastructure reads. Detectors for other clouds return nothing,
       # and the timeout bounds the whole detection. env first so
@@ -522,7 +539,7 @@ ${clusterNameProcessorYAML}${filterProcessorYAML}      # Enriches every record w
         endpoint: "${baseUrl}"
         headers:
           X-API-Key: "\${env:OBZLY_API_KEY}"
-${diskQueueYaml('        ', diskQueueGiB)}
+${diskQueueYaml('        ', diskQueueGiB, { maxRequestBytes: joinStackTraces ? JOINED_LOGS_REQUEST_BYTES : undefined })}
         # Uncomment if this endpoint uses a self-signed/internal CA cert:
         # tls:
         #   insecure_skip_verify: true

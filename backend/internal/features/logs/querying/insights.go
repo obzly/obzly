@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"regexp"
 	"slices"
 	"sort"
@@ -43,9 +44,9 @@ const (
 	// insightGroupLimit: the aggregation's row cap; reaching it marks a
 	// response partial.
 	insightGroupLimit = 10_000
-	// trendNewCandidates: patterns absent 24 h earlier whose previous 7 days
-	// are checked (by an IN filter, not a 7-day count of every pattern);
-	// more mark the response partial and NewCount a lower bound.
+	// trendNewCandidates: patterns absent in the compared window whose
+	// previous 7 days are checked (by an IN filter, not a 7-day count of every
+	// pattern); more mark the response partial and NewCount a lower bound.
 	trendNewCandidates = 2_000
 
 	trendMaxBuckets   = 60
@@ -61,19 +62,19 @@ const (
 
 	explainDefaultMinCount = 20
 	explainMaxFields       = 12
-
-	volumeDefaultDays   = 14
-	volumeMaxDays       = 31
-	volumeTopServices   = 6
-	volumeNoisyPatterns = 10
-	volumeNoisyDays     = 7
+	explainMaxPatterns     = 5
 
 	healthMaxTiles = 150
 	// healthMaxGroups: (group, workload, service) keys read, most lines
 	// first; more mark the map partial.
 	healthMaxGroups = 5_000
 
-	day = 24 * time.Hour
+	day  = 24 * time.Hour
+	week = 7 * day
+
+	// insightIncompleteTTL: an answer that misses logs is asked for again
+	// soon, though not by every caller while the brokers are slow.
+	insightIncompleteTTL = 10 * time.Second
 
 	// An insight slower than this logs each step's time, which tells a slow
 	// view's per-minute counts, raw tail and sample reads apart.
@@ -85,10 +86,9 @@ var (
 		time.Minute, 5 * time.Minute, 15 * time.Minute, 30 * time.Minute, time.Hour,
 		3 * time.Hour, 6 * time.Hour, 12 * time.Hour, day,
 	}
-	errorLevels        = map[string]bool{"error": true, "fatal": true, "critical": true}
-	warnLevels         = map[string]bool{"warn": true, "warning": true}
-	generatedNamePart  = regexp.MustCompile(logs_core.GeneratedNamePartPattern)
-	statefulSetOrdinal = regexp.MustCompile(logs_core.StatefulSetOrdinalPattern)
+	errorLevels       = map[string]bool{"error": true, "fatal": true, "critical": true}
+	warnLevels        = map[string]bool{"warn": true, "warning": true}
+	generatedNamePart = regexp.MustCompile(logs_core.GeneratedNamePartPattern)
 	// explainDimensions: each counted on its own; pods add their ReplicaSet.
 	explainDimensions = []string{
 		"service_name", "k8s_namespace_name", "k8s_container_name", "k8s_pod_name", "level",
@@ -103,9 +103,11 @@ type counter struct {
 	projectID uuid.UUID
 	budget    int64
 	partial   atomic.Bool
-	started   time.Time
-	mu        sync.Mutex
-	steps     []string
+	// incomplete: a count missed some of the newest logs.
+	incomplete atomic.Bool
+	started    time.Time
+	mu         sync.Mutex
+	steps      []string
 }
 
 // insightFlights: one computation per cache key at a time; the Logs page's
@@ -142,7 +144,8 @@ func (s *LogQueryService) ExecutePatternTrends(
 }
 
 // ExecuteExplain lists the field values over-represented in the current
-// range against the baseline.
+// range against the baseline - or, when it holds clearly fewer lines, those
+// that lost the largest share - and the message patterns behind it.
 func (s *LogQueryService) ExecuteExplain(
 	ctx context.Context,
 	projectID uuid.UUID,
@@ -161,34 +164,64 @@ func (s *LogQueryService) ExecuteExplain(
 	}
 	c := s.newCounter(ctx, projectID)
 	defer s.logSlowInsight("explain", c)
+	// Changed messages are read alongside.
+	var changes *logs_core.PatternChangesResponseDTO
+	changesRead, _ := errgroup.WithContext(ctx)
+	changesRead.Go(func() (err error) {
+		changes, err = logs_core.GetLogCoreRepository().ExecutePatternChanges(ctx, projectID,
+			&logs_core.PatternChangesRequestDTO{
+				Query: request.Query, Current: request.Current, Baseline: request.Baseline,
+				MinCount: request.MinCount, Limit: explainMaxPatterns, ScanBudget: c.budget,
+			})
+		return err
+	})
+	defer func() { _ = changesRead.Wait() }()
+
 	// A value's gain: its share of the current lines less its baseline share.
-	gain := "(w0::DOUBLE / NULLIF(t0, 0) - COALESCE(w1::DOUBLE / NULLIF(t1, 0), 0))"
+	gain := "(COALESCE(w0::DOUBLE / NULLIF(t0, 0), 0) - COALESCE(w1::DOUBLE / NULLIF(t1, 0), 0))"
+	current := logs_core.CountWindowDTO{From: *request.Current.From, To: *request.Current.To}
+	baseline := logs_core.CountWindowDTO{From: *request.Baseline.From, To: *request.Baseline.To}
 	counted, err := c.count(&logs_core.GroupWindowsRequestDTO{
 		Query: request.Query, GroupSets: explainDimensions,
-		Windows: []logs_core.CountWindowDTO{
-			{From: *request.Current.From, To: *request.Current.To},
-			{From: *request.Baseline.From, To: *request.Baseline.To},
+		Windows: []logs_core.CountWindowDTO{current, baseline},
+		Selections: []logs_core.GroupSelectionDTO{
+			{
+				Where:     "NOT ends_with(key, chr(31)) AND w0 >= ? AND " + gain + " > 0",
+				WhereArgs: []any{minCount}, OrderBy: gain + " DESC", Limit: explainMaxFields,
+			},
+			{
+				Where:     "NOT ends_with(key, chr(31)) AND w1 >= ? AND " + gain + " < 0",
+				WhereArgs: []any{minCount}, OrderBy: gain + " ASC", Limit: explainMaxFields,
+			},
 		},
-		Selections: []logs_core.GroupSelectionDTO{{
-			Where:     "NOT ends_with(key, chr(31)) AND w0 >= ? AND " + gain + " > 0",
-			WhereArgs: []any{minCount}, OrderBy: gain + " DESC", Limit: explainMaxFields,
-		}},
 	})
 	if err != nil {
 		return nil, err
 	}
 	curTotal, baseTotal := counted.Totals[0], counted.Totals[1]
+	first, err := logs_core.GetLogCoreRepository().FirstLogTime(projectID)
+	if err != nil {
+		return nil, err
+	}
+	scale, enoughHistory := logs_core.BaselineScale(current, baseline, first)
+	compared := logs_core.PatternComparison{Scale: scale}
+	shrank := enoughHistory && !counted.Incomplete && compared.ClearlyLower(curTotal, baseTotal)
 
 	response := &logs_core.ExplainResponseDTO{
 		CurrentTotal: curTotal, BaselineTotal: baseTotal, Fields: []logs_core.ExplainFieldDTO{},
-		Partial: c.partial.Load(),
+		Partial: c.partial.Load(), Incomplete: c.incomplete.Load(), Shrank: shrank,
+		Patterns: []logs_core.PatternChangeDTO{},
 	}
 	type scored struct {
 		field logs_core.ExplainFieldDTO
 		gain  float64
 	}
 	var candidates []scored
-	for _, row := range counted.Selections[0].Rows {
+	rows, direction := counted.Selections[0].Rows, 1.0
+	if shrank {
+		rows, direction = counted.Selections[1].Rows, -1.0
+	}
+	for _, row := range rows {
 		parts := logs_core.SplitGroupKey(row.Key, 2)
 		dimension, err := strconv.Atoi(parts[0])
 		if err != nil || dimension < 0 || dimension >= len(explainDimensions) {
@@ -196,12 +229,14 @@ func (s *LogQueryService) ExecuteExplain(
 		}
 		field := logs_core.ExplainFieldDTO{
 			Field: explainDimensions[dimension], Value: parts[1], Current: row.Counts[0], Baseline: row.Counts[1],
-			CurrentShare: float64(row.Counts[0]) / float64(curTotal),
+		}
+		if curTotal > 0 {
+			field.CurrentShare = float64(field.Current) / float64(curTotal)
 		}
 		if baseTotal > 0 {
 			field.BaselineShare = float64(field.Baseline) / float64(baseTotal)
 		}
-		candidates = append(candidates, scored{field, field.CurrentShare - field.BaselineShare})
+		candidates = append(candidates, scored{field, direction * (field.CurrentShare - field.BaselineShare)})
 	}
 	sort.Slice(candidates, func(i, j int) bool {
 		if candidates[i].gain != candidates[j].gain {
@@ -215,7 +250,34 @@ func (s *LogQueryService) ExecuteExplain(
 	for _, candidate := range candidates {
 		response.Fields = append(response.Fields, candidate.field)
 	}
+	if err := changesRead.Wait(); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		// The fields still answer: reading the messages costs more.
+		s.logger.Warn("failed to read the patterns behind a change", slog.String("error", err.Error()))
+		return response, nil
+	}
+	response.Patterns = explainPatterns(changes.Changes, compared, shrank)
 	return response, nil
+}
+
+// explainPatterns is the changes with the most extra lines or, when lines
+// went missing, the most of those.
+func explainPatterns(
+	changes []logs_core.PatternChangeDTO, compared logs_core.PatternComparison, shrank bool,
+) []logs_core.PatternChangeDTO {
+	picked := []logs_core.PatternChangeDTO{}
+	for _, change := range changes {
+		if (change.Change == logs_core.PatternChangeDrop) == shrank {
+			picked = append(picked, change)
+		}
+	}
+	moved := func(change logs_core.PatternChangeDTO) float64 {
+		return math.Abs(float64(change.Current) - compared.Expected(change.Baseline))
+	}
+	slices.SortStableFunc(picked, func(a, b logs_core.PatternChangeDTO) int { return cmp.Compare(moved(b), moved(a)) })
+	return picked[:min(len(picked), explainMaxPatterns)]
 }
 
 // ExecuteVolume is the Volume & noise tab: lines per day by service, by
@@ -237,9 +299,14 @@ func (s *LogQueryService) ExecuteVolume(
 	return cachedInsight(
 		ctx,
 		s,
-		insightKey("volume", projectID, []any{days, now}),
+		insightKey("volume2", projectID, []any{days, now}),
 		func() (*logs_core.VolumeResponseDTO, error) {
-			return s.volume(ctx, projectID, days, now)
+			response, err := s.volume(ctx, projectID, days, now)
+			if err != nil {
+				return nil, err
+			}
+			response.RetentionDays, err = s.logRetentionDays(projectID)
+			return response, err
 		},
 	)
 }
@@ -278,22 +345,8 @@ func (s *LogQueryService) ExecuteHealthMap(
 	)
 }
 
-// WorkloadOfPod is a pod's workload: its name without the generated parts
-// (Deployment: <name>-<hash>-<suffix>, DaemonSet or Job: <name>-<suffix>,
-// StatefulSet: <name>-<ordinal>).
-func WorkloadOfPod(pod string) string {
-	if generatedNamePart.MatchString(pod) {
-		name := generatedNamePart.ReplaceAllString(pod, "")
-		if generatedNamePart.MatchString(name) {
-			name = generatedNamePart.ReplaceAllString(name, "")
-		}
-		return name
-	}
-	if statefulSetOrdinal.MatchString(pod) {
-		return statefulSetOrdinal.ReplaceAllString(pod, "")
-	}
-	return pod
-}
+// WorkloadOfPod is logs_core.WorkloadOfPod.
+func WorkloadOfPod(pod string) string { return logs_core.WorkloadOfPod(pod) }
 
 // ReplicaSetOfPod is a Deployment pod's ReplicaSet (<name>-<hash>), "" for
 // any other pod.
@@ -327,31 +380,40 @@ func (s *LogQueryService) patternTrends(
 	})
 	defer func() { _ = totalsRead.Wait() }()
 
-	// Each pattern's lines now (w0) and 24 h earlier (w1), compared in the
-	// merge: the biggest, the new candidates, the spiking and the dropping
-	// patterns come back, and how many of each.
+	first, err := logs_core.GetLogCoreRepository().FirstLogTime(projectID)
+	if err != nil {
+		return nil, err
+	}
+	compared := compareTrends(from, end, first)
+
+	// Each pattern's lines now (w0) and in the compared window (w1), compared
+	// in the merge: the biggest, the new candidates, the spiking and the
+	// dropping patterns come back, and how many of each.
 	named := "length(key) > 0"
+	spikes, drops := compared.spikes.Spikes(request.Limit), compared.drops.Drops(request.Limit)
+	spikes.Where, drops.Where = named+" AND "+spikes.Where, named+" AND "+drops.Where
 	counted, err := c.count(&logs_core.GroupWindowsRequestDTO{
 		Query: request.Query, GroupField: hashField,
-		Windows: []logs_core.CountWindowDTO{{From: from, To: end}, {From: from.Add(-day), To: end.Add(-day)}},
+		Windows: []logs_core.CountWindowDTO{{From: from, To: end}, compared.window},
 		Selections: []logs_core.GroupSelectionDTO{
 			{Where: named + " AND w0 > 0", Limit: request.Limit},
 			{
 				Where: named + " AND w1 = 0 AND w0 >= ?", WhereArgs: []any{trendMinCount},
 				Limit: trendNewCandidates,
 			},
-			{
-				Where: named + " AND w1 > 0 AND w0 >= ? AND w0 >= 2 * w1", WhereArgs: []any{trendMinCount},
-				OrderBy: "w0 / w1 DESC", Limit: request.Limit,
-			},
-			{
-				Where: named + " AND w1 >= ? AND 2 * w0 <= w1", WhereArgs: []any{trendMinCount},
-				OrderBy: "w1 DESC", Limit: request.Limit,
-			},
+			spikes, drops,
 		},
 	})
 	if err != nil {
 		return nil, err
+	}
+	if !compared.enoughHistory {
+		counted.Selections[1] = logs_core.GroupSelectionResultDTO{}
+		counted.Selections[2], counted.Selections[3] = counted.Selections[1], counted.Selections[1]
+	}
+	if c.incomplete.Load() {
+		// Rows that can't be read now would look like patterns that stopped.
+		counted.Selections[3] = logs_core.GroupSelectionResultDTO{}
 	}
 	current, yesterday := map[string]int64{}, map[string]int64{}
 	keysOf := func(selection logs_core.GroupSelectionResultDTO) []string {
@@ -366,38 +428,46 @@ func (s *LogQueryService) patternTrends(
 	rising, falling := keysOf(counted.Selections[2]), keysOf(counted.Selections[3])
 
 	// The 7 days before the range, only for the patterns that need it: a
-	// candidate is new only without any line there.
+	// candidate is new only without any line there, and else spikes against
+	// their average.
 	checked := unique(candidates, top, rising, falling)
-	week := map[string]int64{}
+	before := map[string]int64{}
 	if len(checked) > 0 {
 		weekCounts, err := c.count(&logs_core.GroupWindowsRequestDTO{
 			Query: request.Query, GroupField: hashField, Keys: checked,
-			Windows:    []logs_core.CountWindowDTO{{From: from.Add(-7 * day), To: from.Add(-time.Nanosecond)}},
+			Windows:    []logs_core.CountWindowDTO{{From: from.Add(-week), To: from.Add(-time.Nanosecond)}},
 			Selections: []logs_core.GroupSelectionDTO{{Where: "w0 > 0", Limit: len(checked)}},
 		})
 		if err != nil {
 			return nil, err
 		}
 		for _, row := range weekCounts.Selections[0].Rows {
-			week[row.Key] = row.Counts[0]
+			before[row.Key] = row.Counts[0]
 		}
 	}
-	var added []string
+	var added, returned []string
 	for _, hash := range candidates {
-		if week[hash] == 0 {
+		if before[hash] == 0 {
 			added = append(added, hash)
+		} else if compared.change(current[hash], 0, before[hash]) == logs_core.PatternChangeSpike {
+			returned = append(returned, hash)
 		}
 	}
+	rising = append(rising, returned...)
+	extra := func(hash string) float64 {
+		return float64(current[hash]) - compared.expected(yesterday[hash], before[hash])
+	}
+	slices.SortStableFunc(rising, func(a, b string) int { return cmp.Compare(extra(b), extra(a)) })
 	if counted.Selections[1].Truncated() {
 		c.partial.Store(true)
 	}
 	dropCount := int(counted.Selections[3].Matched)
 	// Regrouped by the current pattern version: neither new nor dropping.
 	unchanged := map[string]bool{}
-	since, regrouped := logs_core.PatternBaselineRegrouped(from.Add(-7 * day))
+	since, regrouped := logs_core.PatternBaselineRegrouped(from.Add(-week))
 	if regrouped {
 		keptAdded, keptFalling, err := s.withoutRegroupedPatterns(ctx, projectID, request.Query, added, falling,
-			from, end)
+			from, end, compared.window)
 		if err != nil {
 			return nil, err
 		}
@@ -410,8 +480,9 @@ func (s *LogQueryService) patternTrends(
 	response := &logs_core.PatternTrendsResponseDTO{
 		BucketMs: request.BucketMs, Patterns: []logs_core.PatternTrendDTO{},
 		Total: counted.Totals[0], Distinct: int(counted.Selections[0].Matched),
-		NewCount: len(added), SpikeCount: int(counted.Selections[2].Matched),
-		DropCount: dropCount,
+		NewCount: len(added), SpikeCount: int(counted.Selections[2].Matched) + len(returned),
+		DropCount: dropCount, NotEnoughHistory: !compared.enoughHistory,
+		ComparedFrom: compared.window.From, ComparedTo: compared.window.To.Add(time.Nanosecond),
 	}
 	if regrouped {
 		response.PatternVersionSince = &since
@@ -432,12 +503,15 @@ func (s *LogQueryService) patternTrends(
 	changes := map[string]string{}
 	for _, hash := range listed {
 		if !unchanged[hash] {
-			changes[hash] = trendChange(current[hash], yesterday[hash], week[hash])
+			changes[hash] = compared.change(current[hash], yesterday[hash], before[hash])
+			if changes[hash] == logs_core.PatternChangeDrop && c.incomplete.Load() {
+				changes[hash] = ""
+			}
 		}
 	}
 	if len(listed) == 0 {
 		response.Other = make([]int64, len(response.Buckets))
-		response.Partial = c.partial.Load()
+		response.Partial, response.Incomplete = c.partial.Load(), c.incomplete.Load()
 		return response, nil
 	}
 
@@ -461,10 +535,32 @@ func (s *LogQueryService) patternTrends(
 		if err != nil {
 			return err
 		}
-		found, err := c.samples(&logs_core.PatternSamplesRequestDTO{
-			Query: request.Query, TimeRange: &logs_core.TimeRangeDTO{From: &from, To: &to}, Hashes: hashes,
+		named := map[string]bool{}
+		for _, row := range rows {
+			if parts := logs_core.SplitGroupKey(row.Key, 3); parts[2] != "" {
+				named[parts[0]] = true
+			}
+		}
+		unnamed := slices.DeleteFunc(slices.Clone(hashes), func(hash string) bool { return named[hash] })
+		var found map[string]logs_core.PatternSampleDTO
+		var workloads []logs_core.GroupCountsDTO
+		reads, _ := errgroup.WithContext(ctx)
+		reads.Go(func() (err error) {
+			found, err = c.samples(&logs_core.PatternSamplesRequestDTO{
+				Query: request.Query, TimeRange: &logs_core.TimeRangeDTO{From: &from, To: &to}, Hashes: hashes,
+			})
+			return err
 		})
-		if err != nil {
+		if len(unnamed) > 0 {
+			// Only per-minute counts have the pod: a day of them at most.
+			dayBefore := maxTime(from, to.Add(-day))
+			reads.Go(func() (err error) {
+				workloads, err = c.top(andQuery(request.Query, inCondition(hashField, unnamed)),
+					logs_core.JoinGroupFields(hashField, logs_core.WorkloadField), dayBefore, to, insightGroupLimit)
+				return err
+			})
+		}
+		if err := reads.Wait(); err != nil {
 			return err
 		}
 		mu.Lock()
@@ -473,12 +569,20 @@ func (s *LogQueryService) patternTrends(
 			parts, count := logs_core.SplitGroupKey(row.Key, 3), row.Counts[0]
 			entry := meta[parts[0]]
 			if entry == nil {
-				entry = &patternMeta{levels: map[string]int64{}, services: map[string]int64{}}
+				entry = &patternMeta{
+					levels: map[string]int64{}, services: map[string]int64{}, workloads: map[string]int64{},
+				}
 				meta[parts[0]] = entry
 			}
 			entry.levels[parts[1]] += count
 			if parts[2] != "" {
 				entry.services[parts[2]] += count
+			}
+		}
+		for _, row := range workloads {
+			parts := logs_core.SplitGroupKey(row.Key, 2)
+			if entry := meta[parts[0]]; entry != nil && parts[1] != "" {
+				entry.workloads[parts[1]] += row.Counts[0]
 			}
 		}
 		for hash, sample := range found {
@@ -494,7 +598,7 @@ func (s *LogQueryService) patternTrends(
 		return err
 	})
 	reads.Go(func() error { return describe(present, from, end) })
-	reads.Go(func() error { return describe(absent, from.Add(-day), end.Add(-day)) })
+	reads.Go(func() error { return describe(absent, compared.window.From, compared.window.To) })
 	if err := reads.Wait(); err != nil {
 		return nil, err
 	}
@@ -514,8 +618,9 @@ func (s *LogQueryService) patternTrends(
 
 	for _, hash := range listed {
 		trend := logs_core.PatternTrendDTO{
-			Hash: hash, Count: current[hash], Yesterday: yesterday[hash], PreviousWeek: week[hash],
-			Change: changes[hash], Series: make([]int64, len(response.Buckets)), Services: []string{},
+			Hash: hash, Count: current[hash], Yesterday: yesterday[hash], PreviousWeek: before[hash],
+			Expected: compared.expected(yesterday[hash], before[hash]),
+			Change:   changes[hash], Series: make([]int64, len(response.Buckets)), Services: []string{},
 		}
 		for at, count := range series[hash] {
 			if i, ok := bucketIndex[at]; ok {
@@ -531,26 +636,29 @@ func (s *LogQueryService) patternTrends(
 				trend.Level = level[0]
 			}
 			trend.Services = topKeys(entry.services, trendMaxService)
+			trend.Workloads = topKeys(entry.workloads, trendMaxService)
 		}
 		response.Patterns = append(response.Patterns, trend)
 	}
 	for i := range response.Other {
 		response.Other[i] = max(response.Other[i], 0)
 	}
-	response.Partial = c.partial.Load()
+	response.Partial, response.Incomplete = c.partial.Load(), c.incomplete.Load()
 	return response, nil
 }
 
 type patternMeta struct {
-	levels, services map[string]int64
+	levels, services, workloads map[string]int64
 }
 
 // withoutRegroupedPatterns drops, when the comparison reaches back before the
-// current pattern version, the new patterns it regrouped (described from
-// [from, end]: they had another hash before) and the dropping ones it
-// retired (described from 24 h earlier: their logs now have another hash).
+// current pattern version, the new patterns it regrouped (told by
+// PatternHistoryOf, or by any other hash of their line in [from, end] when
+// that can't be) and the dropping ones it retired (described from the compared
+// window: their logs now have another hash).
 func (s *LogQueryService) withoutRegroupedPatterns(
 	ctx context.Context, projectID uuid.UUID, query *logs_core.QueryNode, added, falling []string, from, end time.Time,
+	compared logs_core.CountWindowDTO,
 ) ([]string, []string, error) {
 	samplesOf := func(hashes []string, from, to time.Time) (map[string]logs_core.PatternSampleDTO, error) {
 		if len(hashes) == 0 {
@@ -561,167 +669,39 @@ func (s *LogQueryService) withoutRegroupedPatterns(
 				Query: query, TimeRange: &logs_core.TimeRangeDTO{From: &from, To: &to}, Hashes: hashes,
 			})
 	}
-	current, err := samplesOf(added, from, end)
+	before, err := samplesOf(falling, compared.From, compared.To)
 	if err != nil {
 		return nil, nil, err
 	}
-	before, err := samplesOf(falling, from.Add(-day), end.Add(-day))
+	falling = slices.DeleteFunc(slices.Clone(falling), func(hash string) bool {
+		sample, ok := before[hash]
+		return ok && logs_core.PatternHash(sample.Sample) != hash
+	})
+	if len(added) == 0 {
+		return added, falling, nil
+	}
+	if _, inRange := logs_core.PatternBaselineRegrouped(from); !inRange {
+		history, err := logs_core.PatternHistoryOf(ctx, logs_core.GetLogCoreRepository(), projectID,
+			&logs_core.PatternHistoryRequest{
+				Query: query, Added: added, Current: logs_core.CountWindowDTO{From: from, To: end},
+				Baseline:   logs_core.CountWindowDTO{From: from.Add(-week), To: from.Add(-time.Nanosecond)},
+				ScanBudget: config.GetEnv().QueryMaxScanBytes,
+			})
+		if err == nil {
+			added = slices.DeleteFunc(slices.Clone(added), func(hash string) bool { return !history.New[hash] })
+			return added, falling, nil
+		}
+		s.logger.Debug("failed to tell regrouped patterns apart", slog.String("error", err.Error()))
+	}
+	current, err := samplesOf(added, from, end)
 	if err != nil {
 		return nil, nil, err
 	}
 	added = slices.DeleteFunc(slices.Clone(added), func(hash string) bool {
 		sample, ok := current[hash]
-		return ok && logs_core.PatternRegrouped(sample.Sample, from.Add(-7*day))
-	})
-	falling = slices.DeleteFunc(slices.Clone(falling), func(hash string) bool {
-		sample, ok := before[hash]
-		return ok && logs_core.PatternHash(sample.Sample) != hash
+		return ok && logs_core.PatternRegrouped(sample.Sample, from.Add(-week))
 	})
 	return added, falling, nil
-}
-
-func (s *LogQueryService) volume(
-	ctx context.Context, projectID uuid.UUID, days int, now time.Time,
-) (*logs_core.VolumeResponseDTO, error) {
-	// The caller clamps already; bound it here too, where the slices are sized.
-	if days < 1 || days > volumeMaxDays {
-		days = volumeDefaultDays
-	}
-	c := s.newCounter(ctx, projectID)
-	defer s.logSlowInsight("volume", c)
-	today := now.Truncate(day)
-	start := today.Add(-time.Duration(days-1) * day)
-	weekAgo := now.Add(-volumeNoisyDays * day)
-	response := &logs_core.VolumeResponseDTO{
-		Services: []logs_core.VolumeSeriesDTO{}, Levels: []logs_core.VolumeCountDTO{},
-		Noisy: []logs_core.NoisyPatternDTO{},
-	}
-	// One window per day: the biggest services' days, and every line's.
-	// Sized by the constant cap, not by days: days comes from the request.
-	windows := make([]logs_core.CountWindowDTO, 0, volumeMaxDays)
-	sums := make([]string, 0, volumeMaxDays)
-	for i := range days {
-		at := start.Add(time.Duration(i) * day)
-		response.Days = append(response.Days, at)
-		windows = append(windows, logs_core.CountWindowDTO{From: at, To: minTime(at.Add(day-time.Nanosecond), now)})
-		sums = append(sums, "w"+strconv.Itoa(i))
-	}
-	// The five reads are independent: run together, the tab waits for the
-	// slowest, not their sum.
-	var perService, soFar, noisy *logs_core.GroupWindowsResponseDTO
-	var levels []logs_core.GroupCountsDTO
-	var stats *logs_core.LogsStatsDTO
-	reads, _ := errgroup.WithContext(ctx)
-	reads.Go(func() (err error) {
-		perService, err = c.count(&logs_core.GroupWindowsRequestDTO{
-			GroupField: "service_name", Windows: windows,
-			Selections: []logs_core.GroupSelectionDTO{
-				{OrderBy: strings.Join(sums, " + ") + " DESC", Limit: volumeTopServices},
-			},
-		})
-		return err
-	})
-	reads.Go(func() (err error) {
-		levels, err = c.top(nil, "level", weekAgo, now, insightGroupLimit)
-		return err
-	})
-	reads.Go(func() (err error) {
-		soFar, err = c.count(&logs_core.GroupWindowsRequestDTO{Windows: []logs_core.CountWindowDTO{
-			{From: today, To: now.Add(-time.Nanosecond)},
-			{From: today.Add(-day), To: now.Add(-day - time.Nanosecond)},
-		}})
-		return err
-	})
-	reads.Go(func() (err error) {
-		stats, err = logs_core.GetLogCoreRepository().GetProjectLogStats(projectID)
-		if err != nil {
-			return fmt.Errorf("failed to read log stats: %w", err)
-		}
-		return nil
-	})
-	reads.Go(func() (err error) {
-		noisy, err = c.count(&logs_core.GroupWindowsRequestDTO{
-			GroupField: logs_core.JoinGroupFields(logs_core.PatternHashField, "service_name", "level"),
-			Windows:    []logs_core.CountWindowDTO{{From: weekAgo, To: now}},
-			Selections: []logs_core.GroupSelectionDTO{
-				{Where: "length(split_part(key, chr(31), 1)) > 0", Limit: volumeNoisyPatterns},
-			},
-		})
-		return err
-	})
-	if err := reads.Wait(); err != nil {
-		return nil, err
-	}
-	perDay := newDayCounts(days)
-	copy(perDay, perService.Totals)
-	other := logs_core.VolumeSeriesDTO{Name: "other", Counts: newDayCounts(days), Other: true}
-	copy(other.Counts, perDay)
-	for _, count := range perDay {
-		other.Total += count
-	}
-	for _, service := range perService.Selections[0].Rows {
-		if service.Key == "" {
-			continue
-		}
-		row := logs_core.VolumeSeriesDTO{Name: service.Key, Counts: newDayCounts(days)}
-		for i, count := range service.Counts {
-			row.Counts[i] = count
-			row.Total += count
-			other.Counts[i] -= count
-		}
-		other.Total -= row.Total
-		response.Services = append(response.Services, row)
-	}
-	if other.Total > 0 {
-		response.Services = append(response.Services, other)
-	}
-
-	for _, level := range levels {
-		response.Levels = append(response.Levels, logs_core.VolumeCountDTO{Name: level.Key, Count: level.Counts[0]})
-	}
-	response.Today, response.YesterdaySoFar = soFar.Totals[0], soFar.Totals[1]
-
-	if stats != nil && stats.TotalLogs > 0 {
-		response.StoredBytes = int64(stats.TotalSizeMB * 1024 * 1024)
-		response.BytesPerLine = stats.TotalSizeMB * 1024 * 1024 / float64(stats.TotalLogs)
-		response.RawBytesPerLine = stats.RawSizeMB * 1024 * 1024 / float64(stats.TotalLogs)
-	}
-
-	activeDays := 0
-	for i := max(days-volumeNoisyDays, 0); i < days; i++ {
-		if perDay[i] > 0 {
-			activeDays++
-		}
-	}
-	activeDays = max(activeDays, 1)
-	var hashes []string
-	seen := map[string]bool{}
-	for _, row := range noisy.Selections[0].Rows {
-		parts := logs_core.SplitGroupKey(row.Key, 3)
-		response.Noisy = append(response.Noisy, logs_core.NoisyPatternDTO{
-			Hash: parts[0], Service: parts[1], Level: parts[2], Count: row.Counts[0],
-			PerDay: float64(row.Counts[0]) / float64(activeDays),
-		})
-		if !seen[parts[0]] {
-			seen[parts[0]] = true
-			hashes = append(hashes, parts[0])
-		}
-	}
-	if len(hashes) > 0 {
-		samples, err := c.samples(&logs_core.PatternSamplesRequestDTO{
-			TimeRange: &logs_core.TimeRangeDTO{From: &weekAgo, To: &now}, Hashes: hashes,
-		})
-		if err != nil {
-			return nil, err
-		}
-		for i := range response.Noisy {
-			if sample, ok := samples[response.Noisy[i].Hash]; ok {
-				response.Noisy[i].Pattern, response.Noisy[i].Sample = sample.Pattern, sample.Sample
-			}
-		}
-	}
-	response.Partial = c.partial.Load()
-	return response, nil
 }
 
 func (s *LogQueryService) healthMap(
@@ -833,7 +813,7 @@ func (s *LogQueryService) healthMap(
 	sort.SliceStable(response.Groups, func(i, j int) bool {
 		return response.Groups[i].Total > response.Groups[j].Total
 	})
-	response.Partial = c.partial.Load()
+	response.Partial, response.Incomplete = c.partial.Load(), c.incomplete.Load()
 	return response, nil
 }
 
@@ -891,7 +871,11 @@ func (s *LogQueryService) newCounter(ctx context.Context, projectID uuid.UUID) *
 func (c *counter) count(request *logs_core.GroupWindowsRequestDTO) (*logs_core.GroupWindowsResponseDTO, error) {
 	request.ScanBudget = c.budget
 	defer c.timed("count "+cmp.Or(request.GroupField, "total"), windowsSpan(request.Windows), time.Now().UTC())
-	return logs_core.GetLogCoreRepository().ExecuteGroupWindows(c.ctx, c.projectID, request)
+	response, err := logs_core.GetLogCoreRepository().ExecuteGroupWindows(c.ctx, c.projectID, request)
+	if err == nil && response.Incomplete {
+		c.incomplete.Store(true)
+	}
+	return response, err
 }
 
 // samples is each of request's patterns' newest line.
@@ -971,9 +955,13 @@ func cachedInsight[T any](
 		if err != nil || s.cache == nil {
 			return response, err
 		}
+		ttl := insightCacheTTL
+		if partly, ok := any(response).(interface{ MissesLogs() bool }); ok && partly.MissesLogs() {
+			ttl = insightIncompleteTTL
+		}
 		if encoded, err := json.Marshal(response); err == nil {
 			if err := s.cache.Do(ctx, s.cache.B().Set().Key(key).Value(string(encoded)).
-				Ex(insightCacheTTL).Build()).Error(); err != nil {
+				Ex(ttl).Build()).Error(); err != nil {
 				s.logger.Warn("failed to cache log insight", slog.String("error", err.Error()))
 			}
 		}
@@ -1032,13 +1020,76 @@ func trendBucket(requestedMs int64, span time.Duration) time.Duration {
 	return trendBucketChoices[len(trendBucketChoices)-1]
 }
 
-func trendChange(current, yesterday, week int64) string {
+// trendComparison is what the Patterns tab holds a range against: an earlier
+// window, and for a pattern without a line there the 7 days before the range.
+type trendComparison struct {
+	window        logs_core.CountWindowDTO
+	spikes, drops logs_core.PatternComparison
+	returned      logs_core.PatternComparison
+	// returnedKnown: the 7 days hold enough of returned's patterns.
+	returnedKnown bool
+	enoughHistory bool
+}
+
+// compareTrends picks the window [from, end] is compared with: the same time
+// whole days earlier, the nearest that doesn't overlap it. For a range over 7
+// days, or when the project's first log is too late for that, it is the 7 days
+// before the range, scaled to its length.
+func compareTrends(from, end, first time.Time) trendComparison {
+	current := logs_core.CountWindowDTO{From: from, To: end}
+	before := logs_core.CountWindowDTO{From: from.Add(-week), To: from.Add(-time.Nanosecond)}
+	shift := (end.Sub(from) + day - 1).Truncate(day)
+	compared := trendComparison{window: logs_core.CountWindowDTO{From: from.Add(-shift), To: end.Add(-shift)}}
+	scale, ok := 1.0, false
+	if shift <= week {
+		scale, ok = logs_core.BaselineScale(current, compared.window, first)
+	}
+	if !ok {
+		compared.window = before
+		scale, ok = logs_core.BaselineScale(current, before, first)
+	}
+	compared.enoughHistory = ok
+	compared.drops = logs_core.PatternComparison{Scale: scale, MinCount: trendMinCount}
+	compared.spikes = compared.drops
+
+	// A pattern the current version regrouped has lines only since then, so
+	// they are held against that part of the time.
+	since, regrouped := logs_core.PatternBaselineRegrouped(before.From)
+	if regrouped && since.After(first) {
+		first = since
+		if since.After(compared.window.From) && since.Before(compared.window.To) {
+			compared.spikes.Scale = float64(end.Sub(from)) / float64(compared.window.To.Sub(since))
+		}
+	}
+	compared.returned = logs_core.PatternComparison{MinCount: trendMinCount}
+	compared.returned.Scale, compared.returnedKnown = logs_core.BaselineScale(current, before, first)
+	return compared
+}
+
+// expected is the lines a pattern would have if nothing had changed.
+func (c trendComparison) expected(earlier, before int64) float64 {
 	switch {
-	case yesterday == 0 && week == 0 && current >= trendMinCount:
-		return logs_core.PatternChangeNew
-	case yesterday > 0 && current >= trendMinCount && current >= 2*yesterday:
+	case !c.enoughHistory:
+		return 0
+	case earlier > 0:
+		return c.drops.Expected(earlier)
+	case c.returnedKnown:
+		return c.returned.Expected(before)
+	}
+	return 0
+}
+
+func (c trendComparison) change(current, earlier, before int64) string {
+	switch {
+	case !c.enoughHistory:
+	case before == 0 && earlier == 0:
+		if current >= trendMinCount {
+			return logs_core.PatternChangeNew
+		}
+	case earlier > 0 && c.spikes.Spiked(current, earlier),
+		earlier == 0 && c.returnedKnown && c.returned.Spiked(current, before):
 		return logs_core.PatternChangeSpike
-	case yesterday >= trendMinCount && 2*current <= yesterday:
+	case earlier > 0 && c.drops.Dropped(current, earlier):
 		return logs_core.PatternChangeDrop
 	}
 	return ""
@@ -1101,6 +1152,13 @@ func mapKeys(set map[string]bool) []string {
 	return keys
 }
 
+func maxTime(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
 func minTime(a, b time.Time) time.Time {
 	if a.Before(b) {
 		return a
@@ -1132,9 +1190,6 @@ func clampInt(value, fallback, maximum int) int {
 
 // newDayCounts allocates the fixed maximum and slices it, so the request never sizes an
 // allocation; volume has already bounded days to 1..volumeMaxDays.
-func newDayCounts(days int) []int64 {
-	return make([]int64, volumeMaxDays)[:days]
-}
 
 func (c *counter) timed(name string, span time.Duration, started time.Time) {
 	c.mu.Lock()

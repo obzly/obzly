@@ -88,6 +88,16 @@ export const kubernetesDataSource: DataSourceDefinition = {
         'and other dedicated nodes, but not Windows, Fargate or virtual nodes.',
     },
     {
+      key: 'joinStackTraces',
+      label: 'Join stack traces',
+      type: 'checkbox',
+      defaultValue: 'yes',
+      helpText:
+        'Stores a stack trace (Java, Python, Node.js, Go, .NET, PHP) as one log instead of one per ' +
+        'line, so it counts once and has the right level. A log then arrives a second or two later. ' +
+        'Lines of different containers are never joined.',
+    },
+    {
       key: 'priorityClass',
       label: 'Make room on full nodes',
       type: 'checkbox',
@@ -146,6 +156,7 @@ export const kubernetesDataSource: DataSourceDefinition = {
       diskQueueGiB: diskQueueGiB(fieldValues.diskQueueGiB),
       taintedNodes: fieldValues.taintedNodes as TaintedNodes | undefined,
       priorityClass: fieldValues.priorityClass === 'yes',
+      joinStackTraces: fieldValues.joinStackTraces !== 'no',
     }),
     instructions:
       `Apply with: kubectl apply -f obzly-otel-collector.yaml. Point in-cluster apps at ` +

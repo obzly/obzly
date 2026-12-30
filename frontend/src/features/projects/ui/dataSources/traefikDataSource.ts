@@ -66,9 +66,9 @@ ${readerRetryYaml('    ')}
           layout: '%Y-%m-%dT%H:%M:%S%z'
       - type: severity_parser
         parse_from: attributes.DownstreamStatus
+        overwrite_text: true
         mapping:
-          info: 2xx
-          info2: 3xx
+          info: [2xx, 3xx]
           warn: 4xx
           error: 5xx
 

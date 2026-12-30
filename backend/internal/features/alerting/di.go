@@ -10,7 +10,10 @@ import (
 
 var alertRepository = &repository{}
 
-var evaluator = &Evaluator{alertRepository, logger.GetLogger(), func() time.Time { return time.Now().UTC() }}
+// Rows still waiting in JetStream are wired by main (UsePendingRows).
+var evaluator = &Evaluator{
+	alertRepository, logger.GetLogger(), func() time.Time { return time.Now().UTC() }, nil, 0, nil,
+}
 
 var dispatcher = &Dispatcher{
 	alertRepository,

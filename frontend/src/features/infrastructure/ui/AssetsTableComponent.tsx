@@ -553,6 +553,7 @@ export const AssetsTableComponent = ({
           onSearch={(value) => setSearch(value.trim())}
         />
         <Segmented<HealthFilter>
+          className="max-w-full overflow-x-auto"
           value={health}
           onChange={setHealth}
           options={HEALTH_FILTERS.map((value) => ({

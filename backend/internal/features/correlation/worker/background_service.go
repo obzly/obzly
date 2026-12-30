@@ -26,7 +26,8 @@
 // A synthetic monitor's failed runs are logs of the probe, not of a service:
 // they make incidents of the monitor, apart from every service's.
 //
-// Projects run on a pool of correlationWorkers; a project with no logs or
+// Projects run on a pool of correlationWorkers (one at a time, and not beside
+// merges, on a worker too small for more: segments.MergeTurns); a project with no logs or
 // spans since its watermark is skipped (ProjectsToScan). After them, the
 // incidents gone quiet are ended, except those of projects scanned only up to
 // some time ago (scanBehind).
@@ -54,8 +55,10 @@ import (
 	logs_core "obzly/internal/features/logs/core"
 	projects_services "obzly/internal/features/projects/services"
 	spans_core "obzly/internal/features/spans/core"
+	"obzly/internal/storage/segments"
 	"obzly/internal/synthetics/report"
 	"obzly/internal/util/leaderlock"
+	"obzly/internal/util/recovery"
 
 	"github.com/google/uuid"
 	"github.com/valkey-io/valkey-go"
@@ -102,6 +105,10 @@ const (
 
 	// correlationWorkers: projects scanned at once.
 	correlationWorkers = 4
+
+	// mergeWait: how long a pass waits for running merges in all, where a scan
+	// and a merge don't fit in memory together.
+	mergeWait = 30 * time.Second
 
 	// idleSlack: how far before its watermark a project's received logs or
 	// spans still make it worth a scan (ingestion sources move last_seen in
@@ -258,13 +265,23 @@ func (s *CorrelationBackgroundService) correlateProjects(
 	var mu sync.Mutex
 	failures := 0
 	scope.Behind = map[uuid.UUID]time.Time{}
+	turns := segments.NewMergeTurns(mergeWait)
 	work := make(chan uuid.UUID)
 	var wg sync.WaitGroup
 	for range correlationWorkers {
 		wg.Go(func() {
 			for projectID := range work {
-				through, err := s.correlateProject(projectID)
-				if err != nil {
+				var through time.Time
+				err := recovery.Error(s.logger, "correlation", func() (err error) {
+					turns.Run(ctx, func() {
+						if err = ctx.Err(); err != nil {
+							return // the lock was lost while it waited: the new leader scans it
+						}
+						through, err = s.correlateProject(projectID)
+					})
+					return err
+				})
+				if err != nil && ctx.Err() == nil {
 					s.logger.Error("Failed to correlate signals for project",
 						slog.String("projectId", projectID.String()),
 						slog.String("error", err.Error()))

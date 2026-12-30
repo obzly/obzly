@@ -267,7 +267,7 @@ export const FieldSidebarComponent = ({
   return (
     <aside
       aria-labelledby="log-fields-title"
-      className="w-64 shrink-0 overflow-y-auto rounded-2xl border border-gray-200 bg-white p-3 dark:border-gray-700 dark:bg-gray-800"
+      className="w-64 shrink-0 overflow-y-auto rounded-2xl border border-gray-200 bg-white p-3 max-[820px]:max-h-64 max-[820px]:w-full dark:border-gray-700 dark:bg-gray-800"
     >
       <div className="flex items-start justify-between gap-2 px-1 pb-2">
         <div className="min-w-0">

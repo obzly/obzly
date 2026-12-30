@@ -10,7 +10,11 @@ import { App, Button, Popconfirm, Select, Table, Tag, Tooltip } from 'antd';
 import dayjs from 'dayjs';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-import { type CloudConnection, cloudConnectionsApi } from '../../../entity/cloud';
+import {
+  type CloudConnection,
+  type CostScanInfo,
+  cloudConnectionsApi,
+} from '../../../entity/cloud';
 import { type Destination, type Probe, syntheticsApi } from '../../../entity/synthetics';
 import { lazyComponent } from '../../../shared/ui/lazyComponent';
 import { Card } from '../../../shared/ui/v2';
@@ -55,6 +59,15 @@ const POSTURE_SOURCE_LABEL: Record<string, string> = {
   auto: 'Automatic',
   native: 'Native only',
   baseline: 'Baseline only',
+};
+
+/** Export lines the probe booked on another day, e.g. "3 export lines (USD 12.00) dated outside…". */
+const movedCost = (cost: CostScanInfo): string => {
+  if (!cost.movedLines) return '';
+  const amounts = Object.entries(cost.movedMicros ?? {})
+    .map(([currency, micros]) => `${currency} ${(micros / 1e6).toFixed(2)}`)
+    .join(', ');
+  return `${cost.movedLines} export line${cost.movedLines === 1 ? '' : 's'}${amounts && ` (${amounts})`} dated outside their billing month, counted on its nearest day`;
 };
 
 const COST_SOURCE_LABEL: Record<string, string> = {
@@ -115,7 +128,21 @@ const statusOf = (
       detail: 'No scan reported for three intervals',
     };
   }
-  return { color: HEALTH_COLOR.healthy, label: 'Scanning', detail: throttling(connection) };
+  const incomplete = [connection.status.scan, connection.status.health].find(
+    (each) => each?.incomplete,
+  );
+  if (incomplete) {
+    return {
+      color: HEALTH_COLOR.warning,
+      label: 'Partly scanned',
+      detail: `Not everything could be read. ${incomplete.errors?.[0] ?? ''}`,
+    };
+  }
+  // An ok use's message is a note, e.g. the regions the AWS Organization blocks.
+  const detail = [connection.status.scan?.uses.inventory?.message, throttling(connection)]
+    .filter(Boolean)
+    .join('. ');
+  return { color: HEALTH_COLOR.healthy, label: 'Scanning', detail: detail || undefined };
 };
 
 export const CloudConnectionsComponent = ({ canManage, onManage }: Props) => {
@@ -189,8 +216,8 @@ export const CloudConnectionsComponent = ({ canManage, onManage }: Props) => {
         <span className="max-w-3xl flex-1 text-sm text-gray-500 dark:text-gray-400">
           Read-only access to AWS accounts and Azure subscriptions. A probe group scans each one and
           its resources join Assets, linked to what the agents report. Obzly stores only
-          identifiers, never cloud keys; the same connection reads cost for the Cost tab, and will
-          serve posture later.
+          identifiers, never cloud keys; the same connection reads cost for Cost and security
+          findings for Posture.
         </span>
         <Button icon={<ReloadOutlined />} onClick={() => void load()}>
           Refresh
@@ -364,6 +391,10 @@ export const CloudConnectionsComponent = ({ canManage, onManage }: Props) => {
                           last.finalThrough && `final through ${last.finalThrough}`,
                           last.requests ? `${last.requests} billing API calls` : '',
                           last.lastFile && `latest export file ${last.lastFile}`,
+                          last.otherAccounts
+                            ? `the export also holds ${last.otherAccounts} other account${last.otherAccounts === 1 ? '' : 's'}, left out because this connection reads its own cost only`
+                            : '',
+                          movedCost(last),
                         ]
                           .filter(Boolean)
                           .join('; ')}
@@ -401,7 +432,8 @@ export const CloudConnectionsComponent = ({ canManage, onManage }: Props) => {
                           .filter(Boolean)
                           .join('; ')}
                       >
-                        {info.findings} findings, {dayjs(last.startedAt).fromNow()}
+                        {info.findings} finding{info.findings === 1 ? '' : 's'},{' '}
+                        {dayjs(last.startedAt).fromNow()}
                       </Tooltip>
                     ) : (
                       'Not refreshed yet'

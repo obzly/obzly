@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"obzly/internal/features/alerting"
+	"obzly/internal/storage"
 	"obzly/internal/synthetics/spec"
 	test_utils "obzly/internal/util/testing"
 )
@@ -93,6 +94,57 @@ func Test_Advice_RecommendationsKeepTheirStatus_DoneIsDetected_AndRealizedSaving
 	back := item(t, f.recommendations(t), "co:ec2:"+instanceARN)
 	assert.Equal(t, statusOpen, back.Status)
 	assert.Nil(t, back.RealizedMonthly)
+}
+
+func Test_RealizedSavings_ADeletedResource_SavesAllItCost_AndWithoutAnExportNothingIsMeasured(t *testing.T) {
+	done := testNow.AddDate(0, 0, -20)
+	for _, test := range []struct {
+		name     string
+		source   string
+		lastDay  time.Time
+		realized *float64
+	}{
+		{"deleted", spec.CostSourceExport, testNow.AddDate(0, 0, -1), new(304.38)},
+		{"API only", spec.CostSourceAPI, testNow.AddDate(0, 0, -1), nil},
+		{"the export stopped too", spec.CostSourceExport, done.AddDate(0, 0, 2), nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newFixture(t, "Cost realized")
+			connection := uuid.New()
+			var rows []spec.CostRow
+			for day := testNow.AddDate(0, 0, -45); !day.After(test.lastDay); day = day.AddDate(0, 0, 1) {
+				rows = append(rows, resourceRow(day, "i-0fabrikam0000001", 1_000_000))
+				// The day it was deleted still costs something.
+				if !utcDay(day).After(utcDay(done)) {
+					rows = append(rows, resourceRow(day, "vol-0a1", 10_000_000))
+				}
+			}
+			if test.source == spec.CostSourceAPI {
+				for i := range rows {
+					rows[i].Resource = ""
+				}
+			}
+			f.send(t, f.apiKey, batch(connection, test.source, rows[0].Day, rows[len(rows)-1].Day, rows...),
+				http.StatusOK)
+			f.sendAdvice(t, adviceBatch(connection, done.AddDate(0, 0, -5), allOK(), volumeRec()), http.StatusOK)
+			f.sendAdvice(t, adviceBatch(connection, done, allOK()), http.StatusOK)
+
+			require.NoError(t, f.service.realizeSavings(context.Background(), testNow))
+
+			var state recommendationState
+			require.NoError(t, storage.GetDb().Where("project_id = ?", f.project).First(&state).Error)
+			assert.Equal(t, statusDone, state.Status)
+			if test.realized == nil {
+				assert.Nil(t, state.MeasuredAt)
+				require.NotNil(t, state.MeasureAfter)
+				assert.WithinDuration(t, testNow.Add(realizeRetryEvery), *state.MeasureAfter, time.Minute,
+					"tried again in a day, not every hour")
+			} else {
+				assert.NotNil(t, state.MeasuredAt)
+			}
+			assert.Equal(t, test.realized, state.RealizedMonthly)
+		})
+	}
 }
 
 func Test_Advice_CommitmentsAreFlagged_TheyAlert_AndThePlannerCountsRightsizingFirst(t *testing.T) {

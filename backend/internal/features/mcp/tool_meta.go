@@ -177,8 +177,12 @@ var toolMetas = map[string]toolMeta{
 	}, compactLogFields)))},
 
 	"cost_summary": {"Cloud cost summary", output(jsonSchema{
-		"today": text(""), "currencies": listField("Per currency: month to date, forecast, last month, 90 days"),
-		"sources": listField("Cost sources and their freshness"), "openAnomalies": number(""),
+		"today": text(""),
+		"currencies": listField(
+			"Per currency: month to date, forecast, last month, compared, 90 days",
+		),
+		"sources":       listField("Cost sources and their freshness"),
+		"openAnomalies": number(""),
 	})},
 	"cost_explore": {"Explore cloud cost", output(jsonSchema{
 		"periods":    listField("Periods, with whether each has data"),
@@ -186,7 +190,9 @@ var toolMetas = map[string]toolMeta{
 	})},
 	"cost_anomalies": {"Cloud cost anomalies", output(jsonSchema{"result": listField("Anomalies, newest first")})},
 	"cost_budgets": {"Cloud cost budgets", output(jsonSchema{
-		"result": listField("Budgets with spent, projected, percent, status and method"),
+		"result": listField(
+			"Budgets with spent, projected, percent, status, coverage",
+		),
 	})},
 	"cost_recommendations": {"Cloud cost recommendations", pagedOutput(jsonSchema{
 		"recommendations":    listField("Recommendations, largest savings first"),
@@ -252,29 +258,40 @@ var toolMetas = map[string]toolMeta{
 		"window": windowField,
 		"patterns": arrayOf("Patterns", objectOf("", jsonSchema{
 			"hash": text("Filter with pattern_hash=<hash>"), "pattern": text(""), "sample": text(""),
-			"level": text(""), "services": anyValue(""), "count": number(""), "yesterday": number(""),
-			"previousWeek": number(""), "change": anyValue("new, spike, drop or none"),
+			"level": text(""), "services": anyValue(""), "workloads": anyValue(""),
+			"count": number(""), "yesterday": number(""),
+			"previousWeek": number(""), "expected": number("Lines if nothing changed"),
+			"change": anyValue("new, spike, drop or none"),
 			"series": listField("Lines per bucket (includeSeries)"),
 		})),
 		"totalLines": number(""), "distinctPatterns": number(""), "newCount": number(""),
 		"spikeCount": number(""), "dropCount": number(""), "partial": boolean(""), "filterHint": text(""),
-		"bucketMs": number(""), "buckets": listField(""), "other": anyValue(""),
+		"incomplete":   boolean("Newest logs unread: counts too low"),
+		"comparedFrom": text("The window yesterday counts"), "comparedTo": text(""),
+		"notEnoughHistory": boolean("Too few earlier logs to compare"),
+		"bucketMs":         number(""), "buckets": listField(""), "other": anyValue(""),
 	})},
 	"explain_logs": {"Explain logs", listOutput(jsonSchema{
 		"window": windowField, "baseline": windowField,
-		"fields":       listField("Field values, largest share gain first"),
+		"fields":       listField("Field values, largest share gain (when shrank, loss) first"),
+		"patterns":     listField("Patterns that gained (when shrank, lost) most lines"),
+		"shrank":       boolean("Clearly fewer logs than the baseline"),
 		"currentTotal": number(""), "baselineTotal": number(""), "partial": boolean(""),
+		"incomplete": boolean(""),
 	})},
 	"log_volume": {"Log volume", listOutput(jsonSchema{
 		"services": listField("Lines per UTC day by service"), "days": listField("The UTC days"),
+		"topServices": listField(""), "serviceCount": number(""),
+		"oldestStored": anyValue(""), "retentionDays": number(""),
 		"levels7d": anyValue("Lines per level over 7 days"), "today": anyValue(""),
 		"yesterdaySoFar": anyValue(""), "bytesPerLine": anyValue(""), "rawBytesPerLine": anyValue(""),
-		"storedBytes": anyValue(""), "noisyPatterns": listField("Noisiest patterns per service and level"),
-		"partial": boolean(""),
+		"storedBytes": anyValue(""), "noisyPatterns": listField("perDay: last 24 h"),
+		"partial": boolean(""), "incomplete": boolean(""),
 	})},
 	"log_health_map": {"Log health map", listOutput(jsonSchema{
 		"window": windowField, "groups": listField("Tiles, biggest first: lines, errors, warnings, 24 h earlier"),
 		"groupBy": text(""), "hiddenTiles": number(""), "partial": boolean(""),
+		"incomplete": boolean(""),
 	})},
 	"query_dashboard_panel": {"Query dashboard panel", listOutput(jsonSchema{
 		"uiUrl":  uiURL,
@@ -335,6 +352,9 @@ var toolMetas = map[string]toolMeta{
 		"rollups": anyValue(""), "live": anyValue(""), "sources": listField(""), "hosts": anyValue(""),
 		"top": anyValue("Top lists by name"), "ipMode": text(""), "excludeBots": boolean(""),
 		"geoAvailable": anyValue(""),
+		"comparison":   anyValue("Whole hours: current, previous; or \"no data\""),
+		"summaries":    anyValue("Hourly: enabled, until, started by this report"),
+		"note":         text(""),
 	})},
 	"rum_apps": {"Web apps (RUM)", listOutput(jsonSchema{
 		"apps":            listField("Allowed sites, sampleRate, limits, lastEventAt, events, bytes and refused today"),

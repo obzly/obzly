@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -288,6 +289,34 @@ func Test_Loop_StoppedMidRun_TheRunFinishesAndItsResultIsKept(t *testing.T) {
 	require.Len(t, agent.sender.pending["d"].results, 1)
 	require.Equal(t, spec.StatusUp, agent.sender.pending["d"].results[0].Status)
 	require.Equal(t, spec.MinIntervalSeconds, agent.sender.pending["d"].results[0].IntervalSeconds)
+}
+
+func Test_Loop_AndRunTask_WhenACheckPanics_FreeTheirSlotAndTheProbeGoesOn(t *testing.T) {
+	agent := testProbe(t)
+	agent.policy = func(net.IP) error { panic("a bug in a check") }
+	tcp := spec.ProbeCheck{ID: "c1", IntervalSeconds: spec.MinIntervalSeconds, Definition: spec.Definition{
+		Type: spec.TypeTCP, Target: "127.0.0.1:9", TimeoutSeconds: 2,
+	}}
+
+	agent.runTask(context.Background(), spec.Task{ID: "t1", Check: tcp})
+	require.Empty(t, agent.testSlots)
+
+	for i := 0; ; i++ {
+		tcp.ID = fmt.Sprintf("check-%d", i)
+		wait := time.Until(nextRun(time.Now(), tcp.ID, spec.MinIntervalSeconds*time.Second))
+		if wait > 100*time.Millisecond && wait < time.Second {
+			break
+		}
+	}
+	var logged bytes.Buffer
+	agent.log = slog.New(slog.NewTextHandler(&logged, nil))
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	agent.loop(ctx, tcp, spec.Destination{ID: "d"}, spec.ProbeInfo{})
+	require.Contains(t, logged.String(), "Background work panicked")
+	require.Empty(t, agent.slots)
+	require.Zero(t, agent.running.Load())
+	require.Empty(t, agent.sender.pending)
 }
 
 func testSender(site *httptest.Server) *sender {

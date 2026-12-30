@@ -23,6 +23,7 @@ import (
 	spans_core "obzly/internal/features/spans/core"
 	"obzly/internal/storage"
 	"obzly/internal/util/leaderlock"
+	"obzly/internal/util/recovery"
 
 	"github.com/google/uuid"
 	prom_labels "github.com/prometheus/prometheus/model/labels"
@@ -41,13 +42,21 @@ const (
 	// maxSeriesPerRule caps the alerts one evaluation can produce.
 	maxSeriesPerRule = 500
 	// maxPatternSeries: new or spiking patterns a log patterns rule checks,
-	// most logs / largest rise first.
+	// most logs / most extra logs first.
 	maxPatternSeries = 100
 	// maxPatternLabelLength bounds the pattern label (a template).
 	maxPatternLabelLength = 200
 	// evalParallelism: rules of one shard evaluated at once, so a few slow
 	// queries don't hold up the rest.
 	evalParallelism = 8
+	// leaseTTL: a worker keeps its shard between ticks, and with it the tails it
+	// read, until it stops; if it dies another one starts after this.
+	leaseTTL = 30 * time.Second
+	// silentTicks: a worker whose brokers don't answer gives its shard up and
+	// leaves it to the others for this many ticks.
+	silentTicks = 2
+	// stopTimeout bounds the wait for a pass to end at shutdown.
+	stopTimeout = 5 * time.Second
 )
 
 // sample is one series' value from a rule's query. Its notes are labels that describe
@@ -64,29 +73,83 @@ type Evaluator struct {
 	repo *repository
 	log  *slog.Logger
 	now  func() time.Time
+	// pending and maxShift: see UsePendingRows.
+	pending  map[string]PendingRows
+	maxShift time.Duration
+	stop     func()
 }
 
-// Start runs every shard's loop until ctx ends.
+// Start runs every shard's loop until ctx ends or Stop.
 func (e *Evaluator) Start(ctx context.Context) {
+	ctx, cancel := context.WithCancel(ctx)
 	shards := max(config.GetEnv().AlertEvalShards, 1)
+	var loops sync.WaitGroup
 	for shard := range shards {
-		go e.loop(ctx, shard, shards)
+		// Versions before 1.3.11 take the same lock, so while workers are upgraded
+		// one that sees only segments and one that sees every row don't take turns
+		// firing and resolving an alert.
+		name := fmt.Sprintf("alert-eval-%d-of-%d", shard, shards)
+		loops.Go(func() { e.loop(ctx, name, evalTick, shard, shards) })
+	}
+	e.stop = func() {
+		cancel()
+		ended := make(chan struct{})
+		go func() { loops.Wait(); close(ended) }()
+		select {
+		case <-ended:
+		case <-time.After(stopTimeout):
+		}
 	}
 }
 
-func (e *Evaluator) loop(ctx context.Context, shard, shards int) {
-	ticker := time.NewTicker(evalTick)
+// Stop ends the loops and hands their shards to other workers. Call it before
+// the broker connection closes.
+func (e *Evaluator) Stop() {
+	if e.stop != nil {
+		e.stop()
+	}
+}
+
+func (e *Evaluator) loop(ctx context.Context, name string, tick time.Duration, shard, shards int) {
+	ticker := time.NewTicker(tick)
 	defer ticker.Stop()
-	name := fmt.Sprintf("alert-eval-%d-of-%d", shard, shards)
+	lock := leaderlock.New(cache.GetCache(), name, leaseTTL)
+	release := func() {
+		// ctx has ended when the loop stops.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stopTimeout)
+		defer cancel()
+		if err := lock.Release(ctx); err != nil {
+			e.log.Warn("alert evaluation lease not released", "shard", shard, "error", err)
+		}
+	}
+	defer release()
+	memory, skip := newShardMemory(), 0
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 		}
-		if _, err := leaderlock.RunExclusive(ctx, cache.GetCache(), name, 2*evalTimeout,
-			func(ctx context.Context) error { return e.runShard(ctx, shard, shards) }); err != nil {
+		e.dropIdleTails()
+		if skip > 0 {
+			skip--
+			continue
+		}
+		ran, err := lock.RunHolding(ctx, func(ctx context.Context) error {
+			return e.runShard(ctx, tick, shard, shards, memory)
+		})
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
 			e.log.Error("alert evaluation failed", "shard", shard, "error", err)
+		}
+		if errors.Is(err, errBrokersSilent) {
+			release()
+			skip = silentTicks
+		}
+		if !ran {
+			memory = newShardMemory() // another worker has the rules
 		}
 	}
 }
@@ -95,10 +158,50 @@ func (e *Evaluator) loop(ctx context.Context, shard, shards int) {
 // once. Each rule is claimed first, so a rule another runner already took
 // (an overlapping pass) isn't evaluated twice. Log count rules of a project
 // that share a short window are read in one scan (evalBatches).
-func (e *Evaluator) runShard(ctx context.Context, shard, shards int) error {
+//
+// Groups that were slow to read or query are evaluated beside the passes, which
+// go on every tick for the other rules meanwhile: with one project far behind,
+// every rule used to wait for its refresh and queries, up to minutes.
+func (e *Evaluator) runShard(
+	ctx context.Context, tick time.Duration, shard, shards int, memory *shardMemory,
+) error {
+	ticker := time.NewTicker(tick)
+	defer ticker.Stop()
+	var beside chan error
+	for {
+		mine, err := e.dueOf(shard, shards)
+		pass, slow := memory.split(mine)
+		if beside == nil && len(slow) > 0 {
+			beside = make(chan error, 1)
+			go func() {
+				started := time.Now()
+				err := e.evaluateDue(ctx, slow, memory)
+				memory.notSlowSince(slow, started)
+				beside <- err
+			}()
+		}
+		if err == nil {
+			err = e.evaluateDue(ctx, pass, memory)
+		}
+		if beside == nil {
+			return err
+		}
+		if err != nil {
+			return errors.Join(err, <-beside)
+		}
+		select {
+		case err := <-beside:
+			return err
+		case <-ticker.C:
+		}
+	}
+}
+
+// dueOf is the shard's rules that are due.
+func (e *Evaluator) dueOf(shard, shards int) ([]*AlertRule, error) {
 	rules, err := e.repo.dueRules(e.now())
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var mine []*AlertRule
 	for _, rule := range rules {
@@ -106,34 +209,45 @@ func (e *Evaluator) runShard(ctx context.Context, shard, shards int) error {
 			mine = append(mine, rule)
 		}
 	}
-	work := make(chan []*AlertRule)
+	return mine, nil
+}
+
+func (e *Evaluator) evaluateDue(ctx context.Context, rules []*AlertRule, memory *shardMemory) error {
+	type planned struct {
+		rules []*AlertRule
+		plan  readPlan
+	}
+	work := make(chan planned)
 	var wg sync.WaitGroup
 	for range evalParallelism {
 		wg.Go(func() {
 			for batch := range work {
-				e.evaluateBatch(ctx, e.claim(batch))
+				_ = recovery.Error(e.log, "alert-eval", func() error {
+					e.judge(ctx, batch.rules, batch.plan)
+					return nil
+				})
 			}
 		})
 	}
-	for _, batch := range evalBatches(mine) {
-		select {
-		case work <- batch:
-		case <-ctx.Done():
+	err := e.planReads(ctx, rules, memory, func(rules []*AlertRule, plan readPlan) {
+		for _, batch := range evalBatches(rules) {
+			select {
+			case work <- planned{batch, plan}:
+			case <-ctx.Done():
+				return
+			}
 		}
-		if ctx.Err() != nil {
-			break
-		}
-	}
+	})
 	close(work)
 	wg.Wait()
-	return ctx.Err()
+	return errors.Join(ctx.Err(), err)
 }
 
-// claim returns the rules of batch this runner got.
-func (e *Evaluator) claim(batch []*AlertRule) []*AlertRule {
-	var claimed []*AlertRule
+// claim returns the rules of batch this runner got, and when.
+func (e *Evaluator) claim(batch []*AlertRule) (claimed []*AlertRule, at time.Time) {
+	at = e.now()
 	for _, rule := range batch {
-		ok, err := e.repo.claimRule(rule.ID, rule.LastEvalAt, e.now())
+		ok, err := e.repo.claimRule(rule.ID, rule.LastEvalAt, at)
 		if err != nil {
 			e.log.Error("alert rule claim failed", "ruleId", rule.ID, "error", err)
 			continue
@@ -142,17 +256,28 @@ func (e *Evaluator) claim(batch []*AlertRule) []*AlertRule {
 			claimed = append(claimed, rule)
 		}
 	}
-	return claimed
+	return claimed, at
 }
 
 // Evaluate runs one rule now: query, compare, advance each series' state,
 // and queue the notifications - states and outbox in one transaction.
 func (e *Evaluator) Evaluate(ctx context.Context, rule *AlertRule) error {
-	now := e.now()
+	_, err := e.evaluate(ctx, rule, readPlan{})
+	return err
+}
+
+// evaluate is Evaluate as planned. judged is false, and nothing is recorded,
+// when some of the rows couldn't be read.
+func (e *Evaluator) evaluate(ctx context.Context, rule *AlertRule, plan readPlan) (judged bool, err error) {
+	at, wall := plan.times(e.now())
 	queryCtx, cancel := context.WithTimeout(ctx, evalTimeout)
-	samples, queryErr := e.recovered(rule, func() ([]sample, error) { return e.query(queryCtx, rule, now) })
-	cancel()
-	return e.record(rule, samples, queryErr, now)
+	defer cancel()
+	queryCtx, read := plan.context(queryCtx)
+	samples, queryErr := e.recovered(rule, func() ([]sample, error) { return e.query(queryCtx, rule, at) })
+	if ctx.Err() != nil || read.Missed() {
+		return false, nil
+	}
+	return true, e.record(rule, samples, queryErr, plan, wall)
 }
 
 // recovered runs rule's query with a panic as an error: it would end the
@@ -168,27 +293,38 @@ func (e *Evaluator) recovered(rule *AlertRule, query func() ([]sample, error)) (
 	return query()
 }
 
-// record advances rule's states from samples read at now, or records
-// queryErr.
-func (e *Evaluator) record(rule *AlertRule, samples []sample, queryErr error, now time.Time) error {
+// record advances rule's states from samples read by plan at wall, or
+// records queryErr.
+func (e *Evaluator) record(
+	rule *AlertRule, samples []sample, queryErr error, plan readPlan, wall time.Time,
+) error {
+	at, _ := plan.times(wall)
 	return storage.GetDb().Transaction(func(tx *gorm.DB) error {
-		lastError := ""
+		var lastError string
+		evalAt := wall
 		if queryErr != nil {
 			// As in Prometheus, a failed evaluation changes no state.
 			lastError = queryErr.Error()
-		} else if err := e.advance(tx, rule, samples, now); err != nil {
-			return err
+			plan.failed(rule, wall)
+		} else {
+			if err := e.advance(tx, rule, samples, at, wall); err != nil {
+				return err
+			}
+			lastError = plan.done(rule, wall)
+			evalAt = plan.evalAt(wall)
 		}
+		// Not Updates: it would move updated_at, which is when the rule was changed.
 		return tx.Model(&AlertRule{}).Where("id = ?", rule.ID).
-			Updates(map[string]any{"last_eval_at": now, "last_error": truncate(lastError, 1000)}).Error
+			UpdateColumns(map[string]any{"last_eval_at": evalAt, "last_error": truncate(lastError, 1000)}).Error
 	})
 }
 
 // advance applies the state machine: a series past the threshold becomes
 // pending, then firing after ForSeconds (notify, and again every
 // RepeatSeconds); a firing series no longer past it resolves (notify); a
-// pending one is dropped.
-func (e *Evaluator) advance(tx *gorm.DB, rule *AlertRule, samples []sample, now time.Time) error {
+// pending one is dropped. at is the time the samples are of, which can be
+// before now: how long a condition held goes by it, notifications by now.
+func (e *Evaluator) advance(tx *gorm.DB, rule *AlertRule, samples []sample, at, now time.Time) error {
 	var existing []*AlertState
 	if err := tx.Where("rule_id = ?", rule.ID).Find(&existing).Error; err != nil {
 		return err
@@ -201,8 +337,10 @@ func (e *Evaluator) advance(tx *gorm.DB, rule *AlertRule, samples []sample, now 
 	silencesLoaded := false
 	mutedNow := func(labels Labels) (bool, error) {
 		if !silencesLoaded {
-			if err := tx.Where("project_id = ? AND starts_at <= ? AND ends_at > ?", rule.ProjectID, now, now).
-				Find(&silences).Error; err != nil {
+			// A silence just made works at once; one that just ended still covers
+			// what happened in it.
+			if err := tx.Where("project_id = ? AND (starts_at <= ? AND ends_at > ? OR starts_at <= ? AND ends_at > ?)",
+				rule.ProjectID, now, now, at, at).Find(&silences).Error; err != nil {
 				return false, err
 			}
 			silencesLoaded = true
@@ -229,7 +367,7 @@ func (e *Evaluator) advance(tx *gorm.DB, rule *AlertRule, samples []sample, now 
 		}
 		state, ok := states[fp]
 		if !ok || state.State == StateResolved {
-			state = &AlertState{RuleID: rule.ID, Fingerprint: fp, State: StatePending, ActiveAt: now}
+			state = &AlertState{RuleID: rule.ID, Fingerprint: fp, State: StatePending, ActiveAt: at}
 		}
 		if state.State == StateFiring && state.LastNotifiedAt != nil {
 			if state.LastNotifiedAt.After(lastNotified) {
@@ -240,8 +378,8 @@ func (e *Evaluator) advance(tx *gorm.DB, rule *AlertRule, samples []sample, now 
 			}
 		}
 		state.Labels, state.Value, state.UpdatedAt = labels, finite(s.value), now
-		if state.State == StatePending && !now.Before(state.ActiveAt.Add(time.Duration(rule.ForSeconds)*time.Second)) {
-			state.State, state.FiredAt = StateFiring, &now
+		if state.State == StatePending && !at.Before(state.ActiveAt.Add(time.Duration(rule.ForSeconds)*time.Second)) {
+			state.State, state.FiredAt = StateFiring, &at
 			fired++
 		}
 		if state.State == StateFiring {
@@ -290,7 +428,7 @@ func (e *Evaluator) advance(tx *gorm.DB, rule *AlertRule, samples []sample, now 
 		case StatePending:
 			writes.remove(state)
 		case StateFiring:
-			state.State, state.ResolvedAt, state.UpdatedAt = StateResolved, &now, now
+			state.State, state.ResolvedAt, state.UpdatedAt = StateResolved, &at, now
 			resolved = append(resolved, state)
 			writes.save(state)
 		case StateResolved:
@@ -371,32 +509,7 @@ func (e *Evaluator) query(ctx context.Context, rule *AlertRule, now time.Time) (
 		}
 		return sqlSamples(response.Columns, response.Rows)
 	case SourceLogPatterns:
-		baselineFrom := from.Add(-time.Duration(rule.Query.BaselineSeconds) * time.Second)
-		baselineTo := from.Add(-time.Nanosecond)
-		response, err := logs_core.GetLogCoreRepository().
-			ExecutePatternChanges(ctx, rule.ProjectID, &logs_core.PatternChangesRequestDTO{
-				Query:    rule.Query.Logs,
-				Current:  &logs_core.TimeRangeDTO{From: &from, To: &now},
-				Baseline: &logs_core.TimeRangeDTO{From: &baselineFrom, To: &baselineTo},
-				MinCount: rule.Query.MinCount, Limit: maxPatternSeries, ScanBudget: config.GetEnv().QueryMaxScanBytes,
-			})
-		if err != nil {
-			return nil, err
-		}
-		var samples []sample
-		for _, change := range response.Changes {
-			if change.Change == logs_core.PatternChangeDrop {
-				continue
-			}
-			samples = append(samples, sample{
-				labels: Labels{
-					"pattern_hash": change.Hash, "change": change.Change,
-					"pattern": truncate(change.Pattern, maxPatternLabelLength),
-				},
-				value: change.Ratio,
-			})
-		}
-		return samples, nil
+		return e.patternSamples(ctx, rule, from, now)
 	case SourceTraces:
 		metric := spans_core.AggregationMetric(rule.Query.Metric)
 		if metric == "" {

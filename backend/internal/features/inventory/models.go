@@ -74,6 +74,8 @@ type Asset struct {
 	Reasons    Reasons    `json:"reasons"    gorm:"column:reasons"`
 	Metrics    Metrics    `json:"metrics"    gorm:"column:metrics"`
 	UpdatedAt  time.Time  `json:"updatedAt"  gorm:"column:updated_at"`
+	// cloudSeen is when this build's cloud series last listed it (not stored).
+	cloudSeen time.Time
 }
 
 func (Asset) TableName() string { return "inventory_assets" }

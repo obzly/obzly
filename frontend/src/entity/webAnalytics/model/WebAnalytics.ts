@@ -17,15 +17,25 @@ export interface WebAnalyticsSource {
   format: string;
   /** Normalized field name → the name it was read from. */
   fields: Record<string, string>;
+  /** Every name each field was read from, the most used first; missing on a Site of an older release. */
+  allFields?: Record<string, string[]>;
   where: string;
   hosts: string[];
   requests: number;
   share: number;
+  /** Missing on a Site of an older release. */
+  hasBytes?: boolean;
   hasReferrer: boolean;
   hasUserAgent: boolean;
   hasDuration: boolean;
   hasTls: boolean;
+  /** Most addresses are private and nothing forwarded is logged: a load balancer's, not visitors'. */
+  privateClients?: boolean;
+  /** false: only counted when picked. */
+  countInTotals?: boolean;
   mergedFrom: string[];
+  /** What the merged sources' logs are identified by; missing on a Site of an older release. */
+  merged?: { key: string; identifiedBy: string; identity: WebAnalyticsAttribute[] }[];
   mergedInto?: string;
   firstSeen: string;
   lastSeen: string;
@@ -38,10 +48,26 @@ export interface WebAnalyticsTotals {
   failed: number;
   notFound: number;
   bytes: number;
+  /** false: no selected source logs a response size, and bytes is 0. */
+  bytesKnown?: boolean;
   botRequests: number;
   /** null when no selected source logs a duration. */
   p95Ms: number | null;
   durationSources: string[];
+  /** null when the range has hours summarised before page views were counted. */
+  pageViews?: number | null;
+}
+
+/** Whole hours of the range against the same hours of the period before. */
+export interface WebAnalyticsComparison {
+  from: string;
+  to: string;
+  previousFrom: string;
+  previousTo: string;
+  /** Hours each side has, fewer than from–to when some aren't summarised; 0 under 2 hours. */
+  hours: number;
+  current: WebAnalyticsTotals;
+  previous: WebAnalyticsTotals;
 }
 
 export interface WebAnalyticsBucket {
@@ -83,6 +109,7 @@ export interface WebAnalyticsPanels {
   protocols: WebAnalyticsRow[];
   tls: WebAnalyticsRow[];
   status: WebAnalyticsRow[];
+  crawlers?: WebAnalyticsRow[];
 }
 
 export interface WebAnalyticsGeo {
@@ -119,6 +146,9 @@ export interface WebAnalyticsReport {
   hosts: { host: string; requests: number }[];
   totals: WebAnalyticsTotals;
   previous: WebAnalyticsTotals | null;
+  /** null: too few hours to compare; missing: a Site of an older release. */
+  comparison?: WebAnalyticsComparison | null;
+  summaries?: { enabled: boolean; until: string | null; started: boolean };
   series: WebAnalyticsBucket[];
   heatmap: { hour: string; requests: number }[];
   panels: WebAnalyticsPanels;
@@ -144,6 +174,10 @@ export interface WebAnalyticsSettings {
   schema: { name: string; label: string; aliases: string[] }[];
   canManage: boolean;
   buildDelayMinutes: number;
+  buildEnabled?: boolean;
+  /** When summaries stop unless someone opens the report; null when switched off. */
+  summariesUntil?: string | null;
+  failedHours?: number;
 }
 
 export interface WebAnalyticsSettingsUpdate {
@@ -152,7 +186,8 @@ export interface WebAnalyticsSettingsUpdate {
   excludeBots?: boolean;
   staticExtensions?: string;
   geoEnabled?: boolean;
-  sources?: { key: string; name: string; mergedInto: string }[];
+  buildEnabled?: boolean;
+  sources?: { key: string; name: string; mergedInto: string; countInTotals?: boolean }[];
 }
 
 export interface WebAnalyticsReportRequest {

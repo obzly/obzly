@@ -56,6 +56,7 @@ ${readerRetryYaml('    ')}
           layout: '%Y-%m-%dT%H:%M:%S.%L%z'
       - type: severity_parser
         parse_from: attributes.s
+        overwrite_text: true
         mapping:
           info: [I, D1, D2, D3, D4, D5]
           warn: W

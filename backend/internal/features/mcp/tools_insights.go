@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	dashboards_services "obzly/internal/features/dashboards/services"
 	logs_core "obzly/internal/features/logs/core"
 	logs_queryjobs "obzly/internal/features/logs/queryjobs"
 	spans_core "obzly/internal/features/spans/core"
@@ -91,7 +92,7 @@ type dashboardPanelArgs struct {
 	windowArgs
 	DashboardID string            `json:"dashboardId"         jsonschema:"Dashboard id from list_dashboards"`
 	PanelID     string            `json:"panelId,omitempty"   jsonschema:"Panel id from get_dashboard; omit to list the dashboard's panels"`
-	Variables   map[string]string `json:"variables,omitempty" jsonschema:"Dashboard variable values by key; unset ones use their default (PromQL treats unset as all)"`
+	Variables   map[string]string `json:"variables,omitempty" jsonschema:"Dashboard variable values by key; unset ones use their default, else mean all"`
 }
 
 func init() {
@@ -122,18 +123,20 @@ func (t *toolSet) registerInsights(server *mcp.Server, add func(name, descriptio
 		wrap("incident_impact", untrusted(t.incidentImpact)))
 	mcp.AddTool(server, add("log_pattern_trends",
 		"Message patterns over a window from per-minute counts: the biggest plus every new, spiking or dropping "+
-			"one, with lines 24 h earlier and in the 7 days before. Window default 1h, at most 31 days. Cheaper "+
+			"one, with lines at the same time whole days earlier (yesterday) and in the 7 days before. Window "+
+			"default 1h, at most 31 days. Cheaper "+
 			"than log_patterns for long windows; use it to spot what changed."+jobNote+untrustedNote),
 		wrap("log_pattern_trends", untrusted(t.logPatternTrends)))
 	mcp.AddTool(server, add("explain_logs",
 		"Which field values (service, namespace, container, pod, ReplicaSet, level) grew most in share among "+
-			"matching logs from a baseline to the window, from per-minute counts. Window default 1h, each range "+
-			"at most 31 days. Use it to explain a spike, e.g. query level=error."+jobNote+untrustedNote),
+			"matching logs from a baseline to the window, and the messages that rose most. When the window has "+
+			"clearly fewer logs (shrank), what lost the most instead. Window default 1h, each range at most "+
+			"31 days. Use it to explain a spike or a dip, e.g. query level=error."+jobNote+untrustedNote),
 		wrap("explain_logs", untrusted(t.explainLogs)))
 	mcp.AddTool(server, add("log_volume",
-		"Log volume: lines per UTC day by service (default 14 days, max 31), lines per level over 7 days, "+
-			"today against yesterday so far, bytes per line, and the noisiest patterns per service and level. "+
-			"Use it for cost and noise questions."+jobNote+untrustedNote),
+		"Log volume: lines per UTC day by service (default 14 days, max 31), the top 50 services, lines per level "+
+			"over 7 days, today against yesterday so far, rough bytes per line, and the noisiest patterns. Use it "+
+			"for cost and noise questions."+jobNote+untrustedNote),
 		wrap("log_volume", untrusted(t.logVolume)))
 	mcp.AddTool(server, add("log_health_map",
 		"Lines, error and warning lines per service (or Kubernetes workload, or host) over a window with each "+
@@ -277,9 +280,17 @@ func renderPatternTrends(handle queryHandle, raw json.RawMessage) (any, error) {
 	patterns := make([]map[string]any, 0, len(response.Patterns))
 	for _, p := range response.Patterns {
 		entry := map[string]any{
-			"hash": p.Hash, "pattern": short(p.Pattern, maxFieldChars*2), "sample": short(p.Sample, maxSampleChars),
-			"level": p.Level, "services": p.Services, "count": p.Count, "yesterday": p.Yesterday,
-			"previousWeek": p.PreviousWeek, "change": p.Change,
+			"hash":         p.Hash,
+			"pattern":      short(p.Pattern, maxFieldChars*2),
+			"sample":       short(p.Sample, maxSampleChars),
+			"level":        p.Level,
+			"services":     p.Services,
+			"workloads":    p.Workloads,
+			"count":        p.Count,
+			"yesterday":    p.Yesterday,
+			"previousWeek": p.PreviousWeek,
+			"expected":     p.Expected,
+			"change":       p.Change,
 		}
 		if args.IncludeSeries {
 			entry["series"] = p.Series
@@ -289,7 +300,10 @@ func renderPatternTrends(handle queryHandle, raw json.RawMessage) (any, error) {
 	extra := map[string]any{
 		"window": windowOf(handle.Window), "totalLines": response.Total, "distinctPatterns": response.Distinct,
 		"newCount": response.NewCount, "spikeCount": response.SpikeCount, "dropCount": response.DropCount,
-		"partial": response.Partial, "filterHint": "filter on a pattern with pattern_hash=<hash> in search_logs",
+		"partial": response.Partial, "incomplete": response.Incomplete,
+		"comparedFrom": response.ComparedFrom, "comparedTo": response.ComparedTo,
+		"notEnoughHistory": response.NotEnoughHistory,
+		"filterHint":       "filter on a pattern with pattern_hash=<hash> in search_logs",
 	}
 	if args.IncludeSeries {
 		extra["bucketMs"], extra["buckets"], extra["other"] = response.BucketMs, response.Buckets, response.Other
@@ -329,9 +343,17 @@ func renderExplainLogs(handle queryHandle, raw json.RawMessage) (any, error) {
 	}
 	limit := clampLimit(argsOf[explainLogsArgs](handle).Limit, 20, 100)
 	fields := response.Fields[:min(len(response.Fields), limit)]
+	patterns := make([]map[string]any, 0, len(response.Patterns))
+	for _, p := range response.Patterns {
+		patterns = append(patterns, map[string]any{
+			"hash": p.Hash, "pattern": short(p.Pattern, maxFieldChars*2), "sample": short(p.Sample, maxSampleChars),
+			"level": p.Level, "current": p.Current, "baseline": p.Baseline, "change": p.Change,
+		})
+	}
 	return listResult("fields", fields, len(response.Fields), limit, map[string]any{
 		"window": windowOf(handle.Window), "baseline": windowOf(handle.Baseline),
 		"currentTotal": response.CurrentTotal, "baselineTotal": response.BaselineTotal, "partial": response.Partial,
+		"incomplete": response.Incomplete, "shrank": response.Shrank, "patterns": patterns,
 	}), nil
 }
 
@@ -358,17 +380,41 @@ func renderLogVolume(_ queryHandle, raw json.RawMessage) (any, error) {
 	}
 	noisy := make([]map[string]any, 0, len(response.Noisy))
 	for _, p := range response.Noisy {
-		noisy = append(noisy, map[string]any{
+		row := map[string]any{
 			"hash": p.Hash, "pattern": short(p.Pattern, maxFieldChars*2), "sample": short(p.Sample, maxSampleChars),
 			"service": p.Service, "level": p.Level, "count7d": p.Count, "perDay": p.PerDay,
-		})
+		}
+		if p.Workload != "" {
+			row["workload"] = p.Workload
+		} else if p.Service == "" {
+			row["service"] = logs_core.NoServiceSource
+		}
+		if p.UsualPerDay != nil {
+			row["usualPerDay"] = *p.UsualPerDay
+		}
+		if p.BytesPerLine > 0 {
+			row["bytesPerLine"] = p.BytesPerLine
+		}
+		noisy = append(noisy, row)
+	}
+	for i := range response.Services {
+		if response.Services[i].Name == "" {
+			response.Services[i].Name = logs_core.NoServiceSource
+		}
+	}
+	for i := range response.TopServices {
+		if response.TopServices[i].Name == "" {
+			response.TopServices[i].Name = logs_core.NoServiceSource
+		}
 	}
 	return listResult("services", response.Services, len(response.Services), len(response.Services),
 		map[string]any{
 			"days": days, "levels7d": response.Levels, "today": response.Today,
 			"yesterdaySoFar": response.YesterdaySoFar, "bytesPerLine": response.BytesPerLine,
 			"rawBytesPerLine": response.RawBytesPerLine, "storedBytes": response.StoredBytes,
-			"noisyPatterns": noisy, "partial": response.Partial,
+			"topServices": response.TopServices, "serviceCount": response.ServiceCount,
+			"oldestStored": response.OldestStored, "retentionDays": response.RetentionDays,
+			"noisyPatterns": noisy, "partial": response.Partial, "incomplete": response.Incomplete,
 		}), nil
 }
 
@@ -401,7 +447,7 @@ func renderHealthMap(handle queryHandle, raw json.RawMessage) (any, error) {
 	}
 	return listResult("groups", response.Groups, len(response.Groups), len(response.Groups), map[string]any{
 		"window": windowOf(handle.Window), "groupBy": response.GroupBy, "hiddenTiles": response.HiddenTiles,
-		"partial": response.Partial,
+		"partial": response.Partial, "incomplete": response.Incomplete,
 	}), nil
 }
 
@@ -462,15 +508,17 @@ func (t *toolSet) queryDashboardPanel(
 		return nil, err
 	}
 	values := map[string]string{}
+	unset := map[string]bool{}
 	for _, variable := range dashboard.Variables {
 		if variable.DefaultValue != "" {
 			values[variable.Key] = variable.DefaultValue
 		}
+		unset[variable.Key] = true
 	}
 	for key, value := range args.Variables {
 		values[key] = value
 	}
-	applyPanelVariables(panel, values)
+	applyPanelVariables(panel, values, unset)
 
 	var response struct {
 		Buckets []map[string]any `json:"buckets"`
@@ -503,7 +551,8 @@ func (t *toolSet) queryDashboardPanel(
 // (features/dashboards/lib/dashboardVariables.ts) since the backend stores the tokens untouched.
 var variableToken = regexp.MustCompile(`\$\{(\w+)\}`)
 
-func applyPanelVariables(panel map[string]any, values map[string]string) {
+// known are the dashboard's variables: a filter on one without a value is left out.
+func applyPanelVariables(panel map[string]any, values map[string]string, known map[string]bool) {
 	substitute := func(text string) string {
 		return variableToken.ReplaceAllStringFunc(text, func(token string) string {
 			if value, ok := values[token[2:len(token)-1]]; ok {
@@ -548,6 +597,22 @@ func applyPanelVariables(panel map[string]any, values map[string]string) {
 		}
 	}
 	walk(panel["query"])
+
+	unset := map[string]bool{}
+	for key := range known {
+		if _, ok := values[key]; !ok {
+			unset[key] = true
+		}
+	}
+	query, err := panelQuery(panel)
+	if err != nil || query == nil {
+		return // the caller or the Site reports a query it can't read
+	}
+	if kept := dashboards_services.WithoutUnsetConditions(query, unset); kept == nil {
+		delete(panel, "query")
+	} else if kept != query {
+		panel["query"] = kept
+	}
 }
 
 func explainBaseline(args explainLogsArgs, current *logs_core.TimeRangeDTO) (*logs_core.TimeRangeDTO, error) {

@@ -407,7 +407,8 @@ export const PanelEditModalComponent = ({
                 One SELECT over the <code>logs</code> table, as in Logs › SQL, run over the
                 dashboard&apos;s time range. A line needs a time column and numbers; a ranked list
                 or donut a label and a number; a single number shows the first number of the first
-                row. Dashboard variables and filters are not applied to SQL.
+                row. Dashboard variables and filters are not applied to the SQL: use a variable in
+                the filter below.
               </div>
             </div>
             <div>
@@ -417,7 +418,8 @@ export const PanelEditModalComponent = ({
               <QueryBuilderComponent fields={fields} query={query} onChange={setQuery} />
               <div className="mt-1 text-xs text-gray-500 dark:text-gray-300">
                 The <code>logs</code> table then holds only these logs, so the SQL loads less: set
-                it when the SQL reads one service or source.
+                it when the SQL reads one service or source. A dashboard variable works here as a
+                value, e.g. <code>{'${key}'}</code>.
               </div>
             </div>
             {type === 'rankedList' && (

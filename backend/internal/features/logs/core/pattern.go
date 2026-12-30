@@ -79,6 +79,83 @@ var PatternRules = []PatternRule{
 	// or one already holding a placeholder ("GET <path>", "took <num>").
 	{`"([A-Z]{3,7}) [^"\s]* HTTP/<num>"`, `"${1} <path>"`},
 	{`([^:=\s])\s"(?:[^"\\<]|\\.)*"([^:]|$)`, `${1} "<str>"${2}`},
+	// Version 4's rules, in patternVersions' order (pattern_v4.go).
+	ruleColours:         {`(?:\x1b|\\u001b)\[[0-9;?]*[A-Za-z]`, ""},
+	ruleKlogHeader:      {`^([IWEF])\d{4} \d{2}:\d{2}:\d{2}\.\d+ +\d+ `, "${1}<ts> "},
+	ruleJSONLevelName:   {`(\n  "` + jsonLevelKey + `"): "([A-Za-z]{1,13})"`, "${1}" + keptColon + `"${2}"`},
+	ruleJSONLevelNumber: {`(\n  "` + jsonLevelKey + `"): ([1-6]0)\b`, "${1}" + keptColon + "_${2}"},
+	ruleJSONLevelled:    {`(?s)^\{(.*` + keptColon + `)`, "{" + jsonOther + "${1}"},
+	ruleJSONError: {
+		`(?s)^\{` + jsonOther + `(.*` + keptColon + `(?:"(?i:` + errorLevels + `)"|_[56]0\b))`,
+		"{" + jsonError + "${1}",
+	},
+	ruleJSONText: {
+		`(?s)^(\{[` + jsonOther + jsonError + `].*\n  "` + jsonTextKey + `"): "`, "${1}" + keptColon + `"`,
+	},
+	ruleJSONTextPayload: {
+		`(?s)(\n  "` + jsonTextKey + `"` + keptColon + `"[^"\\{]*?)(?:\\.|\\$|\{|\[[\w .:/-]*[^\w .:/\-\]"\\])(?:[^"\\]|\\.)*\\?(?:"|$)`,
+		`${1}<str>"`,
+	},
+	ruleJSONTextDetail: {
+		`(?s)^(\{` + jsonOther + `.*\n  "` + jsonTextKey + `"` + keptColon + `"[^"]*?: )[^"]*"`, `${1}<str>"`,
+	},
+	ruleJSONTextLong: {`(\n  "` + jsonTextKey + `")` + keptColon + `"[^"]{121}[^"]*(?:"|$)`, "${1}:<str>"},
+	ruleJSONUnmark:   {`^\{[` + jsonOther + jsonError + `]`, "{"},
+	ruleErrorName:    {`"\s*:\s*"([\w.$]*(?:Error|Exception))"`, `"` + keptColon + `"${1}"`},
+	ruleJSONStatus: {
+		`"([\w.]*(?:status|Status|status_code|statusCode|StatusCode|response_code|responseCode))"\s*:\s*"?([1-5])\d\d"?([,\s}]|$)`,
+		`"${1}"` + keptColon + "_${2}xx${3}",
+	},
+	ruleLogfmtLevel: {`\b(level|lvl|severity)=([A-Za-z]{1,13})\b`, "${1}" + keptEquals + "${2}"},
+	ruleLogfmtStatus: {
+		`\b([\w.]*(?:status|status_code|statusCode|response_code))="?([1-5])\d\d\b"?`,
+		"${1}" + keptEquals + "_${2}xx",
+	},
+	ruleHealthRequestStatus: {
+		`"([A-Z]{3,7}) ` + healthPath + ` HTTP/\d(?:\.\d)?" ([1-5])\d\d\b`, `"${1} <health>"` + keptSpace + "_${2}xx",
+	},
+	ruleRequestStatus: {
+		`"([A-Z]{3,7}) [^"\s]* HTTP/\d(?:\.\d)?" ([1-5])\d\d\b`, `"${1} <path>"` + keptSpace + "_${2}xx",
+	},
+	ruleURL: {
+		`(^|[^=\w])((?:https?|wss?|s3|gs)://[^/?\s"'<>()]+)[/?][^\s"'<>()]*`, "${1}${2}/<path>",
+	},
+	ruleHealthPathStatus: {
+		`\b(` + httpMethod + `) ` + healthPath + ` ([1-5])\d\d\b`,
+		"${1} <health>" + keptSpace + "_${2}xx",
+	},
+	rulePathStatus: {`\b(` + httpMethod + `) /[^\s"]* ([1-5])\d\d\b`, "${1} <path>" + keptSpace + "_${2}xx"},
+	ruleHealthPath: {
+		`\b(` + httpMethod + `)(\s+"?)` + healthPath + `(?: HTTP/[\d.]+)?([\s"]|$)`,
+		"${1}${2}<health>${3}",
+	},
+	rulePath: {`\b(` + httpMethod + `)(\s+"?)/[^\s"]*(?: HTTP/[\d.]+)?`, "${1}${2}<path>"},
+	ruleMonthDate: {
+		`\b(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),? +)?(?:\d{1,2}[ /-]` + monthName + `[ /-]\d{4}|` + monthName +
+			` +\d{1,2}(?:,? \d{4})?)[ :]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?: (?:[A-Z]{3,4} )?\d{4}\b| (?:GMT|UTC)\b| [+-]\d{4}\b)?`,
+		"<ts>",
+	},
+	ruleIPv6: {
+		`\b(?:(?:[23][0-9a-fA-F]{3}|[fF][cdeCDE][0-9a-fA-F]{2})(?::[0-9a-fA-F]{1,4}){0,6}::(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4})*)?|(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}\b)`,
+		"<ip>",
+	},
+	ruleMAC:      {`\b(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}\b`, "<mac>"},
+	ruleDuration: {`\b(?:(?:\d+[dhm])+\d+(?:\.\d+)?(?:[hms]|ms|[µμ]s)|\d+(?:\.\d+)?[µμ]s)\b`, "<num>"},
+	ruleOutcome: {
+		`("(?:[\w.]*[._])?(?:ok|success|succeeded|successful|failed|failure|error|errors|err|is_error|isError|healthy|valid|allowed|timeout|timed_out)")\s*:\s*(true|false|null)\b`,
+		"${1}" + keptColon + "${2}",
+	},
+	ruleBool:          {`(["']\s*):\s*(?:true|false|null|True|False|None)\b`, "${1}: <bool>"},
+	ruleRestoreEquals: {keptEquals + `_?`, "="},
+	ruleRestoreColon:  {keptColon + `_?`, ": "},
+	ruleRestoreSpace:  {keptSpace + `_?`, " "},
+	ruleSingleKey:     {`([{,]\s*)'([\w .-]+)'(\s*:)`, "${1}" + keptQuote + "${2}" + keptQuote + "${3}"},
+	ruleSingleQuoted:  {`(^|[\s=(,:\[{@])'[^'\n]*'`, "${1}'<str>'"},
+	ruleRestoreSingle: {keptQuote, "'"},
+	ruleJSONList:      {`(["']\s*:\s*)\[\s*` + listItem + `(?:,\s*` + listItem + `)*\s*\]`, "${1}[<list>]"},
+	ruleList:          {`\[\s*` + listItem + `(?:,\s*` + listItem + `)+\s*\]`, "[<list>]"},
+	ruleNumberList:    {`<num>(?:,\s*-?<num>)+`, "<num>"},
+	ruleQuotedList:    {`'<str>'(?:,\s*'<str>')+`, "'<str>'"},
 }
 
 // PatternLineTemplates (version 3) give a whole message one template when
@@ -92,57 +169,56 @@ var PatternLineTemplates = []PatternRule{
 	{`(?s)^\S+ \S+ \S+ \[[^\]]*\] "([A-Z]+) [^"]*" ([1-5])\d\d\b.*`, `<ip> - - [<ts>] "${1} <path>" ${2}xx`},
 	// Envoy's default access log.
 	{`(?s)^\[[^\]]*\] "([A-Z]+) [^"]*" ([1-5])\d\d\b.*`, `[<ts>] "${1} <path>" ${2}xx`},
+	// Version 4's (pattern_v4.go).
+	lineHealth: {
+		`(?s)^` + accessLogStart + healthRequest, `<ip> - - [<ts>] "${1} <health>" ${2}${3}xx`,
+	},
+	lineAccessLogPrefixed: {
+		`(?s)^` + accessLogDated + ` "([A-Z]+) [^"]*" ([1-5])\d\d\b.*`, `<ip> - - [<ts>] "${1} <path>" ${2}xx`,
+	},
+	lineEnvoyHealth: {`(?s)^\[[^\]]*\]` + healthRequest, `[<ts>] "${1} <health>" ${2}${3}xx`},
+	lineGinHealth: {
+		`(?s)^\[GIN\] [^|]*\| *([1-5])\d\d *\|[^|]*\|[^|]*\| *([A-Z]+) +"` + healthPath + `".*`,
+		`[GIN] <ts> | ${1}xx | ${2} <health>`,
+	},
+	lineGin: {
+		`(?s)^\[GIN\] [^|]*\| *([1-5])\d\d *\|[^|]*\|[^|]*\| *([A-Z]+) .*`, `[GIN] <ts> | ${1}xx | ${2} <path>`,
+	},
 }
 
 // PatternVersion is the current version of the rules (patternVersions).
 // Logs keep the hash they were stored with, so comparisons that reach back
 // before a version started skip the patterns it regrouped
 // (PatternRegrouped).
-const PatternVersion = 3
+const PatternVersion = 4
 
 // patternVersion is one version of the rules: how much of a message it
-// masks, whether PatternLineTemplates come first, and which PatternRules
-// (indices) run, in order.
+// masks, the PatternRules (indices) to run first, the PatternLineTemplates
+// to try then, and the rules for a line none of those match, in order.
 type patternVersion struct {
 	inputChars    int
-	lineTemplates bool
+	first         []int
+	lineTemplates []int
 	rules         []int
 }
 
 var patternVersions = map[int]patternVersion{
 	1: {inputChars: PatternMaxChars, rules: ruleRange(0, 6)},
 	2: {inputChars: patternInputChars, rules: ruleRange(0, 14)},
-	3: {inputChars: patternInputChars, lineTemplates: true, rules: ruleRange(0, 16)},
+	3: {inputChars: patternInputChars, lineTemplates: ruleRange(0, 2), rules: ruleRange(0, 16)},
+	4: patternVersion4,
 }
 
-// patternRuleID is PatternRules' index of the word-with-a-digit rule, which
-// maskIDs applies without the regex.
-const patternRuleID = 7
+// PatternRules' indices of the rules applied without their regex.
+const (
+	patternRuleLongHex = 4
+	patternRuleNumber  = 5
+	patternRuleID      = 7
+)
 
 var compiledPatternRules = compileRules(PatternRules)
 
 var compiledLineTemplates = compileRules(PatternLineTemplates)
-
-// lineTemplateNeeds: text a line template can't match without, so most
-// lines skip its regex (patternRuleNeeds' reason).
-var lineTemplateNeeds = []func(string) bool{
-	func(t string) bool { return strings.Contains(t, `] "`) },
-	func(t string) bool { return strings.HasPrefix(t, "[") && strings.Contains(t, `] "`) },
-}
-
-// patternRuleNeeds holds, per rule, text the rule can't match without, so a
-// line lacking it skips that rule's scan: every log is hashed at ingest, on
-// the shard's one goroutine, and the regexes were most of a worker's CPU.
-// Each needed piece is part of every match, so skipping never changes a
-// template (Test_MessagePattern_FastPathMatchesTheRegexes).
-var patternRuleNeeds = []func(string) bool{
-	has("-"), func(t string) bool { return strings.Contains(t, "-") && strings.Contains(t, ":") }, has("."),
-	func(t string) bool { return strings.Contains(t, "0x") || strings.Contains(t, "0X") }, nil, nil,
-	has("@"), nil, has("-"),
-	has(`"`), has(`"`), has(`"`),
-	has("="), has("="),
-	has(" HTTP/"), has(`"`),
-}
 
 // MessagePattern returns a stored message's template under PatternVersion,
 // at most PatternMaxChars code points. A JSON message is templated as ingest
@@ -155,12 +231,11 @@ func MessagePattern(message string) string {
 // given version.
 func MessagePatternOf(message string, version int) string {
 	spec := patternVersions[version]
-	input := cutCodePoints(message, spec.inputChars)
-	if spec.lineTemplates {
-		for i, re := range compiledLineTemplates {
-			if lineTemplateNeeds[i](input) && re.MatchString(input) {
-				return cutCodePoints(re.ReplaceAllString(input, PatternLineTemplates[i].Replacement), PatternMaxChars)
-			}
+	input := applyPatternRules(cutCodePoints(message, spec.inputChars), spec.first)
+	for _, i := range spec.lineTemplates {
+		if lineTemplateNeeds[i](input) && compiledLineTemplates[i].MatchString(input) {
+			template := compiledLineTemplates[i].ReplaceAllString(input, PatternLineTemplates[i].Replacement)
+			return cutCodePoints(template, PatternMaxChars)
 		}
 	}
 	return cutCodePoints(applyPatternRules(input, spec.rules), PatternMaxChars)
@@ -181,26 +256,6 @@ func PatternRegrouped(message string, from time.Time) bool {
 	return false
 }
 
-// applyPatternRules runs the PatternRules at indices over pattern.
-func applyPatternRules(pattern string, indices []int) string {
-	for _, i := range indices {
-		if needs := patternRuleNeeds[i]; needs != nil && !needs(pattern) {
-			continue
-		}
-		if i == patternRuleID {
-			pattern = maskIDs(pattern)
-			continue
-		}
-		rule := PatternRules[i]
-		if strings.Contains(rule.Replacement, "${") {
-			pattern = compiledPatternRules[i].ReplaceAllString(pattern, rule.Replacement)
-		} else {
-			pattern = compiledPatternRules[i].ReplaceAllLiteralString(pattern, rule.Replacement)
-		}
-	}
-	return pattern
-}
-
 func compileRules(rules []PatternRule) []*regexp.Regexp {
 	compiled := make([]*regexp.Regexp, len(rules))
 	for i, rule := range rules {
@@ -215,46 +270,6 @@ func ruleRange(from, to int) []int {
 		indices = append(indices, i)
 	}
 	return indices
-}
-
-func has(piece string) func(string) bool {
-	return func(text string) bool { return strings.Contains(text, piece) }
-}
-
-// maskIDs is the <id> rule without the regex: a whole word (a run of ASCII
-// letters, digits and underscores, as RE2's \w and \b see it) of 6 or more
-// characters holding a digit becomes "<id>".
-func maskIDs(text string) string {
-	var out strings.Builder
-	last := 0
-	for i := 0; i < len(text); {
-		if !isWordByte(text[i]) {
-			i++
-			continue
-		}
-		start, digit := i, false
-		for i < len(text) && isWordByte(text[i]) {
-			digit = digit || (text[i] >= '0' && text[i] <= '9')
-			i++
-		}
-		if digit && i-start >= 6 {
-			if last == 0 {
-				out.Grow(len(text))
-			}
-			out.WriteString(text[last:start])
-			out.WriteString(PatternRules[patternRuleID].Replacement)
-			last = i
-		}
-	}
-	if last == 0 {
-		return text
-	}
-	out.WriteString(text[last:])
-	return out.String()
-}
-
-func isWordByte(b byte) bool {
-	return b == '_' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
 // cutCodePoints is text's first limit code points.
@@ -289,6 +304,23 @@ func patternHashesOfText(text string) []string {
 	return hashes
 }
 
+// PatternOfHash is the template a stored hash stands for, told from one of its
+// logs: a log keeps the hash of the version it was stored under, whose
+// template is not today's.
+func PatternOfHash(message, hash string) string {
+	message = patternText(message)
+	current := MessagePatternOf(message, PatternVersion)
+	if PatternHashOf(current) == hash {
+		return current
+	}
+	for version := PatternVersion - 1; version >= 1; version-- {
+		if pattern := MessagePatternOf(message, version); PatternHashOf(pattern) == hash {
+			return pattern
+		}
+	}
+	return current
+}
+
 // PatternHashOf returns the PatternHashField value for an already-computed
 // template (MessagePattern's output).
 func PatternHashOf(pattern string) string {
@@ -301,16 +333,26 @@ func PatternHash(message string) string {
 	return PatternHashOf(MessagePattern(message))
 }
 
+// ingestPatternVersion is PatternVersion, but in tests that need logs stored
+// before it (StoreUnderPatternVersionForTest).
+var ingestPatternVersion = PatternVersion
+
 // PatternHash is the log's PatternHashField value. Only a message that may be
 // JSON kept as sent needs patternText's decoding: any other is stored as
 // default ingest leaves it.
 func (l *LogItem) PatternHash() string {
-	return PatternHashOf(MessagePatternOf(l.patternText(), PatternVersion))
+	return PatternHashOf(MessagePatternOf(l.patternText(), ingestPatternVersion))
 }
 
 // PatternHashes is PatternHashes for the log (LogItem.PatternHash's shortcut).
 func (l *LogItem) PatternHashes() []string {
 	return patternHashesOfText(l.patternText())
+}
+
+// HasServerErrorStatus: the message is a request's line with a 5xx status, as
+// the pattern rules read one from access logs, JSON and key=value text.
+func (l *LogItem) HasServerErrorStatus() bool {
+	return strings.Contains(MessagePatternOf(l.patternText(), PatternVersion), "5xx")
 }
 
 func (l *LogItem) patternText() string {
@@ -327,17 +369,12 @@ func (l *LogItem) patternText() string {
 // constants; single quotes are still doubled to keep the literal closed.
 func PatternTemplateSQL(column string) string {
 	spec := patternVersions[PatternVersion]
-	input := fmt.Sprintf("left(COALESCE(%s, ''), %d)", column, spec.inputChars)
-	expr := input
-	for _, i := range spec.rules {
-		expr = fmt.Sprintf(
-			"regexp_replace(%s, '%s', '%s', 'g')",
-			expr, sqlLiteral(PatternRules[i].Regex), sqlLiteral(sqlReplacement(PatternRules[i].Replacement)),
-		)
-	}
-	if spec.lineTemplates {
+	input := patternRulesSQL(fmt.Sprintf("left(COALESCE(%s, ''), %d)", column, spec.inputChars), spec.first)
+	expr := patternRulesSQL(input, spec.rules)
+	if len(spec.lineTemplates) > 0 {
 		var cases strings.Builder
-		for _, line := range PatternLineTemplates {
+		for _, i := range spec.lineTemplates {
+			line := PatternLineTemplates[i]
 			fmt.Fprintf(&cases, "WHEN regexp_matches(%s, '%s') THEN regexp_replace(%s, '%s', '%s') ",
 				input, sqlLiteral(line.Regex), input, sqlLiteral(line.Regex),
 				sqlLiteral(sqlReplacement(line.Replacement)))
@@ -345,6 +382,17 @@ func PatternTemplateSQL(column string) string {
 		expr = "CASE " + cases.String() + "ELSE " + expr + " END"
 	}
 	return fmt.Sprintf("left(%s, %d)", expr, PatternMaxChars)
+}
+
+// patternRulesSQL is applyPatternRules over expr in SQL.
+func patternRulesSQL(expr string, indices []int) string {
+	for _, i := range indices {
+		expr = fmt.Sprintf(
+			"regexp_replace(%s, '%s', '%s', 'g')",
+			expr, sqlLiteral(PatternRules[i].Regex), sqlLiteral(sqlReplacement(PatternRules[i].Replacement)),
+		)
+	}
+	return expr
 }
 
 // sqlReplacement writes a Go replacement's ${n} group references as

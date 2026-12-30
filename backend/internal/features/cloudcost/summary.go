@@ -14,8 +14,6 @@ import (
 
 const (
 	summaryDays = 90
-	// forecastFreshFor: an older forecast isn't added to the month's total.
-	forecastFreshFor = 72 * time.Hour
 )
 
 type DailyPoint struct {
@@ -33,26 +31,48 @@ type CurrencySummary struct {
 	// LastMonthFinal: no day of last month is estimated any more and every source that
 	// delivered it has finalised it, so it won't change.
 	LastMonthFinal bool `json:"lastMonthFinal"`
-	// Forecast: month to date plus the providers' forecast for the rest (nil without one).
-	Forecast *float64     `json:"forecast,omitempty"`
-	Daily    []DailyPoint `json:"daily"`
+	// Compared: this month against last month over the days that are complete in both; nil when no
+	// day of this month is yet, or some weren't delivered.
+	Compared *MonthComparison `json:"compared,omitempty"`
+	// Forecast is where the month is heading, worked out per connection as ForecastMethod says: the
+	// provider's forecast, the last days' average (run-rate), or mixed. Nil when some connection has
+	// cost this month but neither.
+	Forecast       *float64     `json:"forecast,omitempty"`
+	ForecastMethod string       `json:"forecastMethod,omitempty"`
+	Daily          []DailyPoint `json:"daily"`
+}
+
+// MonthComparison is the cost of a month's first days up to Through, and of the same days of the
+// month before.
+type MonthComparison struct {
+	Through     string  `json:"through"`
+	MonthToDate float64 `json:"monthToDate"`
+	LastMonth   float64 `json:"lastMonth"`
 }
 
 // SourceStatus is what one connection's source last delivered.
 type SourceStatus struct {
-	ProjectID      uuid.UUID  `json:"projectId"`
-	ConnectionID   uuid.UUID  `json:"connectionId"`
-	ConnectionName string     `json:"connectionName"`
-	Provider       string     `json:"provider"`
-	Source         string     `json:"source"`
-	FromDay        *string    `json:"from,omitempty"`
-	ToDay          *string    `json:"to,omitempty"`
-	FinalThrough   *string    `json:"finalThrough,omitempty"`
-	CoveredFrom    *string    `json:"coveredFrom,omitempty"`
-	CoveredTo      *string    `json:"coveredTo,omitempty"`
-	Rows           int        `json:"rows"`
-	DeliveredAt    time.Time  `json:"deliveredAt"`
-	ForecastAt     *time.Time `json:"forecastAt,omitempty"`
+	ProjectID      uuid.UUID `json:"projectId"`
+	ConnectionID   uuid.UUID `json:"connectionId"`
+	ConnectionName string    `json:"connectionName"`
+	Provider       string    `json:"provider"`
+	Source         string    `json:"source"`
+	FromDay        *string   `json:"from,omitempty"`
+	ToDay          *string   `json:"to,omitempty"`
+	FinalThrough   *string   `json:"finalThrough,omitempty"`
+	CoveredFrom    *string   `json:"coveredFrom,omitempty"`
+	CoveredTo      *string   `json:"coveredTo,omitempty"`
+	// Missing: first and last days between CoveredFrom and CoveredTo that never arrived.
+	Missing []dayRange `json:"missing,omitempty" gorm:"-"`
+
+	Covered     dayRanges  `json:"-"`
+	Rows        int        `json:"rows"`
+	DeliveredAt time.Time  `json:"deliveredAt"`
+	ForecastAt  *time.Time `json:"forecastAt,omitempty"`
+	// Retired: the connection was deleted or no longer reads cost here; Removing: an admin had its
+	// data removed and that is under way.
+	Retired  bool `json:"retired,omitempty"`
+	Removing bool `json:"removing,omitempty"`
 }
 
 type SummaryDTO struct {
@@ -93,17 +113,20 @@ func (s *Service) Summary(ctx context.Context, projects []uuid.UUID) (*SummaryDT
 	}
 	db := storage.GetDb().WithContext(ctx)
 	var rows []struct {
-		Day       time.Time
-		Currency  string
-		Amount    float64
-		Estimated bool
+		ConnectionID uuid.UUID
+		Day          time.Time
+		Currency     string
+		Amount       float64
+		Estimated    bool
 	}
-	if err := db.Raw(`SELECT day, currency, SUM(effective)::float8 AS amount, bool_or(estimated) AS estimated
-		FROM cloud_cost_daily WHERE project_id IN ? AND day BETWEEN ? AND ? GROUP BY 1, 2 ORDER BY 1`,
+	if err := db.Raw(`SELECT connection_id, day, currency, SUM(effective)::float8 AS amount,
+			bool_or(estimated) AS estimated
+		FROM cloud_cost_daily WHERE project_id IN ? AND day BETWEEN ? AND ? GROUP BY 1, 2, 3 ORDER BY 2`,
 		projects, from.Format(dayLayout), today.Format(dayLayout)).Scan(&rows).Error; err != nil {
 		return nil, err
 	}
 	byCurrency := map[string]*CurrencySummary{}
+	costs := map[string]connectionCosts{}
 	dailyFrom := today.AddDate(0, 0, -summaryDays+1)
 	for _, row := range rows {
 		day := utcDay(row.Day)
@@ -111,7 +134,9 @@ func (s *Service) Summary(ctx context.Context, projects []uuid.UUID) (*SummaryDT
 		if summary == nil {
 			summary = &CurrencySummary{Currency: row.Currency, Daily: []DailyPoint{}}
 			byCurrency[row.Currency] = summary
+			costs[row.Currency] = connectionCosts{}
 		}
+		costs[row.Currency].add(row.ConnectionID, day, row.Amount)
 		switch {
 		case !day.Before(monthStart):
 			summary.MonthToDate += row.Amount
@@ -122,27 +147,34 @@ func (s *Service) Summary(ctx context.Context, projects []uuid.UUID) (*SummaryDT
 			}
 		}
 		if !day.Before(dailyFrom) {
-			summary.Daily = append(summary.Daily, DailyPoint{Day: day.Format(dayLayout), Amount: row.Amount,
-				Estimated: row.Estimated})
+			text := day.Format(dayLayout)
+			if n := len(summary.Daily); n > 0 && summary.Daily[n-1].Day == text {
+				summary.Daily[n-1].Amount += row.Amount
+				summary.Daily[n-1].Estimated = summary.Daily[n-1].Estimated || row.Estimated
+			} else {
+				summary.Daily = append(summary.Daily,
+					DailyPoint{Day: text, Amount: row.Amount, Estimated: row.Estimated})
+			}
 		}
 	}
-	var forecasts []struct {
-		Currency  string
-		Remaining float64
-	}
-	if err := db.Raw(`SELECT currency, SUM(remaining)::float8 AS remaining FROM cloud_cost_forecasts
-		WHERE project_id IN ? AND month = ? AND updated_at > ? GROUP BY 1`, projects, monthStart.Format(dayLayout),
-		s.now().Add(-forecastFreshFor)).Scan(&forecasts).Error; err != nil {
+	delivered, err := s.deliveredDays(ctx, projects, Filters{}, false, lastStart, today)
+	if err != nil {
 		return nil, err
 	}
-	for _, forecast := range forecasts {
-		summary := byCurrency[forecast.Currency]
-		if summary == nil {
-			summary = &CurrencySummary{Currency: forecast.Currency, Daily: []DailyPoint{}}
-			byCurrency[forecast.Currency] = summary
+	forecasts, err := s.monthForecasts(ctx, projects, s.now())
+	if err != nil {
+		return nil, err
+	}
+	for currency := range forecasts {
+		if byCurrency[currency] == nil {
+			byCurrency[currency] = &CurrencySummary{Currency: currency, Daily: []DailyPoint{}}
 		}
-		total := summary.MonthToDate + forecast.Remaining
-		summary.Forecast = &total
+	}
+	for currency, summary := range byCurrency {
+		summary.Compared = compareMonths(delivered, costs[currency], today)
+		if month := projectMonth(delivered, costs[currency], forecasts[currency], today); month.known {
+			summary.Forecast, summary.ForecastMethod = &month.amount, month.method
+		}
 	}
 	var settled []struct {
 		Currency  string
@@ -173,8 +205,9 @@ func (s *Service) Summary(ctx context.Context, projects []uuid.UUID) (*SummaryDT
 		return nil, err
 	}
 	result.Sources = sources
+	// The same days the list of anomalies shows.
 	err = db.Model(&Anomaly{}).Where("project_id IN ? AND status = 'open' AND day >= ?", projects,
-		today.AddDate(0, 0, -30).Format(dayLayout)).Count(&result.OpenAnomalies).Error
+		today.AddDate(0, 0, -summaryDays+1).Format(dayLayout)).Count(&result.OpenAnomalies).Error
 	return result, err
 }
 
@@ -185,13 +218,19 @@ func (s *Service) Sources(ctx context.Context, projects []uuid.UUID) ([]SourceSt
 			s.source, to_char(s.from_day, 'YYYY-MM-DD') AS from_day, to_char(s.to_day, 'YYYY-MM-DD') AS to_day,
 			to_char(s.final_through, 'YYYY-MM-DD') AS final_through,
 			to_char(s.covered_from, 'YYYY-MM-DD') AS covered_from, to_char(s.covered_to, 'YYYY-MM-DD') AS covered_to,
-			s.rows, s.delivered_at,
+			s.covered, s.rows, s.delivered_at,
 			(SELECT max(f.updated_at) FROM cloud_cost_forecasts f WHERE f.project_id = s.project_id
-				AND f.connection_id = s.connection_id) AS forecast_at
-		FROM cloud_cost_sources s WHERE s.project_id IN ? ORDER BY lower(s.connection_name), s.source`,
+				AND f.connection_id = s.connection_id) AS forecast_at,
+			r.connection_id IS NOT NULL AS retired, COALESCE(r.remove_all, FALSE) AS removing
+		FROM cloud_cost_sources s LEFT JOIN cloud_cost_retired r ON r.project_id = s.project_id
+			AND r.connection_id = s.connection_id
+		WHERE s.project_id IN ? ORDER BY lower(s.connection_name), s.source`,
 		projects).Scan(&sources).Error
 	if sources == nil {
 		sources = []SourceStatus{}
+	}
+	for i := range sources {
+		sources[i].Missing = sources[i].Covered.gaps()
 	}
 	return sources, err
 }

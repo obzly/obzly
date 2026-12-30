@@ -39,6 +39,35 @@ var allocatorSettings = []string{
 	"SET allocator_background_threads = true",
 }
 
+// memoryReturner is a database only for ReturnFreedMemory's setting.
+var memoryReturner struct {
+	mu sync.Mutex
+	db *sql.DB
+}
+
+// ReturnFreedMemory makes DuckDB hand memory it freed back to the OS on
+// background threads. Call it every few seconds: the setting is the whole
+// process's, and every database opened anywhere turns it off again. A worker
+// opens a dozen after the first that sets it, and kept 300 to 700 MB of freed
+// pages for minutes at a time.
+func ReturnFreedMemory() error {
+	memoryReturner.mu.Lock()
+	defer memoryReturner.mu.Unlock()
+	if memoryReturner.db == nil {
+		db, err := sql.Open("duckdb", "")
+		if err != nil {
+			return err
+		}
+		if err := SetHandleLimits(db, metadataMemoryLimit, metadataThreads); err != nil {
+			_ = db.Close()
+			return err
+		}
+		memoryReturner.db = db
+	}
+	_, err := memoryReturner.db.Exec("SET allocator_background_threads = true")
+	return err
+}
+
 func setAllocator(db *sql.DB) error {
 	for _, setting := range allocatorSettings {
 		if _, err := db.Exec(setting); err != nil {

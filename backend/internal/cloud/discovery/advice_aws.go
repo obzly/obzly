@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -67,41 +69,65 @@ func collectAWSAdvice(ctx context.Context, connection spec.CloudConnection, opti
 			if connection.Cost != nil && connection.Cost.Scope == spec.CostScopeBilling {
 				ce.scope = cetypes.AccountScopePayer
 			}
-			ce.commitments(ctx)
-			ce.planner(ctx)
+			if c.wants(spec.AdviceCommitments) {
+				ce.commitments(ctx)
+			}
+			if c.wants(spec.AdvicePlanner) {
+				ce.planner(ctx)
+			}
 		}
 	}
 	if err != nil {
+		c.everyAccount = true
 		state := spec.AdviceError
 		if isAWSDenied(err) {
 			state = spec.AdviceNeedsPermission
 		}
 		for _, section := range []string{spec.AdviceRightsizing, spec.AdviceChecks, spec.AdviceCommitments,
 			spec.AdvicePlanner} {
-			c.section(section, state, "couldn't sign in: "+err.Error())
+			c.section(section, state, adviceSignInFailed)
 		}
 		return
 	}
 	t := newTracker()
-	eachAWSAccount(ctx, connection, options, t, nil, func(ctx context.Context, account awsAccount) {
-		regions := connection.Regions
-		if len(regions) == 0 {
-			regions = awsEnabledRegions(ctx, account, t)
+	var only map[string]bool
+	if c.only != nil && len(c.only.Accounts) > 0 {
+		only = map[string]bool{}
+		for _, account := range c.only.Accounts {
+			only[account] = true
 		}
-		optimizer := awsOptimizerEnrolled(ctx, account, c)
-		inParallel(regions, maxRegionsInParallel, func(region string) {
-			if optimizer {
-				awsOptimizerRegion(ctx, account, region, c)
-			}
-			awsChecksRegion(ctx, account, region, c)
-		})
+	}
+	var mu sync.Mutex
+	signedIn := map[string]bool{}
+	eachAWSAccount(ctx, connection, options, t, only, func(ctx context.Context, account awsAccount) {
+		mu.Lock()
+		signedIn[account.id] = true
+		mu.Unlock()
+		awsAccountAdvice(ctx, connection, account, t, c)
 	})
-	if result := t.result(); result.State != spec.UseOK {
+	c.accounts = t.cloudAccounts()
+	missing := slices.DeleteFunc(t.listedAccounts(), func(id string) bool { return signedIn[id] })
+	if len(missing) > 0 {
+		reason := fmt.Sprintf("couldn't use the role in %d accounts, for example %s", len(missing), missing[0])
+		if len(missing) == 1 {
+			reason = "couldn't use the role in account " + missing[0]
+		}
+		for _, id := range missing {
+			c.failed(id, spec.AdviceRightsizing, spec.AdviceNeedsPermission, reason)
+			c.failed(id, spec.AdviceChecks, spec.AdviceNeedsPermission, reason)
+		}
+	}
+	// The cost refresh reports a wrong account; the advice itself is fine.
+	if result := t.callsResult(); result.State != spec.UseOK {
+		c.everyAccount = c.everyAccount || t.fatal != nil
 		state := spec.AdviceError
 		if result.State == spec.UseNeedsPermission {
 			state = spec.AdviceNeedsPermission
 		}
 		reason := result.Message
+		if t.fatal != nil {
+			reason = adviceSignInFailed
+		}
 		if len(result.Missing) > 0 {
 			reason = strings.Join(result.Missing, ", ") + " denied"
 		}
@@ -112,21 +138,60 @@ func collectAWSAdvice(ctx context.Context, connection spec.CloudConnection, opti
 	c.section(spec.AdviceChecks, spec.AdviceOK, "")
 }
 
+// awsAccountAdvice reads one account's regions, and notes the ones each section read completely.
+func awsAccountAdvice(
+	ctx context.Context, connection spec.CloudConnection, account awsAccount, t *tracker, c *adviceCollector,
+) {
+	regions, _, all := awsAccountRegions(ctx, connection, account, t)
+	if !all {
+		c.failed(
+			account.id,
+			spec.AdviceRightsizing,
+			spec.AdviceError,
+			"couldn't list the regions of account "+account.id,
+		)
+		c.failed(account.id, spec.AdviceChecks, spec.AdviceError, "couldn't list the regions of account "+account.id)
+	}
+	optimizer := c.wants(spec.AdviceRightsizing) && awsOptimizerEnrolled(ctx, account, regions, c)
+	checks := c.wants(spec.AdviceChecks)
+	var mu sync.Mutex
+	read := map[string][]string{}
+	inParallel(regions, maxRegionsInParallel, func(region string) {
+		rightsized := optimizer && awsOptimizerRegion(ctx, account, region, c)
+		checked := checks && awsChecksRegion(ctx, account, region, c)
+		mu.Lock()
+		defer mu.Unlock()
+		if rightsized {
+			read[spec.AdviceRightsizing] = append(read[spec.AdviceRightsizing], region)
+		}
+		if checked {
+			read[spec.AdviceChecks] = append(read[spec.AdviceChecks], region)
+		}
+	})
+	for section, regions := range read {
+		c.readAll(section, account.id, regions)
+	}
+}
+
 // awsOptimizerEnrolled: Compute Optimizer gives rightsizing and idle recommendations only to an
 // account that opted in (free).
-func awsOptimizerEnrolled(ctx context.Context, account awsAccount, c *adviceCollector) bool {
-	client := computeoptimizer.NewFromConfig(awsRegionConfig(account, awsDefaultRegion))
-	output, err := client.GetEnrollmentStatus(ctx, &computeoptimizer.GetEnrollmentStatusInput{})
+func awsOptimizerEnrolled(ctx context.Context, account awsAccount, regions []string, c *adviceCollector) bool {
+	var output *computeoptimizer.GetEnrollmentStatusOutput
+	err := awsAccountCall(regions, func(region string) (err error) {
+		output, err = computeoptimizer.NewFromConfig(awsRegionConfig(account, region)).
+			GetEnrollmentStatus(ctx, &computeoptimizer.GetEnrollmentStatusInput{})
+		return err
+	})
 	switch {
 	case isAWSDenied(err):
-		c.section(spec.AdviceRightsizing, spec.AdviceNeedsPermission,
+		c.failed(account.id, spec.AdviceRightsizing, spec.AdviceNeedsPermission,
 			"compute-optimizer:GetEnrollmentStatus denied in account "+account.id)
 		return false
 	case err != nil:
-		c.section(spec.AdviceRightsizing, spec.AdviceError, "Compute Optimizer: "+err.Error())
+		c.failed(account.id, spec.AdviceRightsizing, spec.AdviceError, "Compute Optimizer: "+err.Error())
 		return false
 	case output.Status != cotypes.StatusActive:
-		c.section(spec.AdviceRightsizing, spec.AdviceNotEnabled,
+		c.failed(account.id, spec.AdviceRightsizing, spec.AdviceNotEnabled,
 			"Compute Optimizer isn't opted in for account "+account.id+
 				" (opting in is free, in the Compute Optimizer console)")
 		return false
@@ -134,7 +199,8 @@ func awsOptimizerEnrolled(ctx context.Context, account awsAccount, c *adviceColl
 	return true
 }
 
-func awsOptimizerRegion(ctx context.Context, account awsAccount, region string, c *adviceCollector) {
+// awsOptimizerRegion reports whether it read all the region's recommendations.
+func awsOptimizerRegion(ctx context.Context, account awsAccount, region string, c *adviceCollector) bool {
 	client := computeoptimizer.NewFromConfig(awsRegionConfig(account, region))
 	fail := func(action string, err error) bool {
 		if err == nil {
@@ -143,23 +209,24 @@ func awsOptimizerRegion(ctx context.Context, account awsAccount, region string, 
 		var apiErr smithy.APIError
 		switch {
 		case isAWSDenied(err):
-			c.section(spec.AdviceRightsizing, spec.AdviceNeedsPermission, action+" denied in "+region)
+			c.failed(account.id, spec.AdviceRightsizing, spec.AdviceNeedsPermission, action+" denied in "+region)
 		case errors.As(err, &apiErr) && apiErr.ErrorCode() == "OptInRequiredException":
-			c.section(spec.AdviceRightsizing, spec.AdviceNotEnabled,
+			c.failed(account.id, spec.AdviceRightsizing, spec.AdviceNotEnabled,
 				"Compute Optimizer isn't opted in for account "+account.id)
 		default:
-			c.section(spec.AdviceRightsizing, spec.AdviceError, action+" in "+region+": "+err.Error())
+			c.failed(account.id, spec.AdviceRightsizing, spec.AdviceError, action+" in "+region+": "+err.Error())
 		}
 		return true
 	}
 
+	complete := true
 	instances := &computeoptimizer.GetEC2InstanceRecommendationsInput{
 		Filters: []cotypes.Filter{{Name: cotypes.FilterNameFinding, Values: []string{"Overprovisioned"}}},
 	}
 	for found := 0; found < adviceMaxPerRegion; {
 		output, err := client.GetEC2InstanceRecommendations(ctx, instances)
 		if fail("compute-optimizer:GetEC2InstanceRecommendations", err) {
-			return
+			return false
 		}
 		for _, rec := range output.InstanceRecommendations {
 			if converted, ok := awsInstanceRecommendation(rec, region); ok {
@@ -171,6 +238,7 @@ func awsOptimizerRegion(ctx context.Context, account awsAccount, region string, 
 			break
 		}
 		instances.NextToken = output.NextToken
+		complete = complete && found < adviceMaxPerRegion
 	}
 
 	volumes := &computeoptimizer.GetEBSVolumeRecommendationsInput{
@@ -179,7 +247,7 @@ func awsOptimizerRegion(ctx context.Context, account awsAccount, region string, 
 	for found := 0; found < adviceMaxPerRegion; {
 		output, err := client.GetEBSVolumeRecommendations(ctx, volumes)
 		if fail("compute-optimizer:GetEBSVolumeRecommendations", err) {
-			return
+			return false
 		}
 		for _, rec := range output.VolumeRecommendations {
 			if converted, ok := awsVolumeRecommendation(rec, region); ok {
@@ -191,13 +259,14 @@ func awsOptimizerRegion(ctx context.Context, account awsAccount, region string, 
 			break
 		}
 		volumes.NextToken = output.NextToken
+		complete = complete && found < adviceMaxPerRegion
 	}
 
 	idle := &computeoptimizer.GetIdleRecommendationsInput{}
 	for found := 0; found < adviceMaxPerRegion; {
 		output, err := client.GetIdleRecommendations(ctx, idle)
 		if fail("compute-optimizer:GetIdleRecommendations", err) {
-			return
+			return false
 		}
 		for _, rec := range output.IdleRecommendations {
 			if converted, ok := awsIdleRecommendation(rec, region); ok {
@@ -209,7 +278,9 @@ func awsOptimizerRegion(ctx context.Context, account awsAccount, region string, 
 			break
 		}
 		idle.NextToken = output.NextToken
+		complete = complete && found < adviceMaxPerRegion
 	}
+	return complete
 }
 
 func awsInstanceRecommendation(rec cotypes.InstanceRecommendation, region string) (spec.CostRecommendation, bool) {
@@ -371,17 +442,17 @@ func awsIdleNames(resourceType string) (string, string) {
 }
 
 // awsChecksRegion runs Obzly's own checks: unattached volumes, gp2 volumes and unused Elastic
-// IPs. Compute Optimizer's recommendation wins where both have one.
-func awsChecksRegion(ctx context.Context, account awsAccount, region string, c *adviceCollector) {
+// IPs. Compute Optimizer's recommendation wins where both have one. It reports whether it read all.
+func awsChecksRegion(ctx context.Context, account awsAccount, region string, c *adviceCollector) bool {
 	client := ec2.NewFromConfig(awsRegionConfig(account, region))
 	fail := func(action string, err error) bool {
 		switch {
 		case err == nil:
 			return false
 		case isAWSDenied(err):
-			c.section(spec.AdviceChecks, spec.AdviceNeedsPermission, action+" denied in "+region)
+			c.failed(account.id, spec.AdviceChecks, spec.AdviceNeedsPermission, action+" denied in "+region)
 		default:
-			c.section(spec.AdviceChecks, spec.AdviceError, action+" in "+region+": "+err.Error())
+			c.failed(account.id, spec.AdviceChecks, spec.AdviceError, action+" in "+region+": "+err.Error())
 		}
 		return true
 	}
@@ -393,7 +464,7 @@ func awsChecksRegion(ctx context.Context, account awsAccount, region string, c *
 	for checked := 0; paginator.HasMorePages() && checked < adviceMaxPerRegion; {
 		page, err := paginator.NextPage(ctx)
 		if fail("ec2:DescribeVolumes", err) {
-			return
+			return false
 		}
 		for _, volume := range page.Volumes {
 			checked++
@@ -404,7 +475,7 @@ func awsChecksRegion(ctx context.Context, account awsAccount, region string, c *
 	}
 	addresses, err := client.DescribeAddresses(ctx, &ec2.DescribeAddressesInput{})
 	if fail("ec2:DescribeAddresses", err) {
-		return
+		return false
 	}
 	for _, address := range addresses.Addresses {
 		if aws.ToString(address.AssociationId) != "" || aws.ToString(address.AllocationId) == "" {
@@ -421,6 +492,7 @@ func awsChecksRegion(ctx context.Context, account awsAccount, region string, c *
 				"price": "public IPv4: $0.005 an hour"},
 		})
 	}
+	return !paginator.HasMorePages()
 }
 
 func awsVolumeCheck(volume ec2types.Volume, account, region string) (spec.CostRecommendation, bool) {

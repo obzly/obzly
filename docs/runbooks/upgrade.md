@@ -1257,7 +1257,152 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
     longer ids. Logs and traces stored before the upgrade keep those. Protobuf and gRPC were right.
   - **Alert rules on installs with separate `worker` pods** (not new): a log or metric rule reads what is
     already stored, and a quiet project's data can take `INGEST_L0_MAX_AGE` (10 minutes) to get there. Give
-    such rules a window of 15 minutes or more.
+    such rules a window of 15 minutes or more. Fixed in v1.3.11.
+- **v1.3.11** - alert rules see data that isn't stored yet, rows stored twice are merged into one, and many
+  fixes in log patterns, web analytics, infrastructure, cloud cost and cloud posture. Migrations run by
+  themselves; some collector files should be created again.
+  - **Upgrade in this order: Sites, then the control plane, then the probes.** The cloud fixes need v1.3.11
+    probes, and new probes keep working with an older Site. Roll back the other way round. The migrations only
+    add columns and tables, are quick, and can stay after a rollback. Finish the worker rollout quickly: while
+    v1.3.10 workers still run, they can send a false or extra log pattern alert.
+  - Don't upgrade while `pg_dump` or another long transaction runs: the migrations wait for it, and what reads
+    or writes the same tables (web analytics, cloud cost and posture) waits behind them.
+  - **After a rollback of the probes**, each one reads its cost history once more, as in the first refresh
+    below: v1.3.10 can't use the progress that v1.3.11 saved. AWS charges for those requests again.
+  - **After a rollback of the workers** the old alert problem is back: within about 5 minutes, v1.3.10 can fire
+    "no data" and "fewer than N" alerts for projects that do send data. Silence those before you roll back. If a
+    backlog is waiting, let it go down first or give the workers more memory: in one of two tests a v1.3.10
+    worker with 3 GiB was killed for memory right after the rollback. It restarts, and no data is lost.
+  - **Do these once after upgrading:**
+    - Create the Kubernetes collector file again in Data Sources and apply it, to store a stack trace as one
+      log and to give plain-text errors the level error. Existing files keep working. You then get fewer and
+      larger logs, a second or two of extra delay, and more logs with the level error: check alerts that count
+      lines or errors. **Join stack traces** turns it off. The collector warns once at start about batching
+      twice; that is expected.
+    - Copy the new collector configuration for Nginx, Apache, HAProxy, Traefik, Envoy, IIS and MongoDB. The
+      old ones store every line with the level info, also failed requests, and the old HAProxy one sent no
+      request details. With the new ones 5xx lines are errors and 4xx lines warnings: check alerts that count
+      errors. For response times add `$request_length $request_time` to the end of the Nginx log format, or
+      `%D` to Apache's.
+    - Check **Project settings > Retention & sampling**: a rule marked "Broad" matches every message with the
+      same JSON keys. Delete it and add narrower rules on **Logs > Volume & noise**.
+    - If a firewall or ingress limits methods on a Site, allow GET and PUT next to POST on `/v1/cloud/cost`, and
+      GET next to POST on `/v1/cloud/posture`. While it answers the GET for cost with 403, cost isn't refreshed.
+    - Create the AWS WAF collector file again and apply it: it replaces the values of the headers
+      authorization, cookie, x-api-key, x-obzly-key and proxy-authorization with REDACTED (logs already stored
+      keep them). When several accounts or regions send to one project, give each its own **Service name**.
+      Then create the **AWS WAF** dashboard preset again: it asks for the service and has a dropdown for the
+      web ACL. Existing dashboards stay as they are, and a Site before v1.3.11 gets no dropdown.
+    - Look at dashboards with variables: in a log filter, a variable without a value now means all logs, as in
+      PromQL. Such panels were empty until someone chose a value.
+    - If a load balancer and the server behind it both send access logs, turn off **Count in totals** for one
+      of them in the Web analytics settings.
+  - **Log patterns** are grouped by new rules (version 4): addresses, dates, URLs and colour codes no longer
+    make a pattern each, JSON logs are told apart by their message, and health checks have their own pattern.
+    - For 7 days, New and Dropping leave out patterns that only changed their grouping. The change itself
+      starts no alerts; a spike in a regrouped pattern may be missed for about 30 minutes.
+    - Saved searches, dashboards and alerts on an older pattern keep working. Hashes written by hand in SQL
+      don't: update them.
+    - Pattern alerts fire less often: small changes and lines that come at the same time on other days are
+      ignored, one incident is one alert, and a project with little history shows "waiting". A silence made
+      on a pattern alert now holds when the pattern goes from new to spiking.
+  - **Log sampling** never drops lines with a status of 500 or more, with panic, fatal, traceback or
+    exception, or AI events, so some projects store more. Rules can cover logs without a service; after a
+    rollback those rules match nothing and the logs are kept.
+  - **Volume & noise:** "Lines / day" is the last 24 hours, not a weekly average. The comparison with a usual
+    day is missing for about 7 days.
+  - **Web analytics** numbers change from the upgrade on: monitors, load tests and more AI agents count as
+    crawlers, Requested URLs lists only GET requests that answered, and visitors behind a private load
+    balancer are told apart. Stored hours keep their old numbers. Changes in percent now compare the same
+    hours of the period before, and the page names both periods; an older control plane shows no change for 7
+    and 30 days. Hourly summaries run only for projects whose report was opened in the last 30 days, can be
+    switched off in its settings, and count late logs again.
+  - **A request whose handler crashes** now gets a 500 instead of an empty 200, so 5xx rates can rise although
+    nothing new is broken. Crashes in background work are logged as "Background work panicked" instead of
+    restarting the pod: consider an alert on that text.
+  - **Infrastructure:** deleted cloud resources and replaced nodes leave with a Terminated entry and a reason.
+    Resources of a deleted or paused connection leave after about half an hour. Some health colours change
+    (databases in maintenance are green, full ones red). What the probe can't read any more shows as not
+    reporting, and the connection as "Partly scanned". An AWS connection whose role is in another account shows
+    an error but keeps sending.
+  - **AWS cost export role:** the template now allows `<prefix>/` only. If the stack's ExportPrefix starts or
+    ends with a slash, enter it without, or CloudFormation refuses the update. Deployed stacks keep the wider
+    access until you update them.
+  - **Cost:** the first refresh reads history once more (up to 90 days from the billing API, 13 months from an
+    export; AWS charges $0.01 per Cost Explorer request). Later the probes share their progress on the Site.
+    - Totals can change: late taxes, fees and corrections are included, "This account only" leaves out other
+      accounts, gaps show as missing, and last month is final from the 6th at the earliest.
+    - Projections can rise and budgets can alert that didn't before. Budgets on a tag or region without the
+      data say "not available" instead of 0. Some service names from the billing API change, mainly EC2.
+    - Connections deleted before v1.3.11 count until an admin uses **Remove data** in the cost data status.
+  - **Cloud posture:** some findings resolve once at the first refresh, and new ones can open where Security
+    Hub is on but evaluates nothing, or had more than 20,000 results in a region. Scores can move one step.
+    Suppressions in Security Hub are followed. Projects with posture alerts get a second one, "Cloud posture
+    not read". A connection with more findings than a Site can store (about 170,000 or more) now says so.
+  - **AWS regions blocked by the Organization** (a service control policy) are left out. The connection's
+    status and the posture Coverage tab name them, and the connection no longer shows "needs permission" because of them. Until the probes run v1.3.11,
+    "Cloud posture not read" can fire for these regions.
+  - **Azure recommendations** failed with an error 400 in earlier versions. They appear at the first refresh.
+  - **Azure without the Reader role:** what isn't found any more counts as deleted, done or fixed only where
+    the identity can read those resources. Before, taking Reader away or narrowing it marked disk and public
+    IP recommendations as done, closed the baseline's posture findings and removed resources from the
+    inventory. The inventory (when nothing is found), the idle checks and posture now name the missing
+    "Reader role": assign it again. A resource group's Reader isn't enough for the idle checks and posture.
+  - **Alert rules on installs with separate `worker` pods:** log, trace and metric rules now count every row
+    Obzly has accepted, also those still in the ingest buffer. Before, a short window could miss a quiet
+    project's data, or fire because "nothing arrived". Once **all** workers run v1.3.11, rules no longer need a
+    window of 15 minutes or more. Until then keep it: a v1.3.10 worker may still evaluate them. A v1.3.11
+    worker keeps the rules it has while it reaches the brokers, so old and new workers don't take turns. If the
+    brokers restart meanwhile, a v1.3.10 worker can take rules over for a short time, and an alert may fire or
+    resolve and change back: let the broker rollout finish before the workers roll. `SERVICE_MODE=all` saw
+    these rows already.
+  - A worker may judge a rule as of up to a minute ago (never more than the rule's interval), so an alert
+    can come that much later. In a logs SQL rule `now()` and the like are that time too. When it can't read
+    what is waiting (the brokers don't answer or are slow, or there is more than about 64 MB a project), the
+    rule keeps its state or is judged as of an earlier time, and its last error on the Alerts page says so.
+    A new or changed rule first waits up to 2 minutes for the newest rows, shown as "waiting".
+    A very busy project whose data several workers store can have more than that waiting in normal operation,
+    as each of them holds up to 64 MB: its rules can then be a few minutes late.
+  - **Limits that remain:** (1) a rule whose window is no longer than its interval can miss up to about a
+    minute of data now and then, so make the window at least a minute longer than the interval. (2) After a
+    broker outage, "fewer than N" rules can fire until senders have delivered what they queued: give them a
+    hold time (**For**) of a few minutes. (3) Data that senders deliver after its own time has left the window
+    is still not seen. (4) Incidents: when workers were down for about 14 minutes or more, some errors from
+    that time never get into an incident, as before. They are stored, and alert rules and searches see them.
+  - **Workers** now read waiting rows from the brokers for alert rules, one project at a time. In our tests
+    with about 50 rules they used up to about 450 MB more memory while catching up after an outage (290 MB on
+    average, before the memory changes below), 12 to 20% more CPU in normal operation, and some disk under
+    `LOGS_DATA_DIR/tail`. Watch worker memory if its limit is 3 GiB or less.
+  - **Alert rules of other projects** no longer wait for one that is far behind: its rules are evaluated on the
+    side, and the rest go on every 10 seconds. Its own rules catch up within about a minute of the workers.
+  - **Logs SQL:** `WHERE timestamp > now() - INTERVAL 5 MINUTE` now works in SQL mode, panels, alert rules and
+    the MCP tools. It failed before with an error about types. The time is UTC, and in an alert rule it is the
+    time the rule is judged at. Queries that already worked give the same results.
+  - **Worker memory after an outage:** workers could be killed for memory when they came back to a long
+    backlog. They now give freed memory back, keep room for merges, and size merges by the pod. A merge pass
+    may wait up to 2 minutes while memory is short. Workers under 2.5 GB do one merge at a time, and look for
+    incidents between merges, so the merges after midnight UTC take longer there. Nothing to configure. If you
+    set `GOMEMLIMIT` on workers, remove it, or they don't keep that room. Give a worker 2 GiB or more (the
+    chart's default is 3 GiB): at 1 GiB a busy one has almost no memory to spare.
+  - **"duplicate message id is in process" (503):** after an overload or a broker change, senders could be
+    refused for up to 10 minutes. The API now waits a moment and asks again, and if the broker has lost the
+    batch it asks the brokers for another leader (a warning in the API log). Senders see no change.
+  - **Fewer rows stored twice:** a worker no longer writes a batch again that a broker sent it a second time.
+  - **`ALERT_EVAL_SHARDS` above 1** (the default is 1): a worker now keeps the shards it has, so the one that
+    starts first can hold them all and do all the rule work until it stops. Size every worker for that.
+  - **Flush metrics** (`obzly_segment_flush*`, `obzly_writer_*`) no longer count the temporary files that
+    queries and alert rules read waiting rows from, so `api` pods show far fewer flushes than before.
+  - **Watch** `obzly_alert_evaluations_total`: `read="postponed"` or `read="behind"` rising for long means workers
+    are behind or can't reach the brokers.
+  - **Rows stored twice:** a worker that dies right after storing a batch makes another one store it again.
+    The final merge of a day now also keeps only one of the two; before, only the first merges did. Rows
+    are never dropped without a stored copy. `obzly_compaction_repeated_rows_total` counts the copies left
+    out, and those logs, spans and samples are counted once from then on.
+  - **What stays twice:** copies in files that were already final before the upgrade, and copies that end in
+    two final files, until retention deletes them. The second happens mostly to projects that store more
+    than about 10 GB of logs, spans or metrics a day (compressed).
+  - **Workers** spend a little more CPU on the final merges: about 10% for logs and up to half for metrics,
+    in our tests.
 
 ## Order
 

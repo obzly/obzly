@@ -9,6 +9,7 @@ import (
 	rum_core "obzly/internal/features/rum/core"
 	"obzly/internal/storage"
 	"obzly/internal/util/logger"
+	"obzly/internal/util/recovery"
 )
 
 const (
@@ -95,6 +96,7 @@ func (r *registry) refresh(ctx context.Context) error {
 }
 
 func refreshLogged(ctx context.Context) {
+	defer recovery.Log(logger.GetLogger(), "rum-apps")
 	if err := Refresh(ctx); err != nil && ctx.Err() == nil {
 		logger.GetLogger().Warn("Failed to refresh the RUM web apps; using the last list, if any", "error", err)
 	}

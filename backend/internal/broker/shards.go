@@ -74,6 +74,14 @@ type Ack struct {
 	client *Client
 	reply  string
 	seq    uint64
+	stored int64
+}
+
+// BatchID tells one stored batch from every other. Not its sequence alone: a
+// broker that lost its disk, or its last writes, gives sequences out again.
+type BatchID struct {
+	seq    uint64
+	stored int64
 }
 
 // ShardRunner consumes one signal's ingest stream on this worker: it keeps
@@ -164,9 +172,21 @@ func NewAck(client *Client, reply string, seq uint64) Ack {
 	return Ack{client: client, reply: reply, seq: seq}
 }
 
+// StoredAt is a for the message the stream stored at that time.
+func (a Ack) StoredAt(at time.Time) Ack {
+	a.stored = at.UnixNano()
+	return a
+}
+
 // Seq is the message's stream sequence, 0 if unknown.
 func (a Ack) Seq() uint64 {
 	return a.seq
+}
+
+// Batch is the same for every delivery of a message; ok is false if its
+// sequence is unknown.
+func (a Ack) Batch() (id BatchID, ok bool) {
+	return BatchID{seq: a.seq, stored: a.stored}, a.seq > 0
 }
 
 // Ack removes the message from the work-queue stream.
@@ -718,10 +738,10 @@ func (r *ShardRunner) handle(shard int, msg jetstream.Msg) int {
 	}
 	r.projectBytes[projectID] += int64(len(data))
 	r.projectMu.Unlock()
-	var seq uint64
+	ack := NewAck(r.client, msg.Reply(), 0)
 	meta, err := msg.Metadata()
 	if err == nil {
-		seq = meta.Sequence.Stream
+		ack = NewAck(r.client, msg.Reply(), meta.Sequence.Stream).StoredAt(meta.Timestamp)
 	}
 	if err == nil && poisoned(meta.NumDelivered, meta.Timestamp, time.Now().UTC()) {
 		r.log.Error("Dropping an ingest batch that has failed to be written for too long",
@@ -730,7 +750,7 @@ func (r *ShardRunner) handle(shard int, msg jetstream.Msg) int {
 		_ = msg.Term()
 		return len(data)
 	}
-	if err := r.handler.Handle(shard, projectID, data, NewAck(r.client, msg.Reply(), seq)); err != nil {
+	if err := r.handler.Handle(shard, projectID, data, ack); err != nil {
 		r.log.Error("Failed to buffer ingest message", "shard", shard, "project", projectID, "error", err)
 		_ = msg.NakWithDelay(r.tick)
 	}

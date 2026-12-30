@@ -12,6 +12,7 @@ import (
 	"obzly/internal/broker"
 	"obzly/internal/storage/segments"
 	"obzly/internal/telemetry"
+	"obzly/internal/util/recovery"
 
 	"github.com/nats-io/nats.go/jetstream"
 )
@@ -93,6 +94,7 @@ func newSampler(log *slog.Logger, opts Options, streams []string) *sampler {
 }
 
 func (s *sampler) sampleOnce() {
+	defer recovery.Log(s.log, "self-metrics")
 	if s.opts.Catalog {
 		if err := s.sampleCatalog(); err != nil {
 			s.log.Warn("self-metrics: failed to sample segment catalog", "error", err)

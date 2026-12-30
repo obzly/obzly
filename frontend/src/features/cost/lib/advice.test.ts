@@ -3,9 +3,13 @@ import { describe, expect, it } from 'vitest';
 import type { CostRecommendation, Plan, PurchaseOption } from '../../../entity/cost';
 import {
   defaultOption,
+  doneCounts,
+  doneText,
   howToBuy,
   isActive,
   mergeRecommendations,
+  oncePerResource,
+  openChangesText,
   paybackText,
   totalsByCurrency,
 } from './advice';
@@ -67,6 +71,43 @@ describe('cost advice', () => {
       { currency: 'EUR', amount: 90, count: 1 },
     ]);
     expect(unknown).toBe(1);
+  });
+
+  it('keeps the largest saving per resource and project, and an unknown one only on its own', () => {
+    const kept = oncePerResource(
+      [
+        rec({ key: 'a', monthlySavings: 70 }),
+        rec({ key: 'b', monthlySavings: 140 }),
+        rec({ key: 'c', monthlySavings: null }),
+        rec({ key: 'd', projectId: 'q', monthlySavings: 5 }),
+        rec({ key: 'e', resourceKey: 'vol-0b2', monthlySavings: null }),
+        rec({ key: 'f', resourceKey: 'vol-0c3', stale: true }),
+      ],
+      (item) => item.monthlySavings,
+    );
+    expect(kept.map((item) => item.key)).toEqual(['b', 'd', 'e']);
+  });
+
+  it('says how many open changes affect a reservation', () => {
+    expect(openChangesText(1)).toContain('1 open or planned change affects');
+    expect(openChangesText(3)).toContain('3 open or planned changes affect');
+  });
+
+  it('counts every done item once, whatever is known of its saving', () => {
+    const items = [
+      rec({}),
+      rec({ key: 'a', status: 'done', realizedMonthly: 90 }),
+      rec({ key: 'b', status: 'done', currency: '', monthlySavings: null }),
+      rec({ key: 'c', status: 'done', measuredAt: '2026-11-20T00:00:00Z' }),
+      rec({ key: 'd', status: 'done', currency: 'EUR', realizedMonthly: 5 }),
+    ];
+    expect(doneText(doneCounts(items))).toBe(
+      '2 measured, 1 waiting for cost data, 1 without enough cost data',
+    );
+    const inDollars = doneCounts(items, 'USD');
+    expect(inDollars).toMatchObject({ done: 4, measured: 1, otherCurrency: 1 });
+    expect(doneText(inDollars)).toContain('1 measured in another currency');
+    expect(doneText(doneCounts([]))).toBe('');
   });
 
   it('merges Sites, labelling each item with its Site, and skips Sites that failed', () => {

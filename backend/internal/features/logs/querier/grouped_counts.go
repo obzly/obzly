@@ -34,6 +34,9 @@ const (
 	// maxGroupKeys bounds GroupWindowsRequestDTO.Keys (an IN list).
 	maxGroupKeys  = 5_000
 	maxSelections = 10
+	// rawBytesSQL is about a log's raw size: its text and its other columns'
+	// (the ingester's row size, without the parts fields repeats).
+	rawBytesSQL = "strlen(message) + COALESCE(strlen(fields), 0) + 100"
 )
 
 var errInvalidGroupWindows = errors.New("invalid grouped count request")
@@ -77,7 +80,8 @@ func (q *LogQuerier) groupWindows(
 	if err != nil {
 		return nil, fmt.Errorf("failed to list segments for project: %w", err)
 	}
-	tail, planned := q.searchInputs(ctx, projectID, records, from, to, false)
+	tail, planned, complete := q.searchInputsNoting(ctx, projectID, records, from, to, false)
+	response.Incomplete = !complete && reachesPending(to)
 	var ordered []*segments.SegmentRecord
 	for _, record := range planned {
 		for _, window := range windows {
@@ -117,7 +121,7 @@ func (q *LogQuerier) groupWindows(
 		return q.scanWindowRows(rows, len(request.Windows), response)
 	})
 	if errors.Is(err, query.ErrNoData) {
-		return emptyGroupWindows(request), nil
+		return response, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to count groups: %w", err)
@@ -184,7 +188,8 @@ func (q *LogQuerier) windowRollupsApply(request *logs_core.GroupWindowsRequestDT
 // hold them, and whether logs_1m can answer them: the logs stream, grouped
 // and filtered on its dimensions only.
 func (q *LogQuerier) windowRollupFields(request *logs_core.GroupWindowsRequestDTO) ([]string, bool) {
-	if q.stream != logs_core.StreamLogs {
+	if q.stream != logs_core.StreamLogs ||
+		slices.ContainsFunc(request.Windows, func(w logs_core.CountWindowDTO) bool { return w.Bytes }) {
 		return nil, false
 	}
 	var fields []string
@@ -210,7 +215,11 @@ func (q *LogQuerier) windowFragment(
 	}
 	var selectParts []string
 	var args []any
+	bySource := groupsBySource(request.GroupField)
 	keySelect, keyArgs, groupBy := windowKeyColumns(builder, request)
+	if bySource {
+		keySelect, keyArgs, groupBy = sourceKeyParts(builder, request.GroupField)
+	}
 	selectParts = append(selectParts, keySelect)
 	args = append(args, keyArgs...)
 
@@ -224,7 +233,11 @@ func (q *LogQuerier) windowFragment(
 			predicate += " AND lower(" + level + ") IN (" + placeholders(len(window.Levels)) + ")"
 			predicateArgs = append(append(predicateArgs, levelArgs...), toAny(window.Levels)...)
 		}
-		selectParts = append(selectParts, countExpr+" FILTER (WHERE "+predicate+") AS c"+strconv.Itoa(i))
+		measure := countExpr
+		if window.Bytes {
+			measure = "sum(" + rawBytesSQL + ")"
+		}
+		selectParts = append(selectParts, measure+" FILTER (WHERE "+predicate+") AS c"+strconv.Itoa(i))
 		args = append(args, predicateArgs...)
 	}
 
@@ -242,7 +255,75 @@ func (q *LogQuerier) windowFragment(
 	}
 	sqlText := "SELECT " + strings.Join(selectParts, ", ") + " FROM " + query.SourcePlaceholder +
 		" WHERE " + where + " GROUP BY " + groupBy
+	if bySource {
+		sqlText = sourceFragment(request, sqlText)
+	}
 	return sqlText, append(args, whereArgs...)
+}
+
+// groupsBySource: SourceField is one of groupField's fields.
+func groupsBySource(groupField string) bool {
+	return slices.ContainsFunc(strings.Split(groupField, logs_core.GroupFieldsSeparator), isSourceField)
+}
+
+func isSourceField(field string) bool {
+	return attrnames.Normalize(field) == logs_core.SourceField
+}
+
+// sourceKeyParts are the fragment's key columns p0, p1, ... when it groups by
+// source: SourceField as the service and the pod it is made of. sourceFragment
+// makes the keys of them, so the workload's regexes run once per pod instead
+// of once per row (10M per-minute rows: 0.08 s, not 0.42 s).
+func sourceKeyParts(builder *whereBuilder, groupField string) (string, []any, string) {
+	var columns, names []string
+	var args []any
+	add := func(expr string, exprArgs []any) {
+		name := "p" + strconv.Itoa(len(names))
+		columns = append(columns, "COALESCE(CAST("+expr+" AS VARCHAR), '') AS "+name)
+		names, args = append(names, name), append(args, exprArgs...)
+	}
+	for _, field := range strings.Split(groupField, logs_core.GroupFieldsSeparator) {
+		if isSourceField(field) {
+			add(builder.singleGroupFieldExpression("service_name"))
+			add("k8s_pod_name", nil)
+			continue
+		}
+		add(windowFieldExpression(builder, strings.TrimSpace(field)))
+	}
+	return strings.Join(columns, ", "), args, strings.Join(names, ", ")
+}
+
+// sourceFragment is the fragment over inner, which groups by sourceKeyParts.
+func sourceFragment(request *logs_core.GroupWindowsRequestDTO, inner string) string {
+	var keys []string
+	part := 0
+	next := func() string {
+		part++
+		return "p" + strconv.Itoa(part-1)
+	}
+	for _, field := range strings.Split(request.GroupField, logs_core.GroupFieldsSeparator) {
+		if isSourceField(field) {
+			service, pod := next(), next()
+			keys = append(keys, sourceSQL(service, pod))
+			continue
+		}
+		keys = append(keys, next())
+	}
+	sums := make([]string, len(request.Windows))
+	for i := range sums {
+		c := "c" + strconv.Itoa(i)
+		sums[i] = "sum(" + c + ") AS " + c
+	}
+	return "SELECT concat_ws(chr(31), " + strings.Join(keys, ", ") + ") AS key, " + strings.Join(sums, ", ") +
+		" FROM (" + inner + ") GROUP BY 1"
+}
+
+// sourceSQL is a log's source (logs_core.SourceField) from its service_name
+// and pod name, neither NULL.
+func sourceSQL(service, pod string) string {
+	return "CASE WHEN " + service + " <> '' THEN " + service + " WHEN " + pod + " = '' THEN '" +
+		logs_core.NoServiceSource + "' ELSE '" + logs_core.WorkloadSourcePrefix + "' || " +
+		workloadSQL(pod) + " END"
 }
 
 // windowMergeSQL sums the fragments per key and returns, ordered by sel and
@@ -393,11 +474,15 @@ func windowFieldExpression(builder *whereBuilder, field string) (string, []any) 
 		return workloadSQL("COALESCE(k8s_pod_name, '')"), nil
 	case logs_core.ReplicaSetField:
 		return replicaSetSQL("COALESCE(k8s_pod_name, '')"), nil
+	case logs_core.SourceField:
+		expr, args := builder.singleGroupFieldExpression("service_name")
+		service := "COALESCE(CAST(" + expr + " AS VARCHAR), '')"
+		return sourceSQL(service, "COALESCE(k8s_pod_name, '')"), append(slices.Clone(args), args...)
 	}
 	return builder.singleGroupFieldExpression(field)
 }
 
-// workloadSQL is querying.WorkloadOfPod in SQL: a pod's name without its
+// workloadSQL is logs_core.WorkloadOfPod in SQL: a pod's name without its
 // generated parts (Deployment: two, DaemonSet or Job: one), or without a
 // StatefulSet ordinal.
 func workloadSQL(pod string) string {

@@ -93,8 +93,8 @@ func (s *Service) Explore(ctx context.Context, projects []uuid.UUID, request Exp
 	if err != nil {
 		return nil, err
 	}
-	resourceLevel := request.GroupBy == DimResource || len(request.Filters.Resource) > 0
-	where, args := filterSQL(projects, from, to, request.Filters, "", resourceLevel)
+	exportOnly := needsExport(request.GroupBy, request.Filters)
+	where, args := filterSQL(projects, from, to, request.Filters, "", exportOnly)
 	var rows []struct {
 		G        string
 		P        string
@@ -113,8 +113,14 @@ func (s *Service) Explore(ctx context.Context, projects []uuid.UUID, request Exp
 		index[p.Key] = i
 		response.Periods[i] = PeriodDTO{Key: p.Key, From: p.From, To: p.To}
 	}
-	if err := s.fillCoverage(ctx, projects, request.Filters, resourceLevel, response.Periods); err != nil {
+	delivered, err := s.deliveredDays(ctx, projects, request.Filters, exportOnly, from, to)
+	if err != nil {
 		return nil, err
+	}
+	for i, p := range columns {
+		first, _ := parseDay(p.From)
+		last, _ := parseDay(p.To)
+		response.Periods[i].Coverage = coverageOf(delivered, first, last)
 	}
 	byCurrency := map[string]map[string]*ExploreRow{}
 	for _, row := range rows {
@@ -196,8 +202,8 @@ func (s *Service) Facets(ctx context.Context, projects []uuid.UUID, request Expl
 	response := &FacetsResponse{Dimensions: map[string][]FacetValue{}}
 	for _, dimension := range dimensions {
 		group, groupArgs, _ := groupSQL(dimension)
-		resourceLevel := dimension == DimResource || len(request.Filters.Resource) > 0
-		where, args := filterSQL(projects, from, to, request.Filters, dimension, resourceLevel)
+		where, args := filterSQL(projects, from, to, request.Filters, dimension,
+			needsExport(dimension, request.Filters))
 		limit := 1000
 		if dimension == DimResource {
 			where += " AND resource <> ''"
@@ -263,83 +269,14 @@ func (s *Service) tagKeys(ctx context.Context, projects []uuid.UUID, from, to ti
 	return keys, err
 }
 
-// coverageSource is the days one connection's source has delivered.
-type coverageSource struct {
-	ConnectionID uuid.UUID
-	Provider     string
-	Source       string
-	CoveredFrom  *time.Time
-	CoveredTo    *time.Time
-}
-
-// fillCoverage marks each period full, partial or none: the share of (connection, day) pairs in
-// scope that some source delivered. Single resources come from exports only.
-func (s *Service) fillCoverage(
-	ctx context.Context, projects []uuid.UUID, filters Filters, resourceLevel bool, out []PeriodDTO,
-) error {
-	var sources []coverageSource
-	query := storage.GetDb().WithContext(ctx).Table("cloud_cost_sources").
-		Select("connection_id, provider, source, covered_from, covered_to").Where("project_id IN ?", projects)
-	if len(filters.Provider) > 0 {
-		query = query.Where("provider IN ?", filters.Provider)
-	}
-	if resourceLevel {
-		query = query.Where("source = 'export'")
-	}
-	if err := query.Scan(&sources).Error; err != nil {
-		return err
-	}
-	type span struct{ from, to time.Time }
-	spans := map[uuid.UUID][]span{}
-	for _, source := range sources {
-		if _, ok := spans[source.ConnectionID]; !ok {
-			spans[source.ConnectionID] = nil
-		}
-		if source.CoveredFrom != nil && source.CoveredTo != nil {
-			spans[source.ConnectionID] = append(spans[source.ConnectionID],
-				span{utcDay(*source.CoveredFrom), utcDay(*source.CoveredTo)})
-		}
-	}
-	for i := range out {
-		from, _ := parseDay(out[i].From)
-		to, _ := parseDay(out[i].To)
-		days := int(to.Sub(from)/(24*time.Hour)) + 1
-		total, covered := 0, 0
-		for _, list := range spans {
-			total += days
-			for day := from; !day.After(to); day = day.AddDate(0, 0, 1) {
-				for _, sp := range list {
-					if !day.Before(sp.from) && !day.After(sp.to) {
-						covered++
-						break
-					}
-				}
-			}
-		}
-		switch {
-		case total == 0:
-			// No connection in scope here: another Site may have them, so this one says nothing.
-			out[i].Coverage = ""
-		case covered == 0:
-			out[i].Coverage = CoverageNone
-		case covered < total:
-			out[i].Coverage = CoveragePartial
-		default:
-			out[i].Coverage = CoverageFull
-		}
-	}
-	return nil
-}
-
 // filterSQL is the WHERE clause for projects, from..to and filters, leaving out the skip
-// dimension's own filter (facets). Resource-level queries read exports only: the billing APIs
-// have no single-resource cost.
+// dimension's own filter (facets). exportOnly leaves out the billing APIs' rows (needsExport).
 func filterSQL(
-	projects []uuid.UUID, from, to time.Time, f Filters, skip string, resourceLevel bool,
+	projects []uuid.UUID, from, to time.Time, f Filters, skip string, exportOnly bool,
 ) (string, []any) {
 	clauses := []string{"project_id IN ?", "day BETWEEN ? AND ?"}
 	args := []any{projects, from.Format(dayLayout), to.Format(dayLayout)}
-	if resourceLevel {
+	if exportOnly {
 		clauses = append(clauses, "source = 'export'")
 	}
 	add := func(dimension, column string, values []string) {
@@ -347,7 +284,7 @@ func filterSQL(
 			return
 		}
 		clauses = append(clauses, column+" IN ?")
-		args = append(args, values)
+		args = append(args, withStoredNames(dimension, values))
 	}
 	add(DimProvider, "provider", f.Provider)
 	add(DimAccount, "sub_account", f.Account)

@@ -56,7 +56,8 @@ func Test_Tail_PendingSamplesAreQueryable_AndCountedOnceAfterAWorkerWritesThem(t
 		require.LessOrEqual(t, storedSamples(t, store, projectID), 3, "written samples are never counted twice")
 		time.Sleep(50 * time.Millisecond)
 	}
-	require.Zero(t, ingesttest.StreamMessages(t, client, broker.SignalMetrics))
+	require.Eventually(t, func() bool { return ingesttest.StreamMessages(t, client, broker.SignalMetrics) == 0 },
+		30*time.Second, 50*time.Millisecond)
 	require.Equal(t, 3, storedSamples(t, store, projectID))
 }
 

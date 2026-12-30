@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"sync"
@@ -25,6 +26,8 @@ type countingWriter struct {
 	// seqs: what each Flush recorded; acked: the segments Acked.
 	seqs  []segments.IngestSeqs
 	acked []uuid.UUID
+	// failFlush: Flush drops the rows and fails.
+	failFlush bool
 }
 
 // A buffer only an extra lane carries, idle past laneIdleFlush, is flushed at
@@ -193,6 +196,93 @@ func Test_SinkConfirmAcks_ConsumerGetsItsLeaderLater_ConfirmsTheAcks(t *testing.
 	require.Len(t, writer.acked, 1, "the segment is marked acked")
 }
 
+// A consumer that changed leader forgot what it had delivered and sent held
+// batches again: a drill stored 4,650 rows twice.
+func Test_SinkHandle_BatchDeliveredAgainWhileHeldOrWritten_IsWrittenOnce(t *testing.T) {
+	appended := 0
+	writer := &countingWriter{}
+	sink := NewSink("logs", func(uuid.UUID, []byte) error { appended++; return nil },
+		map[string]Writer{"logs": writer}, 1<<30, time.Hour, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	projectID := uuid.New()
+	shard := broker.ShardFor(projectID)
+	first, second := broker.NewAck(nil, "first", 7), broker.NewAck(nil, "second", 7)
+
+	require.NoError(t, sink.Handle(shard, projectID, []byte("rows"), first))
+	require.NoError(t, sink.Handle(shard, projectID, []byte("rows"), second))
+
+	require.Equal(t, 1, appended)
+	require.Equal(t, []broker.Ack{second}, sink.projects[projectID].acks, "the consumer knows its newest delivery")
+	sink.Release(context.Background(), shard)
+	require.Equal(t, []segments.IngestSeqs{{7}}, writer.seqs)
+
+	require.NoError(t, sink.Handle(shard, projectID, []byte("rows"), first))
+	require.Equal(t, 1, appended, "written already")
+	require.Len(t, sink.unacked, 1, "and acked again")
+	sink.pruneBatches(time.Now().UTC().Add(storedMemory + time.Minute))
+	require.Empty(t, sink.batches)
+}
+
+// The uploader reads a flushed batch's acks without the project's lock, so a
+// second delivery must not write into them.
+func Test_SinkHandle_BatchDeliveredAgainDuringItsUpload_LeavesTheUploadersAcksAlone(t *testing.T) {
+	sink := newTestSink(&countingWriter{})
+	projectID := uuid.New()
+	shard := broker.ShardFor(projectID)
+	first, second := broker.NewAck(nil, "first", 7), broker.NewAck(nil, "second", 7)
+	require.NoError(t, sink.Handle(shard, projectID, []byte("rows"), first))
+	buf := sink.projects[projectID]
+	buf.uploading = true // its uploader is at work
+	sink.flush(projectID, buf)
+	uploaders := buf.flushed[0].acks
+
+	require.NoError(t, sink.Handle(shard, projectID, []byte("rows"), second))
+
+	require.Equal(t, []broker.Ack{first}, uploaders)
+	require.Equal(t, []broker.Ack{second}, buf.flushed[0].acks)
+}
+
+// Rows a failed flush dropped must be written when their batch comes back.
+func Test_SinkHandle_BatchDeliveredAgainAfterAFailedFlush_IsWrittenAgain(t *testing.T) {
+	appended := 0
+	writer := &countingWriter{failFlush: true}
+	sink := NewSink("logs", func(uuid.UUID, []byte) error { appended++; return nil },
+		map[string]Writer{"logs": writer}, 1, time.Hour, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	projectID := uuid.New()
+	shard := broker.ShardFor(projectID)
+	ack := broker.NewAck(nil, "first", 7)
+	require.NoError(t, sink.Handle(shard, projectID, []byte("rows"), ack))
+
+	writer.failFlush = false
+	require.NoError(t, sink.Handle(shard, projectID, []byte("rows"), ack))
+
+	require.Equal(t, 2, appended)
+	require.Equal(t, 1, writer.count())
+}
+
+// A broker back from a power loss without its last writes gives their sequences
+// to new batches, which must not be taken for the old ones and only acked.
+func Test_SinkHandle_NewBatchWithAReusedSequence_IsWritten(t *testing.T) {
+	var appended []string
+	writer := &countingWriter{}
+	sink := NewSink("logs", func(_ uuid.UUID, data []byte) error { appended = append(appended, string(data)); return nil },
+		map[string]Writer{"logs": writer}, 1<<30, time.Hour, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	projectID := uuid.New()
+	shard := broker.ShardFor(projectID)
+	stored := time.Now().UTC()
+	lost := broker.NewAck(nil, "lost", 7).StoredAt(stored)
+	stillHeld := broker.NewAck(nil, "held", 7).StoredAt(stored.Add(time.Minute))
+	newest := broker.NewAck(nil, "newest", 7).StoredAt(stored.Add(2 * time.Minute))
+
+	require.NoError(t, sink.Handle(shard, projectID, []byte("lost"), lost))
+	sink.Release(context.Background(), shard)
+	require.NoError(t, sink.Handle(shard, projectID, []byte("held"), stillHeld))
+	require.NoError(t, sink.Handle(shard, projectID, []byte("newest"), newest))
+	require.NoError(t, sink.Handle(shard, projectID, []byte("newest"), newest))
+
+	require.Equal(t, []string{"lost", "held", "newest"}, appended)
+	require.Equal(t, []broker.Ack{stillHeld, newest}, sink.projects[projectID].acks)
+}
+
 func newTestSink(writer *countingWriter) *Sink {
 	return NewSink("logs", func(uuid.UUID, []byte) error { return nil },
 		map[string]Writer{"logs": writer}, 1<<30, time.Hour, slog.New(slog.NewTextHandler(io.Discard, nil)))
@@ -201,6 +291,9 @@ func newTestSink(writer *countingWriter) *Sink {
 func (w *countingWriter) Flush(projectID uuid.UUID, seqs segments.IngestSeqs) (*segments.SegmentRecord, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.failFlush {
+		return nil, errors.New("disk full")
+	}
 	w.flushes++
 	w.seqs = append(w.seqs, seqs)
 	return &segments.SegmentRecord{ID: uuid.New(), ProjectID: projectID, Stream: "logs", IngestSeqs: seqs}, nil

@@ -114,6 +114,7 @@ func Test_Evaluate_LogPatternsRule_FiresForNewAndSpikingPatterns(t *testing.T) {
 			})
 		}
 	}
+	add(2*time.Hour, 1, "service started")
 	// Baseline: the hour before the 5-minute window.
 	add(30*time.Minute, 6, "db timeout after 5000ms")
 	add(40*time.Minute, 6, "cache miss for key 42")

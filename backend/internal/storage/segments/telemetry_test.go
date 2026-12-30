@@ -11,6 +11,7 @@ import (
 	"obzly/internal/telemetry"
 
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -70,6 +71,33 @@ func Test_WriterFlush_WhenWriteFails_CountsLostRows(t *testing.T) {
 	require.Equal(t, 1.0, testutil.ToFloat64(
 		telemetry.SegmentFlushedRows.WithLabelValues(schema.Stream, telemetry.ResultError)))
 	require.Equal(t, 0.0, testutil.ToFloat64(telemetry.WriterBufferedRows.WithLabelValues(schema.Stream)))
+}
+
+func Test_WriterFlush_WithoutMetrics_CountsNothing(t *testing.T) {
+	schema := testSchema()
+	schema.Stream = uniqueStream()
+	dataDir := t.TempDir()
+	writer, err := segments.NewWriter(dataDir, schema, segments.WithoutMetrics())
+	require.NoError(t, err)
+	defer writer.Close()
+	stored, failing := uuid.New(), uuid.New()
+	projectDir := filepath.Join(dataDir, schema.Stream, failing.String())
+	require.NoError(t, os.WriteFile(projectDir, []byte("not a directory"), 0o644))
+	for _, projectID := range []uuid.UUID{stored, failing} {
+		_, err = writer.Append(projectID, []any{"a", time.Now(), int64(1)}, 10, time.Now())
+		require.NoError(t, err)
+	}
+
+	_, err = writer.FlushAll()
+	require.Error(t, err)
+
+	ofStream := func(labels map[string]string) bool { return labels["stream"] == schema.Stream }
+	for _, metric := range []prometheus.Collector{
+		telemetry.WriterAppendedRows, telemetry.WriterBufferedRows, telemetry.SegmentFlushes,
+		telemetry.SegmentFlushedRows, telemetry.SegmentFlushLag,
+	} {
+		require.Zero(t, telemetry.Sum(metric, ofStream))
+	}
 }
 
 func Test_ResolveFiles_RecordsWhereEachSegmentWasFound(t *testing.T) {

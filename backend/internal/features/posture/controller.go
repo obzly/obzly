@@ -28,6 +28,7 @@ type Controller struct {
 // authenticates with the destination project's API key and is never proxied.
 func (c *Controller) RegisterReceiver(router gin.IRouter) {
 	router.POST(report.PosturePath, c.Receive)
+	router.GET(report.PosturePath, c.GetLastRead)
 }
 
 func (c *Controller) RegisterRoutes(router *gin.RouterGroup) {
@@ -47,35 +48,27 @@ func (c *Controller) RegisterRoutes(router *gin.RouterGroup) {
 
 // Receive
 // @Summary Receive a posture batch from a probe
-// @Description obzly-probe sends scope runs and findings in chunks (gzip JSON, X-API-Key of the destination project); a batch applies once every chunk has arrived
+// @Description obzly-probe sends scope runs and findings in chunks (gzip JSON, X-API-Key of the destination project); a batch applies once every chunk has arrived. Findings without a control, resource, account, region or source are left out and counted in skipped
 // @Tags posture
 // @Accept json
 // @Produce json
 // @Param X-API-Key header string true "An API key of the destination project with the cloud scope"
-// @Success 200 {object} map[string]any
+// @Success 200 {object} Received
 // @Failure 400 {object} map[string]string
 // @Failure 401 {object} map[string]string
 // @Failure 403 {object} map[string]string
+// @Failure 413 {object} map[string]string
 // @Failure 429 {object} map[string]string
 // @Router /v1/cloud/posture [post]
 func (c *Controller) Receive(ctx *gin.Context) {
-	resolved, err := api_keys.GetApiKeyService().ResolveProjectFromApiKey(ctx.GetHeader("X-API-Key"))
-	if err != nil {
-		ctx.JSON(http.StatusServiceUnavailable, gin.H{"error": api_keys.LookupUnavailableMessage})
-		return
-	}
-	if resolved == nil || !resolved.IsValid {
-		ctx.JSON(http.StatusUnauthorized, gin.H{"error": "invalid API key"})
-		return
-	}
-	if !resolved.HasScope(api_keys.ScopeCloud) {
-		ctx.JSON(http.StatusForbidden, gin.H{"error": api_keys.MissingCloudScopeMessage})
+	projectID, ok := projectOfKey(ctx)
+	if !ok {
 		return
 	}
 	if retryAfter, err := cloudstaging.Admit(
 		ctx.Request.Context(),
 		cloudstaging.PostureTable,
-		resolved.ProjectID,
+		projectID,
 	); err != nil {
 		cloudstaging.Refuse(ctx, retryAfter, err)
 		return
@@ -90,16 +83,71 @@ func (c *Controller) Receive(ctx *gin.Context) {
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid posture batch JSON"})
 		return
 	}
-	applied, err := c.service.Receive(ctx.Request.Context(), resolved.ProjectID, batch)
+	result, err := c.service.Receive(ctx.Request.Context(), projectID, batch)
 	switch {
+	case errors.Is(err, cloudstaging.ErrStagingFull), errors.Is(err, cloudstaging.ErrTooLarge):
+		cloudstaging.Refuse(ctx, 0, err)
 	case errors.Is(err, ErrInvalidBatch):
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 	case err != nil:
 		c.service.log.Error("Storing a posture batch failed", "error", err)
 		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "couldn't store the posture batch"})
 	default:
-		ctx.JSON(http.StatusOK, gin.H{"applied": applied})
+		ctx.JSON(http.StatusOK, result)
 	}
+}
+
+// GetLastRead
+// @Summary When a connection's posture was last read
+// @Description For obzly-probe: another instance that takes the connection over waits for the rest of the interval instead of reading it again; scannedAt is left out when this Site has no refresh of it
+// @Tags posture
+// @Produce json
+// @Param X-API-Key header string true "An API key of the destination project with the cloud scope"
+// @Param connection query string true "The cloud connection's ID"
+// @Success 200 {object} spec.PostureLastRead
+// @Failure 400 {object} map[string]string
+// @Failure 401 {object} map[string]string
+// @Failure 403 {object} map[string]string
+// @Failure 429 {object} map[string]string
+// @Router /v1/cloud/posture [get]
+func (c *Controller) GetLastRead(ctx *gin.Context) {
+	projectID, ok := projectOfKey(ctx)
+	if !ok {
+		return
+	}
+	if retryAfter, err := cloudstaging.Allow(projectID); err != nil {
+		cloudstaging.Refuse(ctx, retryAfter, err)
+		return
+	}
+	connectionID, err := uuid.Parse(ctx.Query("connection"))
+	if err != nil {
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": "connection must be a UUID"})
+		return
+	}
+	last, err := lastRead(ctx.Request.Context(), projectID, connectionID)
+	if err != nil {
+		c.service.log.Error("Reading a connection's last posture refresh failed", "error", err)
+		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "couldn't read the connection's last refresh"})
+		return
+	}
+	ctx.JSON(http.StatusOK, spec.PostureLastRead{ConnectionID: connectionID.String(), ScannedAt: last})
+}
+
+// projectOfKey is the project of the request's API key; without a key for cloud data it answers
+// itself.
+func projectOfKey(ctx *gin.Context) (uuid.UUID, bool) {
+	resolved, err := api_keys.GetApiKeyService().ResolveProjectFromApiKey(ctx.GetHeader("X-API-Key"))
+	switch {
+	case err != nil:
+		ctx.JSON(http.StatusServiceUnavailable, gin.H{"error": api_keys.LookupUnavailableMessage})
+	case resolved == nil || !resolved.IsValid:
+		ctx.JSON(http.StatusUnauthorized, gin.H{"error": "invalid API key"})
+	case !resolved.HasScope(api_keys.ScopeCloud):
+		ctx.JSON(http.StatusForbidden, gin.H{"error": api_keys.MissingCloudScopeMessage})
+	default:
+		return resolved.ProjectID, true
+	}
+	return uuid.Nil, false
 }
 
 // GetSummary

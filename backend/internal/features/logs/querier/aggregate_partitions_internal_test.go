@@ -3,6 +3,7 @@ package logs_querier
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"path/filepath"
 	"slices"
@@ -69,6 +70,62 @@ func Test_AggregateByPartition_MatchesTheUncachedResultAndReusesFinishedPartitio
 	require.NoError(t, err)
 	require.Equal(t, total(want)+1000, total(second), "the stored partition was read, not rescanned")
 	require.True(t, strings.HasPrefix(plantedKey, "query_partition:logs:"+projectID.String()))
+}
+
+// pendingTail has no files; complete is what it says about that.
+type pendingTail struct{ complete bool }
+
+func (pendingTail) MayHoldRows(context.Context, uuid.UUID, time.Time) bool { return true }
+
+func (p pendingTail) TailFiles(context.Context, uuid.UUID, string, time.Time, []uint64) ([]segments.TailFile, bool) {
+	return nil, p.complete
+}
+
+// Dashboards read the cached hours for a day: one counted while some of its rows
+// were still in the brokers would stay wrong for as long.
+func Test_AggregateByPartition_RowsMayBeMissing_StoresNoHourTheyCouldBeIn(t *testing.T) {
+	hour := time.Now().UTC().Truncate(time.Hour).Add(-2 * time.Hour)
+	to := hour.Add(time.Minute)
+	from := hour.Add(-3 * time.Hour)
+	for name, tc := range map[string]struct {
+		tail segments.TailSource
+		read *segments.TailRead
+		want int
+	}{
+		"API":                                {pendingTail{true}, nil, 3},
+		"API, tail incomplete":               {pendingTail{false}, nil, 0},
+		"worker job without the tail":        {segments.OnRequest(pendingTail{true}), nil, 0},
+		"rule judged a minute past the hour": {segments.OnRequest(pendingTail{true}), &segments.TailRead{At: to}, 2},
+		"rule judged ten minutes past it": {
+			segments.OnRequest(pendingTail{true}), &segments.TailRead{At: hour.Add(10 * time.Minute)}, 3,
+		},
+		"rule missing pending rows": {
+			segments.OnRequest(pendingTail{false}), &segments.TailRead{At: hour.Add(time.Hour), Pending: true}, 0,
+		},
+	} {
+		for _, bucketMs := range []int64{60_000, 0} {
+			t.Run(fmt.Sprintf("%s, buckets of %d ms", name, bucketMs), func(t *testing.T) {
+				dir, projectID, store := t.TempDir(), uuid.New(), &partcache.Memory{}
+				require.NoError(t, storage.GetDb().Create(writeMeasuredLogSegments(t, dir, projectID, from, to, 1, 100)).Error)
+				querier, err := NewLogQuerier(WithQueryDir(filepath.Join(dir, "query")), WithTail(tc.tail),
+					WithPartitionCache(partcache.New(store, time.Hour, 5*time.Minute)))
+				require.NoError(t, err)
+				defer func() { _ = querier.Close() }()
+				ctx := context.Background()
+				if tc.read != nil {
+					ctx = segments.WithTailRead(ctx, &segments.TailRead{At: tc.read.At, Pending: tc.read.Pending})
+				}
+
+				response, err := querier.ExecuteAggregation(ctx, projectID, &logs_core.AggregationRequestDTO{
+					TimeRange: &logs_core.TimeRangeDTO{From: &from, To: &to}, BucketMs: bucketMs, GroupField: "ip",
+				})
+
+				require.NoError(t, err)
+				require.EqualValues(t, 100, total(response))
+				require.Len(t, store.Values, tc.want)
+			})
+		}
+	}
 }
 
 func Test_PartitionGrid_CoversTheRangeOnTheEpochGrid(t *testing.T) {

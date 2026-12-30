@@ -2,7 +2,12 @@ export { projectApi } from './api/projectApi';
 export { projectMembershipApi } from './api/projectMembershipApi';
 
 export type { Project } from './model/Project';
-export type { LogSampleRule, RetentionPolicy, RetentionSignal } from './model/RetentionPolicy';
+export type {
+  LogSampleRule,
+  LogSampleStats,
+  RetentionPolicy,
+  RetentionSignal,
+} from './model/RetentionPolicy';
 export type { PromotedField, PromotedFieldType } from './model/PromotedField';
 export type {
   IngestionHealth,

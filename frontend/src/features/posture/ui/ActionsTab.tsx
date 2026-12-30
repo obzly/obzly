@@ -22,6 +22,7 @@ import {
   STATUS_LABEL,
   type SiteAction,
   actionId,
+  findingCount,
   matchesFilter,
   mergeActions,
 } from '../lib/actions';
@@ -243,7 +244,7 @@ export const ActionsTab = ({ sites, refresh }: Props) => {
                 key: 'closes',
                 width: 80,
                 align: 'right' as const,
-                render: (_, action) => (action.findings ?? []).length || '—',
+                render: (_, action) => findingCount(action) || '—',
               },
               { title: 'Effort', key: 'effort', width: 80, render: (_, action) => action.effort },
               {

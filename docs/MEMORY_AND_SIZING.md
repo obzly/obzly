@@ -60,10 +60,24 @@ that share of the container:
 
 **Go's soft memory limit.** Unless you set `GOMEMLIMIT` yourself, Obzly keeps it at 90% of the
 container minus what DuckDB holds, and never below a quarter of the container. So Go collects garbage
-harder exactly while DuckDB is busy. Setting `GOMEMLIMIT` turns this off. A `broker` keeps it at
+harder exactly while DuckDB is busy. Since v1.3.11 "what DuckDB holds" is measured from the process (all
+its memory outside Go), not only what DuckDB counts itself, which was several hundred MB less. A `worker`
+also keeps Go under 45% of its container while DuckDB is idle (or three times `INGEST_BUFFER_MAX_BYTES`, if
+that is more), so merges find their memory free when they start. Setting `GOMEMLIMIT` turns this off. A `broker` keeps it at
 90% of its container: recovering a full ingest stream after a restart reads it block by block, and
 without a limit Go let the heap reach twice what was live (in the lab all three brokers, 2 GiB each,
 were OOM-killed on every restart with 5.6 GB pending).
+
+**Freed memory goes back.** DuckDB hands memory it freed back to the system on background threads. Every
+newly opened DuckDB database used to turn that off for the whole process, so workers kept 300 to 700 MB of
+freed memory for minutes; since v1.3.11 it is turned on again every 2 seconds.
+
+**Merges.** A merge may use a fifth of the container, 200 MB to 1 GB (1 GB always before v1.3.11, which could
+not fit a 1 GiB pod). On pods under 5 GiB it also reads less at a time, writes smaller row groups below 3 GiB
+and sorts on one thread below 2 GiB. A merge that needs more is tried on one thread, then in halves. Merges
+of finished days run side by side: 4 from 5 GB, 2 from 2.5 GB, one at a time below that. A log or
+span rollup that needs more is built in parts by time. While
+the container has no room for one, a merge pass waits, at most 2 minutes, then runs anyway.
 
 **Errors that say what to do.** A SQL-mode query that needs more memory than it can get even
 spilling answers `422 QUERY_NEEDS_MORE_MEMORY` ("narrow the time range"). A mistake in the SQL

@@ -16,10 +16,12 @@ import (
 	spans_uploader "obzly/internal/features/spans/uploader"
 	"obzly/internal/storage"
 	"obzly/internal/storage/segments"
+	"obzly/internal/telemetry"
 	test_utils "obzly/internal/util/testing"
 
 	"github.com/google/uuid"
 	_ "github.com/marcboeker/go-duckdb/v2"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	_ "gocloud.dev/blob/memblob"
 )
@@ -136,6 +138,40 @@ func Test_TailSampling_RateOne_KeepsEverySpan(t *testing.T) {
 		total += n
 	}
 	require.Equal(t, 20, total)
+}
+
+// A batch stored twice is sampled as if it were stored once, and its copies
+// don't count as sampled out.
+func Test_TailSampling_BatchStoredTwice_KeepsOneCopyAndCountsNoneAsSampled(t *testing.T) {
+	dataDir := t.TempDir()
+	projectID := uuid.New()
+	day := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, -3).Add(9 * time.Hour)
+	var batch []*spans_core.Span
+	for i := range 20 {
+		span := plainSpan(projectID, fmt.Sprintf("%032x", i+1), day.Add(time.Duration(i)*time.Second))
+		if i < 5 {
+			span.StatusCode = spans_core.StatusCodeError
+		}
+		batch = append(batch, span)
+	}
+	flushSpans(t, dataDir, projectID, batch...)
+	flushSpans(t, dataDir, projectID, batch...)
+	records, err := (&segments.SegmentRepository{}).ListByProject(projectID, "spans")
+	require.NoError(t, err)
+	require.NoError(t, (&segments.SegmentRepository{}).SetLevel(records, segments.LevelCompacted))
+	compactor, err := spans_compactor.NewSpanCompactor(dataDir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = compactor.Close() })
+	before := testutil.ToFloat64(telemetry.SpansSampledOut)
+
+	compactUntilCold(t, compactor, projectID, spans_core.SpanSampling{Rate: 0.000001})
+
+	kept := spansPerTrace(t, projectID)
+	require.Len(t, kept, 5, "the traces with an error")
+	for traceID, spans := range kept {
+		require.Equal(t, 1, spans, traceID)
+	}
+	require.Equal(t, 15.0, testutil.ToFloat64(telemetry.SpansSampledOut)-before)
 }
 
 // compactUntilCold runs compaction passes, with L0 files aged past

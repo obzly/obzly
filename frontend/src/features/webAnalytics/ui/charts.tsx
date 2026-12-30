@@ -3,11 +3,19 @@ import type { JSX } from 'react';
 import { useMemo, useState } from 'react';
 
 import type { WebAnalyticsBucket, WebAnalyticsRow } from '../../../entity/webAnalytics';
-import { downloadText, toCSV } from '../../../shared/lib';
+import { columnTitle, downloadText, toCSV } from '../../../shared/lib';
 import type { StatusColors } from '../../../shared/theme';
+import { LOCAL_TIMEZONE, getBrowserTimezone } from '../../../shared/time';
 import { Card, Donut } from '../../../shared/ui/v2';
 import { statusColor, withAlpha } from '../lib/colors';
-import { axisLabels, bucketLabel, formatBytes, formatCount, formatShare } from '../lib/format';
+import {
+  axisLabels,
+  bucketLabel,
+  formatBytes,
+  formatCount,
+  formatShare,
+  inUtcDays,
+} from '../lib/format';
 import { buildHeatmap } from '../lib/heatmap';
 import { PanelFrame } from './panels';
 
@@ -22,6 +30,9 @@ interface ChartProps {
   bandwidthColor: string;
   textColor: string;
   visitorsKnown: boolean;
+  /** false: the sources log no response size. */
+  bytesKnown: boolean;
+  timezone: string;
 }
 
 /** Requests over time: stacked by status class, or visitors / bandwidth per bucket; the live part hatched. */
@@ -34,8 +45,13 @@ export const RequestsChart = ({
   bandwidthColor,
   textColor,
   visitorsKnown,
+  bytesKnown,
+  timezone,
 }: ChartProps): JSX.Element => {
-  const [measure, setMeasure] = useState<Measure>('req');
+  const [chosen, setMeasure] = useState<Measure>('req');
+  // The next report's sources may not log what was chosen.
+  const measure =
+    (chosen === 'vis' && !visitorsKnown) || (chosen === 'bw' && !bytesKnown) ? 'req' : chosen;
   const segments = (
     bucket: WebAnalyticsBucket,
   ): { value: number; color: string; label: string }[] => {
@@ -71,6 +87,7 @@ export const RequestsChart = ({
   const labels = axisLabels(
     series.map((b) => b.start),
     bucketSeconds,
+    timezone,
   );
   const hatch = `repeating-linear-gradient(45deg, transparent 0 3px, ${withAlpha(textColor, 0.16)} 3px 5px)`;
   const hasLive = series.some((b) => b.live);
@@ -94,7 +111,7 @@ export const RequestsChart = ({
           options={[
             { value: 'req', label: 'Requests' },
             { value: 'vis', label: 'Visitors', disabled: !visitorsKnown },
-            { value: 'bw', label: 'Bandwidth' },
+            { value: 'bw', label: 'Bandwidth', disabled: !bytesKnown },
           ]}
         />
       }
@@ -104,10 +121,14 @@ export const RequestsChart = ({
         aria-label={`${legend.map((l) => l.label).join(', ')} per bucket over the ${rangeText}`}
         className="flex h-[170px] items-end gap-1 border-b border-gray-200 dark:border-gray-700"
       >
-        {series.map((bucket, i) => (
+        {series.map((bucket) => (
           <span
             key={bucket.start}
-            title={`${bucketLabel(bucket.start, bucketSeconds)} · ${format(totals[i])}${bucket.live ? ' · live' : ''}`}
+            title={columnTitle(
+              `${bucketLabel(bucket.start, bucketSeconds, timezone)}${bucket.live ? ' (live)' : ''}`,
+              segments(bucket),
+              format,
+            )}
             className="flex h-full flex-1 flex-col justify-end gap-px rounded-[3px]"
             style={{
               opacity: bucket.live ? 0.75 : 1,
@@ -154,10 +175,12 @@ export const RequestsChart = ({
               live
             </span>
           )}
+          {inUtcDays(bucketSeconds) && <span>Days in UTC</span>}
         </div>
         {totals[peakIndex] > 0 && (
           <span className="text-xs text-gray-500 dark:text-gray-400">
-            Peak {bucketLabel(series[peakIndex].start, bucketSeconds)} · {format(totals[peakIndex])}
+            Peak {bucketLabel(series[peakIndex].start, bucketSeconds, timezone)} ·{' '}
+            {format(totals[peakIndex])}
           </span>
         )}
       </div>
@@ -169,8 +192,9 @@ interface StatusPanelProps {
   rows: WebAnalyticsRow[];
   total: number;
   status: StatusColors;
-  onOpenStatus: (code: string) => void;
-  onOpenAll: () => void;
+  /** Opens a code's requests in Logs; undefined when it can't. */
+  openStatus: (code: string) => (() => void) | undefined;
+  onOpenAll?: () => void;
 }
 
 /** Status codes as a donut of the share of requests. */
@@ -178,7 +202,7 @@ export const StatusPanel = ({
   rows,
   total,
   status,
-  onOpenStatus,
+  openStatus,
   onOpenAll,
 }: StatusPanelProps): JSX.Element => {
   const [all, setAll] = useState(false);
@@ -196,7 +220,7 @@ export const StatusPanel = ({
         collapseLabel: 'Top 7',
       }}
       menu={[
-        { key: 'logs', label: 'Open in Logs', onClick: onOpenAll },
+        ...(onOpenAll ? [{ key: 'logs', label: 'Open in Logs', onClick: onOpenAll }] : []),
         {
           key: 'csv',
           label: 'Download CSV',
@@ -234,9 +258,10 @@ export const StatusPanel = ({
               <button
                 key={r.key}
                 type="button"
-                onClick={() => onOpenStatus(r.key)}
-                title="Open these requests in Logs"
-                className="flex cursor-pointer items-center gap-2 border-0 bg-transparent p-0 text-left text-[13px] text-gray-800 dark:text-gray-100"
+                disabled={!openStatus(r.key)}
+                onClick={openStatus(r.key)}
+                title={openStatus(r.key) && 'Open these requests in Logs'}
+                className="flex items-center gap-2 border-0 bg-transparent p-0 text-left text-[13px] text-gray-800 enabled:cursor-pointer dark:text-gray-100"
               >
                 <span
                   className="h-2.5 w-2.5 rounded-[3px]"
@@ -259,32 +284,34 @@ export const StatusPanel = ({
 interface HeatmapPanelProps {
   hours: { hour: string; requests: number }[];
   accent: string;
-  now: Date;
+  /** When the report was loaded, in ms. */
+  now: number;
+  timezone: string;
 }
 
-/** Requests by weekday and hour over the last 7 days, in the viewer's time zone. */
-export const HeatmapPanel = ({ hours, accent, now }: HeatmapPanelProps): JSX.Element => {
-  const map = useMemo(() => buildHeatmap(hours, now), [hours, now]);
-  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+/** Requests by weekday and hour over the last 7 days, in the display time zone. */
+export const HeatmapPanel = ({ hours, accent, now, timezone }: HeatmapPanelProps): JSX.Element => {
+  const map = useMemo(() => buildHeatmap(hours, new Date(now), timezone), [hours, now, timezone]);
+  const zone = timezone === LOCAL_TIMEZONE ? `your time zone, ${getBrowserTimezone()}` : timezone;
   const pad = (n: number) => String(n).padStart(2, '0');
   const download = () =>
     downloadText(
       'time-distribution.csv',
       toCSV([
         ['Day', ...Array.from({ length: 24 }, (_, h) => `${pad(h)}:00`)],
-        ...map.rows.map((r) => [r.day, ...r.cells]),
+        ...map.rows.map((r) => [r.day, ...r.cells.map((value) => value ?? '')]),
       ]),
       'text/csv',
     );
   return (
     <PanelFrame
       title="Time distribution"
-      subtitle={`Requests by weekday and hour, last 7 days (your time zone, ${zone})`}
+      subtitle={`Requests by weekday and hour, last 7 days (${zone})`}
       menu={[{ key: 'csv', label: 'Download CSV', onClick: download }]}
     >
       <div className="overflow-x-auto">
         <div
-          className="grid min-w-[420px] gap-0.5 text-[10.5px]"
+          className="grid min-w-[420px] gap-0.5 text-[10.5px] print:min-w-0"
           style={{ gridTemplateColumns: '36px repeat(24, 1fr)' }}
         >
           <span />
@@ -300,10 +327,17 @@ export const HeatmapPanel = ({ hours, accent, now }: HeatmapPanelProps): JSX.Ele
             ...row.cells.map((value, h) => (
               <span
                 key={`${row.day}-${h}`}
-                title={`${row.label} ${pad(h)}:00 · ${formatCount(value)} requests`}
+                title={
+                  value === null
+                    ? undefined
+                    : `${row.label} ${pad(h)}:00 · ${formatCount(value)} requests`
+                }
                 className="h-4 rounded-[3px]"
                 style={{
-                  background: withAlpha(accent, map.max ? 0.08 + (value / map.max) * 0.8 : 0.06),
+                  background:
+                    value === null
+                      ? undefined
+                      : withAlpha(accent, map.max ? 0.08 + (value / map.max) * 0.8 : 0.06),
                 }}
               />
             )),
@@ -312,7 +346,8 @@ export const HeatmapPanel = ({ hours, accent, now }: HeatmapPanelProps): JSX.Ele
       </div>
       <p className="m-0 mt-2 text-xs text-gray-500 dark:text-gray-400">
         {map.busiest
-          ? `Busiest: ${map.busiest.label} ${pad(map.busiest.hour)}:00. Quietest: ${pad(map.quietestHour ?? 0)}:00.`
+          ? `Busiest: ${map.busiest.label} ${pad(map.busiest.hour)}:00.` +
+            (map.quietestHour === null ? '' : ` Quietest on average: ${pad(map.quietestHour)}:00.`)
           : 'No requests in the last 7 days.'}
       </p>
     </PanelFrame>

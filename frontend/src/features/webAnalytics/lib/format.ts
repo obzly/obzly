@@ -1,4 +1,6 @@
-// Pure formatting for the Web analytics view.
+// Pure formatting for the Web analytics view. Times are in the display time zone.
+import type { WebAnalyticsComparison } from '../../../entity/webAnalytics';
+import { UTC_TIMEZONE, formatInTimezone } from '../../../shared/time';
 
 /** "2.41 M", "18.4 k", "912": compact counts as the board shows them. */
 export const formatCount = (n: number): string => {
@@ -65,30 +67,58 @@ export const rangeStart = (preset: RangePreset, now: Date): Date => {
   return new Date(now.getTime() - found.ms);
 };
 
-const pad = (n: number) => String(n).padStart(2, '0');
+/** Whether bars are whole days, which the backend counts in UTC. */
+export const inUtcDays = (bucketSeconds: number): boolean => bucketSeconds >= 86_400;
 
-/** "14:00", or "Mon 18" for buckets of a day or more. */
-export const bucketLabel = (iso: string, bucketSeconds: number): string => {
-  const date = new Date(iso);
-  if (bucketSeconds >= 86_400) {
-    return date.toLocaleDateString('en-US', { weekday: 'short', day: 'numeric' });
-  }
-  if (bucketSeconds >= 21_600) {
-    return `${date.toLocaleDateString('en-US', { weekday: 'short' })} ${pad(date.getHours())}:00`;
-  }
-  return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+/** "14:00", or "Wed 18" for buckets of a day, which are UTC days in every time zone. */
+export const bucketLabel = (iso: string, bucketSeconds: number, timezone: string): string => {
+  if (inUtcDays(bucketSeconds)) return formatInTimezone(iso, 'ddd D', UTC_TIMEZONE);
+  return formatInTimezone(iso, bucketSeconds >= 21_600 ? 'ddd HH:mm' : 'HH:mm', timezone);
 };
 
 /** Up to five evenly spaced axis labels for a series. */
-export const axisLabels = (starts: string[], bucketSeconds: number): string[] => {
+export const axisLabels = (starts: string[], bucketSeconds: number, timezone: string): string[] => {
   if (starts.length === 0) return [];
-  if (starts.length <= 5) return starts.map((s) => bucketLabel(s, bucketSeconds));
+  if (starts.length <= 5) return starts.map((s) => bucketLabel(s, bucketSeconds, timezone));
   const last = starts.length - 1;
-  return [0, 1, 2, 3, 4].map((i) => bucketLabel(starts[Math.round((i * last) / 4)], bucketSeconds));
+  return [0, 1, 2, 3, 4].map((i) =>
+    bucketLabel(starts[Math.round((i * last) / 4)], bucketSeconds, timezone),
+  );
 };
 
-/** "13:04" in the viewer's time zone. */
-export const clockTime = (iso: string): string => {
-  const date = new Date(iso);
-  return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+/** "18 Nov 14:00": where a report really starts. */
+export const dateTime = (iso: string, timezone: string): string =>
+  formatInTimezone(iso, 'D MMM HH:mm', timezone);
+
+/** "13:04". */
+export const clockTime = (iso: string, timezone: string): string =>
+  formatInTimezone(iso, 'HH:mm', timezone);
+
+/** "13:04–15:00", with dates when it isn't within one day. */
+export const timeSpan = (from: string, to: string, timezone: string): string => {
+  const day = (iso: string) => formatInTimezone(iso, 'YYYY-MM-DD', timezone);
+  const format = day(from) === day(to) ? clockTime : dateTime;
+  return `${format(from, timezone)}–${format(to, timezone)}`;
+};
+
+/** What the changes on the tiles compare; undefined for a Site of a release that doesn't say. */
+export const comparisonNote = (
+  comparison: WebAnalyticsComparison | null | undefined,
+  timezone: string,
+): string | undefined => {
+  if (comparison === undefined) return undefined;
+  if (comparison === null)
+    return 'No changes are shown: too little of this range and the one before it can be compared.';
+  const { from, to, previousFrom, previousTo, hours } = comparison;
+  const days = [from, to, previousFrom, previousTo].map((iso) =>
+    formatInTimezone(iso, 'YYYY-MM-DD', timezone),
+  );
+  const format = days.every((day) => day === days[0]) ? clockTime : dateTime;
+  const now = `${format(from, timezone)}–${format(to, timezone)}`;
+  const before = `${format(previousFrom, timezone)}–${format(previousTo, timezone)}`;
+  if (hours === 0) return `Changes compare ${now} with ${before}.`;
+  const span = Math.round((Date.parse(to) - Date.parse(from)) / 3_600_000);
+  const some =
+    hours < span ? ` (${hours} of ${span}; the others aren’t summarised on both sides)` : '';
+  return `Changes compare the whole hours ${now} with the same hours before, ${before}${some}.`;
 };

@@ -47,6 +47,19 @@ func Test_RefreshedValue_ManyFirstRequests_OneLoad(t *testing.T) {
 	assert.Zero(t, value.waiting)
 }
 
+func Test_RefreshedValue_WhenALoadPanics_ItCountsAsFailed(t *testing.T) {
+	value := &refreshedValue[int]{name: "test", ttl: time.Minute, load: func(context.Context) (int, error) {
+		var none []int
+		return none[len(none)-1], nil
+	}}
+
+	_, ok := value.get(t.Context())
+
+	assert.False(t, ok)
+	assert.True(t, value.idle())
+	assert.False(t, value.failedAt.IsZero())
+}
+
 func Test_RefreshedValue_RequestsHeldBackAreBounded(t *testing.T) {
 	release := make(chan struct{})
 	value := &refreshedValue[int]{name: "test", ttl: time.Minute, load: func(context.Context) (int, error) {

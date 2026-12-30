@@ -14,6 +14,7 @@ export {
 } from './ui/CloudIcon';
 export { guessProvider, regionProvider } from './lib/cloudIcons';
 export { fanOut, listCostSites as listSites } from './lib/sites';
+export { loadCurrent } from './lib/loadCurrent';
 export type { CostSite, SiteOutcome } from './lib/merge';
 export {
   GRANULARITY_LABEL,

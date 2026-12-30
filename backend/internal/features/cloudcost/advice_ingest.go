@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -16,7 +15,7 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
-	"obzly/internal/storage"
+	"obzly/internal/features/cloudstaging"
 	"obzly/internal/synthetics/spec"
 )
 
@@ -31,15 +30,11 @@ const (
 	statusDismissed = "dismissed"
 	doneByDetected  = "detected"
 
-	// realizeAfter: realized savings compare the 14 days before a change with the 14 after, once
-	// the data for those days has arrived.
-	realizeWindowDays = 14
-	realizeAfter      = 16 * 24 * time.Hour
-	// minRealizeDays: a window with fewer days of cost can't say what changed.
-	minRealizeDays = 7
 	// resourceCostDays: share-based savings come from the resource's cost over these days.
 	resourceCostDays = 30
 	maxAdviceText    = 1000
+	// maxChunkAdvice is what a probe sends at once.
+	maxChunkAdvice = 5000
 )
 
 var (
@@ -99,6 +94,8 @@ type recommendationState struct {
 	DoneBy          string     `gorm:"column:done_by"`
 	RealizedMonthly *float64   `gorm:"column:realized_monthly"`
 	MeasuredAt      *time.Time `gorm:"column:measured_at"`
+	LastSeenAt      *time.Time `gorm:"column:last_seen_at"`
+	MeasureAfter    *time.Time `gorm:"column:measure_after"`
 	UpdatedBy       string     `gorm:"column:updated_by"`
 	UpdatedAt       time.Time  `gorm:"column:updated_at"`
 }
@@ -203,88 +200,68 @@ func (l *purchaseLines) Scan(value any) error { return scanJSON(value, l) }
 var ErrInvalidAdvice = errors.New("invalid advice batch")
 
 // ReceiveAdvice stores one chunk of an advice batch; once all chunks are here it applies it.
-func (s *Service) ReceiveAdvice(ctx context.Context, projectID uuid.UUID, batch spec.AdviceBatch) (bool, error) {
+func (s *Service) ReceiveAdvice(
+	ctx context.Context, projectID uuid.UUID, batch spec.AdviceBatch,
+) (cloudstaging.Result, error) {
 	if err := validateAdvice(batch); err != nil {
-		return false, fmt.Errorf("%w: %v", ErrInvalidAdvice, err)
+		return cloudstaging.Result{}, fmt.Errorf("%w: %v", ErrInvalidAdvice, err)
 	}
 	payload, err := json.Marshal(batch)
 	if err != nil {
-		return false, err
+		return cloudstaging.Result{}, err
 	}
-	db := storage.GetDb().WithContext(ctx)
-	err = db.Exec(`INSERT INTO cost_advice_batches (batch_id, seq, project_id, total, payload) VALUES (?, ?, ?, ?, ?)
-		ON CONFLICT (batch_id, seq) DO NOTHING`, batch.BatchID, batch.Seq, projectID, batch.Total, string(payload)).Error
-	if err != nil {
-		return false, err
-	}
-	var received int64
-	if err := db.Raw(`SELECT count(*) FROM cost_advice_batches WHERE batch_id = ? AND project_id = ?`,
-		batch.BatchID, projectID).Scan(&received).Error; err != nil {
-		return false, err
-	}
-	if received < int64(batch.Total) {
-		return false, nil
-	}
-	applied, connectionID, err := s.applyAdvice(ctx, projectID, batch.BatchID)
-	if applied && err == nil {
-		go s.addAgentEvidence(context.WithoutCancel(ctx), projectID, connectionID)
-	}
-	return applied, err
-}
-
-func (s *Service) applyAdvice(ctx context.Context, projectID uuid.UUID, batchID string) (bool, uuid.UUID, error) {
-	applied, connectionID := false, uuid.Nil
-	err := storage.GetDb().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtext(?))`, "cost-advice:"+batchID).Error; err != nil {
-			return err
-		}
-		var payloads []string
-		if err := tx.Raw(`SELECT payload FROM cost_advice_batches WHERE batch_id = ? AND project_id = ? ORDER BY seq`,
-			batchID, projectID).Scan(&payloads).Error; err != nil {
-			return err
-		}
-		if len(payloads) == 0 {
-			return nil
-		}
-		var merged spec.AdviceBatch
-		for _, payload := range payloads {
-			var chunk spec.AdviceBatch
-			if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
-				return err
-			}
-			if merged.BatchID == "" {
-				merged = chunk
-				continue
-			}
-			merged.Recommendations = append(merged.Recommendations, chunk.Recommendations...)
-		}
-		if len(payloads) != merged.Total {
-			return nil
-		}
-		connectionID = uuid.MustParse(merged.ConnectionID)
-		if err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtext(?))`,
-			"cost-advice:"+projectID.String()+":"+connectionID.String()).Error; err != nil {
-			return err
-		}
-		if err := tx.Exec(`DELETE FROM cost_advice_batches WHERE batch_id = ? AND project_id = ?`, batchID,
-			projectID).Error; err != nil {
-			return err
-		}
-		applied = true
-		return s.mergeAdvice(tx, projectID, connectionID, merged)
+	return s.adviceBatches.Receive(ctx, projectID, cloudstaging.Chunk{
+		BatchID: batch.BatchID, Seq: batch.Seq, Total: batch.Total, ConnectionID: uuid.MustParse(batch.ConnectionID),
+		Payload: payload, Items: len(batch.Recommendations),
 	})
-	return applied, connectionID, err
 }
 
-// mergeAdvice replaces the connection's data for each section that came back ok; a section
-// that didn't keeps its last good data, and nothing it had counts as done.
+func (s *Service) adviceQueue() *cloudstaging.Queue {
+	return cloudstaging.NewQueue(&cloudstaging.Queue{
+		Table: cloudstaging.AdviceTable, MaxBytes: cloudstaging.AdviceMaxBytes, Apply: s.applyAdvice, Log: s.log,
+		Locks: func(projectID, connectionID uuid.UUID) []string {
+			return []string{"cost-advice:" + projectID.String() + ":" + connectionID.String()}
+		},
+	})
+}
+
+// applyAdvice needs the whole batch at once, to tell what the provider no longer recommends.
+func (s *Service) applyAdvice(tx *gorm.DB, batch cloudstaging.Batch) (func(context.Context), error) {
+	var merged spec.AdviceBatch
+	err := batch.Each(tx, func(payload []byte) error {
+		var chunk spec.AdviceBatch
+		if err := json.Unmarshal(payload, &chunk); err != nil {
+			return fmt.Errorf("%w: %v", cloudstaging.ErrUnusable, err)
+		}
+		if merged.BatchID == "" {
+			merged = chunk
+			return nil
+		}
+		merged.Recommendations = append(merged.Recommendations, chunk.Recommendations...)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := s.mergeAdvice(tx, batch.ProjectID, batch.ConnectionID, merged); err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context) {
+		go s.addAgentEvidence(context.WithoutCancel(ctx), batch.ProjectID, batch.ConnectionID)
+	}, nil
+}
+
+// mergeAdvice replaces the connection's commitments and purchase options when their section came
+// back ok, and its recommendations wherever they were read; the rest keeps its last good data, and
+// nothing it had counts as done.
 func (s *Service) mergeAdvice(tx *gorm.DB, projectID, connectionID uuid.UUID, batch spec.AdviceBatch) error {
 	refreshed := batch.GeneratedAt.UTC()
 	if refreshed.IsZero() || refreshed.After(s.now()) {
 		refreshed = s.now()
 	}
 	ok := map[string]bool{}
-	for _, section := range batch.Sections {
+	reported := slices.Concat(batch.Sections, batch.Retried)
+	for _, section := range reported {
 		ok[section.Section] = section.State == spec.AdviceOK
 		row := adviceSectionRow{ProjectID: projectID, ConnectionID: connectionID, Section: section.Section,
 			State: section.State, Reason: clipAdvice(section.Reason, 500), RefreshedAt: refreshed}
@@ -299,7 +276,7 @@ func (s *Service) mergeAdvice(tx *gorm.DB, projectID, connectionID uuid.UUID, ba
 			sources = append(sources, list...)
 		}
 	}
-	if len(sources) > 0 {
+	if len(sources) > 0 || batch.Scoped {
 		if err := s.replaceRecommendations(tx, projectID, connectionID, batch, sources, refreshed); err != nil {
 			return err
 		}
@@ -313,94 +290,6 @@ func (s *Service) mergeAdvice(tx *gorm.DB, projectID, connectionID uuid.UUID, ba
 		if err := replaceOptions(tx, projectID, connectionID, batch, refreshed); err != nil {
 			return err
 		}
-	}
-	return nil
-}
-
-func (s *Service) replaceRecommendations(
-	tx *gorm.DB, projectID, connectionID uuid.UUID, batch spec.AdviceBatch, sources []string, refreshed time.Time,
-) error {
-	var previous []recommendationRow
-	if err := tx.Where("project_id = ? AND connection_id = ? AND source IN ?", projectID, connectionID, sources).
-		Find(&previous).Error; err != nil {
-		return err
-	}
-	rows := make([]recommendationRow, 0, len(batch.Recommendations))
-	fresh := map[string]bool{}
-	for _, rec := range batch.Recommendations {
-		if !slices.Contains(sources, rec.Source) || fresh[rec.Key] {
-			continue
-		}
-		fresh[rec.Key] = true
-		row := recommendationRow{
-			ProjectID: projectID, ConnectionID: connectionID, Key: rec.Key, ConnectionName: batch.ConnectionName,
-			Provider: batch.Provider, Source: rec.Source, Kind: rec.Kind, Account: rec.Account, Region: rec.Region,
-			ResourceKey: clipAdvice(rec.ResourceKey, 2048), ResourceName: clipAdvice(rec.ResourceName, 300),
-			ResourceType: clipAdvice(rec.ResourceType, 100), Action: clipAdvice(rec.Action, maxAdviceText),
-			Current: clipAdvice(rec.Current, 200), Target: clipAdvice(rec.Target, 200),
-			Currency: strings.ToUpper(rec.Currency), SavingsShare: rec.SavingsShare,
-			Effort: oneOf(rec.Effort, adviceLevels, "medium"), Risk: oneOf(rec.Risk, adviceLevels, "low"),
-			Evidence: boundedMap(rec.Evidence), RefreshedAt: refreshed,
-		}
-		if rec.MonthlySavingsMicros > 0 && currencyPattern.MatchString(row.Currency) {
-			text := microsText(rec.MonthlySavingsMicros)
-			row.MonthlySavings = &text
-		} else if rec.SavingsShare > 0 {
-			currency, monthly, found, err := resourceMonthlyCost(tx, projectID, rec.ResourceKey, refreshed)
-			if err != nil {
-				return err
-			}
-			if found {
-				text := fmt.Sprintf("%.6f", monthly*min(rec.SavingsShare, 1))
-				row.MonthlySavings, row.Currency = &text, currency
-			}
-		}
-		rows = append(rows, row)
-	}
-	if err := tx.Where("project_id = ? AND connection_id = ? AND source IN ?", projectID, connectionID, sources).
-		Delete(&recommendationRow{}).Error; err != nil {
-		return err
-	}
-	if len(rows) > 0 {
-		if err := tx.CreateInBatches(rows, 500).Error; err != nil {
-			return err
-		}
-	}
-
-	// A recommendation the provider no longer makes was acted on; one that comes back after being
-	// detected as done wasn't (a done one someone marked stays done).
-	for _, row := range previous {
-		if fresh[row.Key] {
-			continue
-		}
-		var expected *float64
-		if row.MonthlySavings != nil {
-			if value, err := strconv.ParseFloat(*row.MonthlySavings, 64); err == nil {
-				expected = &value
-			}
-		}
-		if err := tx.Exec(`INSERT INTO cost_recommendation_states (project_id, key, status, action, resource_key,
-				resource_name, currency, expected_monthly, done_at, done_by, updated_at)
-			VALUES (?, ?, 'done', ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT (project_id, key) DO UPDATE SET status = 'done', done_at = EXCLUDED.done_at,
-				done_by = EXCLUDED.done_by, currency = EXCLUDED.currency,
-				expected_monthly = COALESCE(cost_recommendation_states.expected_monthly, EXCLUDED.expected_monthly),
-				updated_at = EXCLUDED.updated_at
-			WHERE cost_recommendation_states.status IN ('open', 'planned')`,
-			projectID, row.Key, row.Action, row.ResourceKey, row.ResourceName, row.Currency, expected, refreshed,
-			doneByDetected, refreshed).Error; err != nil {
-			return err
-		}
-	}
-	back := make([]string, 0, len(fresh))
-	for key := range fresh {
-		back = append(back, key)
-	}
-	if len(back) > 0 {
-		return tx.Exec(`UPDATE cost_recommendation_states SET status = 'open', done_at = NULL, done_by = '',
-				realized_monthly = NULL, measured_at = NULL, updated_at = ?
-			WHERE project_id = ? AND key IN ? AND status = 'done' AND done_by = ?`,
-			refreshed, projectID, back, doneByDetected).Error
 	}
 	return nil
 }
@@ -527,50 +416,6 @@ func resourceMonthlyCost(tx *gorm.DB, projectID uuid.UUID, key string, now time.
 	return rows[0].Currency, rows[0].Amount * daysPerMonth / float64(rows[0].Days), true, nil
 }
 
-// realizeSavings measures done recommendations once the 14 days after the change have cost:
-// the median daily cost before minus after, per month. Without enough cost data it stays n/a.
-func (s *Service) realizeSavings(ctx context.Context, now time.Time) error {
-	db := storage.GetDb().WithContext(ctx)
-	var states []recommendationState
-	if err := db.Where("status = ? AND measured_at IS NULL AND done_at <= ?", statusDone, now.Add(-realizeAfter)).
-		Limit(500).Find(&states).Error; err != nil {
-		return err
-	}
-	for _, state := range states {
-		done := utcDay(*state.DoneAt)
-		median := func(from, to time.Time) (float64, int, error) {
-			var days []float64
-			err := db.Raw(`SELECT SUM(effective)::float8 FROM cloud_cost_daily
-				WHERE project_id = ? AND source = 'export' AND resource IN ? AND currency = ? AND day BETWEEN ? AND ?
-				GROUP BY day`, state.ProjectID, resourceKeys(state.ResourceKey), state.Currency,
-				from.Format(dayLayout), to.Format(dayLayout)).Scan(&days).Error
-			return medianOf(days), len(days), err
-		}
-		before, beforeDays, err := median(done.AddDate(0, 0, -realizeWindowDays), done.AddDate(0, 0, -1))
-		if err != nil {
-			return err
-		}
-		after, afterDays, err := median(done, done.AddDate(0, 0, realizeWindowDays-1))
-		if err != nil {
-			return err
-		}
-		// Gone resources have no rows after the change: they cost nothing.
-		if afterDays == 0 && beforeDays >= minRealizeDays {
-			afterDays = minRealizeDays
-		}
-		var realized *float64
-		if beforeDays >= minRealizeDays && afterDays >= minRealizeDays {
-			value := math.Round((before-after)*daysPerMonth*100) / 100
-			realized = &value
-		}
-		if err := db.Model(&recommendationState{}).Where("project_id = ? AND key = ?", state.ProjectID, state.Key).
-			Updates(map[string]any{"realized_monthly": realized, "measured_at": now}).Error; err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func validateAdvice(batch spec.AdviceBatch) error {
 	if batch.BatchID == "" || len(batch.BatchID) > 64 {
 		return errors.New("no batch ID")
@@ -584,7 +429,10 @@ func validateAdvice(batch spec.AdviceBatch) error {
 	if batch.Provider != spec.ProviderAWS && batch.Provider != spec.ProviderAzure {
 		return errors.New("provider must be aws or azure")
 	}
-	for _, section := range batch.Sections {
+	if len(batch.Recommendations) > maxChunkAdvice {
+		return fmt.Errorf("a chunk has at most %d recommendations", maxChunkAdvice)
+	}
+	for _, section := range slices.Concat(batch.Sections, batch.Retried) {
 		if !slices.Contains([]string{spec.AdviceRightsizing, spec.AdviceChecks, spec.AdviceCommitments,
 			spec.AdvicePlanner}, section.Section) || sectionStates[section.State] == "" {
 			return fmt.Errorf("unknown section %q or state %q", section.Section, section.State)
@@ -604,11 +452,6 @@ func validateAdvice(batch spec.AdviceBatch) error {
 
 var sectionStates = map[string]string{spec.AdviceOK: "ok", spec.AdviceNotEnabled: "not enabled",
 	spec.AdviceNeedsPermission: "needs permission", spec.AdviceError: "error"}
-
-func dropStaleAdvice(ctx context.Context, now time.Time) error {
-	return storage.GetDb().WithContext(ctx).
-		Exec(`DELETE FROM cost_advice_batches WHERE received_at < ?`, now.Add(-stagedFor)).Error
-}
 
 func optionalMicros(micros int64) *string {
 	if micros == 0 {
@@ -637,9 +480,5 @@ func oneOf(value string, allowed []string, fallback string) string {
 }
 
 func clipAdvice(text string, limit int) string {
-	text = strings.TrimSpace(text)
-	if len(text) > limit {
-		return text[:limit]
-	}
-	return text
+	return cloudstaging.Cut(strings.TrimSpace(text), limit)
 }

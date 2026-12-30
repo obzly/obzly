@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -26,12 +27,14 @@ const (
 	azureStorageResource    = "https://storage.azure.com"
 	azureGraphAPIVersion    = "2022-10-01"
 	azureGraphPageSize      = 1000
-	maxAzureResources       = 50000
 	// The AKS workload identity webhook mounts the service account token here.
 	azureFederatedTokenEnv = "AZURE_FEDERATED_TOKEN_FILE"
 	// IMDS answers in milliseconds where it exists; elsewhere don't wait long.
 	azureIMDSTimeout = 5 * time.Second
 )
+
+// maxAzureResources bounds what one query reads. A var for tests.
+var maxAzureResources = 50000
 
 // azureTypes maps Resource Graph types to ours.
 var azureTypes = map[string]string{
@@ -108,10 +111,37 @@ func discoverAzure(ctx context.Context, connection spec.CloudConnection, options
 	if options.Sample {
 		limit = azureGraphPageSize
 	}
-	rows, _ := azureGraph[azureRow](ctx, connection, options, token, azureResourcesQuery(types), limit, t)
+	rows, ok := azureGraph[azureRow](ctx, connection, options, token, azureResourcesQuery(types), limit, t)
 	resources := make([]Resource, 0, len(rows))
+	subscriptions := map[string]bool{}
 	for _, row := range rows {
 		resources = append(resources, azureResource(row))
+		subscriptions[row.SubscriptionID] = true
+	}
+	if len(rows) >= maxAzureResources {
+		t.call("listing", fmt.Errorf("stopped at %d resources", len(rows)), false)
+	}
+	if ok && len(rows) < limit {
+		accounts := slices.Sorted(maps.Keys(subscriptions))
+		if len(rows) == 0 {
+			accounts, _ = azureSubscriptions(ctx, connection, options, token, t)
+		}
+		most := maxReads
+		if options.Sample {
+			// Its reads aren't used; one tells whether the role is there.
+			most = 1
+		}
+		accounts = accounts[:min(len(accounts), most)]
+		unreadable := azureUnreadable(ctx, options, token, azureEach(accounts, types))
+		for _, id := range accounts {
+			err := unreadable[id].err
+			if err == nil {
+				t.read(Read{AccountID: id})
+			} else if len(rows) == 0 || !errors.Is(err, errAzureReaderMissing) {
+				// A narrower role that finds something is a choice; finding nothing needs a reason.
+				t.azureAccess(err)
+			}
+		}
 	}
 	return resources
 }
@@ -141,12 +171,12 @@ func healthAzure(
 	token, err := azureToken(ctx, connection, options, options.HTTP)
 	if err != nil {
 		t.fail(fmt.Errorf("couldn't sign in to Microsoft Entra: %w", err))
-		return known
+		return markUnread(known)
 	}
 	rows, ok := azureGraph[azureRow](ctx, connection, options, token,
 		azureResourcesQuery(slices.Sorted(maps.Keys(wanted))), maxAzureResources, t)
 	if !ok {
-		return known
+		return markUnread(known)
 	}
 	current := make(map[string]Resource, len(rows))
 	for _, row := range rows {
@@ -160,15 +190,39 @@ func healthAzure(
 		availability[status.ID] = azureAvailability[status.Availability]
 	}
 
+	// Only where the identity can still read them are those not found gone.
+	missing := map[string][]string{}
+	for _, resource := range known {
+		if name, checked := graphTypes[resource.Type]; checked && len(rows) < maxAzureResources {
+			if _, found := current[resource.ID]; !found {
+				if !slices.Contains(missing[resource.AccountID], name) {
+					missing[resource.AccountID] = append(missing[resource.AccountID], name)
+				}
+			}
+		}
+	}
+	unreadable := azureUnreadable(ctx, options, token, missing)
+	for _, unread := range unreadable {
+		if len(rows) == 0 || !errors.Is(unread.err, errAzureReaderMissing) {
+			t.azureAccess(unread.err)
+		}
+	}
+
 	out := make([]Resource, 0, len(known))
 	for _, resource := range known {
-		if _, checked := graphTypes[resource.Type]; !checked {
+		name, checked := graphTypes[resource.Type]
+		if !checked {
 			out = append(out, resource)
 			continue
 		}
 		found, ok := current[resource.ID]
+		if !ok && (len(rows) >= maxAzureResources || slices.Contains(unreadable[resource.AccountID].types, name)) {
+			// It may just be past the limit, or not readable any more.
+			out = append(out, markUnread([]Resource{resource})...)
+			continue
+		}
 		if !ok {
-			// Gone: no longer sent, so the Site sees it stop reporting.
+			// Gone (goneSince).
 			continue
 		}
 		found.Health = resource.Health
@@ -212,7 +266,7 @@ func azureGraph[T any](
 		}
 		status, err := azureJSON(ctx, options.HTTP, http.MethodPost, endpoint, token, body, &page)
 		if status == http.StatusForbidden || status == http.StatusUnauthorized {
-			t.call("Reader role", err, true)
+			t.call(azureReaderRole, err, true)
 			return rows, false
 		}
 		if !t.call("Microsoft.ResourceGraph/resources/read", err, false) {
@@ -354,16 +408,23 @@ func azureJSON(
 	method, endpoint, token string,
 	body, target any,
 ) (int, error) {
-	encoded, err := json.Marshal(body)
-	if err != nil {
-		return 0, err
+	// Azure refuses a GET with a body, "null" included.
+	var content io.Reader
+	if body != nil {
+		encoded, err := json.Marshal(body)
+		if err != nil {
+			return 0, err
+		}
+		content = bytes.NewReader(encoded)
 	}
-	request, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(encoded))
+	request, err := http.NewRequestWithContext(ctx, method, endpoint, content)
 	if err != nil {
 		return 0, err
 	}
 	request.Header.Set("Authorization", "Bearer "+token)
-	request.Header.Set("Content-Type", "application/json")
+	if body != nil {
+		request.Header.Set("Content-Type", "application/json")
+	}
 	response, err := client.Do(request)
 	if err != nil {
 		return 0, err

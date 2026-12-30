@@ -12,9 +12,6 @@ const (
 	LevelCold = 2
 
 	L1TargetBytes = 128 << 20
-	// L1MaxRawBytes also caps an L1 merge, which sorts in memory within
-	// compactorMemoryLimit.
-	L1MaxRawBytes = 256 << 20
 	L2MinBytes    = 512 << 20
 	L2MaxBytes    = 1 << 30
 	// L0MaxFiles: this many L0 files merge even below L1TargetBytes, so a
@@ -35,6 +32,10 @@ const (
 	// has been over for dayCloseGrace (late data), whatever their size.
 	dayCloseGrace = 6 * time.Hour
 )
+
+// l1MaxRawBytes also caps an L1 merge, which sorts in memory within
+// compactorMemoryLimit.
+var l1MaxRawBytes = maxRawBytesWithin(compactorMemoryLimit)
 
 // CompactionGroup is segments to merge into one file at Level.
 type CompactionGroup struct {
@@ -60,6 +61,13 @@ type run struct {
 	split bool
 }
 
+// maxRawBytesWithin is the raw input of a sorting merge that fits in limit: it
+// needs up to three times that much. With 256 MB on a small pod, a busy
+// project's merges ran out of memory at every pass.
+func maxRawBytesWithin(limit string) int64 {
+	return min(MemoryLimitBytes(limit)/3, 256<<20)
+}
+
 // EffectiveLevel is a segment's level, counting a large pre-level row as L1.
 func EffectiveLevel(record *SegmentRecord) int {
 	if record.Level == LevelFlush && record.SizeBytes >= legacyCompactedBytes {
@@ -69,7 +77,7 @@ func EffectiveLevel(record *SegmentRecord) int {
 }
 
 // PlanCompaction plans a project's merges from its segments, oldest first.
-// L0 runs merge (sorted) once they reach L1TargetBytes, L1MaxRawBytes or
+// L0 runs merge (sorted) once they reach L1TargetBytes, l1MaxRawBytes or
 // L0MaxFiles, or once their oldest file is L0PromoteAge old; L1 runs of one
 // UTC day merge (concatenated) once they reach L2MinBytes or the day is over
 // (a lone file too, then).
@@ -90,8 +98,8 @@ func PlanCompaction(records []*SegmentRecord, now time.Time) CompactionPlan {
 		}
 	}
 
-	for _, run := range runs(l0, L1TargetBytes, L1MaxRawBytes, false) {
-		full := run.bytes >= L1TargetBytes || run.raw >= L1MaxRawBytes || run.closed
+	for _, run := range runs(l0, L1TargetBytes, l1MaxRawBytes, false) {
+		full := run.bytes >= L1TargetBytes || run.raw >= l1MaxRawBytes || run.closed
 		old := now.Sub(oldestCreated(run.records)) >= L0PromoteAge
 		switch {
 		case len(run.records) >= 2 && (full || old || len(run.records) >= L0MaxFiles):
@@ -107,7 +115,7 @@ func PlanCompaction(records []*SegmentRecord, now time.Time) CompactionPlan {
 		// rollups (metrics) and trace sampling apply only there.
 		if dayOver || (len(run.records) >= 2 && run.bytes >= L2MinBytes) {
 			level := LevelCold
-			if run.split && run.bytes < legacyCompactedBytes && run.raw < L1MaxRawBytes {
+			if run.split && run.bytes < legacyCompactedBytes && run.raw < l1MaxRawBytes {
 				// Cold is final: a small part that merges after all rejoins its
 				// day as a new L1 first, instead of staying a tiny cold file.
 				level = LevelCompacted

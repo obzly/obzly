@@ -50,6 +50,35 @@ describe('buildEchartsOption', () => {
     }
   });
 
+  it.each(['bar', 'stackedBar'] as const)(
+    'gives every group of a %s chart a point per interval, so bars stack by time',
+    (type) => {
+      const [t0, t1, t2] = [0, 1, 2].map((t) =>
+        new Date(1_700_000_000_000 + t * 60_000).toISOString(),
+      );
+      const buckets = [
+        { timestamp: t0, groupKey: 'ALLOW', value: 5 },
+        { timestamp: t1, groupKey: 'ALLOW', value: 7 },
+        { timestamp: t1, groupKey: 'BLOCK', value: 2 },
+        { timestamp: t2, groupKey: 'BLOCK', value: 3 },
+      ];
+      const option = buildEchartsOption(panel(type), { buckets }, palette);
+      const series = option.series as { data: unknown[] }[];
+      expect(series.map((s) => s.data)).toEqual([
+        [
+          [t0, 5],
+          [t1, 7],
+          [t2, 0],
+        ],
+        [
+          [t0, 0],
+          [t1, 2],
+          [t2, 3],
+        ],
+      ]);
+    },
+  );
+
   it('reads each bucket once, not once per series', () => {
     let reads = 0;
     const buckets = grouped(60, 50).map(

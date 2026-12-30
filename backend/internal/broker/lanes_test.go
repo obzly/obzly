@@ -158,9 +158,11 @@ func Test_PendingIngest_ProjectWithLanes_ReadsEveryLaneInOrder(t *testing.T) {
 	}
 	oldest := pending[0].Subject
 	require.Contains(t, laneSubjects(project, 4), oldest)
-	firsts, err := client.FirstPendingSeqs(ctx, SignalLogs, []string{oldest, "ingest.logs.0.none"})
+	firsts, err := client.FirstPending(ctx, SignalLogs, []string{oldest, "ingest.logs.0.none"})
 	require.NoError(t, err)
-	require.Equal(t, map[string]uint64{oldest: pending[0].Seq}, firsts)
+	require.Len(t, firsts, 1)
+	require.Equal(t, pending[0].Seq, firsts[oldest].Seq)
+	require.Equal(t, pending[0].StoredAt, firsts[oldest].StoredAt)
 }
 
 // withLanes gives project lanes on signal for the test.

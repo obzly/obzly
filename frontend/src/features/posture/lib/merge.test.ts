@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { Finding, PostureSummary } from '../../../entity/posture';
-import { fillRemediation, mergeFindings, mergeSummary, mergeTrends } from './merge';
+import { fillRemediation, mergeSummary, mergeTrends } from './merge';
 
 const site = (siteId: string) => ({ siteId, siteName: siteId });
 
@@ -44,6 +44,13 @@ describe('merging posture across Sites', () => {
     expect(fsbp.trend).toEqual([{ day: '2026-11-10', percent: 50 }]);
     expect(merged.open).toEqual({ high: 4 });
     expect(merged.coverage.notCovered).toBe(2);
+    expect(merged.notRead).toBeUndefined();
+    expect(
+      mergeSummary([
+        { site: site('a'), value: { ...summary(3, 1, 'native'), notRead: 5 } },
+        { site: site('b'), value: summary(1, 3, 'baseline') },
+      ]).notRead,
+    ).toBe(5);
   });
 
   it("names each Site's reason when several give one", () => {
@@ -56,29 +63,41 @@ describe('merging posture across Sites', () => {
     );
   });
 
-  it('orders findings most severe first and adds totals', () => {
-    const finding = (id: string, severity: Finding['severity'], lastSeen: string) =>
-      ({ id, severity, lastSeen }) as Finding;
-    const merged = mergeFindings([
-      { site: site('a'), value: { total: 10, findings: [finding('1', 'medium', '2026-11-10')] } },
+  it("adds the controls up in the trend, each Site's latest by that day", () => {
+    const withTrend = (trend: PostureSummary['standards'][number]['trend']) => {
+      const value = summary(3, 1, 'native');
+      value.standards[0].trend = trend;
+      return value;
+    };
+    const point = (day: string, passed: number, evaluated: number) => ({
+      day,
+      percent: (passed / evaluated) * 100,
+      passed,
+      evaluated,
+    });
+    const merged = mergeSummary([
+      {
+        site: site('a'),
+        value: withTrend([point('2026-11-08', 90, 100), point('2026-11-10', 90, 100)]),
+      },
       {
         site: site('b'),
-        value: {
-          total: 5,
-          findings: [finding('2', 'critical', '2026-11-01'), finding('3', 'medium', '2026-11-11')],
-        },
+        value: withTrend([point('2026-11-09', 1, 10), point('2026-11-10', 5, 10)]),
       },
     ]);
-    expect(merged.total).toBe(15);
-    expect(merged.findings.map((item) => [item.id, item.siteId])).toEqual([
-      ['2', 'b'],
-      ['3', 'b'],
-      ['1', 'a'],
+    expect(merged.standards[0].trend!.map(({ day, percent }) => [day, percent])).toEqual([
+      ['2026-11-08', 90],
+      ['2026-11-09', 82.7],
+      ['2026-11-10', 86.4],
     ]);
   });
 
-  it('adds trend counts and averages scores', () => {
-    const period = (open: number, score: number) => ({
+  it('adds trend counts and scores, averaging those of Sites that only send percents', () => {
+    const period = (
+      open: number,
+      score: number,
+      scoreCounts?: Record<string, { passed: number; evaluated: number }>,
+    ) => ({
       periods: [
         {
           key: '2026-11',
@@ -88,6 +107,7 @@ describe('merging posture across Sites', () => {
           opened: 1,
           resolved: 1,
           scores: { 'aws-fsbp': score },
+          scoreCounts,
         },
       ],
     });
@@ -101,6 +121,11 @@ describe('merging posture across Sites', () => {
       resolved: 2,
       scores: { 'aws-fsbp': 70 },
     });
+    const counted = mergeTrends([
+      { site: site('a'), value: period(2, 80, { 'aws-fsbp': { passed: 80, evaluated: 100 } }) },
+      { site: site('b'), value: period(3, 60, { 'aws-fsbp': { passed: 6, evaluated: 10 } }) },
+    ]);
+    expect(counted.periods[0].scores).toEqual({ 'aws-fsbp': 78.2 });
   });
 
   it('fills remediation placeholders from the finding', () => {

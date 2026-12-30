@@ -1,5 +1,17 @@
 import { LoadingOutlined } from '@ant-design/icons';
-import { Alert, App, Button, Drawer, Input, Segmented, Select, Spin, Switch, Tooltip } from 'antd';
+import {
+  Alert,
+  App,
+  Button,
+  Checkbox,
+  Drawer,
+  Input,
+  Segmented,
+  Select,
+  Spin,
+  Switch,
+  Tooltip,
+} from 'antd';
 import type { JSX, ReactNode } from 'react';
 import { useEffect, useState } from 'react';
 
@@ -67,7 +79,14 @@ const Row = ({ label, children }: { label: string; children: ReactNode }) => (
 interface SourceDraft {
   name: string;
   mergedInto: string;
+  countInTotals: boolean;
 }
+
+const draftOf = (source: WebAnalyticsSource): SourceDraft => ({
+  name: source.name === source.defaultName ? '' : source.name,
+  mergedInto: source.mergedInto ?? '',
+  countInTotals: source.countInTotals !== false,
+});
 
 /** Web analytics settings: field mapping, source names and merges, privacy and rollups. */
 export const WebAnalyticsSettingsDrawer = ({ projectId, onClose, onSaved }: Props): JSX.Element => {
@@ -80,6 +99,7 @@ export const WebAnalyticsSettingsDrawer = ({ projectId, onClose, onSaved }: Prop
   const [excludeBots, setExcludeBots] = useState(true);
   const [extensions, setExtensions] = useState('');
   const [geoEnabled, setGeoEnabled] = useState(true);
+  const [buildEnabled, setBuildEnabled] = useState(true);
   const [sourceDrafts, setSourceDrafts] = useState<Record<string, SourceDraft>>({});
 
   const load = (next: WebAnalyticsSettings) => {
@@ -89,14 +109,8 @@ export const WebAnalyticsSettingsDrawer = ({ projectId, onClose, onSaved }: Prop
     setExcludeBots(next.excludeBots);
     setExtensions(next.staticExtensions);
     setGeoEnabled(next.geoEnabled);
-    setSourceDrafts(
-      Object.fromEntries(
-        next.sources.map((s) => [
-          s.key,
-          { name: s.name === s.defaultName ? '' : s.name, mergedInto: s.mergedInto ?? '' },
-        ]),
-      ),
-    );
+    setBuildEnabled(next.buildEnabled !== false);
+    setSourceDrafts(Object.fromEntries(next.sources.map((s) => [s.key, draftOf(s)])));
   };
 
   useEffect(() => {
@@ -121,16 +135,23 @@ export const WebAnalyticsSettingsDrawer = ({ projectId, onClose, onSaved }: Prop
     if (excludeBots !== settings.excludeBots) update.excludeBots = excludeBots;
     if (extensions !== settings.staticExtensions) update.staticExtensions = extensions;
     if (geoEnabled !== settings.geoEnabled) update.geoEnabled = geoEnabled;
+    if (buildEnabled !== (settings.buildEnabled !== false)) update.buildEnabled = buildEnabled;
     const sources = settings.sources
       .filter((s) => {
         const draft = sourceDrafts[s.key];
-        const name = s.name === s.defaultName ? '' : s.name;
-        return draft && (draft.name.trim() !== name || draft.mergedInto !== (s.mergedInto ?? ''));
+        const saved = draftOf(s);
+        return (
+          draft &&
+          (draft.name.trim() !== saved.name ||
+            draft.mergedInto !== saved.mergedInto ||
+            draft.countInTotals !== saved.countInTotals)
+        );
       })
       .map((s) => ({
         key: s.key,
         name: sourceDrafts[s.key].name.trim(),
         mergedInto: sourceDrafts[s.key].mergedInto,
+        countInTotals: sourceDrafts[s.key].countInTotals,
       }));
     if (sources.length) update.sources = sources;
     if (Object.keys(update).length === 0) {
@@ -183,7 +204,8 @@ export const WebAnalyticsSettingsDrawer = ({ projectId, onClose, onSaved }: Prop
             <span className="text-xs text-gray-500 dark:text-gray-400">
               Obzly reads these fields from each source, under the names each web server and
               collector config writes them or OpenTelemetry’s names, mapped when queried. Rename a
-              source, or merge it into another to count them as one.
+              source, or merge it into another to count them as one. If two sources log the same
+              requests, such as a load balancer and the server behind it, count only one of them.
             </span>
             {settings.sources.length === 0 ? (
               <span className="text-xs text-gray-500 dark:text-gray-400">
@@ -213,7 +235,7 @@ export const WebAnalyticsSettingsDrawer = ({ projectId, onClose, onSaved }: Prop
                   </thead>
                   <tbody>
                     {settings.sources.map((source) => {
-                      const draft = sourceDrafts[source.key] ?? { name: '', mergedInto: '' };
+                      const draft = sourceDrafts[source.key] ?? draftOf(source);
                       return (
                         <tr key={source.key} className="align-top">
                           <td className="min-w-[200px] border-b border-gray-200 px-2 py-2 dark:border-gray-700">
@@ -252,6 +274,21 @@ export const WebAnalyticsSettingsDrawer = ({ projectId, onClose, onSaved }: Prop
                                 })),
                               ]}
                             />
+                            {!draft.mergedInto && (
+                              <Checkbox
+                                className="mt-1 text-xs"
+                                checked={draft.countInTotals}
+                                disabled={!canManage}
+                                onChange={(e) =>
+                                  setSourceDrafts((d) => ({
+                                    ...d,
+                                    [source.key]: { ...draft, countInTotals: e.target.checked },
+                                  }))
+                                }
+                              >
+                                Count in totals
+                              </Checkbox>
+                            )}
                           </td>
                           <td className="border-b border-gray-200 px-2 py-2 text-xs dark:border-gray-700">
                             {source.format || 'n/a'}
@@ -405,6 +442,29 @@ export const WebAnalyticsSettingsDrawer = ({ projectId, onClose, onSaved }: Prop
 
           <section className="flex flex-col gap-1.5 border-t border-gray-200 pt-3 dark:border-gray-700">
             <strong className="font-semibold">Rollups</strong>
+            <span className="flex items-center gap-2">
+              <Switch
+                checked={buildEnabled}
+                disabled={!canManage}
+                onChange={setBuildEnabled}
+                aria-label="Summarise every hour"
+              />
+              <span className="text-xs">
+                Summarise every hour{' '}
+                {buildEnabled
+                  ? settings.summariesUntil
+                    ? `(stops by itself on ${new Date(settings.summariesUntil).toLocaleDateString()} if nobody opens Web analytics before then)`
+                    : ''
+                  : '(off: longer ranges miss the hours from now on)'}
+              </span>
+            </span>
+            {!!settings.failedHours && (
+              <span className="text-xs text-orange-600 dark:text-orange-400">
+                {settings.failedHours === 1
+                  ? '1 hour couldn’t be summarised yet. It is tried again later.'
+                  : `${settings.failedHours} hours couldn’t be summarised yet. They are tried again later.`}
+              </span>
+            )}
             <span className="text-xs">
               Built every hour by a worker, about {settings.buildDelayMinutes} minutes after the
               hour ends; newer hours are read live.{' '}

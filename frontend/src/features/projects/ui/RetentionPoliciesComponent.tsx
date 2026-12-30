@@ -1,14 +1,18 @@
 import { DeleteOutlined, LoadingOutlined, PlusOutlined } from '@ant-design/icons';
-import { App, Button, Input, InputNumber, Select, Spin } from 'antd';
+import { Alert, App, Button, Input, InputNumber, Select, Spin } from 'antd';
+import dayjs from 'dayjs';
 import { useEffect, useState } from 'react';
 
 import { projectApi } from '../../../entity/projects/api/projectApi';
 import type {
   LogSampleRule,
+  LogSampleStats,
   RetentionPolicy,
   RetentionSignal,
 } from '../../../entity/projects/model/RetentionPolicy';
+import { isWidePattern } from '../../../entity/query/model/patternShape';
 import { RankedList, type RankedRow } from '../../../shared/ui/v2';
+import { changedMeanwhile, changedPolicies } from '../lib/retentionPolicies';
 import { SaveBar } from './ProjectPageShell';
 
 interface Props {
@@ -31,7 +35,18 @@ interface StorageSplitRow {
   color: string;
 }
 
-const LEVELS = ['', 'trace', 'debug', 'info', 'warn', 'error', 'fatal'];
+// Trace lines are stored as debug, before the rules run.
+const LEVELS = [
+  { value: '', label: 'Any level' },
+  { value: 'debug', label: 'debug (and trace)' },
+  ...['info', 'warn', 'error', 'fatal'].map((level) => ({ value: level, label: level })),
+];
+const isTraceRule = (rule: LogSampleRule) => rule.level.toLowerCase() === 'trace';
+
+const isSameRule = (rule: LogSampleRule, other: LogSampleRule | LogSampleStats) =>
+  rule.service === other.service &&
+  rule.level.toLowerCase() === other.level.toLowerCase() &&
+  (rule.pattern ?? '') === (other.pattern ?? '');
 
 const percent = (rate: number) => Math.round(rate * 1000) / 10;
 
@@ -53,6 +68,8 @@ export const RetentionPoliciesComponent = ({
   const [policies, setPolicies] = useState<RetentionPolicy[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
+  // Somebody else changed what is about to be saved.
+  const [isOutdated, setIsOutdated] = useState(false);
 
   const load = async () => {
     setIsLoading(true);
@@ -60,6 +77,7 @@ export const RetentionPoliciesComponent = ({
       const loaded = await projectApi.getRetentionPolicies(projectId);
       setSaved(loaded);
       setPolicies(loaded);
+      setIsOutdated(false);
     } catch (error: unknown) {
       message.error(error instanceof Error ? error.message : 'Failed to load retention policies');
     } finally {
@@ -80,7 +98,15 @@ export const RetentionPoliciesComponent = ({
   const save = async () => {
     setIsSaving(true);
     try {
-      const updated = await projectApi.setRetentionPolicies(projectId, policies);
+      const changed = changedPolicies(saved, policies);
+      const signals = changed.map((p) => p.signal);
+      const latest = await projectApi.getRetentionPolicies(projectId);
+      if (changedMeanwhile(saved, latest, signals)) {
+        setIsOutdated(true);
+        return;
+      }
+      await projectApi.setRetentionPolicies(projectId, changed);
+      const updated = await projectApi.getRetentionPolicies(projectId);
       setSaved(updated);
       setPolicies(updated);
       message.success('Retention and sampling updated');
@@ -96,7 +122,7 @@ export const RetentionPoliciesComponent = ({
   }, [projectId]);
 
   const policyOf = (signal: RetentionSignal) => policies.find((p) => p.signal === signal);
-  const isChanged = JSON.stringify(saved) !== JSON.stringify(policies);
+  const isChanged = changedPolicies(saved, policies).length > 0;
   const traces = policyOf('traces');
   const metrics = policyOf('metrics');
   const logs = policyOf('logs');
@@ -211,7 +237,9 @@ export const RetentionPoliciesComponent = ({
         </strong>
         <div className={FIELD_HELP}>
           Keep a share of matching logs at ingest; the first matching rule wins and unmatched logs
-          are all kept. Logs of the same trace are kept or dropped together.
+          are all kept. Logs of the same trace are kept or dropped together. Lines with a status of
+          500 or more, or with panic, fatal, traceback or exception, and AI events are always kept.
+          For logs without a service, use k8s_workload=name of the workload, or (no service).
         </div>
         {logs.sampleRules.map((rule, index) => (
           <div key={index} className="flex flex-wrap items-center gap-2">
@@ -226,8 +254,12 @@ export const RetentionPoliciesComponent = ({
               value={rule.level}
               onChange={(value) => updateRule(index, { level: value })}
               disabled={!canEdit}
-              style={{ width: '120px' }}
-              options={LEVELS.map((level) => ({ value: level, label: level || 'Any level' }))}
+              style={{ width: '200px' }}
+              options={
+                isTraceRule(rule)
+                  ? [...LEVELS, { value: rule.level, label: 'trace (matches nothing)' }]
+                  : LEVELS
+              }
             />
             <InputNumber
               value={percent(rule.rate)}
@@ -246,6 +278,26 @@ export const RetentionPoliciesComponent = ({
                 pattern = {rule.patternText || rule.pattern}
               </span>
             )}
+            {rule.pattern && isWidePattern(rule.patternText ?? '') && (
+              <span
+                className="text-xs text-amber-600 dark:text-amber-400"
+                title="Its pattern has only JSON keys, no text. JSON logs are now told apart by their message: delete this rule and add new ones on Logs › Volume & noise."
+              >
+                Broad: matches every message with these keys. Consider a new rule.
+              </span>
+            )}
+            {isTraceRule(rule) && (
+              <span className="text-xs text-amber-600 dark:text-amber-400">
+                Trace lines are stored as debug: choose debug, which also covers debug lines.
+              </span>
+            )}
+            <RuleStats
+              isSaved={saved
+                .find((p) => p.signal === 'logs')
+                ?.sampleRules.some((r) => isSameRule(rule, r))}
+              stats={logs.sampleStats}
+              rule={rule}
+            />
             {canEdit && (
               <Button
                 type="text"
@@ -291,6 +343,20 @@ export const RetentionPoliciesComponent = ({
         </div>
       )}
 
+      {isOutdated && (
+        <Alert
+          className="!mt-4"
+          type="warning"
+          showIcon
+          message="Someone else changed these settings since you opened this page. Your changes are not saved."
+          action={
+            <Button size="small" onClick={load}>
+              Load theirs
+            </Button>
+          }
+        />
+      )}
+
       {isChanged && canEdit && (
         <SaveBar>
           <Button size="small" onClick={() => setPolicies(saved)} disabled={isSaving}>
@@ -302,6 +368,37 @@ export const RetentionPoliciesComponent = ({
         </SaveBar>
       )}
     </div>
+  );
+};
+
+/** What a saved rule did lately; nothing on Sites that don't count it. */
+const RuleStats = ({
+  rule,
+  stats,
+  isSaved,
+}: {
+  rule: LogSampleRule;
+  stats?: LogSampleStats[] | null;
+  isSaved?: boolean;
+}) => {
+  if (!stats || !isSaved) return null;
+  const own = stats.find((s) => isSameRule(rule, s));
+  return (
+    <>
+      <span className={FIELD_HELP}>
+        {own
+          ? `removed ${own.removed.toLocaleString()} of ${own.matched.toLocaleString()} lines in 24 h · last matched ${dayjs(own.lastMatchedAt).fromNow()}`
+          : 'matched no lines in 24 h'}
+      </span>
+      {own?.olderPattern && (
+        <span
+          className="text-xs text-amber-600 dark:text-amber-400"
+          title="Messages were grouped differently when this rule was made. To narrow it, delete it and add a new one on Logs › Volume & noise."
+        >
+          Made with older pattern rules: may match more than its text shows.
+        </span>
+      )}
+    </>
   );
 };
 

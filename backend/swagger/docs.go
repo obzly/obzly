@@ -2419,6 +2419,77 @@ const docTemplate = `{
                 }
             }
         },
+        "/cloud-cost/connections/{id}": {
+            "delete": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Project managers. For a connection that was deleted or replaced: its cost, forecasts, anomalies and recommendations in this project go within a few minutes and can't be brought back; audit-logged",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "cloud-cost"
+                ],
+                "summary": "Remove a connection's cost data",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "The cloud connection's ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "The project that holds the data",
+                        "name": "projectId",
+                        "in": "query",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "boolean"
+                            }
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
         "/cloud-cost/explore": {
             "post": {
                 "security": [
@@ -2752,7 +2823,7 @@ const docTemplate = `{
                 "tags": [
                     "cloud-cost"
                 ],
-                "summary": "One resource's open cost recommendations",
+                "summary": "One resource's open and planned cost recommendations",
                 "parameters": [
                     {
                         "type": "string",
@@ -15618,7 +15689,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Requests, visitors, status codes and top lists for a range: closed hours from hourly rollups (built a few minutes after each hour) merged with the current hour read from raw logs. Ranges under 2 hours are read from raw logs. The first report of a project starts its rollups (the last 7 days are backfilled).",
+                "description": "Requests, visitors, status codes and top lists for a range: closed hours from hourly rollups (built a few minutes after each hour) merged with the current hour read from raw logs. Ranges under 2 hours are read from raw logs. A range may end in the past. comparison sets the whole hours of the range against the same hours of the period before (24 hours earlier for 24 hours, 7 days for 7), and is null with too few hours. The first report of a project starts its rollups (the last 7 days are backfilled); they stop 30 days after the last report.",
                 "produces": [
                     "application/json"
                 ],
@@ -15648,7 +15719,7 @@ const docTemplate = `{
                     },
                     {
                         "type": "string",
-                        "description": "Comma-separated source keys (default all)",
+                        "description": "Comma-separated source keys (default all that count in totals)",
                         "name": "sources",
                         "in": "query"
                     },
@@ -15779,7 +15850,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Project admins only. Visitor IPs (truncate, hash or full), crawlers and static extensions apply to hours summarised afterwards. Sources can be renamed or merged into another. Every change is audit-logged.",
+                "description": "Project admins only. Visitor IPs (truncate, hash or full), crawlers and static extensions apply to hours summarised afterwards. Sources can be renamed, merged into another or left out of totals (countInTotals). buildEnabled turns the hourly rollups off or on. Every change is audit-logged.",
                 "consumes": [
                     "application/json"
                 ],
@@ -23139,8 +23210,88 @@ const docTemplate = `{
                     "200": {
                         "description": "OK",
                         "schema": {
+                            "$ref": "#/definitions/cloudstaging.Result"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
                             "type": "object",
-                            "additionalProperties": true
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "413": {
+                        "description": "Request Entity Too Large",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "429": {
+                        "description": "Too Many Requests",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/v1/cloud/cost": {
+            "get": {
+                "description": "For obzly-probe: what it saved after its last cost refresh, so another instance goes on from there instead of paying for the same billing API calls again; state is null when nothing is saved",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "cloud-cost"
+                ],
+                "summary": "How far a connection's cost was read",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "An API key of the destination project with the cloud scope",
+                        "name": "X-API-Key",
+                        "in": "header",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "The cloud connection's ID",
+                        "name": "connection",
+                        "in": "query",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/spec.CostProgress"
                         }
                     },
                     "400": {
@@ -23180,9 +23331,85 @@ const docTemplate = `{
                         }
                     }
                 }
-            }
-        },
-        "/v1/cloud/cost": {
+            },
+            "put": {
+                "description": "For obzly-probe: saves its state after a cost refresh, or with retired says the connection no longer reads cost into this project (its days are then removed where another connection has them too)",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "cloud-cost"
+                ],
+                "summary": "Save how far a connection's cost was read",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "An API key of the destination project with the cloud scope",
+                        "name": "X-API-Key",
+                        "in": "header",
+                        "required": true
+                    },
+                    {
+                        "description": "The connection and its state",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/spec.CostProgress"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "boolean"
+                            }
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "429": {
+                        "description": "Too Many Requests",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            },
             "post": {
                 "description": "obzly-probe sends daily cost rows in chunks (gzip JSON, X-API-Key of the destination project); a batch replaces its days once every chunk has arrived",
                 "consumes": [
@@ -23208,8 +23435,88 @@ const docTemplate = `{
                     "200": {
                         "description": "OK",
                         "schema": {
+                            "$ref": "#/definitions/cloudstaging.Result"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
                             "type": "object",
-                            "additionalProperties": true
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "413": {
+                        "description": "Request Entity Too Large",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "429": {
+                        "description": "Too Many Requests",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/v1/cloud/posture": {
+            "get": {
+                "description": "For obzly-probe: another instance that takes the connection over waits for the rest of the interval instead of reading it again; scannedAt is left out when this Site has no refresh of it",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "posture"
+                ],
+                "summary": "When a connection's posture was last read",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "An API key of the destination project with the cloud scope",
+                        "name": "X-API-Key",
+                        "in": "header",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "The cloud connection's ID",
+                        "name": "connection",
+                        "in": "query",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/spec.PostureLastRead"
                         }
                     },
                     "400": {
@@ -23249,11 +23556,9 @@ const docTemplate = `{
                         }
                     }
                 }
-            }
-        },
-        "/v1/cloud/posture": {
+            },
             "post": {
-                "description": "obzly-probe sends scope runs and findings in chunks (gzip JSON, X-API-Key of the destination project); a batch applies once every chunk has arrived",
+                "description": "obzly-probe sends scope runs and findings in chunks (gzip JSON, X-API-Key of the destination project); a batch applies once every chunk has arrived. Findings without a control, resource, account, region or source are left out and counted in skipped",
                 "consumes": [
                     "application/json"
                 ],
@@ -23277,8 +23582,7 @@ const docTemplate = `{
                     "200": {
                         "description": "OK",
                         "schema": {
-                            "type": "object",
-                            "additionalProperties": true
+                            "$ref": "#/definitions/posture.Received"
                         }
                     },
                     "400": {
@@ -23301,6 +23605,15 @@ const docTemplate = `{
                     },
                     "403": {
                         "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "413": {
+                        "description": "Request Entity Too Large",
                         "schema": {
                             "type": "object",
                             "additionalProperties": {
@@ -26523,6 +26836,10 @@ const docTemplate = `{
                         "type": "string"
                     }
                 },
+                "coverage": {
+                    "description": "Coverage says whether this month's days are known for the budget's filters: with none, Spent 0\nmeans not available (PeriodDTO).",
+                    "type": "string"
+                },
                 "createdAt": {
                     "type": "string"
                 },
@@ -26536,7 +26853,7 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "method": {
-                    "description": "Method: forecast (the provider's, for an unfiltered budget) or run-rate (the last days' average).",
+                    "description": "Method: forecast (the provider's, for an unfiltered budget), run-rate (the last days' average) or\nmixed (some connections have a forecast, others don't).",
                     "type": "string"
                 },
                 "name": {
@@ -26633,8 +26950,15 @@ const docTemplate = `{
                 "provider": {
                     "type": "string"
                 },
+                "refreshedAt": {
+                    "type": "string"
+                },
                 "region": {
                     "type": "string"
+                },
+                "stale": {
+                    "description": "Stale: not read again for 30 days; it isn't flagged and doesn't alert.",
+                    "type": "boolean"
                 },
                 "startsAt": {
                     "type": "string"
@@ -26736,6 +27060,14 @@ const docTemplate = `{
         "cloudcost.CurrencySummary": {
             "type": "object",
             "properties": {
+                "compared": {
+                    "description": "Compared: this month against last month over the days that are complete in both; nil when no\nday of this month is yet, or some weren't delivered.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/cloudcost.MonthComparison"
+                        }
+                    ]
+                },
                 "currency": {
                     "type": "string"
                 },
@@ -26746,8 +27078,11 @@ const docTemplate = `{
                     }
                 },
                 "forecast": {
-                    "description": "Forecast: month to date plus the providers' forecast for the rest (nil without one).",
+                    "description": "Forecast is where the month is heading, worked out per connection as ForecastMethod says: the\nprovider's forecast, the last days' average (run-rate), or mixed. Nil when some connection has\ncost this month but neither.",
                     "type": "number"
+                },
+                "forecastMethod": {
+                    "type": "string"
                 },
                 "lastMonth": {
                     "type": "number"
@@ -26924,6 +27259,20 @@ const docTemplate = `{
                 }
             }
         },
+        "cloudcost.MonthComparison": {
+            "type": "object",
+            "properties": {
+                "lastMonth": {
+                    "type": "number"
+                },
+                "monthToDate": {
+                    "type": "number"
+                },
+                "through": {
+                    "type": "string"
+                }
+            }
+        },
         "cloudcost.PeriodDTO": {
             "type": "object",
             "properties": {
@@ -26962,6 +27311,9 @@ const docTemplate = `{
                 "onDemandMonthly": {
                     "type": "number"
                 },
+                "openChanges": {
+                    "type": "integer"
+                },
                 "options": {
                     "type": "array",
                     "items": {
@@ -26975,7 +27327,7 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "rightsizingMonthly": {
-                    "description": "RightsizingMonthly: open rightsizing and idle savings on the usage this type covers;\nFactor is what the plan was scaled by so the two never count the same saving.",
+                    "description": "RightsizingMonthly: open and planned rightsizing and idle savings on the usage this type covers, on\nOpenChanges resources; Factor is what the plan was scaled by so the two never count the same\nsaving. Reservations are never scaled: they name instance types, which rightsizing changes.",
                     "type": "number"
                 },
                 "type": {
@@ -27178,6 +27530,10 @@ const docTemplate = `{
                 "source": {
                     "type": "string"
                 },
+                "stale": {
+                    "description": "Stale: not read again for 30 days, so no total counts it.",
+                    "type": "boolean"
+                },
                 "status": {
                     "type": "string"
                 },
@@ -27303,11 +27659,28 @@ const docTemplate = `{
                 "from": {
                     "type": "string"
                 },
+                "missing": {
+                    "description": "Missing: first and last days between CoveredFrom and CoveredTo that never arrived.",
+                    "type": "array",
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        }
+                    }
+                },
                 "projectId": {
                     "type": "string"
                 },
                 "provider": {
                     "type": "string"
+                },
+                "removing": {
+                    "type": "boolean"
+                },
+                "retired": {
+                    "description": "Retired: the connection was deleted or no longer reads cost here; Removing: an admin had its\ndata removed and that is under way.",
+                    "type": "boolean"
                 },
                 "rows": {
                     "type": "integer"
@@ -27354,6 +27727,17 @@ const docTemplate = `{
                 },
                 "onDemand": {
                     "type": "number"
+                }
+            }
+        },
+        "cloudstaging.Result": {
+            "type": "object",
+            "properties": {
+                "applied": {
+                    "type": "boolean"
+                },
+                "applying": {
+                    "type": "boolean"
                 }
             }
         },
@@ -27962,7 +28346,7 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "variables": {
-                    "description": "Variables are substituted as ${key} into panel queries by the\nfrontend; the backend only stores them.",
+                    "description": "Variables are substituted as ${key} into panel queries by the\nfrontend; the backend stores them, and leaves out conditions on unset\nones where it runs a saved panel itself.",
                     "type": "array",
                     "items": {
                         "$ref": "#/definitions/dashboards_models.Variable"
@@ -28074,7 +28458,7 @@ const docTemplate = `{
                     "$ref": "#/definitions/dashboards_models.PanelSource"
                 },
                 "sql": {
-                    "description": "Logs-SQL-source only: one SELECT over SQL mode's \"logs\" table.\nDashboard variables are not substituted into it.",
+                    "description": "Logs-SQL-source only: one SELECT over SQL mode's \"logs\" table.\nDashboard variables are not substituted into it, only into Query.",
                     "type": "string"
                 },
                 "thresholds": {
@@ -28204,6 +28588,13 @@ const docTemplate = `{
                 "label": {
                     "type": "string"
                 },
+                "logFieldName": {
+                    "description": "LogFieldName is required when Source == logField; LogServiceName\nlimits its values to one service's logs (\"\": any).",
+                    "type": "string"
+                },
+                "logServiceName": {
+                    "type": "string"
+                },
                 "metricLabelName": {
                     "description": "MetricLabelName is required when Source == metricLabel.",
                     "type": "string"
@@ -28225,12 +28616,14 @@ const docTemplate = `{
             "enum": [
                 "static",
                 "metricLabel",
-                "services"
+                "services",
+                "logField"
             ],
             "x-enum-varnames": [
                 "VariableSourceStatic",
                 "VariableSourceMetricLabel",
-                "VariableSourceServices"
+                "VariableSourceServices",
+                "VariableSourceLogField"
             ]
         },
         "datamigration.StreamStatus": {
@@ -29201,13 +29594,28 @@ const docTemplate = `{
                     "type": "integer"
                 },
                 "fields": {
-                    "description": "Fields: values whose share grew most, largest gain first.",
+                    "description": "Fields: values whose share grew most, largest gain first; when Shrank,\nthose whose share fell most.",
                     "type": "array",
                     "items": {
                         "$ref": "#/definitions/logs_core.ExplainFieldDTO"
                     }
                 },
+                "incomplete": {
+                    "description": "Incomplete: some of the newest logs couldn't be read, so counts are too low.",
+                    "type": "boolean"
+                },
                 "partial": {
+                    "type": "boolean"
+                },
+                "patterns": {
+                    "description": "Patterns: the new or spiking message patterns with the most extra lines;\nwhen Shrank, the dropping ones missing the most. At most 5.",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/logs_core.PatternChangeDTO"
+                    }
+                },
+                "shrank": {
+                    "description": "Shrank: Current has clearly fewer lines than Baseline, so Fields and\nPatterns tell what went missing.",
                     "type": "boolean"
                 }
             }
@@ -29341,6 +29749,10 @@ const docTemplate = `{
                 "hiddenTiles": {
                     "description": "HiddenTiles: smaller tiles left out to keep the map readable.",
                     "type": "integer"
+                },
+                "incomplete": {
+                    "description": "Incomplete: some of the newest logs couldn't be read, so counts are too low.",
+                    "type": "boolean"
                 },
                 "partial": {
                     "type": "boolean"
@@ -29677,11 +30089,22 @@ const docTemplate = `{
         "logs_core.NoisyPatternDTO": {
             "type": "object",
             "properties": {
+                "bytesPerLine": {
+                    "description": "BytesPerLine: as VolumeSourceDTO's, for this pattern's lines.",
+                    "type": "number"
+                },
                 "count": {
                     "type": "integer"
                 },
                 "hash": {
                     "type": "string"
+                },
+                "hashes": {
+                    "description": "Hashes: Hash, then the sample's hash under each earlier pattern version,\nwhich a rule may still have.",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
                 },
                 "level": {
                     "type": "string"
@@ -29690,13 +30113,25 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "perDay": {
-                    "description": "PerDay: Count over the days of the 7 that had logs.",
+                    "description": "PerDay: lines in the last 24 hours, 0 for a pattern that stopped.",
                     "type": "number"
                 },
                 "sample": {
                     "type": "string"
                 },
                 "service": {
+                    "type": "string"
+                },
+                "source": {
+                    "description": "Source is what a sampling rule for these lines names as their service.",
+                    "type": "string"
+                },
+                "usualPerDay": {
+                    "description": "UsualPerDay: lines a day in the 6 days before, absent when that isn't\nknown (logs stored for less than 2 days, or patterns regrouped since).",
+                    "type": "number"
+                },
+                "workload": {
+                    "description": "Workload, for lines without a service name: their pods' workload.",
                     "type": "string"
                 }
             }
@@ -29727,6 +30162,10 @@ const docTemplate = `{
                 },
                 "sample": {
                     "type": "string"
+                },
+                "usual": {
+                    "description": "Usual: it changes like this at this time on other days too, as a nightly\njob does. Not told for alerts, which leave such patterns out.",
+                    "type": "boolean"
                 }
             }
         },
@@ -29763,7 +30202,7 @@ const docTemplate = `{
                     "type": "integer"
                 },
                 "changes": {
-                    "description": "Changes: new patterns (most logs first), then spikes (largest ratio\nfirst), then drops (largest fall first).",
+                    "description": "Changes: new patterns (most logs first), then spikes (most extra logs\nfirst), then drops (most missing logs first).",
                     "type": "array",
                     "items": {
                         "$ref": "#/definitions/logs_core.PatternChangeDTO"
@@ -29779,12 +30218,20 @@ const docTemplate = `{
                 "dropCount": {
                     "type": "integer"
                 },
+                "incomplete": {
+                    "description": "Incomplete: some of the newest logs couldn't be read, so counts are too\nlow and dropping patterns are left out.",
+                    "type": "boolean"
+                },
                 "newCount": {
                     "description": "NewCount, SpikeCount, DropCount: how many patterns changed each way, before Limit.",
                     "type": "integer"
                 },
+                "notEnoughHistory": {
+                    "description": "NotEnoughHistory: the project's logs start too late in Baseline to\ncompare with it, so no pattern is listed.",
+                    "type": "boolean"
+                },
                 "patternVersionSince": {
-                    "description": "PatternVersionSince is set when the baseline reaches back before the\ncurrent pattern version started: patterns it regrouped are left out of\nthe new and dropped ones (a CountOnly answer counts neither).",
+                    "description": "PatternVersionSince is set when the baseline reaches back before the\ncurrent pattern version started: patterns it regrouped are compared with\nwhat their lines were before, or left out when that can't be told.",
                     "type": "string"
                 },
                 "spikeCount": {
@@ -29800,6 +30247,10 @@ const docTemplate = `{
                 },
                 "count": {
                     "type": "integer"
+                },
+                "expected": {
+                    "description": "Expected: lines the range would hold at the compared window's rate, or\nat the 7 days' for a pattern without any there.",
+                    "type": "number"
                 },
                 "hash": {
                     "type": "string"
@@ -29832,8 +30283,15 @@ const docTemplate = `{
                         "type": "string"
                     }
                 },
+                "workloads": {
+                    "description": "Workloads, for a pattern without any service name: the workloads of the\npods logging it in the last day of the range (at most 5).",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
                 "yesterday": {
-                    "description": "Yesterday: lines in the same window 24 h earlier.",
+                    "description": "Yesterday: lines in the compared window (ComparedFrom to ComparedTo),\nfor a range up to a day the same time 24 h earlier.",
                     "type": "integer"
                 }
             }
@@ -29869,14 +30327,29 @@ const docTemplate = `{
                         "type": "string"
                     }
                 },
+                "comparedFrom": {
+                    "description": "ComparedFrom and ComparedTo: the window Yesterday counts, the same time\nwhole days earlier; for a range over 7 days, or a project too young for\nthat, the 7 days before the range.",
+                    "type": "string"
+                },
+                "comparedTo": {
+                    "type": "string"
+                },
                 "distinct": {
                     "type": "integer"
                 },
                 "dropCount": {
                     "type": "integer"
                 },
+                "incomplete": {
+                    "description": "Incomplete: some of the newest logs couldn't be read, so counts are too low.",
+                    "type": "boolean"
+                },
                 "newCount": {
                     "type": "integer"
+                },
+                "notEnoughHistory": {
+                    "description": "NotEnoughHistory: the project's logs start too late to tell changes.",
+                    "type": "boolean"
                 },
                 "other": {
                     "description": "Other: lines per bucket of the patterns not listed.",
@@ -30162,6 +30635,10 @@ const docTemplate = `{
                         "type": "string"
                     }
                 },
+                "incomplete": {
+                    "description": "Incomplete: some of the newest logs couldn't be read, so counts are too low.",
+                    "type": "boolean"
+                },
                 "levels": {
                     "description": "Levels: lines per level over the last 7 days.",
                     "type": "array",
@@ -30170,16 +30647,28 @@ const docTemplate = `{
                     }
                 },
                 "noisy": {
+                    "description": "Noisy: the patterns with most lines in the last 24 hours, those that take\nmost storage, and the noisy ones of the week that stopped.",
                     "type": "array",
                     "items": {
                         "$ref": "#/definitions/logs_core.NoisyPatternDTO"
                     }
+                },
+                "oldestStored": {
+                    "description": "OldestStored: the first log still stored. Days before it have no lines\nbecause they were deleted, or nothing was sent yet.",
+                    "type": "string"
                 },
                 "partial": {
                     "type": "boolean"
                 },
                 "rawBytesPerLine": {
                     "type": "number"
+                },
+                "retentionDays": {
+                    "description": "RetentionDays: how long the project's logs are kept, 0 for ever.",
+                    "type": "integer"
+                },
+                "serviceCount": {
+                    "type": "integer"
                 },
                 "services": {
                     "type": "array",
@@ -30194,6 +30683,13 @@ const docTemplate = `{
                     "description": "Today: lines since 00:00 UTC; YesterdaySoFar: lines yesterday up to the same time.",
                     "type": "integer"
                 },
+                "topServices": {
+                    "description": "TopServices: the services with most lines (at most 50), of ServiceCount.",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/logs_core.VolumeServiceDTO"
+                    }
+                },
                 "yesterdaySoFar": {
                     "type": "integer"
                 }
@@ -30202,6 +30698,10 @@ const docTemplate = `{
         "logs_core.VolumeSeriesDTO": {
             "type": "object",
             "properties": {
+                "bytesPerLine": {
+                    "description": "BytesPerLine is a rough stored size, from the raw size of recent lines\nand how well the project's logs compress.",
+                    "type": "number"
+                },
                 "counts": {
                     "type": "array",
                     "items": {
@@ -30214,8 +30714,45 @@ const docTemplate = `{
                 "other": {
                     "type": "boolean"
                 },
+                "source": {
+                    "description": "Source is what a sampling rule names it by (SourceField); \"\" for the\nother services together.",
+                    "type": "string"
+                },
                 "total": {
                     "type": "integer"
+                },
+                "workload": {
+                    "type": "boolean"
+                }
+            }
+        },
+        "logs_core.VolumeServiceDTO": {
+            "type": "object",
+            "properties": {
+                "bytesPerLine": {
+                    "description": "BytesPerLine is a rough stored size, from the raw size of recent lines\nand how well the project's logs compress.",
+                    "type": "number"
+                },
+                "last7Days": {
+                    "description": "Last7Days: lines in the last 7 full days; Previous7Days: in the 7 before\nthem, absent when logs aren't stored that far back.",
+                    "type": "integer"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "previous7Days": {
+                    "type": "integer"
+                },
+                "source": {
+                    "description": "Source is what a sampling rule names it by (SourceField); \"\" for the\nother services together.",
+                    "type": "string"
+                },
+                "total": {
+                    "description": "Total: lines over VolumeResponseDTO.Days.",
+                    "type": "integer"
+                },
+                "workload": {
+                    "type": "boolean"
                 }
             }
         },
@@ -31563,7 +32100,11 @@ const docTemplate = `{
                 "effort": {
                     "type": "string"
                 },
+                "findingCount": {
+                    "type": "integer"
+                },
                 "findings": {
+                    "description": "Findings: the first maxActionFindings of them; FindingCount is how many there are.",
                     "type": "array",
                     "items": {
                         "$ref": "#/definitions/posture.ActionFinding"
@@ -32140,11 +32681,42 @@ const docTemplate = `{
                 }
             }
         },
+        "posture.Received": {
+            "type": "object",
+            "properties": {
+                "applied": {
+                    "type": "boolean"
+                },
+                "applying": {
+                    "type": "boolean"
+                },
+                "skipped": {
+                    "type": "integer"
+                }
+            }
+        },
+        "posture.ScoreCount": {
+            "type": "object",
+            "properties": {
+                "evaluated": {
+                    "type": "integer"
+                },
+                "passed": {
+                    "type": "integer"
+                }
+            }
+        },
         "posture.ScorePoint": {
             "type": "object",
             "properties": {
                 "day": {
                     "type": "string"
+                },
+                "evaluated": {
+                    "type": "integer"
+                },
+                "passed": {
+                    "type": "integer"
                 },
                 "percent": {
                     "type": "number"
@@ -32222,6 +32794,10 @@ const docTemplate = `{
                 "lastScanAt": {
                     "type": "string"
                 },
+                "notRead": {
+                    "description": "NotRead: open findings left out of Open and Suppressed, as their connection or account hasn't\nbeen read for 30 days.",
+                    "type": "integer"
+                },
                 "open": {
                     "description": "Open: open findings that aren't suppressed, by severity.",
                     "type": "object",
@@ -32265,6 +32841,13 @@ const docTemplate = `{
                 },
                 "resolved": {
                     "type": "integer"
+                },
+                "scoreCounts": {
+                    "description": "ScoreCounts: the controls behind Scores.",
+                    "type": "object",
+                    "additionalProperties": {
+                        "$ref": "#/definitions/posture.ScoreCount"
+                    }
                 },
                 "scores": {
                     "description": "Scores: each standard's percent at the period's end; absent before it was evaluated.",
@@ -32491,6 +33074,35 @@ const docTemplate = `{
                     "type": "number"
                 },
                 "service": {
+                    "description": "Service: a service_name, or the source of logs without one\n(logs_core.SourceField: \"k8s_workload=\u003cname\u003e\", \"(no service)\").",
+                    "type": "string"
+                }
+            }
+        },
+        "projects_models.LogSampleStats": {
+            "type": "object",
+            "properties": {
+                "lastMatchedAt": {
+                    "type": "string"
+                },
+                "level": {
+                    "type": "string"
+                },
+                "matched": {
+                    "description": "Matched: lines the rule applied to; Removed: those it dropped.",
+                    "type": "integer"
+                },
+                "olderPattern": {
+                    "description": "OlderPattern: some matched by an earlier pattern version's hash, whose\npattern can be wider than the one it is called now.",
+                    "type": "boolean"
+                },
+                "pattern": {
+                    "type": "string"
+                },
+                "removed": {
+                    "type": "integer"
+                },
+                "service": {
                     "type": "string"
                 }
             }
@@ -32623,6 +33235,13 @@ const docTemplate = `{
                     "type": "array",
                     "items": {
                         "$ref": "#/definitions/projects_models.LogSampleRule"
+                    }
+                },
+                "sampleStats": {
+                    "description": "SampleStats: what the logs rules removed lately; only read, and null for\nthe other signals or when it couldn't be read.",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/projects_models.LogSampleStats"
                     }
                 },
                 "signal": {
@@ -34298,6 +34917,10 @@ const docTemplate = `{
                         "type": "string"
                     }
                 },
+                "incomplete": {
+                    "description": "Incomplete: some accounts, regions or calls failed or a limit was\nreached, so not everything the connection covers was read.",
+                    "type": "boolean"
+                },
                 "kind": {
                     "description": "Kind: ScanInventory (also Test access) or ScanHealth.",
                     "type": "string"
@@ -34382,6 +35005,20 @@ const docTemplate = `{
                 }
             }
         },
+        "spec.CostProgress": {
+            "type": "object",
+            "properties": {
+                "connectionId": {
+                    "type": "string"
+                },
+                "retired": {
+                    "type": "boolean"
+                },
+                "state": {
+                    "type": "object"
+                }
+            }
+        },
         "spec.CostScanInfo": {
             "type": "object",
             "properties": {
@@ -34406,6 +35043,21 @@ const docTemplate = `{
                 },
                 "lastFileAt": {
                     "type": "string"
+                },
+                "movedLines": {
+                    "description": "MovedLines and MovedMicros (per currency): export lines dated outside their billing month,\nbooked on its nearest day.",
+                    "type": "integer"
+                },
+                "movedMicros": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "integer",
+                        "format": "int64"
+                    }
+                },
+                "otherAccounts": {
+                    "description": "OtherAccounts: accounts in the export that aren't the connection's own, left out.",
+                    "type": "integer"
                 },
                 "requests": {
                     "description": "Requests counts billing API calls (Cost Explorer charges per call).",
@@ -34726,6 +35378,17 @@ const docTemplate = `{
                 }
             }
         },
+        "spec.PostureLastRead": {
+            "type": "object",
+            "properties": {
+                "connectionId": {
+                    "type": "string"
+                },
+                "scannedAt": {
+                    "type": "string"
+                }
+            }
+        },
         "spec.PostureScanInfo": {
             "type": "object",
             "properties": {
@@ -34822,6 +35485,20 @@ const docTemplate = `{
                 },
                 "probe": {
                     "$ref": "#/definitions/spec.ProbeInfo"
+                },
+                "retiredCost": {
+                    "description": "RetiredCost: connections that stopped reading cost, for the probe to tell\ntheir Sites (older probes ignore it).",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/spec.RetiredCost"
+                    }
+                },
+                "retiredPosture": {
+                    "description": "RetiredPosture: connections that stopped reading security posture, for\nthe probe to tell their Sites (older probes ignore it).",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/spec.RetiredPosture"
+                    }
                 }
             }
         },
@@ -34835,6 +35512,34 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "name": {
+                    "type": "string"
+                }
+            }
+        },
+        "spec.RetiredCost": {
+            "type": "object",
+            "properties": {
+                "connectionId": {
+                    "type": "string"
+                },
+                "destinationId": {
+                    "type": "string"
+                }
+            }
+        },
+        "spec.RetiredPosture": {
+            "type": "object",
+            "properties": {
+                "connectionId": {
+                    "type": "string"
+                },
+                "connectionName": {
+                    "type": "string"
+                },
+                "destinationId": {
+                    "type": "string"
+                },
+                "provider": {
                     "type": "string"
                 }
             }
@@ -38123,6 +38828,33 @@ const docTemplate = `{
                 }
             }
         },
+        "webanalytics.ComparisonDTO": {
+            "type": "object",
+            "properties": {
+                "current": {
+                    "$ref": "#/definitions/webanalytics.TotalsDTO"
+                },
+                "from": {
+                    "type": "string"
+                },
+                "hours": {
+                    "description": "Hours is how many whole hours each side has (0 for ranges under 2\nhours); fewer than From to To when some aren't summarised.",
+                    "type": "integer"
+                },
+                "previous": {
+                    "$ref": "#/definitions/webanalytics.TotalsDTO"
+                },
+                "previousFrom": {
+                    "type": "string"
+                },
+                "previousTo": {
+                    "type": "string"
+                },
+                "to": {
+                    "type": "string"
+                }
+            }
+        },
         "webanalytics.GeoDTO": {
             "type": "object",
             "properties": {
@@ -38189,6 +38921,23 @@ const docTemplate = `{
                 }
             }
         },
+        "webanalytics.MergedSourceDTO": {
+            "type": "object",
+            "properties": {
+                "identifiedBy": {
+                    "type": "string"
+                },
+                "identity": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/webanalytics.AttributeDTO"
+                    }
+                },
+                "key": {
+                    "type": "string"
+                }
+            }
+        },
         "webanalytics.PanelsDTO": {
             "type": "object",
             "properties": {
@@ -38199,6 +38948,13 @@ const docTemplate = `{
                     }
                 },
                 "countries": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/webanalytics.RowDTO"
+                    }
+                },
+                "crawlers": {
+                    "description": "Crawlers by name; hours summarised before v1.3.11 have none.",
                     "type": "array",
                     "items": {
                         "$ref": "#/definitions/webanalytics.RowDTO"
@@ -38285,6 +39041,9 @@ const docTemplate = `{
                     "description": "BucketSeconds is the width of a Series bucket.",
                     "type": "integer"
                 },
+                "comparison": {
+                    "$ref": "#/definitions/webanalytics.ComparisonDTO"
+                },
                 "excludeBots": {
                     "type": "boolean"
                 },
@@ -38316,7 +39075,12 @@ const docTemplate = `{
                     "$ref": "#/definitions/webanalytics.PanelsDTO"
                 },
                 "previous": {
-                    "$ref": "#/definitions/webanalytics.TotalsDTO"
+                    "description": "Previous is the period before, rounded to whole hours; only Comparison\ntells a change, as Totals has the hour in progress.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/webanalytics.TotalsDTO"
+                        }
+                    ]
                 },
                 "rollups": {
                     "$ref": "#/definitions/webanalytics.RollupInfoDTO"
@@ -38338,6 +39102,9 @@ const docTemplate = `{
                     "items": {
                         "$ref": "#/definitions/webanalytics.SourceDTO"
                     }
+                },
+                "summaries": {
+                    "$ref": "#/definitions/webanalytics.SummariesDTO"
                 },
                 "to": {
                     "type": "string"
@@ -38428,11 +39195,19 @@ const docTemplate = `{
                 "buildDelayMinutes": {
                     "type": "integer"
                 },
+                "buildEnabled": {
+                    "description": "BuildEnabled is the switch for summarising hours; SummariesUntil is\nwhen they stop by themselves unless someone opens the report.",
+                    "type": "boolean"
+                },
                 "canManage": {
                     "type": "boolean"
                 },
                 "excludeBots": {
                     "type": "boolean"
+                },
+                "failedHours": {
+                    "description": "FailedHours couldn't be summarised yet and wait for another try.",
+                    "type": "integer"
                 },
                 "geo": {
                     "$ref": "#/definitions/webanalytics.GeoDTO"
@@ -38466,12 +39241,29 @@ const docTemplate = `{
                 },
                 "storage": {
                     "$ref": "#/definitions/webanalytics.StorageDTO"
+                },
+                "summariesUntil": {
+                    "type": "string"
                 }
             }
         },
         "webanalytics.SourceDTO": {
             "type": "object",
             "properties": {
+                "allFields": {
+                    "description": "AllFields has every name each field was read from, the most used first,\nand under \"forwarded\" those a visitor's address behind a proxy came from.",
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        }
+                    }
+                },
+                "countInTotals": {
+                    "description": "CountInTotals: counted when no source is picked.",
+                    "type": "boolean"
+                },
                 "defaultName": {
                     "type": "string"
                 },
@@ -38486,6 +39278,9 @@ const docTemplate = `{
                 },
                 "format": {
                     "type": "string"
+                },
+                "hasBytes": {
+                    "type": "boolean"
                 },
                 "hasDuration": {
                     "type": "boolean"
@@ -38523,6 +39318,13 @@ const docTemplate = `{
                 "lastSeen": {
                     "type": "string"
                 },
+                "merged": {
+                    "description": "Merged says what those sources' logs are identified by.",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/webanalytics.MergedSourceDTO"
+                    }
+                },
                 "mergedFrom": {
                     "description": "MergedFrom lists the keys of sources merged into this one.",
                     "type": "array",
@@ -38535,6 +39337,10 @@ const docTemplate = `{
                 },
                 "name": {
                     "type": "string"
+                },
+                "privateClients": {
+                    "description": "PrivateClients: most client addresses are private and no forwarded one\nis logged, so they are a load balancer's, not the visitors'.",
+                    "type": "boolean"
                 },
                 "requests": {
                     "type": "integer"
@@ -38558,6 +39364,22 @@ const docTemplate = `{
                 }
             }
         },
+        "webanalytics.SummariesDTO": {
+            "type": "object",
+            "properties": {
+                "enabled": {
+                    "type": "boolean"
+                },
+                "started": {
+                    "description": "Started: opening this report started them (again).",
+                    "type": "boolean"
+                },
+                "until": {
+                    "description": "Until is when they stop unless someone opens the report again.",
+                    "type": "string"
+                }
+            }
+        },
         "webanalytics.TotalsDTO": {
             "type": "object",
             "properties": {
@@ -38566,6 +39388,10 @@ const docTemplate = `{
                 },
                 "bytes": {
                     "type": "integer"
+                },
+                "bytesKnown": {
+                    "description": "BytesKnown is false when no selected source logs a response size.",
+                    "type": "boolean"
                 },
                 "durationSources": {
                     "type": "array",
@@ -38582,6 +39408,9 @@ const docTemplate = `{
                 "p95Ms": {
                     "type": "number"
                 },
+                "pageViews": {
+                    "type": "integer"
+                },
                 "requests": {
                     "type": "integer"
                 },
@@ -38593,6 +39422,9 @@ const docTemplate = `{
         "webanalytics.UpdateSettingsDTO": {
             "type": "object",
             "properties": {
+                "buildEnabled": {
+                    "type": "boolean"
+                },
                 "excludeBots": {
                     "type": "boolean"
                 },
@@ -38619,6 +39451,10 @@ const docTemplate = `{
         "webanalytics.UpdateSourceDTO": {
             "type": "object",
             "properties": {
+                "countInTotals": {
+                    "description": "CountInTotals nil leaves it as it is.",
+                    "type": "boolean"
+                },
                 "key": {
                     "type": "string"
                 },

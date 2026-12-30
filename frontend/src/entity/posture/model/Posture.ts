@@ -15,6 +15,9 @@ export interface StandardRef {
 export interface ScorePoint {
   day: string;
   percent: number;
+  /** The controls behind percent; a Site before v1.3.11 leaves them out. */
+  passed?: number;
+  evaluated?: number;
 }
 
 export interface StandardScore {
@@ -42,6 +45,8 @@ export interface PostureSummary {
   standards: StandardScore[];
   open: Partial<Record<Severity, number>>;
   suppressed: number;
+  /** Open findings of connections or accounts not read for 30 days, in none of the counts. */
+  notRead?: number;
   resolved30d: number;
   coverage: CoverageCounts;
   lastScanAt?: string;
@@ -175,6 +180,8 @@ export interface TrendPeriod {
   opened: number;
   resolved: number;
   scores: Record<string, number>;
+  /** The controls behind scores; a Site before v1.3.11 leaves them out. */
+  scoreCounts?: Record<string, { passed: number; evaluated: number }>;
 }
 
 export interface TrendsResponse {
@@ -220,7 +227,10 @@ export interface PostureAction {
   severity?: Severity;
   effort: 'low' | 'medium' | 'high';
   rank: number;
+  /** The first 200 of findingCount. */
   findings: ActionFinding[];
+  /** A Site before v1.3.11 leaves it out. */
+  findingCount?: number;
   prevents?: string[];
   scopes?: string[];
   steps?: string[];
