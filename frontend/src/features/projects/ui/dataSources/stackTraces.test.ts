@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
 
-import { buildKubernetesOtelConfig } from '../kubernetesOtelConfig';
+import { ERROR_LINE_PATTERN, buildKubernetesOtelConfig } from '../kubernetesOtelConfig';
 import { kubernetesDataSource } from './kubernetesDataSource';
 import { joinStackTracesYaml } from './stackTraces';
 
@@ -138,8 +138,8 @@ describe('joinStackTracesYaml', () => {
     const statement = manifest
       .split('\n')
       .find((line) => line.includes('"error") where') && line.includes('Traceback'));
-    const pattern = /IsMatch\(log\.body, ("(?:[^"\\]|\\.)*")\)/.exec(statement ?? '')?.[1];
-    const isError = new RegExp(JSON.parse(pattern ?? '""') as string);
+    expect(statement).toContain(`IsMatch(log.body, "${ERROR_LINE_PATTERN}")`);
+    const isError = new RegExp(JSON.parse(`"${ERROR_LINE_PATTERN}"`) as string);
     for (const trace of ['java', 'python', 'go', 'php']) expect(TRACES[trace]).toMatch(isError);
     for (const line of [
       'TypeError: x is undefined',

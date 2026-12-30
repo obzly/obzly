@@ -188,7 +188,7 @@ const LEVEL_NAME_PATTERN = `(?i)^(${LEVEL_NAMES})$`;
 
 // The first line of an error that has no level: its type, or what the runtime
 // prints before it (Python, Go, Java, Rust, PHP). In OTTL's string escapes.
-const ERROR_LINE_PATTERN =
+export const ERROR_LINE_PATTERN =
   '^([\\\\w.$]*(Error|Exception)(:|\\\\n|$)|Traceback \\\\(most recent call last\\\\):|panic: |fatal error: |' +
   'Exception in thread |thread .+ panicked at |PHP (Fatal|Parse) error: )';
 

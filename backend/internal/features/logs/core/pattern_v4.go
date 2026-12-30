@@ -497,7 +497,8 @@ func jsonTextValue(text string, start int, isError bool) (string, int) {
 	for i < len(text) && text[i] != '"' && !isPayloadStart(text[i:]) {
 		i++
 	}
-	kept, end, closed := text[start:i], i, i < len(text)
+	// With the opening quote, which is before start.
+	kept, end, closed := text[start-1:i], i, i < len(text)
 	if closed && text[i] != '"' {
 		for end < len(text) && text[end] != '"' {
 			if text[end] == '\\' {
@@ -517,13 +518,13 @@ func jsonTextValue(text string, start int, isError bool) (string, int) {
 			}
 		}
 	}
-	if utf8.RuneCountInString(kept) > maxKeptJSONText {
+	if utf8.RuneCountInString(kept)-1 > maxKeptJSONText {
 		return "", end
 	}
 	if !closed {
-		return `"` + kept, end
+		return kept, end
 	}
-	return `"` + kept + `"`, end
+	return kept + `"`, end
 }
 
 // isPayloadStart: an escaped character, an object, or a list rather than a

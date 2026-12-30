@@ -55,7 +55,7 @@ export const groupSimilarPatterns = (patterns: PatternTrend[]): (PatternTrend | 
       if (!isName(word)) return;
       const rest = [...words.slice(0, i), '…', ...words.slice(i + 1)];
       // Enough of its own text, not only placeholders.
-      if (rest.filter((w) => /\p{L}{2}/u.test(w.replace(/<\w+>/g, ''))).length < MIN_WORDS - 1) {
+      if (rest.filter((w) => /\p{L}{2}/u.test(w.replace(/<\w+>/g, ' '))).length < MIN_WORDS - 1) {
         return;
       }
       const key = [

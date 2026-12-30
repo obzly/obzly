@@ -16,7 +16,7 @@ export const isWidePattern = (template: string): boolean => {
   // Saved rules cut long templates: what is after the last whole line is dropped.
   const whole = text.endsWith('}') ? text : text.slice(0, text.lastIndexOf('\n') + 1);
   if (!whole) return false;
-  const fixed = whole.replace(LEVEL_FIELD, '').replace(KEY, '').replace(PLACEHOLDER, '');
+  const fixed = whole.replace(LEVEL_FIELD, ' ').replace(KEY, ' ').replace(PLACEHOLDER, ' ');
   return !/[\p{L}\p{N}]/u.test(fixed);
 };
 

@@ -294,6 +294,9 @@ func newWorker(t *testing.T) *worker {
 		spans_core.SetRepository(previousSpans)
 		metrics_core.SetRepository(previousMetrics)
 	})
+	// Refreshes no query waits for any more write files too: they end, and no
+	// other starts, before dir is removed.
+	t.Cleanup(func() { gate <- struct{}{} })
 
 	w.startSinks = func() {
 		logsWriter, err := logsStore.NewDurableWriter()
