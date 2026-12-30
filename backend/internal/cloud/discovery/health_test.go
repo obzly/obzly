@@ -363,6 +363,9 @@ func (f *fakeAWS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			<TargetHealth><State>healthy</State></TargetHealth></member></TargetHealthDescriptions>
 			</DescribeTargetHealthResult><ResponseMetadata><RequestId>1</RequestId></ResponseMetadata>
 			</DescribeTargetHealthResponse>`)
+	case "DescribeDBInstances":
+		fmt.Fprint(w, `<DescribeDBInstancesResponse><DescribeDBInstancesResult><DBInstances/>
+			</DescribeDBInstancesResult></DescribeDBInstancesResponse>`)
 	default:
 		f.t.Errorf("unexpected call %q", action)
 		w.WriteHeader(http.StatusBadRequest)

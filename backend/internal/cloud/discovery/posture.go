@@ -154,6 +154,9 @@ func postureUse(t *tracker, info *spec.PostureScanInfo, source string) spec.UseR
 		use.Message = fmt.Sprintf("%d findings; native in %d scopes, baseline in %d", info.Findings,
 			len(info.Native), len(info.Baseline))
 	}
+	if note := t.blockedNote(); note != "" {
+		use.Message += "; " + note
+	}
 	return use
 }
 

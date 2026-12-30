@@ -142,7 +142,7 @@ func collectAWSAdvice(ctx context.Context, connection spec.CloudConnection, opti
 func awsAccountAdvice(
 	ctx context.Context, connection spec.CloudConnection, account awsAccount, t *tracker, c *adviceCollector,
 ) {
-	regions, all := awsAccountRegions(ctx, connection, account, t)
+	regions, _, all := awsAccountRegions(ctx, connection, account, t)
 	if !all {
 		c.failed(
 			account.id,
@@ -152,7 +152,7 @@ func awsAccountAdvice(
 		)
 		c.failed(account.id, spec.AdviceChecks, spec.AdviceError, "couldn't list the regions of account "+account.id)
 	}
-	optimizer := c.wants(spec.AdviceRightsizing) && awsOptimizerEnrolled(ctx, account, c)
+	optimizer := c.wants(spec.AdviceRightsizing) && awsOptimizerEnrolled(ctx, account, regions, c)
 	checks := c.wants(spec.AdviceChecks)
 	var mu sync.Mutex
 	read := map[string][]string{}
@@ -175,9 +175,13 @@ func awsAccountAdvice(
 
 // awsOptimizerEnrolled: Compute Optimizer gives rightsizing and idle recommendations only to an
 // account that opted in (free).
-func awsOptimizerEnrolled(ctx context.Context, account awsAccount, c *adviceCollector) bool {
-	client := computeoptimizer.NewFromConfig(awsRegionConfig(account, awsDefaultRegion))
-	output, err := client.GetEnrollmentStatus(ctx, &computeoptimizer.GetEnrollmentStatusInput{})
+func awsOptimizerEnrolled(ctx context.Context, account awsAccount, regions []string, c *adviceCollector) bool {
+	var output *computeoptimizer.GetEnrollmentStatusOutput
+	err := awsAccountCall(regions, func(region string) (err error) {
+		output, err = computeoptimizer.NewFromConfig(awsRegionConfig(account, region)).
+			GetEnrollmentStatus(ctx, &computeoptimizer.GetEnrollmentStatusInput{})
+		return err
+	})
 	switch {
 	case isAWSDenied(err):
 		c.failed(account.id, spec.AdviceRightsizing, spec.AdviceNeedsPermission,

@@ -265,6 +265,9 @@ func (f *fakeAdviceAzure) collect(t *testing.T) AdviceResult {
 }
 
 func (f *fakeAdviceAzure) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if refusedGetBody(w, r) {
+		return
+	}
 	parts := strings.Split(r.URL.Path, "/")
 	subscription := parts[min(2, len(parts)-1)]
 	currency, times := orDefault(f.currency[subscription], "EUR"), 1.0
@@ -321,4 +324,14 @@ func Test_AzurePurchase_ACurrencyWithoutSavings_IsNotMentioned(t *testing.T) {
 
 	assert.Equal(t, "EUR", option.Currency)
 	assert.Empty(t, option.Reason)
+}
+
+// refusedGetBody answers a GET that has a body like Azure does: with a 400.
+func refusedGetBody(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method != http.MethodGet || r.ContentLength == 0 {
+		return false
+	}
+	w.WriteHeader(http.StatusBadRequest)
+	fmt.Fprint(w, `{"error":{"code":"BadRequest","message":"a GET has no body"}}`)
+	return true
 }

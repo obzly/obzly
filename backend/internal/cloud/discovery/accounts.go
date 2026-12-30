@@ -2,7 +2,9 @@ package discovery
 
 import (
 	"context"
+	"maps"
 	"slices"
+	"strings"
 
 	"obzly/internal/synthetics/spec"
 )
@@ -48,24 +50,42 @@ func (t *tracker) cloudAccounts() []spec.CloudAccount {
 }
 
 // awsAccountRegions are the regions to read in an account: the connection's own, or all enabled
-// ones. False when they couldn't be listed.
+// ones, apart from those the Organization blocks. False when they couldn't be listed.
 func awsAccountRegions(
 	ctx context.Context, connection spec.CloudConnection, account awsAccount, t *tracker,
-) ([]string, bool) {
-	regions := connection.Regions
-	if len(regions) == 0 {
-		sub := newTracker()
-		regions = awsEnabledRegions(ctx, account, sub)
-		t.merge(sub)
-		if sub.failedAny("ec2:DescribeRegions") {
-			return regions, false
+) (regions, blocked []string, ok bool) {
+	listed := connection.Regions
+	if len(listed) == 0 {
+		if listed, ok = awsEnabledRegions(ctx, account, t); !ok {
+			return listed, nil, false
 		}
 	}
+	regions, blocked = awsOpenRegions(ctx, account, listed, t)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.accounts.regions == nil {
 		t.accounts.regions = map[string][]string{}
 	}
-	t.accounts.regions[account.id] = regions
-	return regions, true
+	// A blocked region isn't gone: what was found there may still exist.
+	t.accounts.regions[account.id] = listed
+	return regions, blocked, true
+}
+
+// block notes regions an Organization's policy blocks.
+func (t *tracker) block(regions []string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, region := range regions {
+		t.blocked[region] = true
+	}
+}
+
+// blockedNote says which regions were left out because of that; "" when none.
+func (t *tracker) blockedNote() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.blocked) == 0 {
+		return ""
+	}
+	return "not read, " + spec.PostureBlockedReason + ": " + strings.Join(slices.Sorted(maps.Keys(t.blocked)), ", ")
 }

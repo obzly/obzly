@@ -243,7 +243,8 @@ func (t *tracker) complete(provider string, started time.Time) []Read {
 	}
 	reads := t.reads[:min(len(t.reads), maxReads)]
 	// Signed in to another account than the connection's, it can't speak for the connection's own.
-	if provider == spec.ProviderAWS && len(t.failed) == 0 && !t.capped && t.wrongAccount == nil {
+	if provider == spec.ProviderAWS && len(t.failed) == 0 && len(t.blocked) == 0 && !t.capped &&
+		t.wrongAccount == nil {
 		reads = []Read{{}}
 	}
 	for i := range reads {

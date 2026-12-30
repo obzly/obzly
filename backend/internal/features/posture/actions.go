@@ -522,7 +522,8 @@ func coverageActions(runs []scopeRun) []Action {
 	byKey := map[string]*Action{}
 	var order []string
 	for _, run := range runs {
-		if run.Result == spec.PostureRunOK {
+		// Nothing to do about a region the Organization keeps the account out of.
+		if run.Result == spec.PostureRunOK || run.Reason == spec.PostureBlockedReason {
 			continue
 		}
 		scope := run.ProjectID.String() + "|" + run.ConnectionID.String() + "|" + run.Account + "|" + run.Region

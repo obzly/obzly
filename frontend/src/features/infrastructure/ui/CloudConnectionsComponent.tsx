@@ -138,7 +138,11 @@ const statusOf = (
       detail: `Not everything could be read. ${incomplete.errors?.[0] ?? ''}`,
     };
   }
-  return { color: HEALTH_COLOR.healthy, label: 'Scanning', detail: throttling(connection) };
+  // An ok use's message is a note, e.g. the regions the AWS Organization blocks.
+  const detail = [connection.status.scan?.uses.inventory?.message, throttling(connection)]
+    .filter(Boolean)
+    .join('. ');
+  return { color: HEALTH_COLOR.healthy, label: 'Scanning', detail: detail || undefined };
 };
 
 export const CloudConnectionsComponent = ({ canManage, onManage }: Props) => {

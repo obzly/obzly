@@ -407,7 +407,10 @@ destination, its stored cost would be counted next to the one that replaces it.
     standard and source;
   - measures: open findings at period end, new vs resolved, standard scores.
 - **Coverage:** a connection × region grid (native, baseline, not covered, not in scope) with the
-  reason for each.
+  reason for each. A region that a service control policy of the AWS Organization blocks shows as not
+  covered with that reason. It needs no permission, so it raises no alert and no action; inventory and
+  cost recommendations leave it out too, and buckets there are counted in the account's reason. Obzly
+  calls a region blocked when both EC2 and RDS answer that a service control policy denies the call.
 - **Alerts:** a project's posture alerts send two rules to its channels: a new or reopened finding
   of the chosen severity (High by default), and **Cloud posture not read**, one per connection that
   needs a permission where nothing else covers the scope, or that was not refreshed for 3 days. It

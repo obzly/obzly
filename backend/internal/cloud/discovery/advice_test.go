@@ -130,6 +130,9 @@ func Test_CollectAdvice_Azure_ReadsAdvisorPurchaseRecommendationsAndIdleResource
 	var mu sync.Mutex
 	filters := map[string]int{}
 	management := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if refusedGetBody(w, r) {
+			return
+		}
 		mu.Lock()
 		defer mu.Unlock()
 		filter := r.URL.Query().Get("$filter")
@@ -322,6 +325,9 @@ func (f *fakeAdviceAWS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			<item><publicIp>198.51.100.8</publicIp><allocationId>eipalloc-0b2</allocationId><associationId>eipassoc-1</associationId><domain>vpc</domain></item>
 			</addressesSet></DescribeAddressesResponse>`,
 		)
+	case "DescribeInstances": // does the Organization block the region?
+		w.Header().Set("Content-Type", "text/xml")
+		fmt.Fprint(w, `<DescribeInstancesResponse><reservationSet/></DescribeInstancesResponse>`)
 	default:
 		f.t.Errorf("unexpected call %q", action)
 		w.WriteHeader(http.StatusBadRequest)

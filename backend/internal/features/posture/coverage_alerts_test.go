@@ -38,6 +38,15 @@ func Test_CoverageAlert_FiresForConnectionsThatNeedAPermissionOrWentStale(t *tes
 	}))
 	assert.Empty(t, samples(testNow), "a native service that is off is a choice, and the baseline covers us-east-1")
 
+	f.send(t, f.batch(testNow.Add(-90*time.Minute), []spec.PostureRun{
+		run("sa-east-1", spec.PostureSourceNative, spec.PostureRunNotEnabled, spec.PostureBlockedReason),
+		run("sa-east-1", spec.PostureSourceBaseline, spec.PostureRunNotEnabled, spec.PostureBlockedReason),
+	}))
+	assert.Empty(t, samples(testNow), "no permission opens a region the Organization blocks")
+	for _, action := range f.actions(t).Actions {
+		assert.NotContains(t, action.Scopes, "111122223333/sa-east-1", "nothing to do there")
+	}
+
 	f.send(t, f.batch(testNow.Add(-time.Hour), []spec.PostureRun{
 		run("eu-west-1", spec.PostureSourceBaseline, spec.PostureRunNeedsPermission, "ec2:DescribeInstances denied"),
 		run("us-east-1", spec.PostureSourceBaseline, spec.PostureRunNeedsPermission, "ec2:DescribeInstances denied"),

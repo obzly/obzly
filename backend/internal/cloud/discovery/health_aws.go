@@ -124,6 +124,11 @@ func awsRegionHealth(
 	if len(instances) > 0 {
 		statuses = awsInstanceHealth(ctx, awsRegionConfig(account, region), instances, sub)
 	}
+	if sub.result().State == spec.UseNeedsPermission {
+		if _, blocked := awsOpenRegions(ctx, account, []string{region}, t); len(blocked) > 0 {
+			return markUnread(known), false
+		}
+	}
 	t.merge(sub)
 
 	out, answered := make([]Resource, 0, len(known)), false

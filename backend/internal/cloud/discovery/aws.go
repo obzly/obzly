@@ -40,7 +40,10 @@ const (
 	// maxTargetGroups is AWS' default quota for a region.
 	maxTargetGroups = 3000
 	awsMaxAttempts  = 8
-	awsMaxBackoff   = 30 * time.Second
+	// A region that doesn't answer mustn't hold up the scan of the others.
+	regionCheckTimeout  = 10 * time.Second
+	regionCheckAttempts = 2
+	awsMaxBackoff       = 30 * time.Second
 	// maxAWSResources bounds one connection's inventory, as for Azure.
 	maxAWSResources = 50000
 	// A health scan reads only its known instances: by filter up to
@@ -83,6 +86,13 @@ type awsKey struct{}
 
 func NewAWSCache() *AWSCache { return &AWSCache{accounts: map[string]awsAccount{}} }
 
+// awsDefaultRegions are the regions every account has unless it opts out.
+var awsDefaultRegions = []string{
+	"us-east-1", "eu-west-1", "eu-central-1", "us-west-2", "us-east-2", "ap-southeast-1", "ap-southeast-2",
+	"ap-south-1", "ap-northeast-1", "ap-northeast-2", "ap-northeast-3", "ca-central-1", "eu-north-1", "eu-west-2",
+	"eu-west-3", "sa-east-1", "us-west-1",
+}
+
 // awsDenied are the error codes AWS answers a missing permission with.
 var awsDenied = map[string]bool{
 	"AccessDenied": true, "AccessDeniedException": true, "UnauthorizedOperation": true,
@@ -100,10 +110,7 @@ func discoverAWS(ctx context.Context, connection spec.CloudConnection, options O
 	eachAWSAccount(ctx, connection, options, t, nil, func(ctx context.Context, account awsAccount) {
 		inAccount := newTracker()
 		defer func() { t.merge(inAccount) }()
-		regions := connection.Regions
-		if len(regions) == 0 {
-			regions = awsEnabledRegions(ctx, account, inAccount)
-		}
+		regions, blocked, listed := awsAccountRegions(ctx, connection, account, inAccount)
 		if options.Sample {
 			regions = regions[:min(len(regions), sampleRegions)]
 		}
@@ -130,7 +137,7 @@ func discoverAWS(ctx context.Context, connection spec.CloudConnection, options O
 		if kept {
 			t.read(awsAccountReads(account.id, read,
 				wants(connection, "s3_bucket") && !inAccount.failedAny("s3:ListAllMyBuckets"),
-				!inAccount.failedAny("ec2:DescribeRegions"))...)
+				listed && len(blocked) == 0)...)
 		}
 	})
 	return resources
@@ -321,16 +328,68 @@ func awsSignIn(
 	return awsAccount{id: aws.ToString(identity.Account), config: cfg}, nil
 }
 
-func awsEnabledRegions(ctx context.Context, account awsAccount, t *tracker) []string {
-	output, err := ec2.NewFromConfig(account.config).DescribeRegions(ctx, &ec2.DescribeRegionsInput{})
+// awsEnabledRegions lists the account's regions, in another region when the Organization blocks the
+// one signed in to. False when none answers.
+func awsEnabledRegions(ctx context.Context, account awsAccount, t *tracker) ([]string, bool) {
+	list := func(region string) (*ec2.DescribeRegionsOutput, error) {
+		return ec2.NewFromConfig(awsRegionConfig(account, region)).DescribeRegions(ctx, &ec2.DescribeRegionsInput{})
+	}
+	output, err := list(account.config.Region)
+	if isAWSBlocked(err) {
+		for _, region := range awsDefaultRegions {
+			if other, otherErr := list(region); !isAWSBlocked(otherErr) {
+				output, err = other, otherErr
+				break
+			}
+		}
+	}
 	if !t.call("ec2:DescribeRegions", err, isAWSDenied(err)) {
-		return []string{account.config.Region}
+		return []string{account.config.Region}, false
 	}
 	regions := make([]string, 0, len(output.Regions))
 	for _, region := range output.Regions {
 		regions = append(regions, aws.ToString(region.RegionName))
 	}
-	return regions
+	return regions, true
+}
+
+// awsOpenRegions leaves out the regions the account's Organization blocks and notes them on t: AWS
+// lists these as enabled and then denies nearly every call in them, whatever the role allows.
+func awsOpenRegions(ctx context.Context, account awsAccount, regions []string, t *tracker) (open, blocked []string) {
+	var mu sync.Mutex
+	isBlocked := map[string]bool{}
+	inParallel(regions, maxRegionsInParallel, func(region string) {
+		if awsRegionBlocked(ctx, account, region) {
+			mu.Lock()
+			isBlocked[region] = true
+			mu.Unlock()
+		}
+	})
+	for _, region := range regions {
+		if isBlocked[region] {
+			blocked = append(blocked, region)
+		} else {
+			open = append(open, region)
+		}
+	}
+	t.block(blocked)
+	return open, blocked
+}
+
+// awsRegionBlocked asks two services, as a policy can deny just one. AWS's own region policies exempt
+// DescribeRegions, so its answer would prove nothing. Anything unclear counts as open.
+func awsRegionBlocked(ctx context.Context, account awsAccount, region string) bool {
+	ctx, cancel := context.WithTimeout(ctx, regionCheckTimeout)
+	defer cancel()
+	cfg := awsRegionConfig(account, region)
+	_, err := ec2.NewFromConfig(cfg, func(o *ec2.Options) { o.RetryMaxAttempts = regionCheckAttempts }).
+		DescribeInstances(ctx, &ec2.DescribeInstancesInput{MaxResults: aws.Int32(5)})
+	if !isAWSBlocked(err) {
+		return false
+	}
+	_, err = rds.NewFromConfig(cfg, func(o *rds.Options) { o.RetryMaxAttempts = regionCheckAttempts }).
+		DescribeDBInstances(ctx, &rds.DescribeDBInstancesInput{MaxRecords: aws.Int32(20)})
+	return isAWSBlocked(err)
 }
 
 func awsRegion(
@@ -693,6 +752,23 @@ func signInAction(connection spec.CloudConnection) string {
 func isAWSDenied(err error) bool {
 	var apiErr smithy.APIError
 	return err != nil && errors.As(err, &apiErr) && awsDenied[apiErr.ErrorCode()]
+}
+
+// isAWSBlocked: an Organization's service control policy denied the call, or none allows it. Only
+// AWS's message says so.
+func isAWSBlocked(err error) bool {
+	return isAWSDenied(err) && (strings.Contains(err.Error(), "explicit deny in a service control policy") ||
+		strings.Contains(err.Error(), "no service control policy allows"))
+}
+
+// awsAccountCall makes a call whose answer is the same in every region: in the default one, or when
+// the Organization blocks it there, in one that is read.
+func awsAccountCall(regions []string, call func(region string) error) error {
+	err := call(awsDefaultRegion)
+	if isAWSBlocked(err) && len(regions) > 0 && regions[0] != awsDefaultRegion {
+		return call(regions[0])
+	}
+	return err
 }
 
 // tokenRetriever hands the control plane's token to the web identity

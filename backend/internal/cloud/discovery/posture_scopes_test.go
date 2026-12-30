@@ -225,7 +225,7 @@ func Test_CollectPosture_RegionalControlSecurityHubLeavesOut_IsLookedAtAgain(t *
 
 	fake.denyEC2 = false
 	assert.Zero(t, len(fake.collect(spec.PostureSourceNative, "eu-west-1").Batch.ForWire().Findings))
-	assert.Zero(t, fake.calls["ec2"], "native only")
+	assert.Equal(t, 1, fake.calls["ec2"], "native only: just whether the Organization blocks the region")
 }
 
 func Test_CollectPosture_WhenSecurityHubEvaluatedEveryAccountWideControl_TheBaselineIsNotRead(t *testing.T) {

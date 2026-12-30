@@ -217,6 +217,9 @@ func finish(
 	}
 	sort.Strings(scan.Regions)
 	use := tracker.result()
+	if note := tracker.blockedNote(); note != "" && use.Message == "" {
+		use.Message = note
+	}
 	scan.Errors = tracker.errorList()
 	scan.Incomplete = tracker.incomplete()
 	if scan.Partial {
@@ -321,12 +324,16 @@ type tracker struct {
 	wrongAccount error
 	// reads are the scopes listed completely; capped: the listing stopped
 	// at a limit.
-	reads    []Read
-	capped   bool
+	reads  []Read
+	capped bool
+	// blocked: regions an Organization's policy keeps the account out of.
+	blocked  map[string]bool
 	accounts coveredAccounts
 }
 
-func newTracker() *tracker { return &tracker{missing: map[string]bool{}, failed: map[string]bool{}} }
+func newTracker() *tracker {
+	return &tracker{missing: map[string]bool{}, failed: map[string]bool{}, blocked: map[string]bool{}}
+}
 
 // call records one API call: denied adds action to the missing ones.
 func (t *tracker) call(action string, err error, denied bool) bool {
@@ -451,6 +458,9 @@ func (t *tracker) merge(sub *tracker) {
 	}
 	for action := range sub.failed {
 		t.failed[action] = true
+	}
+	for region := range sub.blocked {
+		t.blocked[region] = true
 	}
 	for _, message := range sub.errors {
 		if len(t.errors) < 20 {

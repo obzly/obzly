@@ -28,6 +28,9 @@ const (
 	PostureRunNeedsPermission = "needs_permission"
 	PostureRunError           = "error"
 
+	// PostureBlockedReason is the reason of a not_enabled run in a region the account may not use.
+	PostureBlockedReason = "blocked by a policy of the AWS Organization"
+
 	// GlobalRegion holds account-wide checks (IAM, S3 account settings, subscription policies).
 	GlobalRegion = "global"
 

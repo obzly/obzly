@@ -1339,6 +1339,10 @@ broker replicas behind (roll brokers one at a time), a failed integrity audit (r
     Hub is on but evaluates nothing, or had more than 20,000 results in a region. Scores can move one step.
     Suppressions in Security Hub are followed. Projects with posture alerts get a second one, "Cloud posture
     not read". A connection with more findings than a Site can store (about 170,000 or more) now says so.
+  - **AWS regions blocked by the Organization** (a service control policy) are left out. The connection's
+    status and the posture Coverage tab name them, and the connection no longer shows "needs permission" because of them. Until the probes run v1.3.11,
+    "Cloud posture not read" can fire for these regions.
+  - **Azure recommendations** failed with an error 400 in earlier versions. They appear at the first refresh.
   - **Alert rules on installs with separate `worker` pods:** log, trace and metric rules now count every row
     Obzly has accepted, also those still in the ingest buffer. Before, a short window could miss a quiet
     project's data, or fire because "nothing arrived". Once **all** workers run v1.3.11, rules no longer need a

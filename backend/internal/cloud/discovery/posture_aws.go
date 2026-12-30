@@ -49,7 +49,17 @@ func collectAWSPosture(
 	source string,
 ) {
 	eachAWSAccount(ctx, connection, options, t, nil, func(ctx context.Context, account awsAccount) {
-		regions, _ := awsAccountRegions(ctx, connection, account, t)
+		regions, blocked, _ := awsAccountRegions(ctx, connection, account, t)
+		for _, region := range blocked {
+			// Replaces the runs of a refresh before the region was blocked, or before v1.3.11.
+			problem := postureProblem{result: spec.PostureRunNotEnabled, reason: spec.PostureBlockedReason}
+			if source != spec.PostureSourceBaseline {
+				c.add(unreadRuns(account.id, region, spec.PostureSourceNative, awsNativeStandards, problem), nil)
+			}
+			if source != spec.PostureSourceNative {
+				c.add(baselineScope(spec.ProviderAWS, account.id, region, awsRegionalFactTypes, nil, &problem))
+			}
+		}
 		if options.Sample {
 			regions = regions[:min(len(regions), sampleRegions)]
 		}
@@ -85,7 +95,7 @@ func collectAWSPosture(
 			c.add(runs, findings)
 			c.cover(account.id, region, spec.PostureSourceBaseline)
 		})
-		collectAWSGlobal(ctx, account, options, t, c, source, hubs)
+		collectAWSGlobal(ctx, account, regions, options, t, c, source, hubs)
 	})
 }
 
@@ -484,6 +494,7 @@ func awsRegionalFacts(
 func collectAWSGlobal(
 	ctx context.Context,
 	account awsAccount,
+	regions []string,
 	options Options,
 	t *tracker,
 	c *postureCollector,
@@ -512,12 +523,13 @@ func collectAWSGlobal(
 	}
 	var partial []string
 	reason := ""
+	bucketControls := sortControls(slices.Collect(maps.Keys(baselineControls(spec.ProviderAWS, awsBucketFactTypes))))
 	if options.Sample {
 		buckets = buckets[:min(len(buckets), sampleBuckets)]
 	}
 	if len(buckets) > postureMaxBuckets {
 		buckets = buckets[:postureMaxBuckets]
-		partial = sortControls(slices.Collect(maps.Keys(baselineControls(spec.ProviderAWS, awsBucketFactTypes))))
+		partial = bucketControls
 		reason = fmt.Sprintf("more than %d buckets, only the first %d read", postureMaxBuckets, postureMaxBuckets)
 	}
 	types := slices.Concat(awsAccountFactTypes, awsBucketFactTypes)
@@ -525,9 +537,12 @@ func collectAWSGlobal(
 
 	if len(hubs) == 0 {
 		t.merge(reads)
-		facts, problem := awsGlobalFacts(ctx, account, t, pathStyle, true, buckets)
+		facts, blocked, problem := awsGlobalFacts(ctx, account, regions, t, pathStyle, true, buckets)
 		if problem == nil {
 			problem = bucketProblem
+		}
+		if blocked > 0 {
+			partial, reason = bucketControls, orDefault(reason, blockedBucketsReason(blocked))
 		}
 		runs, findings := baselineScope(spec.ProviderAWS, account.id, spec.GlobalRegion, types, facts, problem)
 		for i := range runs {
@@ -560,11 +575,16 @@ func collectAWSGlobal(
 	if !accountWide && !notEvaluated(awsBucketFactTypes, native) {
 		return
 	}
-	facts, problem := awsGlobalFacts(ctx, account, reads, pathStyle, accountWide, buckets)
+	facts, blocked, problem := awsGlobalFacts(ctx, account, regions, reads, pathStyle, accountWide, buckets)
 	if problem != nil || ctx.Err() != nil {
 		return
 	}
 	runs, findings := baselineScope(spec.ProviderAWS, account.id, spec.GlobalRegion, types, facts, nil)
+	if blocked > 0 {
+		for i := range runs {
+			runs[i].Partial, runs[i].Reason = bucketControls, blockedBucketsReason(blocked)
+		}
+	}
 	// One source per control and resource: Security Hub's answer goes first.
 	c.recheck(runs, slices.DeleteFunc(findings, func(finding spec.PostureFinding) bool {
 		hub := regionOf[finding.ResourceKey]
@@ -623,15 +643,22 @@ func mergeControl(into map[string]*securityHubControl, control string, result *s
 	merged.passed, merged.failed = merged.passed || result.passed, merged.failed || result.failed
 }
 
-// awsGlobalFacts reads the account-wide settings, when wanted, and the given buckets.
+func blockedBucketsReason(count int) string {
+	return fmt.Sprintf("%d buckets not read, %s", count, spec.PostureBlockedReason)
+}
+
+// awsGlobalFacts reads the account-wide settings, when wanted, and the given buckets. It counts the
+// buckets the Organization keeps the account from reading: no permission would change that.
 func awsGlobalFacts(
-	ctx context.Context, account awsAccount, t *tracker, pathStyle, accountWide bool, buckets []Resource,
-) ([]baseline.Fact, *postureProblem) {
+	ctx context.Context, account awsAccount, regions []string, t *tracker, pathStyle, accountWide bool,
+	buckets []Resource,
+) ([]baseline.Fact, int, *postureProblem) {
 	cfg := account.config.Copy()
 	cfg.Region = awsDefaultRegion
 	var facts []baseline.Fact
 	var problem *postureProblem
 	var mu sync.Mutex
+	blockedBuckets := 0
 	read := func(action string, err error) bool {
 		denied := isAWSDenied(err)
 		if t.call(action, err, denied) {
@@ -654,14 +681,22 @@ func awsGlobalFacts(
 	}
 
 	inParallel(buckets, maxRegionsInParallel, func(bucket Resource) {
-		values, ok := awsBucketFacts(ctx, account, bucket, pathStyle, read)
+		values, ok := awsBucketFacts(ctx, account, bucket, pathStyle, func(action string, err error) bool {
+			if !isAWSBlocked(err) {
+				return read(action, err)
+			}
+			mu.Lock()
+			blockedBuckets++
+			mu.Unlock()
+			return false
+		})
 		if ok {
 			add(baseline.Fact{Type: "aws_s3_bucket", Key: bucket.ID, Account: account.id, Region: spec.GlobalRegion,
 				Values: values})
 		}
 	})
 	if !accountWide {
-		return facts, problem
+		return facts, blockedBuckets, problem
 	}
 
 	iamClient := iam.NewFromConfig(cfg)
@@ -690,18 +725,33 @@ func awsGlobalFacts(
 			}})
 	}
 
-	trails, err := cloudtrail.NewFromConfig(cfg).DescribeTrails(ctx, &cloudtrail.DescribeTrailsInput{
-		IncludeShadowTrails: aws.Bool(true)})
+	// Every region answers for multi-region trails, wherever their home is.
+	var trails *cloudtrail.DescribeTrailsOutput
+	err = awsAccountCall(regions, func(region string) (err error) {
+		trailCfg := cfg.Copy()
+		trailCfg.Region = region
+		trails, err = cloudtrail.NewFromConfig(trailCfg).DescribeTrails(ctx, &cloudtrail.DescribeTrailsInput{
+			IncludeShadowTrails: aws.Bool(true)})
+		return err
+	})
 	if read("cloudtrail:DescribeTrails", err) {
 		logging := false
 		for _, trail := range trails.TrailList {
 			if !aws.ToBool(trail.IsMultiRegionTrail) {
 				continue
 			}
-			trailCfg := cfg.Copy()
-			trailCfg.Region = orDefault(aws.ToString(trail.HomeRegion), awsDefaultRegion)
-			status, err := cloudtrail.NewFromConfig(trailCfg).GetTrailStatus(ctx,
-				&cloudtrail.GetTrailStatusInput{Name: trail.TrailARN})
+			var status *cloudtrail.GetTrailStatusOutput
+			getStatus := func(region string) (err error) {
+				trailCfg := cfg.Copy()
+				trailCfg.Region = region
+				status, err = cloudtrail.NewFromConfig(trailCfg).GetTrailStatus(ctx,
+					&cloudtrail.GetTrailStatusInput{Name: trail.TrailARN})
+				return err
+			}
+			err := getStatus(orDefault(aws.ToString(trail.HomeRegion), awsDefaultRegion))
+			if isAWSBlocked(err) {
+				err = awsAccountCall(regions, getStatus)
+			}
 			if read("cloudtrail:GetTrailStatus", err) && aws.ToBool(status.IsLogging) {
 				logging = true
 			}
@@ -711,7 +761,7 @@ func awsGlobalFacts(
 				"name": account.id, "multi_region_logging": logging, "trails": len(trails.TrailList),
 			}})
 	}
-	return facts, problem
+	return facts, blockedBuckets, problem
 }
 
 func awsBucketFacts(

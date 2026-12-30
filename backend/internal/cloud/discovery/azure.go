@@ -371,16 +371,23 @@ func azureJSON(
 	method, endpoint, token string,
 	body, target any,
 ) (int, error) {
-	encoded, err := json.Marshal(body)
-	if err != nil {
-		return 0, err
+	// Azure refuses a GET with a body, "null" included.
+	var content io.Reader
+	if body != nil {
+		encoded, err := json.Marshal(body)
+		if err != nil {
+			return 0, err
+		}
+		content = bytes.NewReader(encoded)
 	}
-	request, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(encoded))
+	request, err := http.NewRequestWithContext(ctx, method, endpoint, content)
 	if err != nil {
 		return 0, err
 	}
 	request.Header.Set("Authorization", "Bearer "+token)
-	request.Header.Set("Content-Type", "application/json")
+	if body != nil {
+		request.Header.Set("Content-Type", "application/json")
+	}
 	response, err := client.Do(request)
 	if err != nil {
 		return 0, err

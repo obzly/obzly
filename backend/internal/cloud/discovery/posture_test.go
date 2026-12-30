@@ -221,6 +221,10 @@ func fakeSecurityHub(t *testing.T) http.HandlerFunc {
 					<ResponseMetadata><RequestId>1</RequestId></ResponseMetadata></GetCallerIdentityResponse>`)
 				return
 			}
+			if form.Get("Action") == "DescribeInstances" { // does the Organization block the region?
+				fmt.Fprint(w, `<DescribeInstancesResponse><reservationSet/></DescribeInstancesResponse>`)
+				return
+			}
 			t.Errorf("unexpected STS call %q", form.Get("Action"))
 			return
 		}
