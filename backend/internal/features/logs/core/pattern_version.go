@@ -7,9 +7,9 @@ import (
 	"obzly/internal/storage"
 )
 
-// patternVersionMargin: while replicas roll over to a new version, logs
+// PatternVersionMargin: while replicas roll over to a new version, logs
 // written by either may carry either version's hashes.
-const patternVersionMargin = 30 * time.Minute
+const PatternVersionMargin = 30 * time.Minute
 
 // patternVersionRetry: how long a failed or empty read of the starts is
 // trusted before reading them again.
@@ -36,7 +36,7 @@ func PatternBaselineRegrouped(from time.Time) (time.Time, bool) {
 	if since.IsZero() {
 		return since, false
 	}
-	return since, from.Before(since.Add(patternVersionMargin))
+	return since, from.Before(since.Add(PatternVersionMargin))
 }
 
 // PatternVersionsReached is the earlier versions whose logs a baseline
@@ -47,7 +47,7 @@ func PatternVersionsReached(from time.Time) []int {
 	var reached []int
 	for version := PatternVersion - 1; version >= 1; version-- {
 		ended, ok := starts[version+1]
-		if !ok || !from.Before(ended.Add(patternVersionMargin)) {
+		if !ok || !from.Before(ended.Add(PatternVersionMargin)) {
 			break
 		}
 		reached = append(reached, version)
@@ -70,6 +70,13 @@ func SetPatternVersionStartsForTest(starts map[int]time.Time) {
 	patternVersionMu.Lock()
 	defer patternVersionMu.Unlock()
 	patternVersionStarts, patternVersionLoaded = starts, true
+}
+
+// StoreUnderPatternVersionForTest runs store with logs hashed as under version.
+func StoreUnderPatternVersionForTest(version int, store func()) {
+	ingestPatternVersion = version
+	defer func() { ingestPatternVersion = PatternVersion }()
+	store()
 }
 
 // patternVersionStartsOnce is when each version started on this Site. The

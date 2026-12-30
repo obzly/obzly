@@ -116,6 +116,9 @@ func Test_CollectAdvice_AWS_NotOptedIn_AndCostExplorerDenied(t *testing.T) {
 	assert.Contains(t, sections[spec.AdvicePlanner].Reason, "ce:GetSavingsPlansPurchaseRecommendation")
 	assert.Equal(t, 2, fake.ceCalls(), "a denial stops its section: each call would cost money")
 	assert.Zero(t, fake.calls["GetEC2InstanceRecommendations"])
+	require.NotNil(t, result.Retry)
+	assert.Equal(t, []string{spec.AdviceRightsizing}, result.Retry.Sections,
+		"opting in shows within a day; Cost Explorer waits for the week, each call is charged")
 	assert.Equal(t, "LINKED", fake.scope)
 }
 

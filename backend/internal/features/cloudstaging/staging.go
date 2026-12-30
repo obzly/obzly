@@ -1,6 +1,7 @@
 // Package cloudstaging bounds what probes' cloud batches (cost, advice,
 // posture) may stage on a Site: chunks wait in Postgres until their batch is
-// complete, for up to 24 hours, and any project ingest key can send them.
+// complete, and any key with the cloud scope can send them. Complete batches are
+// applied one connection at a time (queue.go).
 package cloudstaging
 
 import (
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"obzly/internal/storage"
+	"obzly/internal/synthetics/report"
 	rate_limit "obzly/internal/util/rate_limit"
 
 	"github.com/gin-gonic/gin"
@@ -32,15 +34,17 @@ const (
 	MaxStagedBytesPerProject  = 256 << 20
 	requestsPerSecond         = 10
 	requestBurst              = 100
-	// stagingFullRetryAfter: incomplete batches clear only when they complete
-	// or expire, so a refused sender waits a while.
-	stagingFullRetryAfter = 5 * time.Minute
+	// stagingFullRetryAfter: room comes back as soon as a waiting batch is
+	// applied.
+	stagingFullRetryAfter = time.Minute
 )
 
-// ErrThrottled and ErrStagingFull refuse a chunk; the sender may retry later.
+// ErrThrottled and ErrStagingFull refuse a chunk; the sender may retry later. ErrTooLarge refuses its
+// whole batch, which would never fit.
 var (
 	ErrThrottled   = errors.New("too many cloud batch requests for this project, retry later")
 	ErrStagingFull = errors.New("too much incomplete cloud batch data is staged for this project, retry later")
+	ErrTooLarge    = errors.New("the batch is larger than this Site stores at once")
 )
 
 var limiter = rate_limit.NewNamedRateLimiter("cloud-batches")
@@ -48,9 +52,8 @@ var limiter = rate_limit.NewNamedRateLimiter("cloud-batches")
 // Admit decides, before the body is read, whether the project may stage
 // another chunk in table. Refused, it returns when to retry.
 func Admit(ctx context.Context, table string, projectID uuid.UUID) (time.Duration, error) {
-	decision := limiter.TakeBatch(projectID, 1, requestsPerSecond, requestBurst)
-	if !decision.Allowed {
-		return decision.RetryAfter, ErrThrottled
+	if retryAfter, err := Allow(projectID); err != nil {
+		return retryAfter, err
 	}
 	var staged struct {
 		Chunks int64
@@ -70,9 +73,26 @@ func Admit(ctx context.Context, table string, projectID uuid.UUID) (time.Duratio
 	return 0, nil
 }
 
-// Refuse answers a refused Admit: 429 with Retry-After, or 503 when the
-// staging count couldn't be read.
+// Allow counts a request against the project's rate only, for the small ones that
+// stage nothing.
+func Allow(projectID uuid.UUID) (time.Duration, error) {
+	decision := limiter.TakeBatch(projectID, 1, requestsPerSecond, requestBurst)
+	if !decision.Allowed {
+		return decision.RetryAfter, ErrThrottled
+	}
+	return 0, nil
+}
+
+// Refuse answers a refused Admit or Receive: 429 with Retry-After, 413 for a batch that would never
+// fit, or 503 when the staging count couldn't be read.
 func Refuse(ctx *gin.Context, retryAfter time.Duration, err error) {
+	if errors.Is(err, ErrTooLarge) {
+		ctx.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": err.Error(), "code": report.BatchTooLargeCode})
+		return
+	}
+	if errors.Is(err, ErrStagingFull) && retryAfter <= 0 {
+		retryAfter = stagingFullRetryAfter
+	}
 	if !errors.Is(err, ErrThrottled) && !errors.Is(err, ErrStagingFull) {
 		ctx.JSON(
 			http.StatusServiceUnavailable,

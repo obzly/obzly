@@ -210,8 +210,10 @@ func (t *toolSet) registerOps(server *mcp.Server, add func(name, description str
 	mcp.AddTool(server, add("web_analytics_report",
 		"Web analytics from a project's access logs: requests, visitors, failures, bytes, p95 and top pages, "+
 			"404s, referrers, IPs, browsers, systems, countries, hosts and status codes, against the window "+
-			"before. Window default 24h, at most 31 days. The first call for a project starts its hourly rollups "+
-			"(7 days backfilled), so early reports can miss hours."+jobNote+untrustedNote),
+			"before. For a change use comparison: the same whole hours of both windows. Window "+
+			"default 24h, at most 31 days, starting at a full hour. The first call for a project starts its "+
+			"hourly summaries (7 days backfilled), so early reports can miss hours; they stop after 30 days "+
+			"without a report."+jobNote+untrustedNote),
 		wrap("web_analytics_report", untrusted(t.webAnalyticsReport)))
 }
 
@@ -641,6 +643,11 @@ func (t *toolSet) webAnalyticsReport(ctx context.Context, user *users_models.Use
 func renderWebAnalytics(handle queryHandle, raw json.RawMessage) (any, error) {
 	args := argsOf[webAnalyticsArgs](handle)
 	report, err := decodeResult[struct {
+		From        time.Time                   `json:"from"`
+		To          time.Time                   `json:"to"`
+		Selected    []string                    `json:"selected"`
+		Comparison  map[string]any              `json:"comparison"`
+		Summaries   *webAnalyticsSummaries      `json:"summaries"`
 		Rollups     map[string]any              `json:"rollups"`
 		Live        map[string]any              `json:"live"`
 		Sources     []map[string]any            `json:"sources"`
@@ -658,8 +665,15 @@ func renderWebAnalytics(handle queryHandle, raw json.RawMessage) (any, error) {
 	top := clampLimit(args.Top, defaultTopRows, maxTopRows)
 	sources := make([]map[string]any, 0, min(len(report.Sources), maxTopRows))
 	for _, source := range report.Sources[:min(len(report.Sources), maxTopRows)] {
-		sources = append(sources, map[string]any{"key": source["key"], "name": source["name"],
-			"kind": source["kind"], "requests": source["requests"], "share": source["share"]})
+		item := map[string]any{"key": source["key"], "name": source["name"],
+			"kind": source["kind"], "requests": source["requests"], "share": source["share"]}
+		// A Site of an older release doesn't send them.
+		for _, name := range []string{"countInTotals", "privateClients"} {
+			if value, ok := source[name]; ok {
+				item[name] = value
+			}
+		}
+		sources = append(sources, item)
 	}
 	panels := make(map[string]any, len(report.Panels))
 	for name, rows := range report.Panels {
@@ -674,12 +688,54 @@ func renderWebAnalytics(handle queryHandle, raw json.RawMessage) (any, error) {
 		"window": windowOf(handle.Window), "totals": report.Totals, "previous": report.Previous,
 		"rollups": report.Rollups, "live": report.Live, "sources": sources, "hosts": topOf(report.Hosts, top),
 		"top": panels, "ipMode": report.IPMode, "excludeBots": report.ExcludeBots,
-		"geoAvailable": report.Geo["available"],
+		"geoAvailable": report.Geo["available"], "comparison": report.Comparison,
+	}
+	if !report.From.IsZero() && !report.To.IsZero() {
+		// What was counted: the report starts at a full hour.
+		result["window"] = windowOf(windowList(&logs_core.TimeRangeDTO{From: &report.From, To: &report.To}))
 	}
 	if report.Previous == nil {
 		result["previous"] = "no data"
 	}
+	if report.Comparison == nil {
+		result["comparison"] = "no data"
+	}
+	var notes []string
+	if len(report.Selected) > 1 {
+		notes = append(notes, "A request logged by two of the selected sources counts twice.")
+	}
+	// A Site of an older release doesn't say.
+	if known, ok := report.Totals["bytesKnown"].(bool); ok && !known {
+		notes = append(notes, "No selected source logs a response size, so bytes is 0 for not known.")
+	}
+	if report.Summaries != nil {
+		result["summaries"] = report.Summaries
+		notes = append(notes, report.Summaries.note())
+	}
+	if text := strings.TrimSpace(strings.Join(notes, " ")); text != "" {
+		result["note"] = text
+	}
 	return result, nil
+}
+
+// webAnalyticsSummaries is webanalytics.SummariesDTO.
+type webAnalyticsSummaries struct {
+	Enabled bool       `json:"enabled"`
+	Until   *time.Time `json:"until,omitempty"`
+	Started bool       `json:"started"`
+}
+
+// note says what reading the report set in motion: it starts an hourly job.
+func (s *webAnalyticsSummaries) note() string {
+	switch {
+	case !s.Enabled:
+		return "Hourly summaries are switched off for this project: hours since then are missing from longer windows."
+	case s.Started && s.Until != nil:
+		return "This report started hourly summaries of the project's logs. They run until " +
+			s.Until.Format(time.DateOnly) + " unless a report is read again; a project admin can switch them off " +
+			"in the Web analytics settings."
+	}
+	return ""
 }
 
 // monitors is every synthetic monitor's summary, or nil on a server without them (they live

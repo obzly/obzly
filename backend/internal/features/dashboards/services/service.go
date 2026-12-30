@@ -24,6 +24,7 @@ import (
 	spans_core "obzly/internal/features/spans/core"
 	users_models "obzly/internal/features/users/models"
 	"obzly/internal/query/resultcache"
+	"obzly/internal/util/attrnames"
 	"obzly/internal/util/querylimit"
 
 	"github.com/google/uuid"
@@ -340,6 +341,9 @@ func (s *DashboardService) ExecutePanelQuery(
 	if err := validatePanelQuery(request); err != nil {
 		return nil, err
 	}
+	if err := s.leaveOutUnsetVariables(projectID, &request.Panel); err != nil {
+		return nil, err
+	}
 	if sharedSources[request.Panel.EffectiveSource()] {
 		return s.sharedPanelQuery(ctx, projectID, request, user.ID)
 	}
@@ -376,6 +380,9 @@ func (s *DashboardService) StreamPanelQuery(
 		return err
 	}
 	if err := validatePanelQuery(request); err != nil {
+		return err
+	}
+	if err := s.leaveOutUnsetVariables(projectID, &request.Panel); err != nil {
 		return err
 	}
 	if source == dashboards_models.PanelSourceLogsSQL {
@@ -1054,10 +1061,18 @@ func normalizeVariables(variables []dashboards_models.Variable) (dashboards_mode
 		if variable.Source == dashboards_models.VariableSourceStatic && len(variable.StaticValues) == 0 {
 			return nil, fmt.Errorf("variable %q: staticValues is required for source static", variable.Key)
 		}
+		if variable.Source == dashboards_models.VariableSourceLogField {
+			variable.LogFieldName = attrnames.Normalize(strings.TrimSpace(variable.LogFieldName))
+			variable.LogServiceName = strings.TrimSpace(variable.LogServiceName)
+			if variable.LogFieldName == "" {
+				return nil, fmt.Errorf("variable %q: logFieldName is required for source logField", variable.Key)
+			}
+		}
 		if len(variable.StaticValues) > maxStaticValuesPerVariable {
 			return nil, fmt.Errorf("variable %q: at most %d static values", variable.Key, maxStaticValuesPerVariable)
 		}
-		size := len(variable.Label) + len(variable.MetricLabelName) + len(variable.DefaultValue)
+		size := len(variable.Label) + len(variable.MetricLabelName) + len(variable.DefaultValue) +
+			len(variable.LogFieldName) + len(variable.LogServiceName)
 		for _, value := range variable.StaticValues {
 			size += len(value)
 		}

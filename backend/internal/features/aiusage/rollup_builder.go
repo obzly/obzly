@@ -15,6 +15,7 @@ import (
 	projects_services "obzly/internal/features/projects/services"
 	"obzly/internal/storage/segments"
 	"obzly/internal/util/leaderlock"
+	"obzly/internal/util/recovery"
 
 	"github.com/google/uuid"
 	"golang.org/x/sync/semaphore"
@@ -110,6 +111,7 @@ func (b *RollupBuilder) BuildAll(ctx context.Context) error {
 		}
 		wg.Go(func() {
 			defer shares.Release(1)
+			defer recovery.Log(b.log, "ai-usage-rollups")
 			if _, err := b.buildProject(ctx, project.ProjectID, project.Kind, rollupParallelism); err != nil {
 				b.log.Warn("AI usage rollups failed for project", "projectId", project.ProjectID,
 					"kind", project.Kind, "error", err)

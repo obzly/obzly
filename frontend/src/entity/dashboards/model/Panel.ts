@@ -46,7 +46,8 @@ export interface Panel {
   promQuery?: string;
 
   // logs_sql-source only: one SELECT over SQL mode's "logs" table, run over the
-  // panel's window. Dashboard variables are not substituted into it.
+  // panel's window. Dashboard variables are not substituted into it, only
+  // into `query`, which decides the logs that table holds.
   sql?: string;
 
   // Shared by both sources.

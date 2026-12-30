@@ -100,6 +100,7 @@ func (q *LogQuerier) aggregateByPartition(
 	request *logs_core.AggregationRequestDTO,
 	from, to time.Time,
 	tail []segments.ResolvedFile,
+	complete bool,
 	ordered []*segments.SegmentRecord,
 	whereClause string,
 	whereArgs []any,
@@ -111,8 +112,8 @@ func (q *LogQuerier) aggregateByPartition(
 	if !request.Measure.IsCount() {
 		progressive = nil
 	}
-	totals, err := q.partitionTotals(ctx, projectID, request, from, to, tail, ordered, whereClause, whereArgs, plan,
-		limit, progressive)
+	totals, err := q.partitionTotals(ctx, projectID, request, from, to, tail, complete, ordered, whereClause,
+		whereArgs, plan, limit, progressive)
 	if err != nil {
 		return nil, err
 	}
@@ -134,6 +135,7 @@ func (q *LogQuerier) aggregateWholeByPartition(
 	request *logs_core.AggregationRequestDTO,
 	from, to time.Time,
 	tail []segments.ResolvedFile,
+	complete bool,
 	ordered []*segments.SegmentRecord,
 	whereClause string,
 	whereArgs []any,
@@ -143,8 +145,8 @@ func (q *LogQuerier) aggregateWholeByPartition(
 ) (*logs_core.AggregationResponseDTO, error) {
 	hourly := *request
 	hourly.BucketMs = aggregationPartition.Milliseconds()
-	totals, err := q.partitionTotals(ctx, projectID, &hourly, from, to, tail, ordered, whereClause, whereArgs,
-		partitionPlan(&hourly, builder), math.MaxInt, nil)
+	totals, err := q.partitionTotals(ctx, projectID, &hourly, from, to, tail, complete, ordered, whereClause,
+		whereArgs, partitionPlan(&hourly, builder), math.MaxInt, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -167,12 +169,15 @@ func (q *LogQuerier) aggregateWholeByPartition(
 
 // partitionTotals merges the aggregation's partitions, cached or computed,
 // by (bucket, group). With emit each group of partitions read is emitted.
+// Without complete (rows may be missing: segments.AppendTailNoting) nothing is
+// cached: dashboards read the same partitions for hours.
 func (q *LogQuerier) partitionTotals(
 	ctx context.Context,
 	projectID uuid.UUID,
 	request *logs_core.AggregationRequestDTO,
 	from, to time.Time,
 	tail []segments.ResolvedFile,
+	complete bool,
 	ordered []*segments.SegmentRecord,
 	whereClause string,
 	whereArgs []any,
@@ -183,6 +188,9 @@ func (q *LogQuerier) partitionTotals(
 	size := max(aggregationPartition, time.Duration(request.BucketMs)*time.Millisecond)
 	grouped := request.GroupField != ""
 	now := time.Now().UTC()
+	if read := segments.TailReadOf(ctx); read != nil {
+		now = read.At // rows accepted since may be missing
+	}
 	keyBase := partitionKeyBase(projectID, q.stream, request, size)
 
 	var cacheable []aggregationPart
@@ -252,7 +260,7 @@ func (q *LogQuerier) partitionTotals(
 			add(groupTotals, counts)
 		}
 		for _, part := range group {
-			if !isMissing[part.id] {
+			if !complete || !isMissing[part.id] {
 				continue
 			}
 			counts := computed[part.id]

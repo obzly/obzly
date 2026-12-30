@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -81,8 +82,8 @@ func newFixture(t *testing.T, receiverURL string, s *sender) *fixture {
 func newFixtureForProject(t *testing.T, projectID uuid.UUID, receiverURL string, s *sender) *fixture {
 	t.Helper()
 	// Scoped to the project, so concurrent test runs on the same database can't
-	// claim this fixture's notifications or crowd them out of a batch.
-	f := &fixture{projectID: projectID, repo: &repository{outboxProject: projectID}, clock: time.Now().UTC()}
+	// claim this fixture's notifications or rules, or crowd them out of a batch.
+	f := &fixture{projectID: projectID, repo: &repository{onlyProject: projectID}, clock: time.Now().UTC()}
 	now := func() time.Time { return f.clock }
 	f.evaluator = &Evaluator{repo: f.repo, log: logger.GetLogger(), now: now}
 	secrets := &users_repositories.SecretKeyRepository{}
@@ -120,7 +121,7 @@ func (f *fixture) rule(t *testing.T, promql string, forSeconds, repeatSeconds in
 func (f *fixture) advanceWith(t *testing.T, rule *AlertRule, samples ...sample) {
 	t.Helper()
 	require.NoError(t, storage.GetDb().Transaction(func(tx *gorm.DB) error {
-		return f.evaluator.advance(tx, rule, samples, f.clock)
+		return f.evaluator.advance(tx, rule, samples, f.clock, f.clock)
 	}))
 }
 
@@ -180,6 +181,43 @@ func Test_Advance_PendingFiringRepeatResolved(t *testing.T) {
 	require.NotNil(t, items[2].Payload.EndsAt)
 	states, _ = f.repo.states(rule.ID)
 	require.Equal(t, StateResolved, states[0].State)
+}
+
+func Test_EvaluateDue_WhenJudgingARulePanics_TheOthersAreStillJudged(t *testing.T) {
+	f := newFixture(t, "https://hooks.example.com", nil)
+	rules := []*AlertRule{f.rule(t, "vector(1)", 0, 0), f.rule(t, "vector(1)", 0, 0)}
+	now, calls := f.evaluator.now, atomic.Int32{}
+	f.evaluator.now = func() time.Time {
+		if calls.Add(1) == 1 {
+			panic("a bug in the evaluation")
+		}
+		return now()
+	}
+
+	require.NoError(t, f.evaluator.evaluateDue(context.Background(), rules, newShardMemory()))
+
+	judged := 0
+	for _, rule := range rules {
+		if f.reload(t, rule).LastEvalAt != nil {
+			judged++
+		}
+	}
+	require.Equal(t, 1, judged)
+}
+
+func Test_Dispatch_WhenADeliveryPanics_ItIsRetriedLikeAnyFailure(t *testing.T) {
+	f := newFixture(t, "https://hooks.example.com", nil)
+	rule := f.rule(t, "vector(1)", 0, 0)
+	f.advanceWith(t, rule, sample{labels: Labels{"service": "web"}, value: 1})
+
+	handled, err := f.dispatcher.dispatchOnce(context.Background())
+
+	require.NoError(t, err)
+	require.Equal(t, 1, handled)
+	items := f.outbox(t)
+	require.Equal(t, 1, items[0].Attempts)
+	require.Nil(t, items[0].SentAt)
+	require.Contains(t, items[0].LastError, "stopped by a panic")
 }
 
 // Delivery: sent, silenced by a matching silence, retried with backoff on
@@ -262,7 +300,8 @@ func Test_RuleToNotification_UnderAMinute(t *testing.T) {
 		rule := f.rule(t, "vector(1)", 0, 0)
 		created[rule.Name] = time.Now()
 	}
-	go f.evaluator.loop(ctx, 0, 1)
+	// A lock of its own: a server on the same Valkey keeps the real one.
+	go f.evaluator.loop(ctx, "alert-eval-"+f.projectID.String(), evalTick, 0, 1)
 	f.dispatcher.Start(ctx)
 
 	deadline := time.Now().Add(60 * time.Second)

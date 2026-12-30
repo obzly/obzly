@@ -8,6 +8,7 @@ import (
 
 	"obzly/internal/cache"
 	"obzly/internal/util/leaderlock"
+	"obzly/internal/util/recovery"
 
 	"github.com/google/uuid"
 )
@@ -41,7 +42,9 @@ type Tracker struct {
 	refusals map[refusalKey]*refusalEntry
 	// refusalSources: refused records per source (RefusedLogs).
 	refusalSources map[refusalSourceKey]*refusalSourceEntry
-	full           bool
+	// sampled: what log sampling rules did (LogsSampled).
+	sampled map[sampledKey]*sampledEntry
+	full    bool
 }
 
 type entryKey struct {
@@ -113,6 +116,8 @@ func (t *Tracker) Flush(ctx context.Context) error {
 	t.refusals = map[refusalKey]*refusalEntry{}
 	refusalSources := t.refusalSources
 	t.refusalSources = map[refusalSourceKey]*refusalSourceEntry{}
+	sampled := t.sampled
+	t.sampled = map[sampledKey]*sampledEntry{}
 	t.full = false
 	t.mu.Unlock()
 	var firstErr error
@@ -120,6 +125,9 @@ func (t *Tracker) Flush(ctx context.Context) error {
 		firstErr = t.repo.writeRefusals(ctx, refusals)
 	}
 	if err := t.repo.writeRefusalSources(ctx, refusalSources); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	if err := t.repo.writeSampled(ctx, sampled); err != nil && firstErr == nil {
 		firstErr = err
 	}
 	if len(entries) == 0 {
@@ -181,6 +189,7 @@ func (t *Tracker) record(projectID uuid.UUID, signal string, sources batch) {
 }
 
 func (t *Tracker) flushLogged() {
+	defer recovery.Log(t.logger, "ingestion-status")
 	ctx, cancel := context.WithTimeout(context.Background(), flushTimeout)
 	defer cancel()
 	if err := t.Flush(ctx); err != nil {

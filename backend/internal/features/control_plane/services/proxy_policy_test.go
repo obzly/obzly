@@ -39,6 +39,8 @@ func Test_IsProxyPathAllowed(t *testing.T) {
 		{"web analytics settings allowed", http.MethodPut, "/api/v1/projects/abc/web-analytics/settings", true},
 		{"inventory allowed", http.MethodGet, "/api/v1/inventory/assets/abc", true},
 		{"cloud cost allowed", http.MethodPost, "/api/v1/cloud-cost/explore", true},
+		{"removing a connection's cost allowed", http.MethodDelete,
+			"/api/v1/cloud-cost/connections/0b9f1c2d-0000-0000-0000-000000000000", true},
 		{"posture allowed", http.MethodPatch, "/api/v1/posture/findings/0b9f1c2d-0000-0000-0000-000000000000", true},
 		{"posture prefix only", http.MethodGet, "/api/v1/posturex", false},
 		{"cost receiver never proxied", http.MethodPost, "/v1/cloud/cost", false},

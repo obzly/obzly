@@ -31,7 +31,7 @@ const ContentSecurityPolicy = "default-src 'self'; " +
 // PermissionsPolicy turns off browser features the app never uses, for it and
 // anything injected into it; fullscreen (dashboards) and clipboard writes
 // keep their same-origin default.
-const PermissionsPolicy = "accelerometer=(), browsing-topics=(), camera=(), display-capture=(), " +
+const PermissionsPolicy = "accelerometer=(), camera=(), display-capture=(), " +
 	"geolocation=(), gyroscope=(), hid=(), magnetometer=(), microphone=(), midi=(), payment=(), " +
 	"serial=(), usb=()"
 

@@ -9,6 +9,7 @@ import type {
   ExploreRow,
   FacetValue,
   FacetsResponse,
+  MonthComparison,
   SourceStatus,
 } from '../../../entity/cost';
 
@@ -22,6 +23,18 @@ export interface SiteOutcome<T> {
   value?: T;
   error?: string;
 }
+
+/** What one Site answered, or why it didn't. */
+export const settle = async <T>(
+  site: CostSite,
+  call: () => Promise<T>,
+): Promise<SiteOutcome<T>> => {
+  try {
+    return { site, value: await call() };
+  } catch (reason) {
+    return { site, error: (reason as Error).message || 'no answer' };
+  }
+};
 
 export interface SiteSource extends SourceStatus, CostSite {}
 
@@ -48,6 +61,48 @@ const addInto = (target: number[], values: number[]) =>
 
 const succeeded = <T>(outcomes: SiteOutcome<T>[]): T[] =>
   outcomes.flatMap((outcome) => (outcome.value === undefined ? [] : [outcome.value]));
+
+/** Asked, and no Site answered: the figure isn't known, which is not the same as zero. */
+export const noneAnswered = (outcomes: SiteOutcome<unknown>[]): boolean =>
+  outcomes.length > 0 && outcomes.every((outcome) => outcome.error !== undefined);
+
+/**
+ * One line per Site for what failed there, naming the parts of the page it is missing from; a Site
+ * that failed throughout is named with its error alone.
+ */
+export const failuresBySite = (
+  parts: { name: string; outcomes: SiteOutcome<unknown>[] }[],
+): SiteOutcome<unknown>[] => {
+  const sites = new Map<
+    string,
+    { site: CostSite; failed: Map<string, Set<string>>; answered: boolean }
+  >();
+  for (const { name, outcomes } of parts) {
+    for (const { site, error } of outcomes) {
+      const entry = sites.get(site.siteId) ?? {
+        site,
+        failed: new Map<string, Set<string>>(),
+        answered: false,
+      };
+      sites.set(site.siteId, entry);
+      if (error === undefined) {
+        entry.answered = true;
+      } else {
+        entry.failed.set(error, (entry.failed.get(error) ?? new Set<string>()).add(name));
+      }
+    }
+  }
+  return [...sites.values()]
+    .filter((entry) => entry.failed.size > 0)
+    .map(({ site, failed, answered }) => ({
+      site,
+      error: [...failed]
+        .map(([error, names]) =>
+          !answered && failed.size === 1 ? error : `${[...names].join(', ')}: ${error}`,
+        )
+        .join('; '),
+    }));
+};
 
 export const mergeExplore = (outcomes: SiteOutcome<ExploreResponse>[]): ExploreResponse => {
   const responses = succeeded(outcomes);
@@ -155,6 +210,34 @@ const mergeDaily = (lists: DailyPoint[][]): DailyPoint[] => {
   return [...days.values()].sort((a, b) => a.day.localeCompare(b.day));
 };
 
+// Each Site compares its own complete days; one that can't leaves the total without a comparison.
+const mergeCompared = (list: CurrencySummary[]): MonthComparison | undefined => {
+  const compared = list.flatMap((summary) => (summary.compared ? [summary.compared] : []));
+  if (compared.length === 0 || compared.length < list.length) return undefined;
+  return {
+    through: compared.map((each) => each.through).sort()[0],
+    monthToDate: compared.reduce((total, each) => total + each.monthToDate, 0),
+    lastMonth: compared.reduce((total, each) => total + each.lastMonth, 0),
+  };
+};
+
+// A forecast missing on a Site with cost this month would understate the total: there's none then.
+const mergeForecast = (
+  list: CurrencySummary[],
+): Pick<CurrencySummary, 'forecast' | 'forecastMethod'> => {
+  const known = list.filter((summary) => summary.forecast !== undefined);
+  const missing = list.some(
+    (summary) => summary.forecast === undefined && summary.monthToDate !== 0,
+  );
+  if (known.length === 0 || missing) return {};
+  // A Site before v1.3.11 doesn't say: it only had the providers' forecast.
+  const methods = new Set(known.map((summary) => summary.forecastMethod ?? 'forecast'));
+  return {
+    forecast: known.reduce((total, summary) => total + (summary.forecast ?? 0), 0),
+    forecastMethod: methods.size === 1 ? [...methods][0] : 'mixed',
+  };
+};
+
 export const mergeSummary = (
   outcomes: SiteOutcome<{
     today: string;
@@ -180,10 +263,8 @@ export const mergeSummary = (
       lastMonthSameDays: sum((summary) => summary.lastMonthSameDays),
       // Final only when every Site's part is: one still changing changes the total.
       lastMonthFinal: list.every((summary) => summary.lastMonthFinal === true),
-      // A forecast missing on one Site would understate the total, so there's none then.
-      forecast: list.every((summary) => summary.forecast !== undefined)
-        ? sum((summary) => summary.forecast ?? 0)
-        : undefined,
+      compared: mergeCompared(list),
+      ...mergeForecast(list),
       daily: mergeDaily(list.map((summary) => summary.daily)),
     };
   });

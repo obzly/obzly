@@ -8,7 +8,7 @@ import { postureApi } from '../../../entity/posture';
 import { copyToClipboard } from '../../../shared/lib';
 import { ProviderMark, ServiceIcon } from '../../cost';
 import { formatMoney } from '../../cost/lib/format';
-import { KIND_LABEL, STATUS_LABEL, type SiteAction } from '../lib/actions';
+import { KIND_LABEL, STATUS_LABEL, type SiteAction, findingCount } from '../lib/actions';
 import { shortResource } from '../lib/format';
 import { SeverityTag } from './parts';
 
@@ -97,7 +97,10 @@ export const ActionDrawer = ({ action, onClose, onChanged, onFinding }: Props) =
           <div>
             <div className="mb-1 text-sm font-medium text-gray-900 dark:text-gray-100">
               {action.kind === 'guardrail' ? 'Closes' : 'Findings it closes'} (
-              {(action.findings ?? []).length})
+              {findingCount(action)}
+              {findingCount(action) > action.findings.length &&
+                `, the first ${action.findings.length} listed`}
+              )
             </div>
             <div className="flex flex-col gap-1">
               {(action.findings ?? []).map((finding) => (

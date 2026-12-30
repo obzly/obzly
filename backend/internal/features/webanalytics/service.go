@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"obzly/internal/authz"
@@ -29,8 +31,15 @@ const (
 	// panelRows: rows each top list returns.
 	panelRows = 50
 	// previousCoverage: the share of the previous period's hours that must
-	// be summarised for change pills; otherwise they are n/a.
+	// be summarised for Previous; otherwise it is nil.
 	previousCoverage = 0.9
+	// comparedCoverage: the share of the range's closed hours that must have
+	// a counterpart for Comparison. Under previousCoverage, as the hours at a
+	// long range's ends can be known only as part of a day.
+	comparedCoverage = 0.8
+	// rangeSlack: a viewer's clock can be this far from the server's before
+	// "the last 24 hours" counts as longer.
+	rangeSlack = 30 * time.Minute
 	// sourceListWindow: sources not seen for this long leave the picker.
 	sourceListWindow = 30 * 24 * time.Hour
 	liveScanTimeout  = time.Minute
@@ -43,6 +52,9 @@ const (
 	// first when the budget runs out; the current hour goes in liveOpenSlice.
 	liveScanSlice   = time.Hour
 	dbipAttribution = "IP geolocation by DB-IP"
+	// openedNoteEvery: how often opening the report is recorded.
+	openedNoteEvery   = 10 * time.Minute
+	openedNoteTimeout = 2 * time.Second
 )
 
 var (
@@ -70,8 +82,11 @@ type Service struct {
 	live  *liveCache
 	// splits is the builder's remembered split per project (shared through
 	// Valkey), where a live read's closed hours start.
-	splits *splitMemory
-	slices *sliceCache
+	splits  *splitMemory
+	slices  *sliceCache
+	retries *hourRetries
+	// opened is when this process last recorded each project's opening.
+	opened *sync.Map
 }
 
 // ReportParams: zero From/To mean the last 24 hours; empty Sources all.
@@ -84,25 +99,45 @@ type ReportParams struct {
 
 // rangePlan is which part of a range comes from where.
 type rangePlan struct {
-	short          bool
-	bucket         time.Duration
-	from, to       time.Time
-	liveFrom       time.Time
-	liveBucket     time.Duration
-	keysFrom       time.Time
-	totals         bucketSelection
-	keys           bucketSelection
-	previous       bucketSelection
-	previousFrom   time.Time
-	hasPrevious    bool
-	rollupHours    int
-	rollupFrom     *time.Time
-	rollupTo       *time.Time
-	lastBuiltAt    *time.Time
-	missing        int
-	previousLength time.Duration
-	// sized: the slice recent built hours suggest (0: whole hours).
+	short    bool
+	bucket   time.Duration
+	from, to time.Time
+	// end is where the range's data ends: to, or a little later (see endOf).
+	end      time.Time
+	liveFrom time.Time
+	// closedTo is the end of the range's last whole hour.
+	closedTo     time.Time
+	liveBucket   time.Duration
+	keysFrom     time.Time
+	totals       bucketSelection
+	keys         bucketSelection
+	previous     bucketSelection
+	previousFrom time.Time
+	hasPrevious  bool
+	rollupHours  int
+	rollupFrom   *time.Time
+	rollupTo     *time.Time
+	lastBuiltAt  *time.Time
+	missing      int
+	// compared is what the changes compare (nil: too little is known).
+	compared *comparedHours
+	// sized: the slice recent built hours suggest (0: whole hours; see
+	// liveSliceFor).
 	sized time.Duration
+}
+
+// comparedHours are whole hours of a range and the same hours of the period
+// before, shift earlier. Only hours known on both sides are in, so a missing
+// one never looks like a change.
+type comparedHours struct {
+	from, to time.Time
+	shift    time.Duration
+	hours    int
+	// complete: every closed hour of the range is in.
+	complete          bool
+	current, previous bucketSelection
+	// live are the current side's hours read from raw logs.
+	live map[time.Time]bool
 }
 
 // sourceView resolves merges: canonical is what a raw source counts as.
@@ -113,7 +148,8 @@ type sourceView struct {
 }
 
 // Report builds the Web analytics report for a range. The first report of
-// a project creates its settings, which starts its hourly rollups.
+// a project creates its settings, which starts its hourly rollups; they go
+// on while someone opens it at least every openedWindow.
 func (s *Service) Report(ctx context.Context, user *users_models.User, projectID uuid.UUID, params ReportParams,
 ) (*ReportDTO, error) {
 	if err := s.authorize(user, projectID, authz.ProjectRead, ErrForbidden); err != nil {
@@ -124,6 +160,7 @@ func (s *Service) Report(ctx context.Context, user *users_models.User, projectID
 		return nil, err
 	}
 	now := s.now()
+	summaries := s.noteOpened(ctx, settings, now)
 	plan, err := s.plan(ctx, projectID, params, now)
 	if err != nil {
 		return nil, err
@@ -159,23 +196,28 @@ func (s *Service) Report(ctx context.Context, user *users_models.User, projectID
 		Selected: selected, IPMode: settings.IPMode, ExcludeBots: settings.ExcludeBots,
 		Rollups: RollupInfoDTO{Used: !plan.short, Hours: plan.rollupHours, From: plan.rollupFrom, To: plan.rollupTo,
 			LastBuiltAt: plan.lastBuiltAt, Missing: plan.missing},
+		Summaries: summaries,
 	}
 
 	perSource := map[string]*totalsAgg{}
 	hosts := map[string]map[string]int64{}
 	overall := newTotals()
+	closedHours := newTotals()
 	series := map[time.Time]*totalsAgg{}
-	previous := newTotals()
+	previous, comparedBefore := newTotals(), newTotals()
 	addTotals := func(src, host string, bucket time.Time, agg *totalsAgg) {
 		canonical := view.canonicalOf(src)
 		if bucket.Before(plan.from) {
 			if plan.short {
 				if inFilter(src, host) {
 					previous.merge(agg)
+					if plan.compared != nil &&
+						!bucket.Before(plan.compared.from.Add(-plan.compared.shift).Truncate(plan.bucket)) {
+						comparedBefore.merge(agg)
+					}
 				}
 				return
 			}
-			// An old day whose hours are gone starts before the range.
 			bucket = plan.from
 		}
 		mergeInto(perSource, canonical, agg)
@@ -185,6 +227,9 @@ func (s *Service) Report(ctx context.Context, user *users_models.User, projectID
 		hosts[canonical][host] += agg.requests
 		if inFilter(src, host) {
 			overall.merge(agg)
+			if bucket.Before(plan.closedTo) {
+				closedHours.merge(agg)
+			}
 			mergeInto(series, bucket.Truncate(plan.bucket), agg)
 		}
 	}
@@ -198,7 +243,7 @@ func (s *Service) Report(ctx context.Context, user *users_models.User, projectID
 	report.Sources = s.sourceDTOs(view, perSource, hosts, now)
 	report.Hosts = hostList(hosts, selected, view)
 	report.Totals = totalsDTO(overall, view, rawSelected, perSource)
-	report.Series = seriesDTO(series, plan, now)
+	report.Series = seriesDTO(series, plan)
 
 	if plan.hasPrevious {
 		previousRows, err := s.repo.totals(ctx, projectID, plan.previous, filter)
@@ -213,6 +258,14 @@ func (s *Service) Report(ctx context.Context, user *users_models.User, projectID
 	} else if plan.short {
 		dto := totalsDTO(previous, view, rawSelected, perSource)
 		report.Previous = &dto
+	}
+	before, current, err := s.comparedTotals(ctx, projectID, plan, filter, live, inFilter, closedHours, comparedBefore)
+	if err != nil {
+		return nil, err
+	}
+	if before != nil {
+		report.Comparison = plan.compared.dto(totalsDTO(current, view, rawSelected, perSource),
+			totalsDTO(before, view, rawSelected, perSource))
 	}
 
 	report.Heatmap, err = s.heatmap(ctx, projectID, filter, live, inFilter, now)
@@ -254,7 +307,8 @@ func (s *Service) Settings(ctx context.Context, user *users_models.User, project
 		ExcludeBots: settings.ExcludeBots, StaticExtensions: settings.StaticExtensions, GeoEnabled: settings.GeoEnabled,
 		Geo: s.geoDTO(settings), Sources: s.sourceDTOs(newSourceView(sources), nil, nil, s.now()),
 		Storage: StorageDTO(stats), Schema: schemaDTO(), CanManage: decision.Allowed,
-		BuildDelayMin: int(buildLag() / time.Minute),
+		BuildDelayMin: int(buildLag() / time.Minute), BuildEnabled: settings.BuildEnabled,
+		SummariesUntil: summariesUntil(settings), FailedHours: s.retries.waiting(projectID, s.now()),
 	}
 	if last != nil {
 		dto.Build = &BuildDTO{Hour: last.BucketStart.UTC(), BuiltAt: last.BuiltAt.UTC(), DurationMs: last.DurationMs,
@@ -306,6 +360,10 @@ func (s *Service) UpdateSettings(ctx context.Context, user *users_models.User, p
 	if request.GeoEnabled != nil && *request.GeoEnabled != settings.GeoEnabled {
 		changes = append(changes, fmt.Sprintf("country lookup %t → %t", settings.GeoEnabled, *request.GeoEnabled))
 		settings.GeoEnabled = *request.GeoEnabled
+	}
+	if request.BuildEnabled != nil && *request.BuildEnabled != settings.BuildEnabled {
+		changes = append(changes, fmt.Sprintf("hourly summaries %t → %t", settings.BuildEnabled, *request.BuildEnabled))
+		settings.BuildEnabled = *request.BuildEnabled
 	}
 	sourceChanges, err := s.updateSources(ctx, projectID, request.Sources)
 	if err != nil {
@@ -373,6 +431,11 @@ func (s *Service) updateSources(ctx context.Context, projectID uuid.UUID, update
 				messages = append(messages, fmt.Sprintf("source %q merged into %q", label, displayName(target)))
 			}
 		}
+		if update.CountInTotals != nil && *update.CountInTotals != source.CountInTotals {
+			source.CountInTotals = *update.CountInTotals
+			messages = append(messages, fmt.Sprintf("source %q counted in totals %t → %t", label, !source.CountInTotals,
+				source.CountInTotals))
+		}
 		changed = append(changed, *source)
 	}
 	// One level only: a source merged into one that is itself merged
@@ -399,6 +462,86 @@ func (s *Service) authorize(user *users_models.User, projectID uuid.UUID, action
 	return nil
 }
 
+// noteOpened records, at most every openedNoteEvery, that the report was
+// opened, which keeps its hourly rollups going (Builder.Build). An opening
+// never turns summaries back on that someone switched off.
+func (s *Service) noteOpened(ctx context.Context, settings *Settings, now time.Time) SummariesDTO {
+	started := settings.BuildEnabled &&
+		(now.Sub(settings.LastOpenedAt) > openedWindow || !settings.CreatedAt.Before(now.Add(-openedNoteTimeout)))
+	noted, _ := s.opened.Load(settings.ProjectID)
+	last, _ := noted.(time.Time)
+	if now.Sub(settings.LastOpenedAt) >= openedNoteEvery && now.Sub(last) >= openedNoteEvery {
+		s.opened.Store(settings.ProjectID, now)
+		noteCtx, cancel := context.WithTimeout(ctx, openedNoteTimeout)
+		defer cancel()
+		if err := s.repo.noteOpened(noteCtx, settings.ProjectID, now, now.Add(-openedNoteEvery)); err != nil {
+			s.opened.Delete(settings.ProjectID)
+			logger.GetLogger().Warn("web analytics couldn't record that a report was opened",
+				"projectId", settings.ProjectID, "error", err)
+		} else {
+			settings.LastOpenedAt = now
+		}
+	}
+	return SummariesDTO{Enabled: settings.BuildEnabled, Until: summariesUntil(settings), Started: started}
+}
+
+// summariesUntil is when the project's hours stop being summarised unless
+// someone opens the report again (nil: they are switched off).
+func summariesUntil(settings *Settings) *time.Time {
+	if !settings.BuildEnabled {
+		return nil
+	}
+	until := settings.LastOpenedAt.UTC().Add(openedWindow)
+	return &until
+}
+
+// comparedTotals are the totals of both sides of plan.compared (nil when
+// there is nothing to compare); closedHours are those of the range's closed
+// hours, shortBefore a short range's previous side.
+func (s *Service) comparedTotals(ctx context.Context, projectID uuid.UUID, plan *rangePlan, filter keyFilter,
+	live *rollup, inFilter func(src, host string) bool, closedHours, shortBefore *totalsAgg,
+) (before, current *totalsAgg, err error) {
+	compared := plan.compared
+	// A partial live read may have left out compared hours, not only the open one.
+	if compared == nil || live.partial && (plan.short || len(compared.live) > 0) {
+		return nil, nil, nil
+	}
+	if plan.short {
+		return shortBefore, closedHours, nil
+	}
+	sum := func(selection bucketSelection) (*totalsAgg, error) {
+		rows, err := s.repo.totals(ctx, projectID, selection, filter)
+		if err != nil {
+			return nil, err
+		}
+		total := newTotals()
+		for _, row := range rows {
+			total.merge(row.aggregate())
+		}
+		return total, nil
+	}
+	if before, err = sum(compared.previous); err != nil {
+		return nil, nil, err
+	}
+	if compared.complete {
+		return before, closedHours, nil
+	}
+	if current, err = sum(compared.current); err != nil {
+		return nil, nil, err
+	}
+	for key, agg := range live.totals {
+		if compared.live[key.bucket] && inFilter(key.src, key.host) {
+			current.merge(agg)
+		}
+	}
+	return before, current, nil
+}
+
+func (c *comparedHours) dto(current, previous TotalsDTO) *ComparisonDTO {
+	return &ComparisonDTO{From: c.from, To: c.to, PreviousFrom: c.from.Add(-c.shift), PreviousTo: c.to.Add(-c.shift),
+		Hours: c.hours, Current: current, Previous: previous}
+}
+
 // plan decides which buckets come from rollups, which hours are read live,
 // and the previous period for change pills.
 func (s *Service) plan(ctx context.Context, projectID uuid.UUID, params ReportParams, now time.Time,
@@ -413,6 +556,7 @@ func (s *Service) plan(ctx context.Context, projectID uuid.UUID, params ReportPa
 	if !from.Before(to) || to.Sub(from) > maxRange {
 		return nil, ErrInvalidRange
 	}
+	end := endOf(to, now)
 	length := to.Sub(from)
 	if length < shortRange {
 		bucket := 5 * time.Minute
@@ -420,13 +564,22 @@ func (s *Service) plan(ctx context.Context, projectID uuid.UUID, params ReportPa
 			bucket = time.Minute
 		}
 		from = from.Truncate(bucket)
-		length = to.Sub(from)
-		return &rangePlan{short: true, bucket: bucket, from: from, to: to, liveFrom: from.Add(-length),
-			liveBucket: bucket, keysFrom: from, previousFrom: from.Add(-length), previousLength: length}, nil
+		length = end.Sub(from)
+		plan := &rangePlan{short: true, bucket: bucket, from: from, to: to, end: end, closedTo: end,
+			liveFrom: from.Add(-length), liveBucket: bucket, keysFrom: from, previousFrom: from.Add(-length)}
+		if end.Equal(now) {
+			// The last minutes' logs are still arriving.
+			plan.closedTo = end.Truncate(bucket)
+		}
+		if plan.closedTo.After(from) {
+			plan.compared = &comparedHours{from: from, to: plan.closedTo, shift: plan.closedTo.Sub(from)}
+		}
+		return plan, nil
 	}
 
-	plan := &rangePlan{bucket: seriesBucket(length), to: to, liveBucket: time.Hour}
-	liveStart := now.Truncate(time.Hour)
+	plan := &rangePlan{bucket: seriesBucket(length), to: to, end: end, liveBucket: time.Hour}
+	liveStart := end.Truncate(time.Hour)
+	plan.closedTo = liveStart
 	rollupFrom := ceilHour(from)
 	if rollupFrom.After(liveStart) {
 		rollupFrom = liveStart
@@ -434,11 +587,16 @@ func (s *Service) plan(ctx context.Context, projectID uuid.UUID, params ReportPa
 	plan.from = rollupFrom
 	span := to.Sub(rollupFrom)
 	previousFrom := rollupFrom.Add(-span).Truncate(time.Hour)
-	hourBuilds, err := s.repo.builds(ctx, projectID, granularityHour, previousFrom, liveStart)
+	shift := periodShift(length)
+	buildsFrom := previousFrom
+	if from := rollupFrom.Add(-shift); from.Before(buildsFrom) {
+		buildsFrom = from
+	}
+	hourBuilds, err := s.repo.builds(ctx, projectID, granularityHour, buildsFrom, liveStart)
 	if err != nil {
 		return nil, err
 	}
-	dayBuilds, err := s.repo.builds(ctx, projectID, granularityDay, previousFrom.Truncate(24*time.Hour), liveStart)
+	dayBuilds, err := s.repo.builds(ctx, projectID, granularityDay, buildsFrom.Truncate(24*time.Hour), liveStart)
 	if err != nil {
 		return nil, err
 	}
@@ -457,10 +615,20 @@ func (s *Service) plan(ctx context.Context, projectID uuid.UUID, params ReportPa
 		liveFrom = hour
 	}
 	plan.liveFrom, plan.keysFrom = liveFrom, liveFrom
-	plan.sized = sliceFor(hourBuilds)
+	plan.sized = liveSliceFor(hourBuilds)
 
 	plan.totals, plan.keys, plan.rollupHours, plan.missing = selectBuckets(rollupFrom, liveFrom, hourBuilds, dayBuilds,
 		plan.bucket >= 24*time.Hour)
+	if days := plan.totals.days; len(days) > 0 {
+		// The hours of an old day are gone, so a range that starts or ends in
+		// one has the whole day: say so instead of a shorter range.
+		if days[0].Before(rollupFrom) {
+			plan.from = days[0]
+		}
+		if end := days[len(days)-1].Add(24 * time.Hour); end.After(liveStart) {
+			plan.to, plan.end, plan.liveFrom, plan.keysFrom = end, end, end, end
+		}
+	}
 	for hour, build := range hourBuilds {
 		if !hour.Before(rollupFrom) && hour.Before(liveFrom) &&
 			(plan.lastBuiltAt == nil || build.BuiltAt.After(*plan.lastBuiltAt)) {
@@ -469,71 +637,156 @@ func (s *Service) plan(ctx context.Context, projectID uuid.UUID, params ReportPa
 		}
 	}
 	if plan.rollupHours > 0 {
-		start, end := rollupFrom, liveFrom
+		start, end := plan.from, plan.liveFrom
 		plan.rollupFrom, plan.rollupTo = &start, &end
 	}
 
-	previous, _, previousHours, previousMissing := selectBuckets(previousFrom, rollupFrom, hourBuilds, dayBuilds, true)
-	if total := previousHours + previousMissing; total > 0 &&
-		float64(previousHours)/float64(total) >= previousCoverage {
+	previous, _, known, missing := selectBuckets(previousFrom, rollupFrom, hourBuilds, dayBuilds, true)
+	if known > 0 && float64(known) >= previousCoverage*float64(known+missing) &&
+		previous.within(previousFrom, rollupFrom) {
 		plan.previous, plan.hasPrevious = previous, true
 	}
-	plan.previousFrom, plan.previousLength = previousFrom, span
+	plan.previousFrom = previousFrom
+	plan.compared = pairHours(rollupFrom, liveStart, liveFrom, shift, hourBuilds, dayBuilds)
 	return plan, nil
+}
+
+// periodShift is how much earlier the period before a range of length is:
+// that length in whole hours, and from a day on in whole days, so changes
+// compare the same hours of the day.
+func periodShift(length time.Duration) time.Duration {
+	unit := time.Hour
+	if length >= 24*time.Hour-rangeSlack {
+		unit = 24 * time.Hour
+	}
+	return (length - rangeSlack + unit - 1).Truncate(unit)
+}
+
+// pairHours pairs the closed hours [from, to) with those shift earlier: hour
+// by hour, or by whole days where the hours are gone. Hours from liveFrom on
+// are read from raw logs. Nil when too few have a counterpart.
+func pairHours(from, to, liveFrom time.Time, shift time.Duration, hours, days map[time.Time]Build) *comparedHours {
+	result := &comparedHours{shift: shift, live: map[time.Time]bool{}}
+	add := func(start time.Time, length time.Duration) {
+		if result.hours == 0 {
+			result.from = start
+		}
+		result.to = start.Add(length)
+		result.hours += int(length / time.Hour)
+	}
+	for day := from.Truncate(24 * time.Hour); day.Before(to); day = day.Add(24 * time.Hour) {
+		var paired []time.Time
+		for hour := day; hour.Before(day.Add(24 * time.Hour)); hour = hour.Add(time.Hour) {
+			_, known := hours[hour]
+			_, knownBefore := hours[hour.Add(-shift)]
+			if !hour.Before(from) && hour.Before(to) && knownBefore && (known || !hour.Before(liveFrom)) {
+				paired = append(paired, hour)
+			}
+		}
+		if !day.Before(from) && !day.Add(24*time.Hour).After(to) && shift%(24*time.Hour) == 0 {
+			current, known := wholeDay(day, hours, days)
+			before, knownBefore := wholeDay(day.Add(-shift), hours, days)
+			if known && knownBefore {
+				result.current.add(current)
+				result.previous.add(before)
+				add(day, 24*time.Hour)
+				continue
+			}
+		}
+		for _, hour := range paired {
+			if hour.Before(liveFrom) {
+				result.current.hours = append(result.current.hours, hour)
+			} else {
+				result.live[hour] = true
+			}
+			result.previous.hours = append(result.previous.hours, hour.Add(-shift))
+			add(hour, time.Hour)
+		}
+	}
+	closed := int(to.Sub(from) / time.Hour)
+	if result.hours == 0 || float64(result.hours) < comparedCoverage*float64(closed) {
+		return nil
+	}
+	result.complete = result.hours == closed
+	return result
+}
+
+// wholeDay is the stored day, or its 24 hours.
+func wholeDay(day time.Time, hours, days map[time.Time]Build) (bucketSelection, bool) {
+	if _, ok := days[day]; ok {
+		return bucketSelection{days: []time.Time{day}}, true
+	}
+	var selection bucketSelection
+	for hour := day; hour.Before(day.Add(24 * time.Hour)); hour = hour.Add(time.Hour) {
+		if _, ok := hours[hour]; !ok {
+			return bucketSelection{}, false
+		}
+		selection.hours = append(selection.hours, hour)
+	}
+	return selection, true
+}
+
+// endOf is where the data of a range up to to ends. A range up to a moment
+// ago means up to now, so viewers share its live read; one that ends in the
+// last minute of an hour that is over (23:59:59) means the whole hour, which
+// is stored.
+func endOf(to, now time.Time) time.Time {
+	hour := ceilHour(to)
+	if !hour.After(now) && hour.Sub(to) <= time.Minute {
+		return hour
+	}
+	if now.Sub(to) < liveCacheTTL {
+		return now
+	}
+	return to
 }
 
 // selectBuckets picks the stored buckets covering [from, to): whole UTC
 // days where a day is built (for top lists always, for counts only when
-// wholeDays), single hours otherwise. It counts the hours covered and
-// those not summarised yet.
+// wholeDays), single hours otherwise. A day whose hours are gone is read
+// whole even when it is only partly in the range, and never next to its
+// remaining hours. It counts the hours covered and those not summarised yet.
 func selectBuckets(from, to time.Time, hours, days map[time.Time]Build, wholeDays bool,
 ) (totals, keys bucketSelection, covered, missing int) {
-	usedDays := map[time.Time]bool{}
-	for hour := from; hour.Before(to); hour = hour.Add(time.Hour) {
-		day := hour.Truncate(24 * time.Hour)
+	for day := from.Truncate(24 * time.Hour); day.Before(to); day = day.Add(24 * time.Hour) {
+		var built []time.Time
+		inRange := 0
+		for hour := day; hour.Before(day.Add(24 * time.Hour)); hour = hour.Add(time.Hour) {
+			if hour.Before(from) || !hour.Before(to) {
+				continue
+			}
+			inRange++
+			if _, ok := hours[hour]; ok {
+				built = append(built, hour)
+			}
+		}
 		_, dayBuilt := days[day]
-		_, hourBuilt := hours[hour]
-		dayInside := !day.Before(from) && !day.Add(24*time.Hour).After(to)
-		switch {
-		case dayBuilt && dayInside:
-			if !usedDays[day] {
-				usedDays[day] = true
-				keys.days = append(keys.days, day)
-				if wholeDays || !hourBuilt {
-					totals.days = append(totals.days, day)
-				}
-			}
-			if !wholeDays && hourBuilt {
-				totals.hours = append(totals.hours, hour)
-			}
-			covered++
-		case hourBuilt:
-			keys.hours = append(keys.hours, hour)
-			totals.hours = append(totals.hours, hour)
-			covered++
-		case dayBuilt:
-			// Hourly rows of an old day are gone; the day is the best there is.
-			if !usedDays[day] {
-				usedDays[day] = true
-				keys.days = append(keys.days, day)
-				totals.days = append(totals.days, day)
-			}
-			covered++
-		default:
-			missing++
+		complete := len(built) == inRange
+		if !dayBuilt || complete && inRange < 24 {
+			keys.hours, totals.hours = append(keys.hours, built...), append(totals.hours, built...)
+			covered += len(built)
+			missing += inRange - len(built)
+			continue
+		}
+		covered += 24
+		keys.days = append(keys.days, day)
+		if complete && !wholeDays {
+			totals.hours = append(totals.hours, built...)
+		} else {
+			totals.days = append(totals.days, day)
 		}
 	}
 	return totals, keys, covered, missing
 }
 
-// liveScan reads the plan's live part from raw logs (cached 30 s, so Live
+// liveScan reads the plan's live part, up to plan.end, from raw logs (cached 30 s, so Live
 // mode and several viewers share one read), within liveScanBudget: a slice
 // that fails or doesn't fit is left out and the live part marked partial,
 // so the report still has the rollups.
 func (s *Service) liveScan(ctx context.Context, settings *Settings, plan *rangePlan, now time.Time,
 ) (*rollup, LiveInfoDTO, error) {
-	info := LiveInfoDTO{From: plan.liveFrom, To: now}
-	if !plan.liveFrom.Before(now) {
+	info := LiveInfoDTO{From: plan.liveFrom, To: plan.end}
+	if !plan.liveFrom.Before(plan.end) {
 		return newRollup(), info, nil
 	}
 	closedSlice := liveScanSlice
@@ -546,15 +799,29 @@ func (s *Service) liveScan(ctx context.Context, settings *Settings, plan *rangeP
 	// A slice that times out is split (down to minScanSlice) as the
 	// builder's are; closed slices come from (and go to) the slice cache.
 	request := scanRequest{
-		projectID: settings.ProjectID, from: plan.liveFrom, to: now, keysFrom: plan.keysFrom, bucket: plan.liveBucket,
-		options: optionsOf(settings), timeout: liveScanTimeout, partial: true, splitOnTimeout: true,
-		windows: liveWindows(plan.liveFrom, now, closedSlice), cache: s.slices, closedBefore: now.Add(-buildLag()),
+		projectID:      settings.ProjectID,
+		from:           plan.liveFrom,
+		to:             plan.end,
+		keysFrom:       plan.keysFrom,
+		bucket:         plan.liveBucket,
+		options:        optionsOf(settings),
+		timeout:        liveScanTimeout,
+		partial:        true,
+		splitOnTimeout: true,
+		cache:          s.slices,
+		closedBefore:   now.Add(-buildLag()),
 	}
-	key := fmt.Sprintf("%s|%d|%d|%d|%d|%d", settings.ProjectID, plan.liveFrom.Unix(), now.Unix()/30,
+	// Up to now, reads within 30 seconds share a result; a past end is exact.
+	endKey := fmt.Sprintf("to %d", plan.end.UnixNano())
+	if plan.end.Equal(now) {
+		endKey = fmt.Sprintf("now %d", now.Unix()/30)
+	}
+	key := fmt.Sprintf("%s|%d|%s|%d|%d|%d", settings.ProjectID, plan.liveFrom.Unix(), endKey,
 		int64(plan.liveBucket), plan.keysFrom.Unix(), settings.UpdatedAt.UnixNano())
 	entry, cached, err := s.live.get(ctx, key, func() (*rollup, error) {
 		started := time.Now()
 		request.deadline = started.Add(liveScanBudget)
+		request.windows = s.slices.reuse(request, liveWindows(plan.liveFrom, plan.end, closedSlice))
 		result, err := runScan(s.logs(), request)
 		if result == nil {
 			return nil, err
@@ -574,7 +841,10 @@ func (s *Service) liveScan(ctx context.Context, settings *Settings, plan *rangeP
 	if err != nil {
 		return nil, info, err
 	}
-	info.To, info.Rows, info.DurationMs, info.Cached = entry.to, entry.result.rowsRead, entry.durationMs, cached
+	if plan.end.Equal(now) {
+		info.To = entry.to
+	}
+	info.Rows, info.DurationMs, info.Cached = entry.result.rowsRead, entry.durationMs, cached
 	info.Partial = entry.result.partial
 	return entry.result, info, nil
 }
@@ -586,6 +856,17 @@ func (s *Service) heatmap(ctx context.Context, projectID uuid.UUID, filter keyFi
 	counts, err := s.repo.hourlyRequests(ctx, projectID, start, end, filter)
 	if err != nil {
 		return nil, err
+	}
+	// A summarised hour without requests is a 0; one that isn't summarised
+	// is left out.
+	built, err := s.repo.builds(ctx, projectID, granularityHour, start, end)
+	if err != nil {
+		return nil, err
+	}
+	for hour := range built {
+		if _, ok := counts[hour]; !ok {
+			counts[hour] = 0
+		}
 	}
 	// Live hours that are also stored (a short range reads closed hours
 	// raw too) count once, from the rollup.
@@ -660,7 +941,8 @@ func (s *Service) panels(ctx context.Context, projectID uuid.UUID, plan *rangePl
 			agg := list[key]
 			row := RowDTO{Key: key, Hits: agg.hits, Bytes: agg.bytes, Errors5xx: agg.e5}
 			if agg.visitors != nil && visitorsKnown {
-				visitors := agg.visitors.Estimate()
+				// An estimate: never more visitors than requests.
+				visitors := min(agg.visitors.Estimate(), agg.hits)
 				row.Visitors = &visitors
 			}
 			switch dim {
@@ -683,7 +965,7 @@ func (s *Service) panels(ctx context.Context, projectID uuid.UUID, plan *rangePl
 		Pages: rows(dimPage), NotFound: rows(dimNotFound), Static: rows(dimStatic), Referrers: rows(dimReferrer),
 		IPs: rows(dimIP), Browsers: rows(dimBrowser), Systems: rows(dimOS), Devices: rows(dimDevice),
 		Countries: rows(dimCountry), Methods: rows(dimMethod), Protocols: rows(dimProtocol), TLS: rows(dimTLS),
-		Status: rows(dimStatus),
+		Status: rows(dimStatus), Crawlers: rows(dimCrawler),
 	}
 	if !settings.GeoEnabled {
 		panels.Countries = []RowDTO{}
@@ -699,7 +981,8 @@ func (s *Service) geoDTO(settings *Settings) GeoDTO {
 }
 
 // sourceDTOs lists the canonical sources: those seen within
-// sourceListWindow or with requests in the range, busiest first.
+// sourceListWindow or with requests in the range, busiest first. Without
+// perSource (the settings) it lists merged ones too, to unmerge them.
 func (s *Service) sourceDTOs(view *sourceView, perSource map[string]*totalsAgg, hosts map[string]map[string]int64,
 	now time.Time) []SourceDTO {
 	var total int64
@@ -708,7 +991,7 @@ func (s *Service) sourceDTOs(view *sourceView, perSource map[string]*totalsAgg, 
 	}
 	result := []SourceDTO{}
 	for key, source := range view.byKey {
-		if view.canonical[key] != key {
+		if perSource != nil && view.canonical[key] != key {
 			continue
 		}
 		stats := perSource[key]
@@ -728,14 +1011,16 @@ func (s *Service) sourceDTOs(view *sourceView, perSource map[string]*totalsAgg, 
 			if total > 0 {
 				dto.Share = float64(stats.requests) / float64(total)
 			}
+			dto.HasBytes = stats.with[withBytes] > 0
 			dto.HasReferrer = stats.with[withReferer] > 0
 			dto.HasUserAgent = stats.with[withUA] > 0
 			dto.HasDuration = stats.with[withDuration] > 0
 			dto.HasTLS = stats.with[withTLS] > 0
 			if stats.format != "" {
-				format := decodeFormat(stats.format)
-				dto.Format, dto.Fields = format.Dialect, format.Fields
+				format := decodeFormat(stats.formatText())
+				dto.Format, dto.Fields, dto.AllFields = format.Dialect, format.Fields, format.used()
 				dto.Kind = kindOf(source, format.Dialect)
+				dto.PrivateClients = format.Private
 			}
 		}
 		dto.Hosts = topHosts(hosts[key], 10)
@@ -751,25 +1036,52 @@ func (s *Service) sourceDTOs(view *sourceView, perSource map[string]*totalsAgg, 
 }
 
 func sourceDTO(source *Source, view *sourceView) SourceDTO {
-	var identity sourceIdentity
-	_ = json.Unmarshal(source.Identity, &identity)
+	identity, attributes := identityOf(source)
 	format := decodeFormat(source.Format)
-	attributes := make([]AttributeDTO, 0, len(identity.Attributes))
-	for _, pair := range identity.Attributes {
-		attributes = append(attributes, AttributeDTO{Name: pair[0], Value: pair[1]})
-	}
 	dto := SourceDTO{
-		Key: source.SourceKey, Name: displayName(source), DefaultName: identity.Name, IdentifiedBy: source.IdentifiedBy,
-		Identity: attributes, Kind: kindOf(source, format.Dialect), Format: format.Dialect, Fields: format.Fields,
-		Where: whereOf(identity), Hosts: []string{}, MergedFrom: append([]string{}, view.children[source.SourceKey]...),
-		FirstSeen: source.FirstSeen.UTC(), LastSeen: source.LastSeen.UTC(),
-		HasReferrer: format.Fields[fieldReferer] != "", HasUserAgent: format.Fields[fieldUA] != "",
-		HasDuration: format.Fields[fieldDuration] != "", HasTLS: format.Fields[fieldTLS] != "",
+		Key:            source.SourceKey,
+		Name:           displayName(source),
+		DefaultName:    identity.Name,
+		IdentifiedBy:   source.IdentifiedBy,
+		Identity:       attributes,
+		Kind:           kindOf(source, format.Dialect),
+		Format:         format.Dialect,
+		Fields:         format.Fields,
+		AllFields:      format.used(),
+		Merged:         []MergedSourceDTO{},
+		Where:          whereOf(identity),
+		Hosts:          []string{},
+		MergedFrom:     append([]string{}, view.children[source.SourceKey]...),
+		FirstSeen:      source.FirstSeen.UTC(),
+		LastSeen:       source.LastSeen.UTC(),
+		HasBytes:       format.Fields[fieldBytes] != "",
+		HasReferrer:    format.Fields[fieldReferer] != "",
+		HasUserAgent:   format.Fields[fieldUA] != "",
+		HasDuration:    format.Fields[fieldDuration] != "",
+		HasTLS:         format.Fields[fieldTLS] != "",
+		PrivateClients: format.Private,
+		CountInTotals:  source.CountInTotals,
+	}
+	for _, key := range view.children[source.SourceKey] {
+		child := view.byKey[key]
+		_, childAttributes := identityOf(child)
+		dto.Merged = append(dto.Merged, MergedSourceDTO{Key: key, IdentifiedBy: child.IdentifiedBy,
+			Identity: childAttributes})
 	}
 	if source.MergedInto != nil {
 		dto.MergedInto = *source.MergedInto
 	}
 	return dto
+}
+
+func identityOf(source *Source) (sourceIdentity, []AttributeDTO) {
+	var identity sourceIdentity
+	_ = json.Unmarshal(source.Identity, &identity)
+	attributes := make([]AttributeDTO, 0, len(identity.Attributes))
+	for _, pair := range identity.Attributes {
+		attributes = append(attributes, AttributeDTO{Name: pair[0], Value: pair[1]})
+	}
+	return identity, attributes
 }
 
 func newSourceView(sources []Source) *sourceView {
@@ -799,13 +1111,21 @@ func (v *sourceView) canonicalOf(key string) string {
 	return key
 }
 
-// selection resolves requested canonical keys (empty: all) to themselves
-// and every raw key that counts as them.
+// selection resolves requested canonical keys to themselves and every raw
+// key that counts as them. Empty means every source counted in totals (all
+// of them when none is); a merged source goes where its target goes.
 func (v *sourceView) selection(requested []string) (selected, raw []string) {
 	want := map[string]bool{}
 	for _, key := range requested {
 		if key = strings.TrimSpace(key); key != "" {
 			want[v.canonicalOf(key)] = true
+		}
+	}
+	if len(want) == 0 {
+		for key, source := range v.byKey {
+			if v.canonical[key] == key && source.CountInTotals {
+				want[key] = true
+			}
 		}
 	}
 	raw = []string{}
@@ -855,10 +1175,14 @@ func rekey(result *rollup) *rollup {
 
 func totalsDTO(agg *totalsAgg, view *sourceView, rawSelected []string, perSource map[string]*totalsAgg) TotalsDTO {
 	dto := TotalsDTO{Requests: agg.requests, Failed: agg.s4 + agg.s5, NotFound: agg.notFound, Bytes: agg.bytes,
-		BotRequests: agg.bots, DurationSources: []string{}}
+		BytesKnown: agg.with[withBytes] > 0, BotRequests: agg.bots, DurationSources: []string{}}
 	if agg.with[withClient] > 0 {
 		visitors := agg.visitors.Estimate()
 		dto.Visitors = &visitors
+	}
+	if !agg.viewsUnknown {
+		views := agg.pageViews
+		dto.PageViews = &views
 	}
 	if p95, ok := percentile(agg.hist, 0.95); ok {
 		dto.P95Ms = &p95
@@ -875,9 +1199,9 @@ func totalsDTO(agg *totalsAgg, view *sourceView, rawSelected []string, perSource
 	return dto
 }
 
-func seriesDTO(series map[time.Time]*totalsAgg, plan *rangePlan, now time.Time) []BucketDTO {
+func seriesDTO(series map[time.Time]*totalsAgg, plan *rangePlan) []BucketDTO {
 	result := []BucketDTO{}
-	for start := plan.from.Truncate(plan.bucket); start.Before(now); start = start.Add(plan.bucket) {
+	for start := plan.from.Truncate(plan.bucket); start.Before(plan.end); start = start.Add(plan.bucket) {
 		agg := series[start]
 		bucket := BucketDTO{Start: start, Live: !plan.short && start.Add(plan.bucket).After(plan.liveFrom)}
 		if agg != nil {
@@ -1005,9 +1329,11 @@ func percentile(hist []int64, q float64) (float64, bool) {
 func schemaDTO() []SchemaFieldDTO {
 	result := make([]SchemaFieldDTO, 0, len(accessFields))
 	for _, field := range accessFields {
-		aliases := make([]string, len(field.aliases))
-		for i, alias := range field.aliases {
-			aliases[i] = alias.name
+		var aliases []string
+		for _, alias := range field.inBody() {
+			if !slices.Contains(aliases, alias.name) {
+				aliases = append(aliases, alias.name)
+			}
 		}
 		result = append(result, SchemaFieldDTO{Name: field.name, Label: field.label, Aliases: aliases})
 	}
@@ -1031,7 +1357,7 @@ func kindOf(source *Source, dialect string) string {
 		}
 	}
 	switch dialect {
-	case "JSON (Envoy)":
+	case "JSON (Envoy)", "Envoy (text)":
 		return "Envoy"
 	case "JSON (Traefik)":
 		return "Traefik"

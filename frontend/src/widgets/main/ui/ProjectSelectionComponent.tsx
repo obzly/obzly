@@ -73,7 +73,7 @@ export const ProjectSelectionComponent = ({
   }
 
   return (
-    <div className="my-1 w-[250px] select-none" ref={dropdownRef}>
+    <div className="my-1 w-[250px] select-none max-[560px]:w-44" ref={dropdownRef}>
       <div className="mb-1 text-xs text-gray-400 dark:text-gray-400" style={{ lineHeight: 0.7 }}>
         Selected project
       </div>

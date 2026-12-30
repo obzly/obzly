@@ -50,6 +50,9 @@ func (s *LogQueryService) countPatternChanges(
 	if request.Current.To.After(time.Now().UTC().Add(-patternChangeCountLiveFor)) {
 		ttl = patternChangeCountLiveTTL
 	}
+	if response.Incomplete {
+		ttl = insightIncompleteTTL
+	}
 	if encoded, err := json.Marshal(response); err == nil {
 		if err := s.cache.Do(ctx, s.cache.B().Set().Key(key).Value(string(encoded)).
 			Ex(ttl).Build()).Error(); err != nil {
@@ -57,6 +60,49 @@ func (s *LogQueryService) countPatternChanges(
 		}
 	}
 	return response, nil
+}
+
+// markUsualChanges marks the listed patterns that change like this at this
+// time on other days too; not for a search that reads raw logs, which would
+// take several times as long. The list is complete without it.
+func (s *LogQueryService) markUsualChanges(
+	ctx context.Context,
+	projectID uuid.UUID,
+	request *logs_core.PatternChangesRequestDTO,
+	response *logs_core.PatternChangesResponseDTO,
+) {
+	if !response.FromCounts || len(response.Changes) == 0 || request.Current.From == nil ||
+		request.Baseline.From == nil {
+		return
+	}
+	repository := logs_core.GetLogCoreRepository()
+	usual, err := func() (map[string]bool, error) {
+		first, err := repository.FirstLogTime(projectID)
+		if err != nil {
+			return nil, err
+		}
+		window := logs_core.CountWindowDTO{From: *request.Current.From, To: *request.Current.To}
+		scale, _ := logs_core.BaselineScale(window,
+			logs_core.CountWindowDTO{From: *request.Baseline.From, To: *request.Baseline.To}, first)
+		patterns := make([]logs_core.UsualPattern, len(response.Changes))
+		for i, change := range response.Changes {
+			patterns[i] = logs_core.UsualPattern{
+				Hash: change.Hash, Sample: change.Sample, Current: change.Current,
+				Dropped:  change.Change == logs_core.PatternChangeDrop,
+				Expected: logs_core.PatternComparison{Scale: scale}.Expected(change.Baseline),
+			}
+		}
+		return logs_core.UsualPatternsOf(ctx, repository, projectID, &logs_core.UsualPatternsRequest{
+			Query: request.Query, Window: window, Patterns: patterns, ScanBudget: request.ScanBudget,
+		})
+	}()
+	if err != nil {
+		s.logger.Debug("failed to check changed patterns on other days", slog.String("error", err.Error()))
+		return
+	}
+	for i := range response.Changes {
+		response.Changes[i].Usual = usual[response.Changes[i].Hash]
+	}
 }
 
 // wholeMinutes cuts a range to whole minutes ([from's minute, to's minute)), so counts

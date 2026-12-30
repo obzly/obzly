@@ -54,7 +54,7 @@ type costBudgetsArgs struct {
 
 type costRecommendationsArgs struct {
 	cloudProjectArgs
-	Status string `json:"status,omitempty" jsonschema:"open (default), planned, done, dismissed or all"`
+	Status string `json:"status,omitempty" jsonschema:"open (default: not started), planned, done, dismissed or all"`
 	Kind   string `json:"kind,omitempty"   jsonschema:"rightsizing, idle, modernize or storage; omit for all"`
 	Limit  int    `json:"limit,omitempty"  jsonschema:"Max recommendations, largest savings first (default 50, max 200)"`
 	Cursor string `json:"cursor,omitempty" jsonschema:"nextCursor from the previous page (same other arguments)"`
@@ -73,6 +73,7 @@ type postureFindingsArgs struct {
 func (t *toolSet) registerCloud(server *mcp.Server, add func(name, description string) *mcp.Tool) {
 	mcp.AddTool(server, add("cost_summary",
 		"Cloud cost per currency: month to date, forecast, last month, the last 90 days and open anomalies. "+
+			"For month over month use compared: monthToDate often misses the latest days. "+
 			"Amounts are never summed across currencies."+cloudDataNote),
 		wrap("cost_summary", untrusted(t.costSummary)))
 	mcp.AddTool(server, add("cost_explore",
@@ -83,7 +84,8 @@ func (t *toolSet) registerCloud(server *mcp.Server, add func(name, description s
 		"Days whose cost for a service or account was far from the usual for that weekday."+cloudDataNote),
 		wrap("cost_anomalies", untrusted(t.costAnomalies)))
 	mcp.AddTool(server, add("cost_budgets",
-		"A project's monthly cost budgets with this month's spend and projection."+namesNote),
+		"A project's monthly cost budgets with this month's spend and projection. Coverage none means the "+
+			"spend isn't known, not that it is zero."+namesNote),
 		wrap("cost_budgets", untrusted(t.costBudgets)))
 	mcp.AddTool(server, add("cost_recommendations",
 		"Savings recommendations (rightsizing, idle, modernize, storage) with their status and expected savings, "+

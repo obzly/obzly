@@ -133,7 +133,7 @@ func Test_EvaluateBatch_LogCountRulesSharingAWindow_OneScanSameStates(t *testing
 
 	batches := evalBatches(batched)
 	require.Len(t, batches, 1)
-	f.evaluator.evaluateBatch(context.Background(), batches[0])
+	f.evaluator.evaluateBatch(context.Background(), batches[0], readPlan{})
 	require.Equal(t, int64(1), scans.counts.Load())
 	require.Zero(t, scans.aggregations.Load())
 
@@ -173,7 +173,7 @@ func Test_EvaluateBatch_OneRuleTooComplex_OthersStillEvaluated(t *testing.T) {
 	good := f.logsRule(t, condition("level", "error"), 3)
 	bad := f.logsRule(t, deep, 3)
 
-	f.evaluator.evaluateBatch(context.Background(), []*AlertRule{good, bad})
+	f.evaluator.evaluateBatch(context.Background(), []*AlertRule{good, bad}, readPlan{})
 
 	state, value := f.stateOf(t, good)
 	require.Equal(t, StateFiring, state)
@@ -262,7 +262,7 @@ func Test_Advance_ManySeries_FewStatements(t *testing.T) {
 		counter := &statementCounter{Interface: gorm_logger.Discard}
 		db := storage.GetDb().Session(&gorm.Session{Logger: counter})
 		require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
-			return f.evaluator.advance(tx, rule, samples, f.clock)
+			return f.evaluator.advance(tx, rule, samples, f.clock, f.clock)
 		}))
 		return counter.statements.Load()
 	}

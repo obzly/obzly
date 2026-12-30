@@ -17,8 +17,8 @@ import {
   HEALTH_COLOR,
   HEALTH_LABEL,
   KIND_LABEL,
-  STATE_LABEL,
   assetUid,
+  describeChange,
   kindLabel,
   since,
 } from '../lib/assets';
@@ -156,7 +156,8 @@ export const OverviewComponent = ({
                     {row && row.critical > 0 && <Count health="critical" value={row.critical} />}
                     {row && row.warning > 0 && <Count health="warning" value={row.warning} />}
                     {row && row.inactive > 0 && <Count health="inactive" value={row.inactive} />}
-                    {(!row || row.critical + row.warning + row.inactive === 0) && 'All healthy'}
+                    {row && row.unknown > 0 && <Count health="unknown" value={row.unknown} />}
+                    {total === 0 ? 'None found' : row && row.healthy === total && 'All healthy'}
                   </span>
                 </span>
               }
@@ -282,7 +283,10 @@ export const OverviewComponent = ({
                     <span className="min-w-0">
                       <b className="font-mono text-[13px] font-semibold">{change.assetName}</b>{' '}
                       <span className="text-gray-500 dark:text-gray-400">
-                        {KIND_LABEL[change.kind].toLowerCase()} · {describeChange(change)}
+                        {KIND_LABEL[change.kind].toLowerCase()} ·{' '}
+                        {change.change === 'new'
+                          ? `new${change.detail ? ` ${change.detail}` : ''}`
+                          : describeChange(change)}
                       </span>
                     </span>
                     <span className="text-xs text-gray-500 tabular-nums dark:text-gray-400">
@@ -512,15 +516,4 @@ const changeHealth = (change: SiteChange): AssetHealth => {
   if (change.to === 'terminated') return 'inactive';
   if (change.to === 'not_reporting') return 'critical';
   return 'unknown';
-};
-
-const describeChange = (change: SiteChange) => {
-  switch (change.change) {
-    case 'new':
-      return `new${change.detail ? ` ${change.detail}` : ''}`;
-    case 'state':
-      return `${STATE_LABEL[change.from as keyof typeof STATE_LABEL] ?? change.from} → ${STATE_LABEL[change.to as keyof typeof STATE_LABEL] ?? change.to}`;
-    case 'health':
-      return `${HEALTH_LABEL[change.to as AssetHealth] ?? change.to}${change.detail ? `: ${change.detail}` : ''}`;
-  }
 };

@@ -79,7 +79,7 @@ describe('buildKubernetesOtelConfig', () => {
       /file_storage\/queue:\n {8}directory: \/var\/lib\/otelcol\/file_storage\/queue-kubernetes\n {8}create_directory: true/,
     );
     expect(daemonSet).toMatch(
-      /sending_queue:\n {10}storage: file_storage\/queue\n {10}sizer: bytes\n {10}queue_size: 1073741824\n {10}block_on_overflow: true\n {8}retry_on_failure:\n {10}max_elapsed_time: 0s/,
+      /sending_queue:\n {10}storage: file_storage\/queue\n {10}sizer: bytes\n {10}queue_size: 1073741824\n {10}block_on_overflow: true\n(?: {10}.*\n)* {8}retry_on_failure:\n {10}max_elapsed_time: 0s/,
     );
     // Without it file_log drops the lines memory_limiter refuses.
     expect(daemonSet).toMatch(
@@ -295,6 +295,7 @@ describe('buildKubernetesOtelConfig', () => {
       'no-cluster-agent': { clusterAgent: false },
       'limit-utilization': { limitUtilization: true },
       'karpenter-priority': { taintedNodes: 'removing' as const, priorityClass: true },
+      'line-by-line': { joinStackTraces: false },
       'all-nodes': { taintedNodes: 'all' as const, hostNetwork: true },
     };
     for (const [name, options] of Object.entries(shapes)) {

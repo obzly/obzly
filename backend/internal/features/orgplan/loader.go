@@ -15,6 +15,7 @@ import (
 
 	"obzly/internal/config"
 	"obzly/internal/storage"
+	"obzly/internal/util/recovery"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -74,12 +75,14 @@ func Start(ctx context.Context, log *slog.Logger) {
 			log.Warn("Failed to load the cached organization plan", "error", err)
 		}
 		go every(ctx, siteRefreshInterval, func() {
+			defer recovery.Log(log, "org-plan")
 			if err := RefreshFromControlPlane(ctx, env, time.Now().UTC()); err != nil {
 				logStale(log, err)
 			}
 		})
 	default:
 		go every(ctx, localRefreshInterval, func() {
+			defer recovery.Log(log, "org-plan")
 			if err := RefreshLocal(); err != nil {
 				log.Warn("Failed to load the organization plan", "error", err)
 			}

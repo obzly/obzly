@@ -20,6 +20,7 @@ import (
 
 	"obzly/internal/config"
 	"obzly/internal/storage"
+	"obzly/internal/util/recovery"
 )
 
 const (
@@ -80,7 +81,8 @@ func Start(ctx context.Context, log *slog.Logger) {
 			ticker := time.NewTicker(refreshInterval)
 			defer ticker.Stop()
 			for {
-				if err := Refresh(ctx, env); err != nil && !errors.Is(err, ErrNotPublished) {
+				err := recovery.Error(log, "shared-config", func() error { return Refresh(ctx, env) })
+				if err != nil && !errors.Is(err, ErrNotPublished) {
 					log.Warn(
 						"Failed to refresh notification channels and email settings from the control plane; keeping the last ones",
 						"error",

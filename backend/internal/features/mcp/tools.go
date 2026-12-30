@@ -135,7 +135,7 @@ type logContextArgs struct {
 type logsSQLArgs struct {
 	projectArgs
 	windowArgs
-	SQL string `json:"sql" jsonschema:"One DuckDB SELECT (WITH ... SELECT is fine; no comments) over table logs(timestamp, level, message, client_ip, trace_id, span_id, fields), already limited to the project and window. timestamp is UTC without a zone: compare with now() AT TIME ZONE 'UTC' - INTERVAL 1 HOUR or '2026-12-29 10:00:00', bucket with time_bucket(INTERVAL '5 minutes', timestamp). level is lowercase: error, warn, info, debug, fatal. Custom fields are JSON text in fields under underscore names (see log_fields; an unknown name gives NULL): json_extract_string(fields, '$.service_name'); numbers: TRY_CAST(json_extract_string(fields, '$.duration_ms') AS DOUBLE). Put (fields->>'service_name') in parentheses. Double-quote an alias that is an SQL word (\"end\", \"window\"). Up to 200 rows are returned; add ORDER BY and LIMIT."`
+	SQL string `json:"sql" jsonschema:"One DuckDB SELECT (WITH ... SELECT is fine; no comments) over table logs(timestamp, level, message, client_ip, trace_id, span_id, fields), already limited to the project and window. timestamp is UTC without a zone: compare with now() - INTERVAL 1 HOUR or '2026-12-29 10:00:00', bucket with time_bucket(INTERVAL '5 minutes', timestamp). level is lowercase: error, warn, info, debug, fatal. Custom fields are JSON text in fields under underscore names (see log_fields; an unknown name gives NULL): json_extract_string(fields, '$.service_name'); numbers: TRY_CAST(json_extract_string(fields, '$.duration_ms') AS DOUBLE). Put (fields->>'service_name') in parentheses. Double-quote an alias that is an SQL word (\"end\", \"window\"). Up to 200 rows are returned; add ORDER BY and LIMIT."`
 }
 
 type patternsArgs struct {
@@ -332,7 +332,8 @@ func (t *toolSet) register(server *mcp.Server) {
 		wrap("query_logs_sql", untrusted(t.queryLogsSQL)))
 	mcp.AddTool(server, add("log_patterns",
 		"Most frequent message patterns (templates with variable parts masked) among matching logs. "+
-			"Filter on one with pattern_hash=<hash>. Window: default 1h, at most 31 days."+jobNote+untrustedNote),
+			"Filter on one with pattern_hash=<hash>. Window: default 1h, at most 31 days. It reads every log: for "+
+			"more than a few hours use log_pattern_trends."+jobNote+untrustedNote),
 		wrap("log_patterns", untrusted(t.logPatterns)))
 	mcp.AddTool(server, add("log_fields",
 		"Fields available for filtering logs in a project, with their types. Filter by name."+paged+untrustedNote),

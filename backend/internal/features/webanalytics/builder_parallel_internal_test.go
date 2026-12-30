@@ -72,5 +72,6 @@ func Test_BuildProjects_WhenAProjectIsBusy_BuildsItAloneWithAllTheMemory(t *test
 func parallelTestBuilder(reads logs_core.LogRepository) *Builder {
 	now := func() time.Time { return time.Now().UTC() }
 	return &Builder{repo, func() logs_core.LogRepository { return reads },
-		geoip.NewCountryDB(func() string { return "" }, slog.Default()), slog.Default(), now, newSharedSplitMemory(nil)}
+		geoip.NewCountryDB(func() string { return "" }, slog.Default()), slog.Default(), now, newSharedSplitMemory(nil),
+		nil, newHourRetries(nil), nil, time.Time{}}
 }

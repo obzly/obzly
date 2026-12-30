@@ -12,6 +12,7 @@ import (
 	"obzly/internal/cache"
 	"obzly/internal/config"
 	"obzly/internal/util/leaderlock"
+	"obzly/internal/util/recovery"
 
 	"github.com/google/uuid"
 )
@@ -75,7 +76,8 @@ func (b *Builder) BuildAll(ctx context.Context) error {
 		wg.Go(func() {
 			for projectID := range work {
 				projectCtx, cancel := context.WithTimeout(ctx, projectTimeout)
-				if err := b.Build(projectCtx, projectID); err != nil {
+				err := recovery.Error(b.log, "inventory", func() error { return b.Build(projectCtx, projectID) })
+				if err != nil {
 					b.log.Warn("inventory build failed for project", "projectId", projectID, "error", err)
 				}
 				cancel()
@@ -110,7 +112,9 @@ func (b *Builder) Build(ctx context.Context, projectID uuid.UUID) error {
 	if len(existing) == 0 && len(snap.series) == 0 && len(snap.services) == 0 {
 		return nil
 	}
-	assets, changes, stale := reconcile(projectID, existing, observe(snap), snap.alerts, now, retention())
+	snap.stored = existing
+	assets, changes, stale := reconcile(projectID, existing, observe(snap), snap.alerts, cloudReadsOf(snap.values),
+		now, retention())
 	limit := config.GetEnv().InventoryMaxAssetsPerProject
 	if len(assets) > limit {
 		b.log.Warn("inventory: project has more assets than INVENTORY_MAX_ASSETS_PER_PROJECT; "+

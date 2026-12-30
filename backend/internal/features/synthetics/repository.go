@@ -106,7 +106,10 @@ func (r *repository) configVersion() (string, error) {
 			FROM synthetic_checks),
 		(SELECT count(*) || ':' || coalesce(max(updated_at)::text, '') FROM synthetic_destinations),
 		(SELECT count(*) || ':' || coalesce(sum(version), 0) || ':' || coalesce(max(created_at)::text, '')
-			FROM cloud_connections))`).Scan(&marker).Error
+			FROM cloud_connections),
+		(SELECT count(*) || ':' || coalesce(max(retired_at)::text, '') FROM cloud_posture_retirements),
+		(SELECT count(*) || ':' || coalesce(max(retired_at)::text, '') FROM cloud_cost_retirements))`).
+		Scan(&marker).Error
 	return marker, err
 }
 

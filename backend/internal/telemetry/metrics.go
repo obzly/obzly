@@ -505,6 +505,13 @@ var (
 		Help:      "Result bytes this executor sent to coordinators over gRPC.",
 	})
 
+	AlertEvaluations = factory.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "alert_evaluations_total",
+		Help: "Alert rule evaluations by how rows were read: stored (segments), tail (also rows still in the brokers), " +
+			"behind (as of a time over a minute ago), postponed (not evaluated yet, as rows could not be read).",
+	}, []string{"read"})
+
 	LeaderTaskRuns = factory.NewCounterVec(prometheus.CounterOpts{
 		Namespace: namespace,
 		Name:      "leader_task_runs_total",

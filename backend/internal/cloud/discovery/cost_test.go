@@ -158,10 +158,185 @@ func Test_CollectCost_AWSBillingScope_ReadsEachLinkedAccount_AndForecasts(t *tes
 	)
 	require.Equal(t, 4, result.Scan.Cost.Requests, "the accounts, one read per account, the forecast")
 
-	// The next refresh rereads only the last days.
+	require.Equal(t, "2026-11-06", batch.FinalThrough, "the day before the first one AWS calls estimated")
+
+	// Later refreshes of the day reread only the last days, and leave what is final alone.
 	result = CollectCost(context.Background(), awsCostConnection(spec.CostScopeBilling, spec.CostSourceAPI, nil),
-		CostState{APIBackfilled: true}, Options{AWSEndpoint: server.URL}, costNow)
+		recorded(CostState{}, result), Options{AWSEndpoint: server.URL}, costNow.Add(6*time.Hour))
 	require.Equal(t, "2026-11-04", result.Deliveries[0].Batch.From)
+	require.Empty(t, result.Deliveries[0].Batch.FinalThrough)
+}
+
+func Test_CollectCost_APIAfterAnOutage_GoesOnFromTheLastDayThatArrived(t *testing.T) {
+	isolateAWS(t)
+	fake := newFakeCostExplorer(t)
+	server := httptest.NewServer(fake)
+	defer server.Close()
+	connection := awsCostConnection(spec.CostScopeAccount, spec.CostSourceAPI, nil)
+	before := time.Date(2026, 11, 9, 0, 0, 0, 0, time.UTC)
+	state := CostState{APIBackfilled: true, APIThrough: "2026-11-09", ClosedMonth: "2026-12"}
+
+	result := CollectCost(context.Background(), connection, state, Options{AWSEndpoint: server.URL},
+		before.AddDate(0, 0, 45))
+	require.Equal(t, "2026-11-07", result.Deliveries[0].Batch.From, "its last two days weren't complete")
+	require.Equal(t, "2026-12-24", result.Deliveries[0].Batch.To)
+
+	result = CollectCost(context.Background(), connection, state, Options{AWSEndpoint: server.URL},
+		before.AddDate(0, 0, 200))
+	require.Equal(t, before.AddDate(0, 0, 110).Format(dayLayout), result.Deliveries[0].Batch.From,
+		"never more than the first read")
+}
+
+func Test_CollectCost_API_RereadsAMonthOnceADay_UntilAWSClosesIt(t *testing.T) {
+	isolateAWS(t)
+	fake := newFakeCostExplorer(t)
+	fake.days, fake.estimatedFrom = []string{"2026-11-01", "2026-11-15", "2026-12-02"}, "2026-11-01"
+	server := httptest.NewServer(fake)
+	defer server.Close()
+	connection := awsCostConnection(spec.CostScopeAccount, spec.CostSourceAPI, nil)
+	refresh := func(state CostState, now time.Time) (spec.CostBatch, CostState) {
+		result := CollectCost(context.Background(), connection, state, Options{AWSEndpoint: server.URL}, now)
+		require.Len(t, result.Deliveries, 1)
+		return result.Deliveries[0].Batch, recorded(state, result)
+	}
+	december := time.Date(2026, 12, 3, 8, 0, 0, 0, time.UTC)
+
+	batch, state := refresh(CostState{APIBackfilled: true, APIThrough: "2026-12-02", ClosedMonth: "2026-10"}, december)
+	require.Equal(t, "2026-11-01", batch.From, "taxes and support fees are booked on the first")
+	require.Equal(t, "2026-10-31", batch.FinalThrough)
+
+	batch, state = refresh(state, december.Add(12*time.Hour))
+	require.Equal(t, "2026-11-28", batch.From, "once a day is enough")
+
+	fake.estimatedFrom = "2026-12-01"
+	batch, state = refresh(state, december.AddDate(0, 0, 4))
+	require.Equal(t, "2026-11-01", batch.From)
+	require.Equal(t, "2026-12-01", batch.FinalThrough)
+	require.Equal(t, "2026-11", state.ClosedMonth)
+
+	batch, _ = refresh(state, december.AddDate(0, 0, 12))
+	require.Equal(t, "2026-12-01", batch.From, "November is closed")
+}
+
+func Test_CollectCost_APIAfterALongOutage_ReadsMonthsThatClosedMeanwhileFromTheirFirstDay(t *testing.T) {
+	isolateAWS(t)
+	server := httptest.NewServer(newFakeCostExplorer(t))
+	defer server.Close()
+	state := CostState{APIBackfilled: true, APIThrough: "2026-10-20", ClosedMonth: "2026-09"}
+
+	result := CollectCost(context.Background(), awsCostConnection(spec.CostScopeAccount, spec.CostSourceAPI, nil),
+		state, Options{AWSEndpoint: server.URL}, time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC))
+
+	require.Equal(t, "2026-10-01", result.Deliveries[0].Batch.From, "October's first day held its open fees")
+}
+
+func Test_CollectCost_Export_LastMonthIsntFinalInTheFirstDaysOfTheNext(t *testing.T) {
+	isolateAWS(t)
+	fake := newFakeCostExplorer(t)
+	fake.objects = map[string]string{
+		"focus/obzly/data/BILLING_PERIOD=2026-10/obzly-00001.csv": "ChargePeriodStart,SubAccountId,ServiceName," +
+			"BillingCurrency,BilledCost,EffectiveCost\n2026-10-31T00:00:00Z,123456789012,Amazon EC2,USD,1,1\n",
+	}
+	server := httptest.NewServer(fake)
+	defer server.Close()
+	export := &spec.CostExport{Bucket: "contoso-billing-exports", Region: "us-east-1", Prefix: "focus"}
+
+	for day, final := range map[int]string{4: "2026-09-30", 6: "2026-11-03"} {
+		result := CollectCost(context.Background(),
+			awsCostConnection(spec.CostScopeAccount, spec.CostSourceExport, export), CostState{},
+			Options{AWSEndpoint: server.URL}, time.Date(2026, 11, day, 8, 0, 0, 0, time.UTC))
+		require.Equal(t, final, result.Deliveries[0].Batch.FinalThrough)
+		require.Equal(t, min(final, "2026-10-31"), result.Scan.Cost.FinalThrough)
+	}
+}
+
+func Test_CollectCost_AccountScope_LeavesOtherAccountsOfThePayersExportOut(t *testing.T) {
+	isolateAWS(t)
+	fake := newFakeCostExplorer(t)
+	fake.objects = map[string]string{
+		"focus/obzly/data/BILLING_PERIOD=2026-11/obzly-00001.csv": "ChargePeriodStart,BillingAccountId,SubAccountId," +
+			"ServiceName,BillingCurrency,BilledCost,EffectiveCost\n" +
+			"2026-11-08T00:00:00Z,123456789012,123456789012,Amazon EC2,USD,2,2\n" +
+			"2026-11-08T00:00:00Z,123456789012,,AWS Support,USD,3,3\n" +
+			"2026-11-08T00:00:00Z,123456789012,222222222222,Amazon EC2,USD,100,100\n",
+	}
+	server := httptest.NewServer(fake)
+	defer server.Close()
+	export := &spec.CostExport{Bucket: "contoso-billing-exports", Region: "us-east-1", Prefix: "focus"}
+
+	result := CollectCost(context.Background(), awsCostConnection(spec.CostScopeAccount, spec.CostSourceExport, export),
+		CostState{}, Options{AWSEndpoint: server.URL}, costNow)
+	require.Equal(t, int64(5_000_000), billed(result.Deliveries[0].Batch.Rows))
+	require.Equal(t, 1, result.Scan.Cost.OtherAccounts)
+
+	result = CollectCost(context.Background(), awsCostConnection(spec.CostScopeBilling, spec.CostSourceExport, export),
+		CostState{}, Options{AWSEndpoint: server.URL}, costNow)
+	require.Equal(t, int64(105_000_000), billed(result.Deliveries[0].Batch.Rows))
+	require.Zero(t, result.Scan.Cost.OtherAccounts)
+}
+
+func Test_CollectCost_ExportLineOfAnotherMonth_IsBookedInsideItsBill(t *testing.T) {
+	isolateAWS(t)
+	fake := newFakeCostExplorer(t)
+	header := "ChargePeriodStart,SubAccountId,ServiceName,BillingCurrency,BilledCost,EffectiveCost\n"
+	fake.objects = map[string]string{
+		"focus/obzly/data/BILLING_PERIOD=2026-09/obzly-00001.csv": header +
+			"2026-09-12T00:00:00Z,123456789012,Amazon EC2,USD,1,1\n",
+		"focus/obzly/data/BILLING_PERIOD=2026-10/obzly-00001.csv": header +
+			"2026-09-30T00:00:00Z,123456789012,Amazon EC2,USD,4,4\n" +
+			"2026-10-01T00:00:00Z,123456789012,Amazon EC2,USD,2,2\n" +
+			"2026-11-02T00:00:00Z,123456789012,AWS Support,USD,8,8\n",
+	}
+	server := httptest.NewServer(fake)
+	defer server.Close()
+	export := &spec.CostExport{Bucket: "contoso-billing-exports", Region: "us-east-1", Prefix: "focus"}
+
+	result := CollectCost(context.Background(), awsCostConnection(spec.CostScopeAccount, spec.CostSourceExport, export),
+		CostState{}, Options{AWSEndpoint: server.URL}, costNow)
+
+	october := result.Deliveries[0].Batch
+	require.Equal(t, "2026-10-01", october.From)
+	require.Len(t, october.Rows, 2)
+	require.Equal(t, "2026-10-01", october.Rows[0].Day)
+	require.Equal(t, int64(6_000_000), october.Rows[0].BilledMicros)
+	require.Equal(t, "2026-10-31", october.Rows[1].Day)
+	require.Equal(t, 2, result.Scan.Cost.MovedLines)
+	require.Equal(t, map[string]int64{"USD": 12_000_000}, result.Scan.Cost.MovedMicros)
+	require.Equal(t, "2026-09-12", result.Deliveries[1].Batch.From, "the export starts here")
+}
+
+func Test_CostState_OfAnEarlierVersion_IsReadAgain_NewTagsOnlyTheExport(t *testing.T) {
+	adviceAt := costNow.AddDate(0, 0, -2)
+	state, again := CostState{Periods: map[string]string{"2026-11": "x"}, APIBackfilled: true, AdviceAt: adviceAt}.
+		Prepared([]string{"team"})
+	require.True(t, again)
+	require.False(t, state.APIBackfilled)
+	require.Empty(t, state.Periods)
+	require.Equal(t, adviceAt, state.AdviceAt, "recommendations aren't paid for again")
+
+	state.Periods, state.APIBackfilled = map[string]string{"2026-11": "x"}, true
+	_, again = state.Prepared([]string{"team"})
+	require.False(t, again)
+	state, again = state.Prepared([]string{"team", "env"})
+	require.True(t, again)
+	require.Empty(t, state.Periods)
+	require.True(t, state.APIBackfilled, "the API has no tags")
+}
+
+// recorded is the state once the Site has every batch of result.
+func recorded(state CostState, result CostResult) CostState {
+	for _, delivery := range result.Deliveries {
+		delivery.Record(&state)
+	}
+	return state
+}
+
+func billed(rows []spec.CostRow) int64 {
+	total := int64(0)
+	for _, row := range rows {
+		total += row.BilledMicros
+	}
+	return total
 }
 
 func Test_CollectCost_AccountScope_FiltersToItsOwnAccount(t *testing.T) {
@@ -194,7 +369,7 @@ func Test_CollectCost_WithoutCostExplorer_NeedsPermission(t *testing.T) {
 	require.Empty(t, result.Deliveries, "a refresh that read nothing must not clear the days")
 }
 
-func Test_CollectCost_Auto_ReadsChangedExportPeriods_AndTheAPIOnlyAfterTheExport(t *testing.T) {
+func Test_CollectCost_Auto_ReadsChangedExportPeriods_AndTheAPIOnlyOutsideTheExport(t *testing.T) {
 	isolateAWS(t)
 	fake := newFakeCostExplorer(t)
 	fake.objects = map[string]string{
@@ -212,7 +387,7 @@ func Test_CollectCost_Auto_ReadsChangedExportPeriods_AndTheAPIOnlyAfterTheExport
 		CostState{}, Options{AWSEndpoint: server.URL}, costNow)
 
 	require.Equal(t, spec.UseOK, result.Scan.Uses[spec.UseCost].State, result.Scan.Errors)
-	require.Len(t, result.Deliveries, 2, "two export periods; the export reaches yesterday, so no API read")
+	require.Len(t, result.Deliveries, 3, "two export periods and the API before them; the export reaches yesterday")
 	november := result.Deliveries[0]
 	require.Equal(t, "2026-11", november.Period)
 	require.Equal(t, spec.CostSourceExport, november.Batch.Source)
@@ -220,22 +395,31 @@ func Test_CollectCost_Auto_ReadsChangedExportPeriods_AndTheAPIOnlyAfterTheExport
 	require.Equal(t, "2026-11-09", november.Batch.To)
 	require.Equal(t, int64(2_000_000), november.Batch.Rows[0].BilledMicros)
 	require.Equal(t, "2026-10", result.Deliveries[1].Period)
+	require.Equal(t, "2026-10-31", result.Deliveries[1].Batch.From, "the export has nothing before")
 	require.Equal(t, "2026-10-31", result.Deliveries[1].Batch.To)
 	require.Equal(t, "2026-11-08", result.ExportThrough)
-	require.Zero(t, fake.calls["GetCostAndUsage"])
+	require.Equal(t, spec.CostSourceAPI, result.Deliveries[2].Batch.Source)
+	require.Equal(t, "2026-08-11", result.Deliveries[2].Batch.From)
+	require.Equal(t, "2026-10-30", result.Deliveries[2].Batch.To)
+	require.Equal(t, 1, fake.calls["GetCostAndUsage"])
 	require.Nil(t, november.Batch.Forecast)
-	require.NotNil(t, result.Deliveries[1].Batch.Forecast, "the forecast rides on the last batch")
+	require.NotNil(t, result.Deliveries[2].Batch.Forecast, "the forecast rides on the last batch")
 
 	// Unchanged files aren't read again; the forecast still goes out.
-	state := CostState{Periods: map[string]string{}, ExportThrough: result.ExportThrough}
-	for _, delivery := range result.Deliveries {
-		state.Periods[delivery.Period] = delivery.Fingerprint
-	}
+	state := recorded(CostState{}, result)
 	result = CollectCost(context.Background(), awsCostConnection(spec.CostScopeAccount, spec.CostSourceAuto, export),
-		state, Options{AWSEndpoint: server.URL}, costNow)
+		state, Options{AWSEndpoint: server.URL}, costNow.Add(time.Hour))
 	require.Len(t, result.Deliveries, 1)
 	require.Equal(t, "", result.Deliveries[0].Batch.From, "a forecast-only batch clears no days")
 	require.NotNil(t, result.Deliveries[0].Batch.Forecast)
+	require.Equal(t, 1, fake.calls["GetCostAndUsage"])
+
+	// An export that stopped is followed by the API, and nothing before it is asked for again.
+	result = CollectCost(context.Background(), awsCostConnection(spec.CostScopeAccount, spec.CostSourceAuto, export),
+		state, Options{AWSEndpoint: server.URL}, costNow.AddDate(0, 0, 10))
+	last := result.Deliveries[len(result.Deliveries)-1].Batch
+	require.Equal(t, "2026-11-09", last.From)
+	require.Equal(t, "2026-11-19", last.To)
 }
 
 func Test_CollectCost_Azure_QueriesActualAndAmortizedCost(t *testing.T) {
@@ -356,6 +540,10 @@ type fakeCostExplorer struct {
 	accounts []string
 	deny     bool
 	objects  map[string]string
+	// days with cost (three days before the end of what is asked for without them), estimated since
+	// estimatedFrom.
+	days          []string
+	estimatedFrom string
 }
 
 func newFakeCostExplorer(t *testing.T) *fakeCostExplorer {
@@ -428,9 +616,24 @@ func (f *fakeCostExplorer) costExplorer(w http.ResponseWriter, r *http.Request, 
 		if account == "222222222222" {
 			region = "NoRegion"
 		}
-		fmt.Fprintf(w, `{"ResultsByTime":[{"TimePeriod":{"Start":"2026-11-07","End":"2026-11-08"},"Estimated":true,
-			"Groups":[{"Keys":["Amazon EC2","%s"],"Metrics":{"UnblendedCost":{"Amount":"12.5","Unit":"USD"},
-			"AmortizedCost":{"Amount":"10.25","Unit":"USD"}}}]}]}`, region)
+		period := input["TimePeriod"].(map[string]any)
+		start, end := period["Start"].(string), period["End"].(string)
+		days := f.days
+		if days == nil {
+			last, err := time.Parse(dayLayout, end)
+			require.NoError(f.t, err)
+			days = []string{last.AddDate(0, 0, -3).Format(dayLayout)}
+		}
+		var results []string
+		for _, day := range days {
+			if day < start || day >= end {
+				continue
+			}
+			results = append(results, fmt.Sprintf(`{"TimePeriod":{"Start":"%s","End":"%s"},"Estimated":%t,
+				"Groups":[{"Keys":["Amazon EC2","%s"],"Metrics":{"UnblendedCost":{"Amount":"12.5","Unit":"USD"},
+				"AmortizedCost":{"Amount":"10.25","Unit":"USD"}}}]}`, day, day, day >= f.estimatedFrom, region))
+		}
+		fmt.Fprintf(w, `{"ResultsByTime":[%s]}`, strings.Join(results, ","))
 	case "GetCostForecast":
 		fmt.Fprint(w, `{"Total":{"Amount":"345.678","Unit":"USD"},"ForecastResultsByTime":[]}`)
 	default:

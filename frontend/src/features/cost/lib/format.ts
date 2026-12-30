@@ -1,3 +1,5 @@
+import type { ProjectionMethod } from '../../../entity/cost';
+
 const formatters = new Map<string, Intl.NumberFormat>();
 
 const formatter = (currency: string, compact: boolean): Intl.NumberFormat | undefined => {
@@ -34,4 +36,11 @@ export const formatChange = (now: number, before: number): string => {
   if (!before) return '';
   const change = ((now - before) / Math.abs(before)) * 100;
   return `${change >= 0 ? '+' : ''}${change.toFixed(1)}%`;
+};
+
+/** How a month's projection was worked out, in a few words. */
+export const PROJECTION_NOTE: Record<ProjectionMethod, string> = {
+  forecast: 'Month to date plus the providers’ forecast',
+  'run-rate': 'Month to date plus the average of the last complete days',
+  mixed: 'The providers’ forecast, or the last days’ average where there is none',
 };

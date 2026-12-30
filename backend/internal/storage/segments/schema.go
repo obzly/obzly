@@ -49,4 +49,6 @@ type Segment struct {
 	Stats *SegmentStats
 	// Level: LevelFlush for a writer's flush, LevelCompacted once merged.
 	Level int
+	// RepeatedRows are the copies of another row a merge left out.
+	RepeatedRows int64
 }

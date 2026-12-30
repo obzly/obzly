@@ -147,8 +147,10 @@ func (w *Warmer) WarmOnce(ctx context.Context) error {
 	to := w.now().Add(-config.GetEnv().QueryCacheDelay).Truncate(time.Hour)
 	ran := map[string]bool{}
 	for _, dashboard := range dashboards {
+		unset := unsetOnOpen(dashboard.Variables)
 		for _, tab := range dashboard.Tabs {
 			for _, panel := range tab.Panels {
+				panel.Query = WithoutUnsetConditions(panel.Query, unset)
 				for _, request := range warmRequests(panel, to) {
 					if err := ctx.Err(); err != nil {
 						return err
@@ -227,8 +229,10 @@ func (w *Warmer) sharedPanels(ctx context.Context, dashboards []*dashboards_mode
 	var ids []string
 	seen := map[string]bool{}
 	for _, dashboard := range dashboards {
+		unset := unsetOnOpen(dashboard.Variables)
 		for _, tab := range dashboard.Tabs {
 			for _, panel := range tab.Panels {
+				panel.Query = WithoutUnsetConditions(panel.Query, unset)
 				request := sharedWarmRequest(panel, to)
 				if request == nil {
 					continue
@@ -305,7 +309,7 @@ func warmFailureReason(cutOff bool, err error) string {
 
 // sharedWarmRequest is the request the browser sends for a SQL, span or
 // metric panel over the last day ending at to (nil for any other panel, or
-// one whose saved query has variables).
+// one whose query still has variables).
 func sharedWarmRequest(panel dashboards_models.Panel, to time.Time) *dashboards_dto.PanelQueryRequestDTO {
 	if !sharedSources[panel.EffectiveSource()] || usesVariables(panel.Query) ||
 		strings.Contains(panel.SQL+panel.PromQuery, "${") {
@@ -371,7 +375,7 @@ func autoBucketMs(window time.Duration, target int64) int64 {
 }
 
 // usesVariables: the browser fills ${key} in, so the saved query isn't what
-// anyone opens.
+// anyone opens (conditions on unset variables are left out before this).
 func usesVariables(query *logs_core.QueryNode) bool {
 	if query == nil {
 		return false

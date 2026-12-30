@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
@@ -15,14 +16,11 @@ import (
 	"obzly/internal/synthetics/spec"
 )
 
-// awsHealthTypes are the types a health scan re-reads, with the call that
-// lists them; buckets and functions keep what discovery found.
-var awsHealthTypes = map[string]string{
-	"aws_ec2_instance":      "ec2:DescribeInstances",
-	"aws_load_balancer":     "elasticloadbalancing:DescribeLoadBalancers",
-	"aws_eks_cluster":       "eks:ListClusters",
-	"aws_rds_instance":      "rds:DescribeDBInstances",
-	"aws_autoscaling_group": "autoscaling:DescribeAutoScalingGroups",
+// awsHealthTypes are the types a health scan re-reads; buckets and
+// functions keep what discovery found.
+var awsHealthTypes = map[string]bool{
+	"aws_ec2_instance": true, "aws_load_balancer": true, "aws_eks_cluster": true, "aws_rds_instance": true,
+	"aws_autoscaling_group": true,
 }
 
 // healthAWS re-lists, per account and region with known resources, only
@@ -34,12 +32,12 @@ func healthAWS(
 	options Options,
 	t *tracker,
 ) []Resource {
-	var out []Resource
+	var out, notReread []Resource
 	byAccount := map[string]map[string][]Resource{}
 	accounts := map[string]bool{}
 	for _, resource := range known {
-		if _, ok := awsHealthTypes[resource.Type]; !ok || resource.Region == "" {
-			out = append(out, resource)
+		if !awsHealthTypes[resource.Type] || resource.Region == "" {
+			notReread = append(notReread, resource)
 			continue
 		}
 		if byAccount[resource.AccountID] == nil {
@@ -50,16 +48,11 @@ func healthAWS(
 		accounts[resource.AccountID] = true
 	}
 	var mu sync.Mutex
-	add := func(resources ...Resource) {
-		mu.Lock()
-		out = append(out, resources...)
-		mu.Unlock()
-	}
 	// Target health is slow to list (a call per target group), so it's read
 	// on every few health scans, or on each while a load balancer is
 	// unhealthy.
 	skipTargets := !options.AWS.targetsDue() && !anyUnhealthyLoadBalancer(known)
-	scanned := map[string]bool{}
+	scanned, answered := map[string]bool{}, map[string]bool{}
 	eachAWSAccount(ctx, connection, options, t, accounts, func(ctx context.Context, account awsAccount) {
 		mu.Lock()
 		scanned[account.id] = true
@@ -69,20 +62,33 @@ func healthAWS(
 			regions = append(regions, region)
 		}
 		inParallel(regions, maxRegionsInParallel, func(region string) {
-			add(awsRegionHealth(ctx, connection, account, region, byAccount[account.id][region], t, skipTargets)...)
+			resources, ok := awsRegionHealth(ctx, connection, account, region, byAccount[account.id][region], t,
+				skipTargets)
+			mu.Lock()
+			out = append(out, resources...)
+			answered[account.id] = answered[account.id] || ok
+			mu.Unlock()
 		})
 	})
 	// Accounts it couldn't sign in to keep what discovery found.
 	for id, regions := range byAccount {
 		if !scanned[id] {
 			for _, resources := range regions {
-				out = append(out, resources...)
+				out = append(out, markUnread(resources)...)
 			}
 		}
+	}
+	for _, resource := range notReread {
+		if byAccount[resource.AccountID] != nil && !answered[resource.AccountID] {
+			resource = markUnread([]Resource{resource})[0]
+		}
+		out = append(out, resource)
 	}
 	return out
 }
 
+// awsRegionHealth is known as the region answers now; false when no type
+// could be read.
 func awsRegionHealth(
 	ctx context.Context,
 	connection spec.CloudConnection,
@@ -91,7 +97,7 @@ func awsRegionHealth(
 	known []Resource,
 	t *tracker,
 	skipTargets bool,
-) []Resource {
+) ([]Resource, bool) {
 	types := map[string]bool{}
 	filter := awsFilter{skipTargets: skipTargets}
 	for _, resource := range known {
@@ -120,27 +126,34 @@ func awsRegionHealth(
 	}
 	t.merge(sub)
 
-	out := make([]Resource, 0, len(known))
+	out, answered := make([]Resource, 0, len(known)), false
 	for _, resource := range known {
-		if sub.failedAny(awsHealthTypes[resource.Type]) {
-			out = append(out, resource)
+		found, ok := current[resource.ID]
+		if !ok && sub.failedAny(awsReadCalls[resource.Type]...) {
+			out = append(out, markUnread([]Resource{resource})...)
 			continue
 		}
-		found, ok := current[resource.ID]
+		answered = true
 		if !ok {
-			// Gone: no longer sent, so the Site sees it stop reporting.
+			// Gone (goneSince).
+			continue
+		}
+		if found.Type == "aws_eks_cluster" && found.State == "" {
+			// Listed, but not described: still there as it was.
+			resource.UnreadSince = time.Time{}
+			out = append(out, resource)
 			continue
 		}
 		found.Health = resource.Health
 		if found.Type == "aws_ec2_instance" && statuses != nil {
 			found.Health = statuses[found.ID]
 		}
-		if found.Type == "aws_load_balancer" && skipTargets {
-			found.Targets = resource.Targets
+		if found.Type == awsLoadBalancerType {
+			found = keepTargets(found, resource)
 		}
 		out = append(out, found)
 	}
-	return out
+	return out, answered
 }
 
 // awsInstanceHealth is the health of ids from their system and instance
@@ -186,15 +199,29 @@ func awsInstanceHealth(ctx context.Context, cfg aws.Config, ids []string, t *tra
 	return health
 }
 
+// keepTargets gives a load balancer whose targets weren't read this time
+// the last known ones. With none, its health is unknown, not good.
+func keepTargets(balancer, last Resource) Resource {
+	if balancer.Targets == nil {
+		balancer.Targets = last.Targets
+	}
+	balancer.Health = ""
+	if balancer.Targets == nil {
+		balancer.Health = HealthUnknown
+	}
+	return balancer
+}
+
 // anyUnhealthyLoadBalancer: a known load balancer has targets that aren't
-// healthy (or on their way in or out).
+// healthy (or on their way in or out, or without health checks).
 func anyUnhealthyLoadBalancer(known []Resource) bool {
+	fine := []string{"healthy", "initial", "draining", "unused", "unavailable"}
 	for _, resource := range known {
-		if resource.Type != "aws_load_balancer" {
+		if resource.Type != awsLoadBalancerType {
 			continue
 		}
 		for state, count := range resource.Targets {
-			if count > 0 && !slices.Contains([]string{"healthy", "initial", "draining", "unused"}, state) {
+			if count > 0 && !slices.Contains(fine, state) {
 				return true
 			}
 		}

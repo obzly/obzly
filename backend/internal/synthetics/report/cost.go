@@ -1,13 +1,7 @@
 package report
 
 import (
-	"bytes"
-	"compress/gzip"
 	"context"
-	"encoding/json"
-	"io"
-	"net/http"
-	"strings"
 
 	"github.com/google/uuid"
 
@@ -26,46 +20,14 @@ func (s *Sender) SendCost(ctx context.Context, destination spec.Destination, bat
 	batch.BatchID = uuid.NewString()
 	chunks := max(1, (len(batch.Rows)+MaxCostRowsPerChunk-1)/MaxCostRowsPerChunk)
 	rows, forecast := batch.Rows, batch.Forecast
-	url := strings.TrimRight(destination.OTLPURL, "/") + CostPath
-	for i := range chunks {
+	return s.sendBatch(ctx, destination, CostPath, chunks, func(seq int) any {
 		chunk := batch
-		chunk.Seq, chunk.Total = i+1, chunks
-		chunk.Rows = rows[i*MaxCostRowsPerChunk : min(len(rows), (i+1)*MaxCostRowsPerChunk)]
+		chunk.Seq, chunk.Total = seq, chunks
+		chunk.Rows = rows[(seq-1)*MaxCostRowsPerChunk : min(len(rows), seq*MaxCostRowsPerChunk)]
 		chunk.Forecast = nil
-		if i == chunks-1 {
+		if seq == chunks {
 			chunk.Forecast = forecast
 		}
-		if err := s.postJSON(ctx, url, destination.APIKey, chunk); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (s *Sender) postJSON(ctx context.Context, url, apiKey string, body any) error {
-	var compressed bytes.Buffer
-	writer := gzip.NewWriter(&compressed)
-	if err := json.NewEncoder(writer).Encode(body); err != nil {
-		return err
-	}
-	if err := writer.Close(); err != nil {
-		return err
-	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, url, &compressed)
-	if err != nil {
-		return err
-	}
-	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("Content-Encoding", "gzip")
-	request.Header.Set("X-API-Key", apiKey)
-	response, err := s.Client.Do(request)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = response.Body.Close() }()
-	answer, _ := io.ReadAll(io.LimitReader(response.Body, 512))
-	if response.StatusCode != http.StatusOK {
-		return &StatusError{URL: url, Status: response.StatusCode, Body: strings.TrimSpace(string(answer))}
-	}
-	return nil
+		return chunk
+	})
 }

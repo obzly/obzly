@@ -117,6 +117,38 @@ func Test_CompactSmallSegments_MergesConsecutiveSmallSegmentsIntoOne(t *testing.
 	require.EqualValues(t, 4, remaining[0].RowCount)
 }
 
+func Test_CompactSmallSegments_ColdMergeOfABatchStoredTwice_KeepsEachSampleOnce(t *testing.T) {
+	dataDir := t.TempDir()
+	projectID := uuid.New()
+	sample := &metrics_core.MetricSample{
+		ID: uuid.New(), ProjectID: projectID, MetricName: "cpu_usage", Value: 1,
+		Timestamp: time.Now().UTC().AddDate(0, 0, -3), Type: metrics_core.MetricTypeGauge,
+	}
+	ingester, err := metrics_ingester.NewMetricIngester(dataDir, segments.WithMaxRows(1))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ingester.Close() })
+	for range 2 {
+		require.NoError(t, ingester.StoreSamplesBatch(map[uuid.UUID][]*metrics_core.MetricSample{projectID: {sample}}))
+	}
+	repo := &segments.SegmentRepository{}
+	records, err := repo.ListByProject(projectID, "metrics")
+	require.NoError(t, err)
+	require.Len(t, records, 2)
+	require.NoError(t, repo.SetLevel(records, segments.LevelCompacted))
+	compactor, err := metrics_compactor.NewMetricCompactor(dataDir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = compactor.Close() })
+
+	_, err = compactor.CompactSmallSegments(projectID)
+
+	require.NoError(t, err)
+	cold, err := repo.ListByProject(projectID, "metrics")
+	require.NoError(t, err)
+	require.Len(t, cold, 1)
+	require.Equal(t, segments.LevelCold, cold[0].Level)
+	require.EqualValues(t, 1, cold[0].RowCount)
+}
+
 func Test_CompactSmallSegments_MergeFails_RetriesSoonerThanAfterACrash(t *testing.T) {
 	dataDir := t.TempDir()
 	projectID := uuid.New()

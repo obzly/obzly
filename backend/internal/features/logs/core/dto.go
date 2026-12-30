@@ -636,7 +636,8 @@ const (
 
 // PatternChangesRequestDTO compares message patterns between two ranges -
 // "what changed?": patterns new in Current, spiking (at least 2x their
-// Baseline count, scaled to Current's length), or dropping (at most half).
+// Baseline count, scaled to Current's length), or dropping (at most half),
+// by more than a steady pattern varies by chance (PatternComparison).
 type PatternChangesRequestDTO struct {
 	Query    *QueryNode    `json:"query,omitempty"`
 	Current  *TimeRangeDTO `json:"current"`
@@ -651,6 +652,10 @@ type PatternChangesRequestDTO struct {
 	// container, pod, pattern), so it reads logs_1m rather than raw logs; otherwise Counted
 	// is false. The ranges are cut to whole minutes and the answer is cached briefly.
 	CountOnly bool `json:"countOnly,omitempty"`
+	// SpikeRatio: an alert's threshold; above 2, only spikes at least so big.
+	SpikeRatio float64 `json:"-"`
+	// WithUnsettled asks for PatternChangesResponseDTO.Unsettled.
+	WithUnsettled bool `json:"-"`
 	// ScanBudget: set by the HTTP service from QUERY_MAX_SCAN_GB.
 	ScanBudget int64 `json:"-"`
 }
@@ -667,11 +672,14 @@ type PatternChangeDTO struct {
 	Baseline int64   `json:"baseline"`
 	Change   string  `json:"change"`
 	Ratio    float64 `json:"ratio"`
+	// Usual: it changes like this at this time on other days too, as a nightly
+	// job does. Not told for alerts, which leave such patterns out.
+	Usual bool `json:"usual,omitempty"`
 }
 
 type PatternChangesResponseDTO struct {
-	// Changes: new patterns (most logs first), then spikes (largest ratio
-	// first), then drops (largest fall first).
+	// Changes: new patterns (most logs first), then spikes (most extra logs
+	// first), then drops (most missing logs first).
 	Changes       []PatternChangeDTO `json:"changes"`
 	CurrentTotal  int64              `json:"currentTotal"`
 	BaselineTotal int64              `json:"baselineTotal"`
@@ -681,8 +689,21 @@ type PatternChangesResponseDTO struct {
 	DropCount  int `json:"dropCount"`
 	// Counted is false when a CountOnly request wasn't answered (its query needs raw logs).
 	Counted bool `json:"counted"`
+	// NotEnoughHistory: the project's logs start too late in Baseline to
+	// compare with it, so no pattern is listed.
+	NotEnoughHistory bool `json:"notEnoughHistory,omitempty"`
+	// FromCounts: the per-minute counts answer the query, so asking about more
+	// days is cheap.
+	FromCounts bool `json:"-"`
+	// Unsettled: patterns that seem to have grown but may only have had another
+	// hash before the current pattern version, so they aren't in Changes. Each is
+	// its PatternHashes.
+	Unsettled [][]string `json:"-"`
+	// Incomplete: some of the newest logs couldn't be read, so counts are too
+	// low and dropping patterns are left out.
+	Incomplete bool `json:"incomplete,omitempty"`
 	// PatternVersionSince is set when the baseline reaches back before the
-	// current pattern version started: patterns it regrouped are left out of
-	// the new and dropped ones (a CountOnly answer counts neither).
+	// current pattern version started: patterns it regrouped are compared with
+	// what their lines were before, or left out when that can't be told.
 	PatternVersionSince *time.Time `json:"patternVersionSince,omitempty"`
 }

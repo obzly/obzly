@@ -8,7 +8,7 @@ import { awsCloudWatchDataSource } from './awsCloudWatchDataSource';
 import { awsFirehoseDataSource } from './awsFirehoseDataSource';
 import { awsS3AccessDataSource } from './awsS3AccessDataSource';
 import { awsS3FilesDataSource } from './awsS3FilesDataSource';
-import { awsWafDataSource } from './awsWafDataSource';
+import { WAF_SECRET_HEADERS, awsWafDataSource } from './awsWafDataSource';
 import type { DataSourceDefinition } from './types';
 
 const CTX = { baseUrl: 'https://obzly.example.com', apiKey: 'obz_test_key' };
@@ -296,5 +296,57 @@ describe('AWS data sources', () => {
     for (const bad of ['https://firehose.example.com', 'firehose.example.com/x', '10.0.0.1', 'x']) {
       expect(field.validate!(bad), bad).toContain('host name');
     }
+  });
+
+  it('Test_AwsWaf_ServiceName_IsAwsWafUnlessEntered', () => {
+    const serviceOf = (serviceName: string) => {
+      const { config, text } = build(awsWafDataSource, { logGroup: 'contoso', serviceName });
+      const attributes = config.processors.resource.attributes as { key: string; value: string }[];
+      return { value: attributes.find((a) => a.key === 'service.name')?.value, text };
+    };
+    expect(serviceOf('').value).toBe('aws-waf');
+    expect(serviceOf('  ').text).toBe(serviceOf('').text);
+    expect(serviceOf('').text).toContain('value: aws-waf\n');
+    expect(serviceOf(' aws-waf-eu ').value).toBe('aws-waf-eu');
+    expect(serviceOf('a": b ${env:HOME}').value).toBe('a": b $${env:HOME}');
+  });
+
+  it('Test_AwsWaf_SecretHeaders_AreReplacedInsideTheRecord', () => {
+    const { config, result } = build(awsWafDataSource, { logGroup: 'contoso' });
+    const [statement] = config.processors['transform/waf'].log_statements as string[];
+    const [pattern, replacement] = JSON.parse(
+      `[${statement.slice('replace_pattern(log.body, '.length, -1)}]`,
+    ) as string[];
+    expect(replacement).toBe('$${1}REDACTED');
+    // RE2's (?i:...) written for JavaScript.
+    const names = WAF_SECRET_HEADERS.join('|');
+    expect(pattern).toContain(`(?i:${names})`);
+    const anyCase = names.replace(/[a-z]/g, (c) => `[${c}${c.toUpperCase()}]`);
+    const regex = new RegExp(pattern.replace(`(?i:${names})`, `(?:${anyCase})`), 'g');
+    const redact = (text: string) => text.replace(regex, '$1REDACTED');
+
+    const headers = [
+      { name: 'Host', value: 'shop.example.com' },
+      { name: 'X-Api-Key', value: 'obz_"quoted"\\' },
+      { name: 'cookie', value: 'a=1; b="x\\"y"' },
+      { name: 'AUTHORIZATION', value: '' },
+      { name: 'Proxy-Authorization', value: 'Basic é\n' },
+      { name: 'x-obzly-key', value: 'k' },
+      { name: 'x-api-key-id', value: 'kept' },
+      { name: 'User-Agent', value: 'says "name":"cookie","value":"z"' },
+    ];
+    const record = { action: 'BLOCK', httpRequest: { headers, uri: '/v1/logs' } };
+    const secret = new Set(WAF_SECRET_HEADERS);
+    const want = headers.map((h) =>
+      secret.has(h.name.toLowerCase()) ? { ...h, value: 'REDACTED' } : h,
+    );
+    for (const indent of [undefined, 2]) {
+      const got = JSON.parse(redact(JSON.stringify(record, null, indent)));
+      expect(got).toEqual({ ...record, httpRequest: { ...record.httpRequest, headers: want } });
+    }
+    // A record cut off inside the value.
+    expect(redact('{"name":"cookie","value":"sess=ab')).toBe('{"name":"cookie","value":"REDACTED');
+    expect(result.instructions).toContain('x-api-key');
+    expect(result.instructions).toContain('the text a rule matched');
   });
 });

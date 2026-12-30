@@ -327,6 +327,41 @@ func (s *Service) buildProbeConfig(probe *Probe) (*spec.ProbeConfig, string, err
 			return nil, "", err
 		}
 	}
+	// A deleted group's retirement goes only to groups that have the destination already: its API key
+	// is no other group's business.
+	retiredPosture, err := s.postureRetirementsFor(probe)
+	if err != nil {
+		return nil, "", err
+	}
+	for _, retirement := range retiredPosture {
+		destination, ok := destinations[retirement.DestinationID]
+		if !ok || (!retirement.Own && !used[destination.ID]) {
+			continue
+		}
+		config.RetiredPosture = append(config.RetiredPosture, spec.RetiredPosture{
+			ConnectionID: retirement.ConnectionID.String(), ConnectionName: retirement.ConnectionName,
+			Provider: retirement.Provider, DestinationID: destination.ID.String(),
+		})
+		if err := use(destination); err != nil {
+			return nil, "", err
+		}
+	}
+	retiredCost, err := s.costRetirementsFor(probe)
+	if err != nil {
+		return nil, "", err
+	}
+	for _, retirement := range retiredCost {
+		destination, ok := destinations[retirement.DestinationID]
+		if !ok || (!retirement.Own && !used[destination.ID]) {
+			continue
+		}
+		config.RetiredCost = append(config.RetiredCost, spec.RetiredCost{
+			ConnectionID: retirement.ConnectionID.String(), DestinationID: destination.ID.String(),
+		})
+		if err := use(destination); err != nil {
+			return nil, "", err
+		}
+	}
 	sort.Slice(
 		config.Destinations,
 		func(i, j int) bool { return config.Destinations[i].ID < config.Destinations[j].ID },

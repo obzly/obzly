@@ -25,7 +25,9 @@ func Test_RunShard_TwoRunnersAtOnce_EvaluateEachRuleOnce(t *testing.T) {
 
 	var wg sync.WaitGroup
 	for range 2 {
-		wg.Go(func() { require.NoError(t, f.evaluator.runShard(context.Background(), 0, 1)) })
+		wg.Go(func() {
+			require.NoError(t, f.evaluator.runShard(context.Background(), evalTick, 0, 1, newShardMemory()))
+		})
 	}
 	wg.Wait()
 

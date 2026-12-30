@@ -39,6 +39,8 @@ export interface TemplateInput {
     /** Azure: the storage account's resource group (the template's scope, not stored). */
     resourceGroup?: string;
   };
+  /** AWS: the role this connection already uses, when the script is to update it. */
+  existing?: { access: CloudAccess; probeGroup: string; roleArn: string };
 }
 
 export interface GeneratedTemplate {
@@ -154,7 +156,8 @@ const has = (input: TemplateInput, use: CloudUse) => input.uses.includes(use);
 const awsExport = (input: TemplateInput) => {
   const bucket = input.costExport?.bucket?.trim();
   if (!has(input, 'cost') || !bucket) return undefined;
-  const prefix = input.costExport?.prefix?.trim() ?? '';
+  // The control plane stores it without slashes at the ends, too.
+  const prefix = (input.costExport?.prefix ?? '').trim().replace(/^\/+|\/+$/g, '');
   // Never an empty prefix: the statements would cover the whole bucket.
   return { bucket, prefix: hasExportPrefix(prefix) ? prefix : '<the export prefix>' };
 };
@@ -165,14 +168,14 @@ export const awsExportStatements = (bucket: string, prefix: string) => [
     Sid: 'costexport',
     Effect: 'Allow',
     Action: 's3:GetObject',
-    Resource: `arn:aws:s3:::${bucket}/${prefix}*`,
+    Resource: `arn:aws:s3:::${bucket}/${prefix}/*`,
   },
   {
     Sid: 'costexportlist',
     Effect: 'Allow',
     Action: 's3:ListBucket',
     Resource: `arn:aws:s3:::${bucket}`,
-    Condition: { StringLike: { 's3:prefix': `${prefix}*` } },
+    Condition: { StringLike: { 's3:prefix': `${prefix}/*` } },
   },
 ];
 
@@ -186,6 +189,8 @@ const azureExport = (input: TemplateInput) => {
 const STORAGE_BLOB_DATA_READER = 'Storage Blob Data Reader';
 const or = (value: string, placeholder: string) => value.trim() || placeholder;
 const shellQuote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
+/** Quotes a value only when the shell would read it differently. */
+const shellWord = (value: string) => (/^[\w@%+=:,./-]+$/.test(value) ? value : shellQuote(value));
 
 export const generateTemplate = (
   input: TemplateInput,
@@ -198,6 +203,28 @@ export const generateTemplate = (
   if (format === 'cli' || input.scope === 'management_group') return azureCLI(input);
   return azureBicep(input);
 };
+
+/** Whether the script sets who may assume the role: always for a new one, else when it changes. */
+const awsTrustChanges = ({ existing, access, probeGroup, probeRoleArn }: TemplateInput) =>
+  !existing ||
+  existing.access !== access ||
+  (access === 'role' ? !!probeRoleArn.trim() : existing.probeGroup !== probeGroup);
+
+/** Every parameter of obzly-readonly-role.yaml: a stack set update names those it keeps. */
+export const AWS_ROLE_PARAMETERS = [
+  'RoleName',
+  'TrustMode',
+  'TrustedPrincipalArn',
+  'ExternalId',
+  'IssuerHost',
+  'ProbeSubject',
+  'CreateOidcProvider',
+  'Inventory',
+  'Cost',
+  'Posture',
+  'ExportBucket',
+  'ExportPrefix',
+];
 
 const awsTrustParameters = (input: TemplateInput) =>
   input.access === 'role'
@@ -221,15 +248,50 @@ const awsUseParameters = (input: TemplateInput) => {
   const exported = awsExport(input);
   if (exported) {
     parameters.push(`ExportBucket=${exported.bucket}`, `ExportPrefix=${exported.prefix}`);
+  } else if (input.existing) {
+    // Left out, the stack would keep access to an export no longer read.
+    parameters.push('ExportBucket=', 'ExportPrefix=');
   }
   return parameters;
 };
 
+const awsStackSetParameters = (input: TemplateInput, parameters: string[]) => {
+  const given = parameters.concat(
+    input.access === 'federated' && awsTrustChanges(input) ? ['CreateOidcProvider=true'] : [],
+  );
+  const names = given.map((parameter) => parameter.split('=')[0]);
+  return [
+    ...given.map((parameter) => {
+      const [key, ...value] = parameter.split('=');
+      return `ParameterKey=${key},ParameterValue=${value.join('=')}`;
+    }),
+    // Unlike deploy, a stack set resets what it isn't told to keep.
+    ...(input.existing
+      ? AWS_ROLE_PARAMETERS.filter((name) => !names.includes(name)).map(
+          (name) => `ParameterKey=${name},UsePreviousValue=true`,
+        )
+      : []),
+  ];
+};
+
 const awsCloudFormation = (input: TemplateInput): GeneratedTemplate => {
-  const parameters = [...awsTrustParameters(input), ...awsUseParameters(input)];
+  // Parameters left out of an update keep their value.
+  const parameters = [
+    ...(awsTrustChanges(input) ? awsTrustParameters(input) : []),
+    ...awsUseParameters(input),
+  ];
+  const deploy = [
+    'aws cloudformation deploy --stack-name obzly-readonly \\',
+    '  --template-file obzly-readonly-role.yaml --capabilities CAPABILITY_NAMED_IAM \\',
+    ...(input.existing ? ['  --no-fail-on-empty-changeset \\'] : []),
+    `  --parameter-overrides ${parameters.map(shellWord).join(' ')}`,
+  ];
   const lines = [
     '#!/usr/bin/env bash',
     `# Obzly read-only access: ${input.uses.join(', ')}`,
+    ...(input.existing
+      ? ['# Updates the stack. If the role was made with the AWS CLI script, use that again.']
+      : []),
     'set -euo pipefail',
     '',
   ];
@@ -237,32 +299,23 @@ const awsCloudFormation = (input: TemplateInput): GeneratedTemplate => {
     lines.push(
       '# In the management account. Organizations StackSets skip the management account,',
       '# so deploy the stack there too: Obzly lists the accounts with it.',
-      'aws cloudformation deploy --stack-name obzly-readonly \\',
-      '  --template-file obzly-readonly-role.yaml --capabilities CAPABILITY_NAMED_IAM \\',
-      `  --parameter-overrides ${parameters.join(' ')}`,
+      ...deploy,
       '',
-      'aws cloudformation create-stack-set --stack-set-name obzly-readonly \\',
+      `aws cloudformation ${input.existing ? 'update' : 'create'}-stack-set --stack-set-name obzly-readonly \\`,
       '  --template-body file://obzly-readonly-role.yaml --capabilities CAPABILITY_NAMED_IAM \\',
       '  --permission-model SERVICE_MANAGED --auto-deployment Enabled=true,RetainStacksOnAccountRemoval=false \\',
-      `  --parameters ${parameters
-        .concat(input.access === 'federated' ? ['CreateOidcProvider=true'] : [])
-        .map((parameter) => {
-          const [key, ...value] = parameter.split('=');
-          return `ParameterKey=${key},ParameterValue=${value.join('=')}`;
-        })
-        .join(' ')}`,
-      '',
-      'ROOT=$(aws organizations list-roots --query "Roots[0].Id" --output text)',
-      'aws cloudformation create-stack-instances --stack-set-name obzly-readonly \\',
-      '  --deployment-targets OrganizationalUnitIds=$ROOT --regions us-east-1',
+      `  --parameters ${awsStackSetParameters(input, parameters).map(shellWord).join(' ')}`,
     );
+    if (!input.existing) {
+      lines.push(
+        '',
+        'ROOT=$(aws organizations list-roots --query "Roots[0].Id" --output text)',
+        'aws cloudformation create-stack-instances --stack-set-name obzly-readonly \\',
+        '  --deployment-targets OrganizationalUnitIds=$ROOT --regions us-east-1',
+      );
+    }
   } else {
-    lines.push(
-      `# In account ${or(input.scopeId, '<account ID>')}.`,
-      'aws cloudformation deploy --stack-name obzly-readonly \\',
-      '  --template-file obzly-readonly-role.yaml --capabilities CAPABILITY_NAMED_IAM \\',
-      `  --parameter-overrides ${parameters.join(' ')}`,
-    );
+    lines.push(`# In account ${or(input.scopeId, '<account ID>')}.`, ...deploy);
   }
   lines.push(
     '',
@@ -313,21 +366,31 @@ const awsCLI = (input: TemplateInput): GeneratedTemplate => {
     input.scope === 'organization'
       ? '# Run in every account of the Organization (or use the CloudFormation StackSet).'
       : `# Run in account ${or(input.scopeId, '<account ID>')}.`,
+    ...(input.existing
+      ? ['# Updates the role. If it was made with CloudFormation, use that again.']
+      : []),
     'set -euo pipefail',
-    'ROLE=obzly-readonly',
+    `ROLE=${shellWord(input.existing?.roleArn.split('/').pop() || 'obzly-readonly')}`,
     'ACCOUNT=$(aws sts get-caller-identity --query Account --output text)',
     '',
   ];
-  if (input.access === 'federated') {
+  if (awsTrustChanges(input)) {
+    if (input.access === 'federated') {
+      lines.push(
+        '# An account has one provider per issuer, which other connections may use.',
+        `aws iam get-open-id-connect-provider --open-id-connect-provider-arn "arn:aws:iam::$ACCOUNT:oidc-provider/${host}" >/dev/null 2>&1 ||`,
+        `  aws iam create-open-id-connect-provider --url https://${host} --client-id-list ${AWS_SESSION_AUDIENCE}`,
+      );
+    }
+    // Double quotes so $ACCOUNT expands in the federated principal.
+    lines.push(`TRUST="${JSON.stringify(trust).replace(/"/g, '\\"')}"`);
+    // A new connection stops at a role that exists: it may be another connection's.
     lines.push(
-      `aws iam create-open-id-connect-provider --url https://${host} --client-id-list ${AWS_SESSION_AUDIENCE}`,
+      input.existing
+        ? 'aws iam update-assume-role-policy --role-name "$ROLE" --policy-document "$TRUST"'
+        : 'aws iam create-role --role-name "$ROLE" --max-session-duration 3600 --assume-role-policy-document "$TRUST"',
     );
   }
-  // Double quotes so $ACCOUNT expands in the federated principal.
-  lines.push(
-    `aws iam create-role --role-name "$ROLE" --max-session-duration 3600 \\`,
-    `  --assume-role-policy-document "${JSON.stringify(trust).replace(/"/g, '\\"')}"`,
-  );
   for (const use of input.uses) {
     for (const policy of AWS_PERMISSIONS[use].managed) {
       lines.push(
@@ -425,13 +488,13 @@ const awsProbePolicy = (input: TemplateInput, format: TemplateFormat): Generated
       ? [
           '          - Effect: Allow',
           '            Action: s3:GetObject',
-          `            Resource: 'arn:aws:s3:::${exported.bucket}/${exported.prefix}*'`,
+          `            Resource: 'arn:aws:s3:::${exported.bucket}/${exported.prefix}/*'`,
           '          - Effect: Allow',
           '            Action: s3:ListBucket',
           `            Resource: 'arn:aws:s3:::${exported.bucket}'`,
           '            Condition:',
           '              StringLike:',
-          `                's3:prefix': '${exported.prefix}*'`,
+          `                's3:prefix': '${exported.prefix}/*'`,
         ]
       : []),
     '',

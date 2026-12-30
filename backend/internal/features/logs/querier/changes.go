@@ -24,10 +24,6 @@ const (
 	defaultChangeMinCount = 5
 	defaultChangesLimit   = 50
 	maxChangesLimit       = 200
-	// spikeFactor / dropFactor: a pattern's count against its scaled
-	// baseline to be a spike / drop.
-	spikeFactor = 2.0
-	dropFactor  = 0.5
 	// NewPatternRatio stands for "no baseline at all" where a ratio is
 	// needed (an alert's measured value).
 	NewPatternRatio = 1e9
@@ -55,54 +51,79 @@ func (q *LogQuerier) ExecutePatternChanges(
 
 	curFrom, curTo := resolveTimeRange(request.Current)
 	baseFrom, baseTo := resolveTimeRange(request.Baseline)
-	scale := 1.0
-	if baseLen := baseTo.Sub(baseFrom); baseLen > 0 {
-		scale = float64(curTo.Sub(curFrom)) / float64(baseLen)
+	first, err := q.FirstLogTime(projectID)
+	if err != nil {
+		return nil, err
 	}
+	windows := []logs_core.CountWindowDTO{{From: curFrom, To: curTo}, {From: baseFrom, To: baseTo}}
+	scale, enoughHistory := logs_core.BaselineScale(windows[0], windows[1], first)
+	compared := logs_core.PatternComparison{Scale: scale, MinCount: minCount, SpikeFactor: request.SpikeRatio}
+	since, regrouped := logs_core.PatternBaselineRegrouped(baseFrom)
 	selectLimit := limit
 	if request.CountOnly {
 		selectLimit = 0
+		if regrouped {
+			// Counted one by one below: each may be an older pattern's new hash.
+			selectLimit = defaultChangesLimit
+		}
 	}
-	// The kinds are told apart in the merge (w0: current, w1: baseline,
-	// expected = w1 * scale), so only the listed patterns reach Go.
-	expected := "(w1 * ?::DOUBLE)"
+	spikes := compared.Spikes(selectLimit)
+	var unsettledSpikes *logs_core.GroupSelectionDTO
+	var sinceVersion *logs_core.PatternComparison
+	if part := (logs_core.CountWindowDTO{
+		From: maxTime(since.Truncate(time.Minute), baseFrom), To: baseTo,
+	}); regrouped && part.From.Before(part.To) {
+		windows = append(windows, part)
+		if length := part.To.Sub(part.From); length >= max(curTo.Sub(curFrom), logs_core.PatternVersionMargin) {
+			sinceVersion = &logs_core.PatternComparison{
+				Scale:    float64(curTo.Sub(curFrom)) / float64(length),
+				MinCount: minCount, SpikeFactor: request.SpikeRatio,
+			}
+		}
+		var unsettled logs_core.GroupSelectionDTO
+		spikes, unsettled = compared.SpikesAcross(sinceVersion, selectLimit)
+		if request.WithUnsettled {
+			unsettledSpikes = &unsettled
+		}
+	}
+	// The kinds are told apart in the merge (w0: current, w1: baseline), so
+	// only the listed patterns reach Go.
+	selections := []logs_core.GroupSelectionDTO{
+		{Where: "w1 = 0 AND w0 >= ?", WhereArgs: []any{minCount}, OrderBy: "w0 DESC", Limit: selectLimit},
+		spikes, compared.Drops(selectLimit),
+	}
+	if unsettledSpikes != nil {
+		selections = append(selections, *unsettledSpikes)
+	}
 	counted, err := q.groupWindows(ctx, projectID, &logs_core.GroupWindowsRequestDTO{
-		Query: request.Query, GroupField: logs_core.PatternHashField,
-		Windows: []logs_core.CountWindowDTO{{From: curFrom, To: curTo}, {From: baseFrom, To: baseTo}},
-		Selections: []logs_core.GroupSelectionDTO{
-			{Where: "w1 = 0 AND w0 >= ?", WhereArgs: []any{minCount}, OrderBy: "w0 DESC", Limit: selectLimit},
-			{
-				Where:     "w1 > 0 AND w0 >= ? AND w0 >= ?::DOUBLE * " + expected,
-				WhereArgs: []any{minCount, spikeFactor, scale},
-				OrderBy:   "w0 / " + expected + " DESC, w0 DESC", OrderArgs: []any{scale}, Limit: selectLimit,
-			},
-			{
-				Where:     expected + " >= ? AND w0 <= ?::DOUBLE * " + expected,
-				WhereArgs: []any{scale, minCount, dropFactor, scale},
-				OrderBy:   "w0 / " + expected + " ASC, w1 DESC", OrderArgs: []any{scale}, Limit: selectLimit,
-			},
-		},
-		ScanBudget: request.ScanBudget,
+		Query: request.Query, GroupField: logs_core.PatternHashField, Windows: windows,
+		Selections: selections, ScanBudget: request.ScanBudget,
 	})
 	if err != nil {
 		return nil, err
 	}
+	if !enoughHistory {
+		return &logs_core.PatternChangesResponseDTO{
+			Changes: []logs_core.PatternChangeDTO{}, Counted: true, NotEnoughHistory: true,
+			CurrentTotal: counted.Totals[0], BaselineTotal: counted.Totals[1], Incomplete: counted.Incomplete,
+		}, nil
+	}
+	if counted.Incomplete {
+		// Rows that can't be read now would look like patterns that stopped.
+		counted.Selections[2] = logs_core.GroupSelectionResultDTO{}
+	}
 
 	response := &logs_core.PatternChangesResponseDTO{
 		Changes: []logs_core.PatternChangeDTO{}, Counted: true,
+		FromCounts:   q.stream == logs_core.StreamLogs && onRollupFields(request.Query),
 		CurrentTotal: counted.Totals[0], BaselineTotal: counted.Totals[1],
 		NewCount: int(counted.Selections[0].Matched), SpikeCount: int(counted.Selections[1].Matched),
-		DropCount: int(counted.Selections[2].Matched),
+		DropCount: int(counted.Selections[2].Matched), Incomplete: counted.Incomplete,
 	}
-	since, regrouped := logs_core.PatternBaselineRegrouped(baseFrom)
 	if regrouped {
 		response.PatternVersionSince = &since
 	}
-	if request.CountOnly {
-		if regrouped {
-			// Without samples a regrouped pattern looks new (or dropped).
-			response.NewCount, response.DropCount = 0, 0
-		}
+	if request.CountOnly && !regrouped {
 		return response, nil
 	}
 	changes := func(selection logs_core.GroupSelectionResultDTO, kind string) []logs_core.PatternChangeDTO {
@@ -112,7 +133,7 @@ func (q *LogQuerier) ExecutePatternChanges(
 				Hash: row.Key, Current: row.Counts[0], Baseline: row.Counts[1], Change: kind, Ratio: NewPatternRatio,
 			}
 			if kind != logs_core.PatternChangeNew {
-				change.Ratio = float64(change.Current) / (float64(change.Baseline) * scale)
+				change.Ratio = float64(change.Current) / compared.Expected(change.Baseline)
 			}
 			result = append(result, change)
 		}
@@ -121,6 +142,10 @@ func (q *LogQuerier) ExecutePatternChanges(
 	added := changes(counted.Selections[0], logs_core.PatternChangeNew)
 	rising := changes(counted.Selections[1], logs_core.PatternChangeSpike)
 	falling := changes(counted.Selections[2], logs_core.PatternChangeDrop)
+	if request.CountOnly {
+		q.countWithPatternHistory(ctx, projectID, request, response, append(added, rising...), falling, compared)
+		return response, nil
+	}
 
 	// New and rising patterns are described from the current range, dropped
 	// ones from the baseline.
@@ -136,7 +161,7 @@ func (q *LogQuerier) ExecutePatternChanges(
 		for i := range changes {
 			if sample, ok := samples[changes[i].Hash]; ok {
 				changes[i].Sample, changes[i].Level = sample.message, sample.level
-				changes[i].Pattern = logs_core.MessagePattern(sample.message)
+				changes[i].Pattern = logs_core.PatternOfHash(sample.message, changes[i].Hash)
 			}
 		}
 		return nil
@@ -149,16 +174,41 @@ func (q *LogQuerier) ExecutePatternChanges(
 		return nil, err
 	}
 	if regrouped {
-		grown, falling = withoutRegrouped(grown, falling, baseFrom)
-		response.NewCount, response.DropCount = 0, len(falling)
-		for _, change := range grown {
-			if change.Change == logs_core.PatternChangeNew {
-				response.NewCount++
+		listed := slices.Clone(grown)
+		if len(windows) > 2 {
+			// Told by the sample too: a line stored late has an older time.
+			lately := map[string]int64{}
+			for _, row := range counted.Selections[1].Rows {
+				lately[row.Key] = row.Counts[2]
+			}
+			grown = slices.DeleteFunc(grown, func(change logs_core.PatternChangeDTO) bool {
+				return change.Change == logs_core.PatternChangeSpike && change.Sample != "" &&
+					(sinceVersion == nil || !sinceVersion.Spiked(change.Current, lately[change.Hash])) &&
+					logs_core.PatternRegrouped(change.Sample, baseFrom)
+			})
+		}
+		var history *logs_core.PatternHistory
+		grown, falling, history = q.withPatternHistory(ctx, projectID, request, grown, falling, compared)
+		recountChanges(response, listed, grown, falling)
+		if request.WithUnsettled {
+			unsettled := without(listed, grown)
+			if unsettledSpikes != nil {
+				unsettled = append(unsettled, changes(counted.Selections[3], logs_core.PatternChangeSpike)...)
+			}
+			response.Unsettled, err = q.unsettledHashes(ctx, projectID, request, unsettled, history, compared)
+			if err != nil {
+				return nil, err
 			}
 		}
 	}
 	response.Changes = append(grown, falling...)
 	return response, nil
+}
+
+// FirstLogTime is the time of the project's oldest stored log, zero without
+// one: rows still waiting for a segment are newer.
+func (q *LogQuerier) FirstLogTime(projectID uuid.UUID) (time.Time, error) {
+	return q.segmentRepo.OldestTime(projectID, q.stream)
 }
 
 // ExecutePatternSamples is the template, newest log and level of each of
@@ -174,7 +224,7 @@ func (q *LogQuerier) ExecutePatternSamples(
 	result := make(map[string]logs_core.PatternSampleDTO, len(samples))
 	for hash, sample := range samples {
 		result[hash] = logs_core.PatternSampleDTO{
-			Pattern: logs_core.MessagePattern(sample.message), Sample: sample.message, Level: sample.level,
+			Pattern: logs_core.PatternOfHash(sample.message, hash), Sample: sample.message, Level: sample.level,
 		}
 	}
 	return result, nil

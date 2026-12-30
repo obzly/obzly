@@ -74,7 +74,7 @@ func Test_Scan_ForEachWebServerFormat_MapsFieldsToTheNormalizedSchema(t *testing
 			`"curl/8.0" 120 0.015 [shop-web-80] [] 10.0.0.1:80 10 0.014 404 abc`,
 			map[string]any{"k8s_cluster_name": "prd", "k8s_namespace_name": "ingress-nginx",
 				"k8s_daemonset_name": "ingress-nginx-controller"}),
-		accessLog(at(8), `{"status":201,"method":"PUT","path":"/api/v1/items/550e8400-e29b-41d4-a716-446655440000",`+
+		accessLog(at(8), `{"status":201,"method":"GET","path":"/api/v1/items/550e8400-e29b-41d4-a716-446655440000",`+
 			`"remote_addr":"192.0.2.10"}`, map[string]any{"service_name": "api", "host_name": "app-1"}),
 		// Not access logs: no method or path, not a log line, an impossible status.
 		accessLog(at(9), `{"status":"ok"}`, map[string]any{"service_name": "worker"}),

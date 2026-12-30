@@ -1,8 +1,10 @@
 import { LoadingOutlined, SearchOutlined } from '@ant-design/icons';
-import { Alert, App, Button, Input, Popconfirm, Spin } from 'antd';
+import { Alert, Button, Input, Spin, Tooltip } from 'antd';
+import dayjs from 'dayjs';
 import React, { useEffect, useMemo, useState } from 'react';
 
-import { alertingApi } from '../../../entity/alerting';
+import type { RuleRequest } from '../../../entity/alerting';
+import { projectApi } from '../../../entity/projects';
 import {
   type FieldValuesResponse,
   type PatternTrend,
@@ -10,23 +12,35 @@ import {
   type QueryNode,
   queryApi,
 } from '../../../entity/query';
+import { columnTitle } from '../../../shared/lib';
 import { useTheme } from '../../../shared/theme';
 import { formatInTimezone, useDisplayTimezone } from '../../../shared/time';
 import { Card, KpiTile, Sparkline } from '../../../shared/ui/v2';
 import {
+  INCOMPLETE_COUNTS,
+  NOT_ENOUGH_HISTORY,
   type PatternFilter,
   andNodes,
+  comparedWith,
   firstSeenText,
   formatCount,
   matchesPatternFilter,
+  patternSamplingScope,
   samplingSuggestion,
   sortTrends,
   stackPatterns,
   trendChangeBadge,
 } from '../lib/logInsights';
+import { groupSimilarPatterns, isPatternGroup, manyPatternsHint } from '../lib/patternGroups';
 import { LevelPillComponent } from './LevelPillComponent';
 import { SegmentedControl, ShareBar, StackedColumns, TonePill } from './LogsViewTabs';
-import { SamplingRuleModalComponent, type SamplingTarget } from './SamplingRuleModalComponent';
+import { PatternGroupRowComponent } from './PatternGroupRowComponent';
+import {
+  ONLY_ADMINS_SAMPLE,
+  SamplingRuleModalComponent,
+  type SamplingTarget,
+} from './SamplingRuleModalComponent';
+import { SearchScopeComponent } from './SearchScopeComponent';
 import type { TimeRange } from './TimeRangePickerComponent';
 import { useInsightRange } from './useInsightRange';
 
@@ -35,6 +49,13 @@ interface Props {
   /** The search's query, applied to the patterns (null: every log). */
   query: QueryNode | null;
   searchText: string;
+  /** What else narrows the patterns, such as hidden levels. */
+  otherFilters?: string[];
+  onClearFilters: () => void;
+  /** Whether the user may change the project's sampling and alert rules. */
+  canManage: boolean;
+  /** Opens Alerts › New rule filled in for a pattern. */
+  onCreateAlert?: (draft: Partial<RuleRequest>) => void;
   /** Show (or with exclude, hide) a pattern's logs on the Search tab over range. */
   onPatternFilter: (hash: string, exclude: boolean, range: TimeRange) => void;
 }
@@ -46,71 +67,99 @@ const RANGES = [
   { value: '7d', label: 'Last 7 days', hours: 24 * 7 },
 ];
 const STACKED_PATTERNS = 6;
+// The most the API lists: the biggest, and as many of each kind of change.
+const LISTED_PATTERNS = 50;
 const WHERE_FIELDS = ['service_name', 'k8s_pod_name', 'service_version'];
 const WHERE_SAMPLE_ROWS = 20_000;
 const PATTERN_HASH_FIELD = 'pattern_hash';
+
+/** The trends with what was asked for, so another range's numbers never carry this one's name. */
+interface LoadedTrends {
+  response: PatternTrendsResponse;
+  range: TimeRange;
+  rangeText: string;
+  query: QueryNode | null;
+}
 
 const patternNode = (hash: string): QueryNode => ({
   type: 'condition',
   condition: { field: PATTERN_HASH_FIELD, operator: 'equals', value: hash },
 });
 
+/** On one line: a JSON log's pattern is indented. */
+const patternLine = (pattern: PatternTrend): string =>
+  (pattern.pattern || pattern.hash).replace(/\s+/g, ' ');
+
+/** Fires when the pattern logs in a 5-minute window. */
+const patternAlertDraft = (pattern: PatternTrend): Partial<RuleRequest> => ({
+  name: `Log pattern appears: ${patternLine(pattern).slice(0, 80)}`,
+  enabled: true,
+  source: 'logs',
+  query: { logs: patternNode(pattern.hash) },
+  comparison: '>',
+  threshold: 0,
+  windowSeconds: 300,
+  intervalSeconds: 60,
+  forSeconds: 0,
+  repeatSeconds: 4 * 3600,
+  summary: `Pattern ${patternLine(pattern)} logged again`,
+});
+
 /** Logs › Patterns: message patterns over time, new / spiking / dropping ones, and one pattern's details. */
 export const LogPatternsTabComponent = ({
   projectId,
-  query,
+  query: searchQuery,
   searchText,
+  otherFilters = [],
+  onClearFilters,
+  canManage,
+  onCreateAlert,
   onPatternFilter,
 }: Props): React.JSX.Element => {
-  const { message } = App.useApp();
   const { chartColors, definition } = useTheme();
   const [timezone] = useDisplayTimezone();
-  const { range, control, rangeText } = useInsightRange(RANGES, '3h');
-  const [response, setResponse] = useState<PatternTrendsResponse | null>(null);
+  const { range: askedRange, control, rangeText: askedText } = useInsightRange(RANGES, '3h');
+  const [loaded, setLoaded] = useState<LoadedTrends | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [filter, setFilter] = useState<PatternFilter>('all');
   const [findText, setFindText] = useState('');
+  // The text looked for in every message, not only in the listed patterns.
+  const [searchAllText, setSearchAllText] = useState('');
   const [selectedHash, setSelectedHash] = useState<string | null>(null);
   const [where, setWhere] = useState<Record<string, FieldValuesResponse | null>>({});
   const [samplingTarget, setSamplingTarget] = useState<SamplingTarget | null>(null);
   const [bytesPerLine, setBytesPerLine] = useState(0);
-  const [isCreatingAlert, setIsCreatingAlert] = useState(false);
+  const [retentionDays, setRetentionDays] = useState<number>();
+  const [openGroups, setOpenGroups] = useState<string[]>([]);
 
-  const createAlert = async (pattern: PatternTrend) => {
-    setIsCreatingAlert(true);
-    try {
-      await alertingApi.createRule(projectId, {
-        name: `Log pattern appears: ${(pattern.pattern || pattern.hash).slice(0, 80)}`,
-        enabled: true,
-        source: 'logs',
-        query: { logs: patternNode(pattern.hash) },
-        comparison: '>',
-        threshold: 0,
-        windowSeconds: 300,
-        intervalSeconds: 60,
-        forSeconds: 0,
-        repeatSeconds: 4 * 3600,
-        labels: {},
-        summary: `Pattern ${pattern.pattern || pattern.hash} logged again`,
-        channelIds: [],
-      });
-      message.success('Alert rule created - pick its channels in Alerts › Rules');
-    } catch (e: unknown) {
-      message.error(e instanceof Error ? e.message : 'Failed to create the alert rule');
-    } finally {
-      setIsCreatingAlert(false);
-    }
-  };
+  const askedQuery = useMemo(
+    () =>
+      andNodes(
+        searchQuery,
+        searchAllText
+          ? {
+              type: 'condition',
+              condition: { field: 'message', operator: 'contains', value: searchAllText },
+            }
+          : null,
+      ),
+    [searchQuery, searchAllText],
+  );
+  // Everything on screen is of the range and search it was loaded for.
+  const response = loaded?.response ?? null;
+  const range = loaded?.range ?? askedRange;
+  const rangeText = loaded?.rangeText ?? askedText;
+  const query = loaded ? loaded.query : askedQuery;
+  const isOutdated = loaded !== null && (range !== askedRange || query !== askedQuery);
+  const rangeMs = { from: range.from.valueOf(), to: range.to.valueOf() };
 
   const openSampling = (pattern: PatternTrend) => {
-    const hours = Math.max((range.to.valueOf() - range.from.valueOf()) / 3_600_000, 1 / 60);
     setSamplingTarget({
       hash: pattern.hash,
       patternText: pattern.pattern,
-      service: pattern.services[0] ?? '',
       level: pattern.level,
-      perDay: (pattern.count / hours) * 24,
+      ...patternSamplingScope(pattern, rangeMs, rangeText, query !== null),
     });
     queryApi
       .getProjectStats(projectId)
@@ -120,6 +169,10 @@ export const LogPatternsTabComponent = ({
         ),
       )
       .catch(() => setBytesPerLine(0));
+    projectApi
+      .getProject(projectId)
+      .then((project) => setRetentionDays(project.maxLogsLifeDays))
+      .catch(() => setRetentionDays(undefined));
   };
 
   useEffect(() => {
@@ -129,11 +182,20 @@ export const LogPatternsTabComponent = ({
     queryApi
       .getPatternTrends(
         projectId,
-        { query, timeRange: { from: range.from.toISOString(), to: range.to.toISOString() } },
+        {
+          query: askedQuery,
+          timeRange: { from: askedRange.from.toISOString(), to: askedRange.to.toISOString() },
+          limit: LISTED_PATTERNS,
+        },
         abort.signal,
       )
       .then((result) => {
-        setResponse(result);
+        setLoaded({
+          response: result,
+          range: askedRange,
+          rangeText: askedText,
+          query: askedQuery,
+        });
         setSelectedHash((prev) =>
           prev && result.patterns.some((p) => p.hash === prev)
             ? prev
@@ -147,32 +209,38 @@ export const LogPatternsTabComponent = ({
         if (!abort.signal.aborted) setIsLoading(false);
       });
     return () => abort.abort();
-  }, [projectId, query, range]);
+  }, [projectId, askedQuery, askedRange, askedText]);
 
   useEffect(() => {
-    if (!selectedHash) return;
+    if (!selectedHash || !loaded) return;
     const abort = new AbortController();
     setWhere({});
-    for (const field of WHERE_FIELDS) {
-      queryApi
-        .getFieldValues(
-          projectId,
-          {
-            field,
-            query: andNodes(query, patternNode(selectedHash)),
-            timeRange: { from: range.from.toISOString(), to: range.to.toISOString() },
-            limit: 1,
-            sampleRows: WHERE_SAMPLE_ROWS,
-          },
-          abort.signal,
-        )
-        .then((result) => setWhere((prev) => ({ ...prev, [field]: result })))
-        .catch(() => {
-          if (!abort.signal.aborted) setWhere((prev) => ({ ...prev, [field]: null }));
-        });
-    }
+    // After the trends and one at a time: a user may run only 3 log queries at once.
+    const loadWhere = async () => {
+      for (const field of WHERE_FIELDS) {
+        const result = await queryApi
+          .getFieldValues(
+            projectId,
+            {
+              field,
+              query: andNodes(loaded.query, patternNode(selectedHash)),
+              timeRange: {
+                from: loaded.range.from.toISOString(),
+                to: loaded.range.to.toISOString(),
+              },
+              limit: 1,
+              sampleRows: WHERE_SAMPLE_ROWS,
+            },
+            abort.signal,
+          )
+          .catch(() => null);
+        if (abort.signal.aborted) return;
+        setWhere((prev) => ({ ...prev, [field]: result }));
+      }
+    };
+    void loadWhere();
     return () => abort.abort();
-  }, [projectId, query, range, selectedHash]);
+  }, [projectId, loaded, selectedHash]);
 
   const sorted = useMemo(() => (response ? sortTrends(response.patterns) : []), [response]);
   const stack = useMemo(
@@ -185,12 +253,35 @@ export const LogPatternsTabComponent = ({
     (p) =>
       matchesPatternFilter(p, filter) &&
       (!findText ||
-        `${p.pattern} ${p.sample} ${p.services.join(' ')}`
+        searchAllText !== '' ||
+        `${p.pattern} ${p.sample} ${p.services.join(' ')} ${p.workloads?.join(' ') ?? ''}`
           .toLowerCase()
           .includes(findText.toLowerCase())),
   );
+  // A group's own patterns follow it once it is opened.
+  const grouped = new Set<PatternTrend>();
+  const tableRows = groupSimilarPatterns(rows).flatMap((row) => {
+    if (!isPatternGroup(row) || !openGroups.includes(row.key)) return [row];
+    row.patterns.forEach((p) => grouped.add(p));
+    return [row, ...row.patterns];
+  });
+  const manyPatterns = response
+    ? manyPatternsHint(
+        response.distinct,
+        (range.to.valueOf() - range.from.valueOf()) / 3_600_000,
+        response.patterns,
+      )
+    : null;
   const biggest = Math.max(1, ...sorted.map((p) => p.count));
   const selected = sorted.find((p) => p.hash === selectedHash) ?? null;
+  const compared = comparedWith(response ?? {}, rangeMs);
+  const badgeOf = (pattern: PatternTrend) =>
+    response?.notEnoughHistory
+      ? ({ text: 'no baseline', tone: 'neutral' } as const)
+      : trendChangeBadge(pattern);
+  // A pattern that stopped has its lines in the compared window.
+  const hasOnlyEarlierLines =
+    selected !== null && selected.count === 0 && selected.yesterday > 0 && compared.to > 0;
   const formatTime = (iso: string) => formatInTimezone(new Date(iso).valueOf(), 'HH:mm', timezone);
   const axisLabels = response?.buckets.length
     ? [0, 1, 2, 3].map((i) => {
@@ -203,6 +294,9 @@ export const LogPatternsTabComponent = ({
       })
     : [];
 
+  const outdatedClass =
+    isOutdated && isLoading ? 'pointer-events-none opacity-40 transition-opacity' : '';
+
   const kpi = (
     label: string,
     value: number,
@@ -211,7 +305,7 @@ export const LogPatternsTabComponent = ({
     note: string,
     key: PatternFilter,
   ) => (
-    <div className={`rounded-2xl ${filter === key ? 'ring-accent-500 ring-2' : ''}`}>
+    <div className={`grid min-w-0 rounded-2xl ${filter === key ? 'ring-accent-500 ring-2' : ''}`}>
       <KpiTile
         label={label}
         value={response ? value.toLocaleString() : 'n/a'}
@@ -229,17 +323,30 @@ export const LogPatternsTabComponent = ({
         subtitle={
           <>
             Message shapes from the per-minute pattern counts · {rangeText}
-            {searchText.trim() && (
-              <>
-                {' '}
-                · matching the search <code className="font-mono">{searchText.trim()}</code>
-              </>
-            )}
+            {isOutdated && isLoading && <> · loading the {askedText}…</>}
+            <SearchScopeComponent
+              searchText={searchText}
+              otherFilters={otherFilters}
+              onClear={onClearFilters}
+            />
           </>
         }
         extra={control}
       >
-        {error && <Alert type="error" showIcon message={error} className="mb-3" />}
+        {error && (
+          <Alert
+            type="error"
+            showIcon
+            message={isOutdated ? `${error}. Still showing the ${rangeText}.` : error}
+            className="mb-3"
+          />
+        )}
+        {response?.incomplete && (
+          <Alert type="warning" showIcon className="mb-3" message={INCOMPLETE_COUNTS} />
+        )}
+        {response?.notEnoughHistory && (
+          <Alert type="info" showIcon className="mb-3" message={NOT_ENOUGH_HISTORY} />
+        )}
         {response?.partial && (
           <Alert
             type="info"
@@ -248,15 +355,27 @@ export const LogPatternsTabComponent = ({
             message="More patterns than one query counts: the smallest are left out."
           />
         )}
+        {manyPatterns && (
+          <Alert
+            type="info"
+            showIcon
+            className="mb-3"
+            message={`${response?.distinct.toLocaleString()} patterns in this range${manyPatterns.service ? `, most of the listed ones from ${manyPatterns.service}` : ''}. The messages probably hold names or other free text. Log those as fields to get fewer patterns.`}
+          />
+        )}
         {response?.patternVersionSince && (
           <Alert
             type="info"
             showIcon
             className="mb-3"
-            message={`Patterns were regrouped on ${formatInTimezone(response.patternVersionSince, 'D MMM YYYY HH:mm', timezone)}: IDs, names, quoted and JSON values and access log paths no longer make a pattern each. Until a week after that, New and Dropping leave out the patterns that changed.`}
+            message={`Patterns were regrouped on ${formatInTimezone(response.patternVersionSince, 'D MMM YYYY HH:mm', timezone)}: dates, addresses, URLs and colours no longer make a pattern each, JSON logs are told apart by their message, and health checks are a pattern of their own. Until a week after that, New and Dropping leave out patterns that only changed their grouping.`}
           />
         )}
-        <section aria-label="Patterns" className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <section
+          aria-label="Patterns"
+          aria-busy={isOutdated && isLoading}
+          className={`grid grid-cols-2 gap-3 lg:grid-cols-4 ${outdatedClass}`}
+        >
           {kpi(
             'Patterns seen',
             response?.distinct ?? 0,
@@ -278,7 +397,7 @@ export const LogPatternsTabComponent = ({
             response?.spikeCount ?? 0,
             '×2 or more',
             'warn',
-            'against the same time yesterday',
+            compared.note,
             'spiking',
           )}
           {kpi(
@@ -293,6 +412,7 @@ export const LogPatternsTabComponent = ({
       </Card>
 
       <Card
+        className={outdatedClass}
         title="What makes up the volume"
         subtitle={`Top ${STACKED_PATTERNS} patterns per bucket, from the per-minute pattern counts; the rest is "Other"`}
         extra={
@@ -321,9 +441,14 @@ export const LogPatternsTabComponent = ({
               label="Lines per bucket, stacked by pattern"
               columns={response.buckets.map((at, b) => ({
                 key: at,
-                title: `${formatInTimezone(new Date(at).valueOf(), 'MMM D HH:mm', timezone)}: ${stack
-                  .reduce((sum, s) => sum + (s.values[b] ?? 0), 0)
-                  .toLocaleString()} lines`,
+                title: columnTitle(
+                  formatInTimezone(new Date(at).valueOf(), 'MMM D HH:mm', timezone),
+                  stack.map((s) => ({
+                    label: s.label.length > 80 ? `${s.label.slice(0, 80)}…` : s.label,
+                    value: s.values[b] ?? 0,
+                  })),
+                  (value) => `${value.toLocaleString()} lines`,
+                ),
                 segments: stack.map((s, i) => ({
                   value: s.values[b] ?? 0,
                   color: stackColor(i, s.hash === null),
@@ -343,13 +468,17 @@ export const LogPatternsTabComponent = ({
         )}
       </Card>
 
-      <div className="flex flex-wrap items-start gap-4">
+      <div className={`flex flex-wrap items-start gap-4 ${outdatedClass}`}>
         <Card
           className="min-w-0 flex-[999_1_640px]"
           title="Patterns"
           subtitle={
             response
-              ? `${rows.length} of ${response.distinct.toLocaleString()} patterns · sorted by change, then volume`
+              ? `${rows.length} of ${response.distinct.toLocaleString()} patterns${
+                  response.distinct > response.patterns.length
+                    ? ` · the biggest ${LISTED_PATTERNS} and up to ${LISTED_PATTERNS} of each change`
+                    : ''
+                } · sorted by change, then volume`
               : undefined
           }
           extra={
@@ -361,7 +490,10 @@ export const LogPatternsTabComponent = ({
                 placeholder="Find a pattern"
                 aria-label="Find a pattern"
                 value={findText}
-                onChange={(e) => setFindText(e.target.value)}
+                onChange={(e) => {
+                  setFindText(e.target.value);
+                  setSearchAllText('');
+                }}
                 style={{ width: 200 }}
               />
               <SegmentedControl
@@ -378,6 +510,22 @@ export const LogPatternsTabComponent = ({
             </>
           }
         >
+          {searchAllText && (
+            <p className="m-0 mb-2 text-xs text-gray-500 dark:text-gray-400">
+              Every message with <code className="font-mono">{searchAllText}</code> in it.{' '}
+              <Button
+                type="link"
+                size="small"
+                className="!h-auto !p-0 !text-xs"
+                onClick={() => {
+                  setSearchAllText('');
+                  setFindText('');
+                }}
+              >
+                Show all patterns
+              </Button>
+            </p>
+          )}
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead>
@@ -391,8 +539,25 @@ export const LogPatternsTabComponent = ({
                 </tr>
               </thead>
               <tbody>
-                {rows.map((p) => {
-                  const badge = trendChangeBadge(p);
+                {tableRows.map((p) => {
+                  if (isPatternGroup(p)) {
+                    return (
+                      <PatternGroupRowComponent
+                        key={p.key}
+                        group={p}
+                        total={response?.total ?? 0}
+                        isOpen={openGroups.includes(p.key)}
+                        onToggle={() =>
+                          setOpenGroups((open) =>
+                            open.includes(p.key)
+                              ? open.filter((key) => key !== p.key)
+                              : [...open, p.key],
+                          )
+                        }
+                      />
+                    );
+                  }
+                  const badge = badgeOf(p);
                   const isSelected = p.hash === selectedHash;
                   const color = chartColors[sorted.indexOf(p) % chartColors.length];
                   return (
@@ -402,7 +567,7 @@ export const LogPatternsTabComponent = ({
                         isSelected ? 'bg-accent-500/10' : ''
                       }`}
                     >
-                      <td className="max-w-[360px] py-2 pr-3">
+                      <td className={`max-w-[360px] py-2 pr-3 ${grouped.has(p) ? 'pl-5' : ''}`}>
                         <button
                           type="button"
                           aria-pressed={isSelected}
@@ -417,7 +582,7 @@ export const LogPatternsTabComponent = ({
                           </span>
                           <span className="flex items-center gap-1.5 text-xs text-gray-500 dark:text-gray-400">
                             <span className="truncate">
-                              {p.services.join(', ') || 'no service'}
+                              {p.services.join(', ') || p.workloads?.join(', ') || 'no service'}
                             </span>
                             <LevelPillComponent level={p.level} />
                           </span>
@@ -442,7 +607,10 @@ export const LogPatternsTabComponent = ({
                           </span>
                         </span>
                       </td>
-                      <td className="py-2 pr-3 text-xs whitespace-nowrap text-gray-500 dark:text-gray-400">
+                      <td
+                        className="py-2 pr-3 text-xs whitespace-nowrap text-gray-500 dark:text-gray-400"
+                        title={p.previousWeek > 0 ? 'Seen in the 7 days before' : undefined}
+                      >
                         {response ? firstSeenText(p, response.buckets, formatTime) : 'n/a'}
                       </td>
                       <td className="py-2">
@@ -457,7 +625,24 @@ export const LogPatternsTabComponent = ({
                       colSpan={6}
                       className="py-8 text-center text-sm text-gray-500 dark:text-gray-400"
                     >
-                      No patterns match
+                      {isLoading ? (
+                        <Spin indicator={<LoadingOutlined spin />} />
+                      ) : findText.trim() && !searchAllText ? (
+                        <span className="inline-flex flex-wrap items-center justify-center gap-2">
+                          Not among the listed patterns
+                          <Button
+                            size="small"
+                            onClick={() => {
+                              setFilter('all');
+                              setSearchAllText(findText.trim());
+                            }}
+                          >
+                            Search all
+                          </Button>
+                        </span>
+                      ) : (
+                        'No patterns match'
+                      )}
                     </td>
                   </tr>
                 )}
@@ -477,12 +662,7 @@ export const LogPatternsTabComponent = ({
             )
           }
           extra={
-            selected && (
-              <TonePill
-                text={trendChangeBadge(selected).text}
-                tone={trendChangeBadge(selected).tone}
-              />
-            )
+            selected && <TonePill text={badgeOf(selected).text} tone={badgeOf(selected).tone} />
           }
         >
           {selected && (
@@ -501,11 +681,13 @@ export const LogPatternsTabComponent = ({
                 <span className="flex flex-col">
                   <span className="text-xs text-gray-500 dark:text-gray-400">Baseline</span>
                   <b className="font-semibold">
-                    {selected.yesterday > 0
-                      ? `${selected.yesterday.toLocaleString()} 24 h earlier`
-                      : selected.previousWeek > 0
-                        ? `${formatCount(selected.previousWeek)} in the 7 days before`
-                        : 'not seen before'}
+                    {response?.notEnoughHistory
+                      ? 'too little history'
+                      : selected.yesterday > 0
+                        ? `${selected.yesterday.toLocaleString()} lines ${compared.earlier}`
+                        : selected.previousWeek > 0
+                          ? `${formatCount(selected.previousWeek)} in the 7 days before`
+                          : 'not seen before'}
                   </b>
                 </span>
               </div>
@@ -536,35 +718,53 @@ export const LogPatternsTabComponent = ({
                 <Button
                   size="small"
                   type="primary"
-                  onClick={() => onPatternFilter(selected.hash, false, range)}
+                  onClick={() =>
+                    onPatternFilter(
+                      selected.hash,
+                      false,
+                      hasOnlyEarlierLines
+                        ? { from: dayjs(compared.from), to: dayjs(compared.to) }
+                        : range,
+                    )
+                  }
                 >
-                  Show these logs
+                  {hasOnlyEarlierLines ? 'Show the earlier logs' : 'Show these logs'}
                 </Button>
                 <Button size="small" onClick={() => onPatternFilter(selected.hash, true, range)}>
                   Hide this pattern
                 </Button>
-                <Popconfirm
-                  title="Alert when this pattern appears?"
-                  description="Creates an alert rule that fires when this pattern logs in a 5-minute window."
-                  okText="Create rule"
-                  onConfirm={() => createAlert(selected)}
-                >
-                  <Button size="small" loading={isCreatingAlert}>
-                    Alert when it appears
-                  </Button>
-                </Popconfirm>
-                <Button
-                  size="small"
-                  disabled={samplingSuggestion(selected).keep === null}
+                {onCreateAlert && (
+                  <Tooltip
+                    title={canManage ? undefined : 'Only project admins can add alert rules'}
+                  >
+                    <Button
+                      size="small"
+                      disabled={!canManage}
+                      onClick={() => onCreateAlert(patternAlertDraft(selected))}
+                    >
+                      Alert when it appears
+                    </Button>
+                  </Tooltip>
+                )}
+                <Tooltip
                   title={
-                    samplingSuggestion(selected).keep === null
-                      ? 'Error lines are never sampled'
-                      : 'Keep only a share of this pattern at ingest'
+                    !canManage
+                      ? ONLY_ADMINS_SAMPLE
+                      : samplingSuggestion({ level: selected.level }).keep === null
+                        ? 'Not offered for error lines'
+                        : 'Keep only a share of this pattern at ingest'
                   }
-                  onClick={() => openSampling(selected)}
                 >
-                  Sampling…
-                </Button>
+                  <Button
+                    size="small"
+                    disabled={
+                      !canManage || samplingSuggestion({ level: selected.level }).keep === null
+                    }
+                    onClick={() => openSampling(selected)}
+                  >
+                    Sampling…
+                  </Button>
+                </Tooltip>
               </span>
             </div>
           )}
@@ -576,6 +776,7 @@ export const LogPatternsTabComponent = ({
           projectId={projectId}
           target={samplingTarget}
           bytesPerLine={bytesPerLine}
+          retentionDays={retentionDays}
           initialKeep={samplingSuggestion(samplingTarget).keep ?? 10}
           onClose={() => setSamplingTarget(null)}
           onSaved={() => setSamplingTarget(null)}

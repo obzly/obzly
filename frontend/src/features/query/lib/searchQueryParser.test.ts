@@ -5,6 +5,8 @@ import {
   SearchQuerySyntaxError,
   parseSearchQuery,
   splitTopLevelAndClauses,
+  withClauses,
+  withFilterClause,
 } from './searchQueryParser';
 
 const cond = (field: string, operator: string, value: unknown): QueryNode =>
@@ -77,6 +79,45 @@ describe('parseSearchQuery', () => {
 });
 
 // Click-to-filter toggles a clause off only in the flat AND shape it builds.
+describe('withFilterClause', () => {
+  const show = 'pattern_hash:abc';
+  const hide = '-pattern_hash:abc';
+
+  it('keeps a filter that a link adds twice, and toggles one that is clicked twice', () => {
+    const once = withFilterClause('level=error', show, hide, { toggle: false });
+    expect(once).toBe('level=error AND pattern_hash:abc');
+    expect(withFilterClause(once, show, hide, { toggle: false })).toBe(once);
+    expect(withFilterClause(once, show, hide, { toggle: true })).toBe('level=error');
+    expect(withFilterClause(once, hide, show, { toggle: false })).toBe(
+      'level=error AND -pattern_hash:abc',
+    );
+    expect(withFilterClause('', show, hide, { toggle: false })).toBe(show);
+  });
+
+  it('filters every branch of an OR search', () => {
+    const search = withFilterClause('level=error OR level=warn', show, hide, { toggle: false });
+    expect(parseSearchQuery(search)?.logic?.operator).toBe('and');
+    expect(withFilterClause(search, show, hide, { toggle: false })).toBe(search);
+  });
+});
+
+describe('withClauses', () => {
+  const tile = ['k8s_namespace_name=shop', 'service_name=checkout-api'];
+
+  it('keeps the search a tile was counted with, and adds the tile once', () => {
+    const once = withClauses('level=error', tile);
+    expect(once).toBe('level=error AND k8s_namespace_name=shop AND service_name=checkout-api');
+    expect(withClauses(once, tile)).toBe(once);
+    expect(withClauses('', tile)).toBe(tile.join(' AND '));
+  });
+
+  it('filters every branch of an OR search', () => {
+    const once = withClauses('level=error OR level=warn', tile);
+    expect(once).toBe(`(level=error OR level=warn) AND ${tile.join(' AND ')}`);
+    expect(withClauses(once, tile)).toBe(once);
+  });
+});
+
 describe('splitTopLevelAndClauses', () => {
   it('splits a flat AND chain into clauses', () => {
     expect(splitTopLevelAndClauses('level=error AND service:checkout')).toEqual([

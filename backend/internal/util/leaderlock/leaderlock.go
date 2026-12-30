@@ -7,9 +7,12 @@ package leaderlock
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"obzly/internal/telemetry"
+	"obzly/internal/util/logger"
+	"obzly/internal/util/recovery"
 
 	"github.com/google/uuid"
 	"github.com/valkey-io/valkey-go"
@@ -117,6 +120,18 @@ func (l *Lock) Release(ctx context.Context) error {
 		return fmt.Errorf("leaderlock: release %q failed: %w", l.key, result.Error())
 	}
 	return nil
+}
+
+// RunHolding runs fn under the lock like RunExclusive, but keeps the lease
+// afterwards, for work better done by the same replica each time. The caller
+// calls it again well within the ttl to keep the lease, and Release to give
+// it up.
+func (l *Lock) RunHolding(ctx context.Context, fn func(ctx context.Context) error) (ran bool, err error) {
+	name := strings.TrimPrefix(l.key, keyPrefix)
+	if held, err := l.tryAcquireObserved(ctx, name); err != nil || !held {
+		return false, err
+	}
+	return true, l.runRenewing(ctx, name, fn)
 }
 
 // RunExclusive tries once to acquire name's lock and, if acquired, runs fn and releases
@@ -242,8 +257,8 @@ func (l *Lock) keepRenewed(ctx context.Context, lost context.CancelFunc) (stop f
 }
 
 // runObserved runs fn while this replica holds name's lock and records the
-// pass. Callers hold the lock for exactly fn's duration, so leader_lock_held
-// is 1 only while a pass runs here.
+// pass. leader_lock_held is 1 only while a pass runs here, also when RunHolding
+// keeps the lock between passes.
 func runObserved(ctx context.Context, name string, fn func(ctx context.Context) error) error {
 	held := telemetry.LeaderLockHeld.WithLabelValues(name)
 	held.Set(1)
@@ -252,7 +267,8 @@ func runObserved(ctx context.Context, name string, fn func(ctx context.Context) 
 }
 
 // record runs fn in its own trace and counts its result, duration and last
-// success. The compaction health check reads these.
+// success. The compaction health check reads these. A panic fails the pass, not
+// the process, which would otherwise end again at every try.
 func record(ctx context.Context, name string, fn func(ctx context.Context) error) error {
 	ctx, span := telemetry.StartRootSpan(
 		ctx,
@@ -263,7 +279,7 @@ func record(ctx context.Context, name string, fn func(ctx context.Context) error
 	defer span.End()
 
 	start := time.Now()
-	err := fn(ctx)
+	err := recovery.Error(logger.GetLogger(), name, func() error { return fn(ctx) })
 	telemetry.LeaderTaskDuration.WithLabelValues(name).Observe(time.Since(start).Seconds())
 	if err != nil {
 		span.SetStatus(codes.Error, err.Error())
@@ -288,15 +304,8 @@ func runExclusive(
 	fn func(ctx context.Context) error,
 ) (bool, error) {
 	lock := New(client, name, ttl)
-
-	acquired, err := lock.TryAcquire(ctx)
-	if err != nil {
-		telemetry.LeaderTaskRuns.WithLabelValues(name, telemetry.ResultError).Inc()
+	if acquired, err := lock.tryAcquireObserved(ctx, name); err != nil || !acquired {
 		return false, err
-	}
-	if !acquired {
-		telemetry.LeaderTaskRuns.WithLabelValues(name, telemetry.ResultSkipped).Inc()
-		return false, nil
 	}
 	defer func() { _ = lock.Release(ctx) }()
 
@@ -312,12 +321,30 @@ func runExclusive(
 		}
 	}
 
-	fnCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	stopRenewing := lock.keepRenewed(fnCtx, cancel)
-	defer stopRenewing()
+	return true, lock.runRenewing(ctx, name, fn)
+}
 
-	return true, runObserved(fnCtx, name, fn)
+// tryAcquireObserved is TryAcquire counting a pass that won't run.
+func (l *Lock) tryAcquireObserved(ctx context.Context, name string) (bool, error) {
+	acquired, err := l.TryAcquire(ctx)
+	if err != nil {
+		telemetry.LeaderTaskRuns.WithLabelValues(name, telemetry.ResultError).Inc()
+		return false, err
+	}
+	if !acquired {
+		telemetry.LeaderTaskRuns.WithLabelValues(name, telemetry.ResultSkipped).Inc()
+	}
+	return acquired, nil
+}
+
+// runRenewing runs fn while renewing the acquired lock; fn's context is
+// cancelled if it is lost.
+func (l *Lock) runRenewing(ctx context.Context, name string, fn func(ctx context.Context) error) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stopRenewing := l.keepRenewed(ctx, cancel)
+	defer stopRenewing()
+	return runObserved(ctx, name, fn)
 }
 
 // claimInterval takes name's claim on the current interval: true when no

@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -45,6 +46,9 @@ const (
 	// ackRetryEvery: every owned shard ticks, but while a consumer has no
 	// leader the broker refuses its acks at once.
 	ackRetryEvery = time.Second
+	// storedMemory: how long a written batch is known, to only ack a second
+	// delivery of it: past the ack wait of one given up after AckWait.
+	storedMemory = 3 * AckWait
 )
 
 // ErrUndecodable marks a payload that redelivery can never fix.
@@ -95,6 +99,13 @@ type Sink struct {
 	// shardHeld: unflushed batches per shard.
 	countMu   sync.Mutex
 	shardHeld map[int]int
+
+	// batches: those held here (zero time) or written (when). A consumer that
+	// changes leader can forget what it delivered and send a batch again while
+	// its first copy is still held: in a drill that stored 4,650 rows twice.
+	batchMu       sync.Mutex
+	batches       map[broker.BatchID]time.Time
+	batchesPruned time.Time
 }
 
 // Budget caps the payload bytes several sinks (a worker's signals) hold
@@ -192,6 +203,7 @@ func NewSink(
 		projects:    map[uuid.UUID]*projectBuffer{},
 		uploads:     make(chan struct{}, concurrentUploads),
 		shardHeld:   map[int]int{},
+		batches:     map[broker.BatchID]time.Time{},
 	}
 }
 
@@ -256,6 +268,9 @@ func (s *Sink) Handle(shard int, projectID uuid.UUID, data []byte, ack broker.Ac
 func (s *Sink) buffer(shard int, projectID uuid.UUID, data []byte, ack broker.Ack) (int, error) {
 	buf := s.lockedBuffer(shard, projectID)
 	defer buf.mu.Unlock()
+	if s.alreadyHere(buf, ack) {
+		return s.countHeld(shard, 0), nil
+	}
 	started := time.Now()
 	err := s.appendRows(projectID, data)
 	s.observe("append", started)
@@ -281,6 +296,7 @@ func (s *Sink) buffer(shard int, projectID uuid.UUID, data []byte, ack broker.Ac
 	s.budget.add(size)
 	s.bufferedBytes().Add(float64(size))
 	buf.acks = append(buf.acks, ack)
+	s.remember([]broker.Ack{ack}, time.Time{})
 	if buf.shardHeld == nil {
 		buf.shardHeld = map[int]int{}
 	}
@@ -301,6 +317,7 @@ func (s *Sink) buffer(shard int, projectID uuid.UUID, data []byte, ack broker.Ac
 func (s *Sink) Tick(_ context.Context, shard int) {
 	s.retryAcksIfDue()
 	now := time.Now().UTC()
+	s.pruneBatches(now)
 	cutoff := now.Add(-s.maxAge)
 	for projectID, buf := range s.buffers() {
 		buf.mu.Lock()
@@ -371,6 +388,7 @@ func (s *Sink) Release(_ context.Context, shard int) {
 			held := 0
 			for _, batch := range buf.flushed {
 				held += len(batch.acks)
+				s.forgetBatches(batch.acks)
 			}
 			s.held().Sub(float64(held))
 		}
@@ -405,6 +423,7 @@ func (s *Sink) flush(projectID uuid.UUID, buf *projectBuffer) {
 			s.log.Error("Failed to flush L0 segment; its batches will be redelivered",
 				"project", projectID, "messages", len(acks), "error", err)
 			s.held().Sub(float64(len(acks)))
+			s.forgetBatches(acks)
 			return
 		}
 		if record != nil {
@@ -543,6 +562,7 @@ func (s *Sink) upload(projectID uuid.UUID, record *segments.SegmentRecord) error
 // ackAll acks batches whose rows are durable in written, keeping those
 // JetStream didn't confirm for the next tick.
 func (s *Sink) ackAll(acks []broker.Ack, written []*segments.SegmentRecord) {
+	s.remember(acks, time.Now().UTC())
 	batch := &ackedBatch{segments: written, left: len(acks)}
 	if len(acks) == 0 {
 		s.settled([]*ackedBatch{batch})
@@ -628,7 +648,8 @@ func (s *Sink) confirm(pending []unconfirmedAck) {
 		s.ackFailing = false
 	}
 	if expired > 0 {
-		s.log.Warn("Gave up acking written batches after AckWait; they are redelivered and written twice",
+		s.log.Warn("Gave up acking written batches after AckWait; they are redelivered, and another worker writes "+
+			"them twice",
 			"messages", expired)
 	}
 	s.unacked = append(s.unacked, kept...)
@@ -752,6 +773,88 @@ func (s *Sink) held() prometheus.Gauge {
 
 func (s *Sink) observe(step string, started time.Time) {
 	telemetry.IngestStepDuration.WithLabelValues(s.signal, step).Observe(time.Since(started).Seconds())
+}
+
+// alreadyHere reports whether ack's batch is a second delivery of one held or
+// written here, whose rows must not be added again. A held one is acked through
+// its newest delivery from now on; a written one is acked again. Call with
+// buf.mu held.
+func (s *Sink) alreadyHere(buf *projectBuffer, ack broker.Ack) bool {
+	id, ok := ack.Batch()
+	if !ok {
+		return false
+	}
+	s.batchMu.Lock()
+	written, known := s.batches[id]
+	s.batchMu.Unlock()
+	if !known {
+		return false
+	}
+	if !written.IsZero() {
+		s.ackMu.Lock()
+		s.unacked = append(s.unacked, unconfirmedAck{ack: ack, since: time.Now().UTC()})
+		s.ackMu.Unlock()
+		return true
+	}
+	_ = ack.InProgress()
+	buf.acks = withNewestAck(buf.acks, ack)
+	for i := range buf.flushed {
+		buf.flushed[i].acks = withNewestAck(buf.flushed[i].acks, ack)
+	}
+	return true
+}
+
+// remember notes acks' batches as held (zero written) or written.
+func (s *Sink) remember(acks []broker.Ack, written time.Time) {
+	s.batchMu.Lock()
+	defer s.batchMu.Unlock()
+	for _, ack := range acks {
+		if id, ok := ack.Batch(); ok {
+			s.batches[id] = written
+		}
+	}
+}
+
+// forgetBatches forgets batches whose rows are gone: they must be written when
+// they are delivered again.
+func (s *Sink) forgetBatches(acks []broker.Ack) {
+	s.batchMu.Lock()
+	defer s.batchMu.Unlock()
+	for _, ack := range acks {
+		if id, ok := ack.Batch(); ok {
+			delete(s.batches, id)
+		}
+	}
+}
+
+// pruneBatches forgets, once a minute, batches written longer than storedMemory
+// ago.
+func (s *Sink) pruneBatches(now time.Time) {
+	s.batchMu.Lock()
+	defer s.batchMu.Unlock()
+	if now.Sub(s.batchesPruned) < time.Minute {
+		return
+	}
+	s.batchesPruned = now
+	for id, written := range s.batches {
+		if !written.IsZero() && now.Sub(written) > storedMemory {
+			delete(s.batches, id)
+		}
+	}
+}
+
+// withNewestAck is acks with ack in place of the one for the same batch, if
+// there is one. A copy: an uploader may be reading acks without the lock.
+func withNewestAck(acks []broker.Ack, ack broker.Ack) []broker.Ack {
+	id, _ := ack.Batch()
+	for i, held := range acks {
+		if heldID, _ := held.Batch(); heldID == id {
+			acks = slices.Clone(acks)
+			acks[i] = ack
+			break
+		}
+	}
+	return acks
 }
 
 // ingestSeqs are the stream sequences of acks' batches (those known).

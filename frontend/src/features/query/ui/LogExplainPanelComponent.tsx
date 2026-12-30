@@ -15,6 +15,7 @@ import { formatInTimezone, useDisplayTimezone } from '../../../shared/time';
 import { Card } from '../../../shared/ui/v2';
 import {
   ERROR_LEVELS,
+  INCOMPLETE_COUNTS,
   WARN_LEVELS,
   andNodes,
   explainHeadline,
@@ -96,6 +97,8 @@ export const LogExplainPanelComponent = ({
 }: Props): React.JSX.Element => {
   const { status, definition } = useTheme();
   const [timezone] = useDisplayTimezone();
+  const dayOf = (at: number) => formatInTimezone(at, 'YYYY-MM-DD', timezone);
+  const rangeFormat = dayOf(range.from) === dayOf(range.to) ? 'HH:mm' : 'MMM D HH:mm';
   const [baseline, setBaseline] = useState<Baseline>('prev');
   const [scope, setScope] = useState<Scope>('errors');
   const [explained, setExplained] = useState<ExplainResponse | null>(null);
@@ -125,17 +128,22 @@ export const LogExplainPanelComponent = ({
     setError(null);
     const current = { from: iso(range.from), to: iso(range.to) };
     const before = { from: iso(base.from), to: iso(base.to) };
-    Promise.all([
-      queryApi.explainRange(projectId, { query: scoped, current, baseline: before }, abort.signal),
-      queryApi.getPatternChanges(
-        projectId,
-        { query: scoped, current, baseline: before, limit: MAX_PATTERNS },
-        abort.signal,
-      ),
-    ])
-      .then(([fields, changes]) => {
-        setExplained(fields);
-        setPatterns(changes.changes);
+    queryApi
+      .explainRange(projectId, { query: scoped, current, baseline: before }, abort.signal)
+      .then(async (result) => {
+        // Sites before v1.3.11 don't name the messages.
+        const changed =
+          result.patterns ??
+          (
+            await queryApi.getPatternChanges(
+              projectId,
+              { query: scoped, current, baseline: before, limit: MAX_PATTERNS },
+              abort.signal,
+            )
+          ).changes;
+        if (abort.signal.aborted) return;
+        setExplained(result);
+        setPatterns(changed);
       })
       .catch((e: unknown) => {
         if (!abort.signal.aborted) setError(e instanceof Error ? e.message : String(e));
@@ -172,7 +180,7 @@ export const LogExplainPanelComponent = ({
   }, [projectId, query, range]);
 
   const fields = explained?.fields.slice(0, MAX_FIELDS) ?? [];
-  const summary = explainHeadline(fields, patterns ?? []);
+  const summary = explainHeadline(fields, patterns ?? [], explained?.shrank);
   const baseLabel = {
     prev: `the ${formatDuration(length)} before`,
     day: `the same ${formatDuration(length)} yesterday`,
@@ -194,8 +202,9 @@ export const LogExplainPanelComponent = ({
       className="!border-accent-500"
       title={
         <span className="text-lg">
-          What&apos;s different in {formatInTimezone(range.from, 'HH:mm', timezone)} –{' '}
-          {formatInTimezone(range.to, 'HH:mm', timezone)}
+          {explained?.shrank ? 'What shrank in' : "What's different in"}{' '}
+          {formatInTimezone(range.from, rangeFormat, timezone)} –{' '}
+          {formatInTimezone(range.to, rangeFormat, timezone)}
         </span>
       }
       subtitle={
@@ -236,6 +245,9 @@ export const LogExplainPanelComponent = ({
       }
     >
       {error && <Alert type="error" showIcon message={error} className="mb-3" />}
+      {explained?.incomplete && (
+        <Alert type="warning" showIcon message={INCOMPLETE_COUNTS} className="mb-3" />
+      )}
       {isLoading && !explained ? (
         <div className="flex h-32 items-center justify-center">
           <Spin indicator={<LoadingOutlined spin />} />
@@ -251,7 +263,8 @@ export const LogExplainPanelComponent = ({
               </span>
             ) : (
               <span className="text-gray-500 dark:text-gray-400">
-                Nothing stands out: no value&apos;s share grew against {baseLabel}.
+                Nothing stands out: no value&apos;s share {explained?.shrank ? 'fell' : 'grew'}{' '}
+                against {baseLabel}.
               </span>
             )}
           </div>
@@ -348,7 +361,7 @@ export const LogExplainPanelComponent = ({
               {events.map((e, i) => (
                 <span key={i} className="flex gap-2.5 text-[13px]">
                   <span className="font-mono text-gray-500 dark:text-gray-400">
-                    {formatInTimezone(e.at, 'HH:mm', timezone)}
+                    {formatInTimezone(e.at, rangeFormat, timezone)}
                   </span>
                   <span>{e.text}</span>
                 </span>
@@ -363,7 +376,8 @@ export const LogExplainPanelComponent = ({
           <span className="text-xs text-gray-500 dark:text-gray-400">
             How it works: Obzly counts each service, namespace, container, pod, ReplicaSet and level
             in the range and in the baseline (same length) from the per-minute counts, and lists the
-            values whose share grew most. Values seen fewer than 20 times in the range are left out.
+            values whose share {explained?.shrank ? 'fell' : 'grew'} most. Values seen fewer than 20
+            times are left out.
             {explained?.partial &&
               ' Too many combinations to count them all: the smallest are left out.'}
           </span>

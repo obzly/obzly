@@ -13,10 +13,10 @@ import (
 )
 
 type repository struct {
-	// outboxProject, when set, limits claimOutbox to one project's rows. Tests set it:
-	// the claim is otherwise global, so dispatch tests sharing a database took or
-	// crowded out each other's notifications.
-	outboxProject uuid.UUID
+	// onlyProject, when set, limits claimOutbox and dueRules to one project's rows.
+	// Tests set it: both are otherwise global, so tests sharing a database took or
+	// crowded out each other's notifications, and evaluated each other's rules.
+	onlyProject uuid.UUID
 }
 
 // Rules
@@ -60,12 +60,26 @@ func (r *repository) rules(projectID uuid.UUID) ([]*AlertRule, error) {
 // dueRules are the enabled rules whose interval has passed at now.
 func (r *repository) dueRules(now time.Time) ([]*AlertRule, error) {
 	var rules []*AlertRule
-	if err := storage.GetDb().
-		Where("enabled AND (last_eval_at IS NULL OR last_eval_at + interval_seconds * interval '1 second' <= ?)", now).
-		Find(&rules).Error; err != nil {
+	query := storage.GetDb().
+		Where("enabled AND (last_eval_at IS NULL OR last_eval_at + interval_seconds * interval '1 second' <= ?)", now)
+	if r.onlyProject != uuid.Nil {
+		query = query.Where("project_id = ?", r.onlyProject)
+	}
+	if err := query.Find(&rules).Error; err != nil {
 		return nil, err
 	}
 	return rules, r.attachChannels(rules)
+}
+
+// activeStates is rule's pending and firing alerts.
+func (r *repository) activeStates(ruleID uuid.UUID) ([]*AlertState, error) {
+	var states []*AlertState
+	err := storage.GetDb().
+		Where("rule_id = ? AND state <> ?", ruleID, StateResolved).
+		Order("active_at").
+		Find(&states).
+		Error
+	return states, err
 }
 
 // claimRule moves a rule's last_eval_at from previous to at, only if no
@@ -76,6 +90,15 @@ func (r *repository) claimRule(ruleID uuid.UUID, previous *time.Time, at time.Ti
 		at, ruleID, previous,
 	)
 	return result.RowsAffected == 1, result.Error
+}
+
+// postponeRule leaves rule due as it was when read, with reason as its error,
+// unless another runner moved its last_eval_at on from evalAt meanwhile.
+func (r *repository) postponeRule(rule *AlertRule, evalAt *time.Time, reason string) error {
+	return storage.GetDb().Exec(
+		"UPDATE alert_rules SET last_eval_at = ?, last_error = ? WHERE id = ? AND last_eval_at IS NOT DISTINCT FROM ?",
+		rule.LastEvalAt, reason, rule.ID, evalAt,
+	).Error
 }
 
 func (r *repository) deleteRule(projectID, ruleID uuid.UUID) (bool, error) {
@@ -250,8 +273,8 @@ func (r *repository) claimOutbox(limit int, now, leaseUntil time.Time) ([]*Outbo
 				AND earlier.fingerprint = notification_outbox.fingerprint
 				AND earlier.created_at < notification_outbox.created_at
 				AND earlier.sent_at IS NULL AND earlier.failed_at IS NULL))`, incidentFingerprint+"%")
-		if r.outboxProject != uuid.Nil {
-			query = query.Where("project_id = ?", r.outboxProject)
+		if r.onlyProject != uuid.Nil {
+			query = query.Where("project_id = ?", r.onlyProject)
 		}
 		err := query.Order("next_attempt_at").Limit(limit).Find(&items).Error
 		if err != nil || len(items) == 0 {

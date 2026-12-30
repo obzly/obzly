@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime/metrics"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,8 +17,35 @@ import (
 // cgroupLimitFiles: cgroup v2, then v1. A v1 "no limit" is a huge number.
 var cgroupLimitFiles = []string{"/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"}
 
+// cgroupUsage is where a cgroup version keeps what a container uses, and the
+// parts of it that the kernel takes back when the limit is reached.
+type cgroupUsage struct {
+	used, stat  string
+	reclaimable []*regexp.Regexp
+}
+
+// cgroupUsageFiles: cgroup v2, then v1.
+var cgroupUsageFiles = []cgroupUsage{
+	{
+		used: "/sys/fs/cgroup/memory.current", stat: "/sys/fs/cgroup/memory.stat",
+		reclaimable: []*regexp.Regexp{
+			regexp.MustCompile(`(?m)^inactive_file (\d+)$`), regexp.MustCompile(`(?m)^active_file (\d+)$`),
+			regexp.MustCompile(`(?m)^slab_reclaimable (\d+)$`),
+		},
+	},
+	{
+		used: "/sys/fs/cgroup/memory/memory.usage_in_bytes", stat: "/sys/fs/cgroup/memory/memory.stat",
+		reclaimable: []*regexp.Regexp{
+			regexp.MustCompile(`(?m)^total_inactive_file (\d+)$`), regexp.MustCompile(`(?m)^total_active_file (\d+)$`),
+		},
+	},
+}
+
 // memInfoFile has the machine's memory: in a container, the node's.
 var memInfoFile = "/proc/meminfo"
+
+// processStatusFile has this process's memory, by kind.
+var processStatusFile = "/proc/self/status"
 
 // maxMachineReserve caps the quarter of a machine's memory left to the system
 // and other pods when ContainerMemoryLimit falls back to it.
@@ -86,6 +114,7 @@ const spillDirPrefix = "h-"
 
 var (
 	memTotalPattern = regexp.MustCompile(`(?m)^MemTotal:\s+(\d+) kB$`)
+	rssAnonPattern  = regexp.MustCompile(`(?m)^RssAnon:\s+(\d+) kB$`)
 
 	sizePattern = regexp.MustCompile(`^([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]*)$`)
 	sizeUnits   = map[string]int64{
@@ -227,13 +256,29 @@ func LimitOverMachine() (limit, machine int64, over bool) {
 	return limit, machine, machine > 0 && limit > machine
 }
 
+// NativeMemory is the memory this process holds outside Go's heap, in bytes,
+// 0 when unknown (not Linux). It is several hundred MB more than DuckDB counts
+// for itself: Parquet buffers and pages its allocator keeps for reuse.
+func NativeMemory() int64 {
+	anonymous := kibibytesIn(processStatusFile, rssAnonPattern)
+	if anonymous == 0 {
+		return 0
+	}
+	held := []metrics.Sample{{Name: "/memory/classes/total:bytes"}, {Name: "/memory/classes/heap/released:bytes"}}
+	metrics.Read(held)
+	return max(anonymous-int64(held[0].Value.Uint64()-held[1].Value.Uint64()), 0)
+}
+
 // machineMemory is the machine's memory in bytes, 0 when unknown (not Linux).
-func machineMemory() int64 {
-	raw, err := os.ReadFile(memInfoFile)
+func machineMemory() int64 { return kibibytesIn(memInfoFile, memTotalPattern) }
+
+// kibibytesIn is pattern's kB figure in a /proc file in bytes, 0 without one.
+func kibibytesIn(file string, pattern *regexp.Regexp) int64 {
+	raw, err := os.ReadFile(file)
 	if err != nil {
 		return 0
 	}
-	match := memTotalPattern.FindSubmatch(raw)
+	match := pattern.FindSubmatch(raw)
 	if match == nil {
 		return 0
 	}
@@ -286,4 +331,36 @@ func NewSpillDir(root string) (string, error) {
 		return "", fmt.Errorf("failed to create duckdb spill directory: %w", err)
 	}
 	return dir, nil
+}
+
+// containerMemoryUsed is the container's memory that the kernel can't take back
+// when the limit is reached: all it uses, less the page cache and the cached
+// names of files (v1 doesn't list those), which grow with every file opened.
+// Active pages of files too: they were 185 MB of a 1 GiB worker's memory, and
+// under 13 MB were left when it needed the rest. Without cgroup files, the
+// process's own memory.
+func containerMemoryUsed() int64 {
+	own := kibibytesIn(processStatusFile, rssAnonPattern)
+	for _, files := range cgroupUsageFiles {
+		raw, err := os.ReadFile(files.used)
+		if err != nil {
+			continue
+		}
+		used, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+		if err != nil {
+			continue
+		}
+		stat, err := os.ReadFile(files.stat)
+		if err != nil {
+			continue
+		}
+		for _, pattern := range files.reclaimable {
+			if match := pattern.FindSubmatch(stat); match != nil {
+				bytes, _ := strconv.ParseInt(string(match[1]), 10, 64)
+				used -= bytes
+			}
+		}
+		return max(used, own)
+	}
+	return own
 }

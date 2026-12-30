@@ -16,7 +16,7 @@ import { FiredBarsComponent } from './FiredBarsComponent';
 import { RuleEditorDrawerComponent } from './RuleEditorDrawerComponent';
 import { SeverityPill } from './SeverityPill';
 import { Chip, Pill } from './bits';
-import { errorMessage, managedRuleInfo, ruleSqlSummary, toRequest } from './lib';
+import { errorMessage, isRuleWaiting, managedRuleInfo, ruleSqlSummary, toRequest } from './lib';
 
 interface Props {
   projectId: string;
@@ -237,9 +237,15 @@ export const RulesComponent = ({ projectId, canEdit, onChanged, initialDraft }: 
                 rule.lastError ? (
                   <span className="flex items-center gap-1.5">
                     <Tooltip title={rule.lastError}>
-                      <Pill tone="bad" tabIndex={0}>
-                        error
-                      </Pill>
+                      {isRuleWaiting(rule) ? (
+                        <Pill tone="muted" tabIndex={0}>
+                          waiting
+                        </Pill>
+                      ) : (
+                        <Pill tone="bad" tabIndex={0}>
+                          error
+                        </Pill>
+                      )}
                     </Tooltip>
                     {rule.lastEvalAt && (
                       <span className="text-xs text-gray-500 dark:text-gray-400">

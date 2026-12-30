@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -97,14 +98,37 @@ type keyStatement struct {
 	sketch  bool
 }
 
+// openedSQL: a request that asked for the page itself and wasn't sent on
+// (304 is a page read from the browser's cache).
+const openedSQL = "coalesce(method, 'GET') = 'GET' AND (status NOT BETWEEN 300 AND 399 OR status = 304)"
+
+// pageViewSQL: a page (not a static file) a visitor opened and got.
+const pageViewSQL = "page IS NOT NULL AND NOT hidden AND " + openedSQL + " AND status BETWEEN 200 AND 399"
+
+// referrerSQL is ref_host, and "(direct or none)" for a JSON log without the
+// referrer whose source logs it for others: Traefik and Node's pino leave a
+// header out that wasn't sent. One without a User-Agent either is of another
+// format.
+const referrerSQL = "coalesce(ref_host, CASE WHEN ai_referer IS NULL AND ua IS NOT NULL AND ai_status < 2000 " +
+	"AND src IN (SELECT src FROM logs WHERE ai_referer IS NOT NULL) THEN '" + directReferrer + "' END)"
+
 // keyStatements: every list a scan reads. hidden is a crawler when the
 // settings leave crawlers out of top lists; request-level shares (status,
 // method, protocol, TLS) keep them, as Requests does.
+// Pages are what visitors opened: not 404s, redirects or other methods than
+// GET, but failures (5xx) stay, for the list's error count.
 var keyStatements = []keyStatement{
-	{dim: dimPage, keyExpr: "page", filter: "NOT hidden", limit: 100, sketch: true},
+	{dim: dimPage, keyExpr: "page", filter: "NOT hidden AND " + openedSQL + " AND status <> 404", limit: 100,
+		sketch: true},
 	{dim: dimStatic, keyExpr: "path", filter: "is_static AND NOT hidden", limit: 100},
-	{dim: dimNotFound, keyExpr: "path", filter: "status = 404 AND NOT hidden", limit: 100, sketch: true},
-	{dim: dimReferrer, keyExpr: "ref_host", filter: "ref_host IS DISTINCT FROM host AND NOT hidden", limit: 100,
+	{
+		dim:     dimNotFound,
+		keyExpr: "coalesce(page, path)",
+		filter:  "status = 404 AND NOT hidden",
+		limit:   100,
+		sketch:  true,
+	},
+	{dim: dimReferrer, keyExpr: referrerSQL, filter: "ref_host IS DISTINCT FROM host AND NOT hidden", limit: 100,
 		sketch: true},
 	{dim: dimIP, keyExpr: "ipkey", filter: "NOT hidden", limit: 100, extra: "any_value(prefix)"},
 	{dim: dimMethod, keyExpr: "method", filter: "true", limit: 20},
@@ -288,6 +312,10 @@ func totalsSQL(interval string) string {
 	for _, field := range accessFields {
 		columns = append(columns, "mode(ai_"+shortName(field.name)+")")
 	}
+	columns = append(columns, "count(*) FILTER (WHERE "+pageViewSQL+")", "count(*) FILTER (WHERE private_client)")
+	for _, field := range append(slices.Clone(accessFields), forwardedField) {
+		columns = append(columns, "coalesce(bit_or("+aliasBitSQL("ai_"+shortName(field.name))+"), 0)")
+	}
 	return "SELECT " + strings.Join(columns, ", ") + " FROM logs GROUP BY 1, 2, 3"
 }
 
@@ -341,7 +369,7 @@ func (k keyStatement) sql(keysFrom time.Time) (string, []any) {
 
 func parseTotals(result *rollup, rows [][]any) {
 	for _, row := range rows {
-		if len(row) < 24+len(accessFields) {
+		if len(row) < 27+2*len(accessFields) {
 			continue
 		}
 		key := bucketKey{toTime(row[0]), toString(row[1]), toString(row[2])}
@@ -364,7 +392,16 @@ func parseTotals(result *rollup, rows [][]any) {
 				aliases[field.name] = int(index)
 			}
 		}
-		totals.format, totals.formatWeight = encodeFormat(aliases), totals.requests
+		totals.pageViews = toInt64(row[24+len(accessFields)])
+		// Mostly private addresses: a load balancer's, not the visitors'.
+		private := toInt64(row[25+len(accessFields)])*2 > totals.with[withClient]
+		used := map[string][]int{}
+		for i, field := range append(slices.Clone(accessFields), forwardedField) {
+			if collected := toInt64(row[26+len(accessFields)+i]); collected > 0 {
+				used[field.name] = aliasIndexes(uint64(collected))
+			}
+		}
+		totals.format, totals.formatWeight = encodeFormat(aliases, used, private), totals.requests
 		result.rowsRead += totals.requests
 		if existing := result.totals[key]; existing != nil {
 			existing.merge(totals)

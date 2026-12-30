@@ -27,8 +27,10 @@ const (
 	// maxCachedSliceBytes: a bigger slice (a project with very many
 	// distinct pages or addresses) isn't worth Valkey memory.
 	maxCachedSliceBytes = 8 << 20
-	sliceKeyPrefix      = "webanalytics:slice:"
-	sliceStoreTimeout   = 2 * time.Second
+	// sliceKeyPrefix carries a version: raise it when a scan's meaning or
+	// cachedRollup changes, so pods of two releases don't share slices.
+	sliceKeyPrefix    = "webanalytics:slice:v3:"
+	sliceStoreTimeout = 2 * time.Second
 )
 
 // sliceCache keeps the scan result of closed live slices in Valkey, so the
@@ -59,6 +61,7 @@ type cachedTotals struct {
 	HostName     string    `json:"hn,omitempty"`
 	Cluster      string    `json:"cl,omitempty"`
 	Namespace    string    `json:"ns,omitempty"`
+	PageViews    int64     `json:"pv,omitempty"`
 }
 
 type cachedKey struct {
@@ -114,6 +117,53 @@ func (c *sliceCache) get(request scanRequest, window timeWindow) *rollup {
 	return result
 }
 
+// cached tells which windows have a stored result for request.
+func (c *sliceCache) cached(request scanRequest, windows []timeWindow) []bool {
+	result := make([]bool, len(windows))
+	if c == nil || c.store == nil || len(windows) == 0 {
+		return result
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), sliceStoreTimeout)
+	defer cancel()
+	client := c.store()
+	commands := make(valkey.Commands, len(windows))
+	for i, window := range windows {
+		commands[i] = client.B().Exists().Key(sliceKey(request, window)).Build()
+	}
+	for i, response := range client.DoMulti(ctx, commands...) {
+		count, err := response.AsInt64()
+		result[i] = err == nil && count > 0
+	}
+	return result
+}
+
+// reuse cuts a closed hour's window into liveOpenSlice ones when most of
+// those are stored: it was the open hour a moment ago, or the builder read
+// it ahead (warmLiveHour).
+func (c *sliceCache) reuse(request scanRequest, windows []timeWindow) []timeWindow {
+	if c == nil || c.store == nil {
+		return windows
+	}
+	var result []timeWindow
+	for _, window := range windows {
+		parts := sliceWindows(window.from, window.to, liveOpenSlice)
+		if len(parts) > 1 {
+			stored := 0
+			for _, ok := range c.cached(request, append([]timeWindow{window}, parts...)) {
+				if ok {
+					stored++
+				}
+			}
+			if stored > len(parts)/2 {
+				result = append(result, parts...)
+				continue
+			}
+		}
+		result = append(result, window)
+	}
+	return result
+}
+
 // put stores window's result; call it before the result is merged into
 // another (merge shares its maps).
 func (c *sliceCache) put(request scanRequest, window timeWindow, result *rollup) {
@@ -155,8 +205,9 @@ func encodeRollup(result *rollup) ([]byte, error) {
 			Bucket: key.bucket, Src: key.src, Host: key.host,
 			Counts: [9]int64{agg.requests, agg.bytes, agg.s2, agg.s3, agg.s4, agg.s5, agg.sOther, agg.notFound,
 				agg.bots},
-			With: agg.with[:], Hist: agg.hist, Format: agg.format, FormatWeight: agg.formatWeight,
+			With: agg.with[:], Hist: agg.hist, Format: agg.formatText(), FormatWeight: agg.formatWeight,
 			Service: agg.service, HostName: agg.hostName, Cluster: agg.cluster, Namespace: agg.namespace,
+			PageViews: agg.pageViews,
 		}
 		if agg.visitors != nil {
 			row.Visitors = agg.visitors.Encode()
@@ -214,6 +265,7 @@ func decodeRollup(data []byte) (*rollup, error) {
 		agg.visitors = visitors
 		agg.format, agg.formatWeight = row.Format, row.FormatWeight
 		agg.service, agg.hostName, agg.cluster, agg.namespace = row.Service, row.HostName, row.Cluster, row.Namespace
+		agg.pageViews = row.PageViews
 		result.totals[bucketKey{row.Bucket.UTC(), row.Src, row.Host}] = agg
 	}
 	for _, row := range stored.Keys {

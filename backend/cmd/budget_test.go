@@ -11,9 +11,13 @@ import (
 
 	"obzly/internal/config"
 	logs_core "obzly/internal/features/logs/core"
+	logs_jetstream "obzly/internal/features/logs/jetstream"
 	logs_parquetstore "obzly/internal/features/logs/parquetstore"
+	metrics_jetstream "obzly/internal/features/metrics/jetstream"
 	metrics_parquetstore "obzly/internal/features/metrics/parquetstore"
+	spans_jetstream "obzly/internal/features/spans/jetstream"
 	spans_parquetstore "obzly/internal/features/spans/parquetstore"
+	"obzly/internal/ingest"
 	"obzly/internal/storage/segments"
 	"obzly/internal/telemetry"
 
@@ -162,6 +166,15 @@ func openWorkerStorage(t *testing.T, searchLimit string) []telemetry.DuckDBHandl
 	_, err = spansStore.NewDurableWriter()
 	require.NoError(t, err)
 	_, err = metricsStore.NewDurableWriter()
+	require.NoError(t, err)
+
+	// The tails alert rules read share the writer's database and have no merger.
+	limits := ingest.WithWorkerLimits(workerTailMinBytes, make(chan struct{}, 1))
+	_, err = logs_jetstream.NewTail(filepath.Join(dataDir, "tail", "logs"), slog.Default(), limits)
+	require.NoError(t, err)
+	_, err = spans_jetstream.NewTail(filepath.Join(dataDir, "tail", "spans"), slog.Default(), limits)
+	require.NoError(t, err)
+	_, err = metrics_jetstream.NewTail(filepath.Join(dataDir, "tail", "metrics"), slog.Default(), limits)
 	require.NoError(t, err)
 
 	return telemetry.DuckDBHandles()

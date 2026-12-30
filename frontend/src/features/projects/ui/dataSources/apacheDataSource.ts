@@ -64,16 +64,19 @@ receivers:
     storage: file_storage
 ${readerRetryYaml('    ')}
     operators:
+      # Apache's "common" and "combined" LogFormat, also with %D at the end
+      # (the time a request took, in microseconds: response times in Web
+      # analytics). If you've customized LogFormat, adjust this regex to match.
       - type: regex_parser
-        regex: '^(?P<remote_addr>\\S+) \\S+ (?P<remote_user>\\S+) \\[(?P<time>[^\\]]+)\\] "(?P<method>\\S+) (?P<path>\\S+) (?P<protocol>[^"]+)" (?P<status>\\d+) (?P<bytes_sent>\\S+)'
+        regex: '^(?P<remote_addr>\\S+) \\S+ (?P<remote_user>\\S+) \\[(?P<time>[^\\]]+)\\] "(?P<method>\\S+) (?P<path>\\S+) (?P<protocol>[^"]+)" (?P<status>\\d+) (?P<bytes_sent>\\S+)(?: "(?P<referer>[^"]*)" "(?P<user_agent>[^"]*)")?(?: (?P<request_time_us>\\d+))?'
         timestamp:
           parse_from: attributes.time
           layout: '%d/%b/%Y:%H:%M:%S %z'
       - type: severity_parser
         parse_from: attributes.status
+        overwrite_text: true
         mapping:
-          info: 2xx
-          info2: 3xx
+          info: [2xx, 3xx]
           warn: 4xx
           error: 5xx
 

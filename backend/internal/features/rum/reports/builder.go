@@ -18,6 +18,7 @@ import (
 	rum_core "obzly/internal/features/rum/core"
 	"obzly/internal/storage/segments"
 	"obzly/internal/util/leaderlock"
+	"obzly/internal/util/recovery"
 
 	"github.com/google/uuid"
 	"github.com/valkey-io/valkey-go"
@@ -112,6 +113,7 @@ func (b *Builder) BuildAll(ctx context.Context) error {
 		}
 		wg.Go(func() {
 			defer shares.Release(1)
+			defer recovery.Log(b.log, "rum-summaries")
 			if _, err := b.BuildProject(ctx, projectID); err != nil {
 				b.log.Warn("RUM summaries failed for project", "projectId", projectID, "error", err)
 			}

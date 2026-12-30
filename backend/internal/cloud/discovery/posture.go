@@ -25,10 +25,15 @@ type PostureResult struct {
 }
 
 const (
-	// postureMaxFindings bounds one scope's native findings, postureMaxBuckets the buckets
-	// the baseline reads.
+	// postureMaxFindings bounds the failed findings of one native scope; a scope with more is
+	// reported as an error, as only part of it was read. postureMaxPassed bounds the passed ones
+	// read for the score, which aren't kept.
 	postureMaxFindings = 20_000
-	postureMaxBuckets  = 1000
+	postureMaxPassed   = 100_000
+	// postureMaxBuckets the baseline reads per account: AWS's own default limit.
+	postureMaxBuckets = 10_000
+	// sampleBuckets: how many Test access reads.
+	sampleBuckets = 20
 	// postureNativeStandard is what a run without enabled standards is reported under.
 	postureBaselineStandard = "obzly-baseline"
 )
@@ -48,6 +53,8 @@ type postureCollector struct {
 	runs     []spec.PostureRun
 	findings []spec.PostureFinding
 	covered  map[string]map[string]bool
+	// rechecked: how many findings are from a recheck, which opens none.
+	rechecked int
 }
 
 // CollectPosture reads the connection's posture once. now stamps the batch.
@@ -86,7 +93,7 @@ func CollectPosture(
 		Batch: spec.PostureBatch{
 			BatchID: fmt.Sprintf("%s-posture-%d", connection.ID, now.UnixNano()), ConnectionID: connection.ID,
 			ConnectionName: connection.Name, Provider: connection.Provider, ScannedAt: now.UTC(),
-			Runs: c.runs, Findings: c.findings,
+			Runs: c.runs, Findings: c.findings, Accounts: t.cloudAccounts(),
 		},
 		Scan: scan,
 	}
@@ -97,6 +104,17 @@ func (c *postureCollector) add(runs []spec.PostureRun, findings []spec.PostureFi
 	defer c.mu.Unlock()
 	c.runs = append(c.runs, runs...)
 	c.findings = append(c.findings, findings...)
+}
+
+// recheck adds what the baseline found next to a native service that covers the scope.
+func (c *postureCollector) recheck(runs []spec.PostureRun, findings []spec.PostureFinding) {
+	for i := range runs {
+		runs[i].KnownOnly = true
+	}
+	c.add(runs, findings)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.rechecked += len(findings)
 }
 
 // cover records how a scope was covered: native, baseline or none.
@@ -113,7 +131,7 @@ func (c *postureCollector) info() *spec.PostureScanInfo {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return &spec.PostureScanInfo{
-		Findings:   len(c.findings),
+		Findings:   len(c.findings) - c.rechecked,
 		Native:     slices.Sorted(maps.Keys(c.covered[spec.PostureSourceNative])),
 		Baseline:   slices.Sorted(maps.Keys(c.covered[spec.PostureSourceBaseline])),
 		NotCovered: slices.Sorted(maps.Keys(c.covered[""])),
@@ -196,6 +214,17 @@ func baselineScope(
 		runs = append(runs, run)
 	}
 	return runs, findings
+}
+
+// baselineControls are the controls of the provider's checks on these resource types.
+func baselineControls(provider string, types []string) map[string]bool {
+	controls := map[string]bool{}
+	for _, check := range baseline.ForProvider(provider) {
+		if slices.Contains(types, check.Resource) {
+			controls[check.Control] = true
+		}
+	}
+	return controls
 }
 
 // unreadRuns reports a native scope that couldn't be read, for each standard it would cover.

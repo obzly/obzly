@@ -63,7 +63,10 @@ Parameters:
   ExportPrefix:
     Type: String
     Default: ''
-    Description: Cost - the export's S3 prefix, e.g. focus (read access is limited to it; required with ExportBucket).
+    # Read access is to <prefix>/, so a slash at the end would match nothing.
+    AllowedPattern: '^([^/*?]([^*?]*[^/*?])?)?$'
+    ConstraintDescription: the prefix without a slash at the start or end (focus, not focus/) and without * or ?
+    Description: Cost - the export's S3 prefix without a slash at the end, e.g. focus (read access is limited to it; required with ExportBucket).
 
 Rules:
   AssumeRoleNeedsPrincipalAndExternalId:
@@ -187,7 +190,7 @@ Resources:
                 - Sid: costexport
                   Effect: Allow
                   Action: s3:GetObject
-                  Resource: !Sub 'arn:${AWS::Partition}:s3:::${ExportBucket}/${ExportPrefix}*'
+                  Resource: !Sub 'arn:${AWS::Partition}:s3:::${ExportBucket}/${ExportPrefix}/*'
                 - !Ref AWS::NoValue
               - !If
                 - WithExport
@@ -197,7 +200,7 @@ Resources:
                   Resource: !Sub 'arn:${AWS::Partition}:s3:::${ExportBucket}'
                   Condition:
                     StringLike:
-                      s3:prefix: !Sub '${ExportPrefix}*'
+                      s3:prefix: !Sub '${ExportPrefix}/*'
                 - !Ref AWS::NoValue
               - !If
                 - WithPosture

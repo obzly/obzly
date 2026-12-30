@@ -26,7 +26,7 @@ import { QueryBuilderComponent } from '../../query';
 import { SEVERITIES } from '../lib/messageTemplates';
 import { Pill } from './bits';
 import { LabelTags } from './labels';
-import { errorMessage, managedRuleInfo } from './lib';
+import { errorMessage, isWaitingForHistory, managedRuleInfo } from './lib';
 
 interface Props {
   projectId: string;
@@ -120,6 +120,8 @@ export const RuleEditorDrawerComponent = ({
   );
   const [fields, setFields] = useState<QueryableField[]>([]);
   const [preview, setPreview] = useState<PreviewSeries[] | null>(null);
+  // Too little history to preview yet, which is no failure.
+  const [isPreviewWaiting, setIsPreviewWaiting] = useState(false);
   const [isPreviewing, setIsPreviewing] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [labelsText, setLabelsText] = useState(
@@ -147,11 +149,14 @@ export const RuleEditorDrawerComponent = ({
 
   const runPreview = async () => {
     setIsPreviewing(true);
+    setIsPreviewWaiting(false);
     try {
       setPreview(await alertingApi.previewRule(projectId, request()));
     } catch (error: unknown) {
       setPreview(null);
-      message.error(errorMessage(error, 'Preview failed'));
+      const text = errorMessage(error, 'Preview failed');
+      if (isWaitingForHistory(text)) setIsPreviewWaiting(true);
+      else message.error(text);
     } finally {
       setIsPreviewing(false);
     }
@@ -183,6 +188,7 @@ export const RuleEditorDrawerComponent = ({
 
   const changeSource = (source: RuleSource) => {
     setPreview(null);
+    setIsPreviewWaiting(false);
     set({
       source,
       query:
@@ -409,6 +415,14 @@ export const RuleEditorDrawerComponent = ({
             Preview
           </Button>
         </div>
+        {isPreviewWaiting && (
+          <Alert
+            type="info"
+            showIcon
+            title="Waiting for more log history"
+            description="There are not enough earlier logs yet to tell which patterns are new or spiking. You can save the rule now: it starts to check once there are."
+          />
+        )}
         {preview && (
           <Table
             size="small"

@@ -48,3 +48,24 @@ func (r *RetentionPolicyRepository) Upsert(policies []projects_models.RetentionP
 		}),
 	}).Create(&policies).Error
 }
+
+// LogSampleCounts is what a rule did, by LogSampleRule.Key.
+type LogSampleCounts struct {
+	RuleKey          string
+	Matched, Removed int64
+	OlderPattern     bool
+	LastAt           time.Time
+}
+
+// LogSampleCounts sums what projectID's log sampling rules did since since
+// (ingestion.Tracker writes them, per hour).
+func (r *RetentionPolicyRepository) LogSampleCounts(projectID uuid.UUID, since time.Time) ([]LogSampleCounts, error) {
+	var counts []LogSampleCounts
+	err := storage.GetDb().Raw(`
+		SELECT rule_key, sum(matched)::bigint AS matched, sum(removed)::bigint AS removed,
+			bool_or(older_pattern) AS older_pattern, max(last_at) AS last_at
+		FROM log_sampling_counts
+		WHERE project_id = ? AND hour >= ?
+		GROUP BY rule_key`, projectID, since).Scan(&counts).Error
+	return counts, err
+}

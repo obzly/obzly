@@ -354,9 +354,10 @@ func newRouter(log *slog.Logger, env config.EnvVariables) (*gin.Engine, error) {
 		ginApp.Use(publichosts.Middleware(publicHosts))
 		log.Info("Hosts published to website visitors serve only RUM paths", "hosts", publicHosts)
 	}
+	ginApp.Use(requestlog.CutUnfinished())
+	// Only for a panic in a middleware below; requestlog.Recovery takes the handlers'.
 	ginApp.Use(gin.Recovery())
 	ginApp.Use(requestlog.Middleware(log))
-	ginApp.Use(requestlog.AbortRecovery(log))
 	ginApp.Use(telemetry.GinMiddleware())
 
 	// Without this Gin trusts X-Forwarded-For from anyone, so a client could spoof
@@ -376,6 +377,8 @@ func newRouter(log *slog.Logger, env config.EnvVariables) (*gin.Engine, error) {
 		gzip.DefaultCompression,
 		gzip.WithCustomShouldCompressFn(gzipResponse(frontendDir, env.RuntimeConfigFile)),
 	))
+	// Last: outside gzip it would come too late to turn a panic into a 500.
+	ginApp.Use(requestlog.Recovery(log))
 	return ginApp, nil
 }
 
@@ -969,6 +972,7 @@ func waitForShutdownSignal(log *slog.Logger) {
 	<-quit
 	log.Info("Shutdown signal received")
 
+	alerting.GetEvaluator().Stop()
 	stopSelfTracing(log)
 	flushAllSegmentsOnce(log)
 	uploadOwnSegmentsBeforeExit(log)
@@ -1082,6 +1086,8 @@ func startServerWithGracefulShutdown(log *slog.Logger, app *gin.Engine, grpcServ
 	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
 	<-quit
 	log.Info("Shutdown signal received")
+
+	alerting.GetEvaluator().Stop() // before the drain: another replica takes the rules over
 
 	// /system/ready already fails (config.IsShouldShutdown), but the load
 	// balancer only notices at its next probe; keep serving until it has
@@ -1418,6 +1424,15 @@ func runBackgroundCleanupWorkers(log *slog.Logger) {
 	datamigration.GetWorker().Start(context.Background())
 	// Alert rules (sharded leader locks) and notification delivery (outbox
 	// rows claimed with SKIP LOCKED).
+	if env := config.GetEnv(); env.UsesJetStream() {
+		// SERVICE_MODE=all has the API's tails, ready to read: it needn't judge
+		// rules in the past to spare itself.
+		shift := alerting.MaxShift
+		if env.ServiceMode.ServesHTTP() {
+			shift = 0
+		}
+		alerting.GetEvaluator().UsePendingRows(alertTails, shift)
+	}
 	alerting.GetEvaluator().Start(context.Background())
 	alerting.GetDispatcher().Start(context.Background())
 	// Puts back AI budget rules an older replica removed (leader-locked).
@@ -1635,6 +1650,40 @@ func generateSwaggerDocs(log *slog.Logger) {
 	log.Info("Swagger documentation generated successfully")
 }
 
+// alertTails is each signal's tail, for this replica's alert rules.
+var alertTails = map[string]alerting.PendingRows{}
+
+// workerTailMinBytes: a worker reads at least this much pending payload per
+// refresh, one default-sized segment's worth.
+const workerTailMinBytes = 64 << 20
+
+// workerTailGate: a worker refreshes one tail at a time.
+var workerTailGate = make(chan struct{}, 1)
+
+// setUpTail returns the source of signal's rows still pending in JetStream, so
+// queries don't lag by INGEST_L0_MAX_AGE (the broker connects after this). A
+// worker's is a small one that only alert rules read.
+func setUpTail(log *slog.Logger, signal, dataDir string,
+	newTail func(dir string, log *slog.Logger, options ...ingest.TailOption) (*ingest.Tail, error),
+) segments.TailSource {
+	env := config.GetEnv()
+	var options []ingest.TailOption
+	if !env.ServiceMode.ServesHTTP() {
+		options = append(options, ingest.WithWorkerLimits(
+			int(max(env.IngestL0TargetBytes, workerTailMinBytes)), workerTailGate))
+	}
+	tail, err := newTail(filepath.Join(dataDir, "tail", signal), log, options...)
+	if err != nil {
+		log.Error("Failed to set up the tail", "signal", signal, "error", err)
+		os.Exit(1)
+	}
+	alertTails[signal] = tail
+	if !env.ServiceMode.ServesHTTP() {
+		return segments.OnRequest(tail)
+	}
+	return tail
+}
+
 // setUpLogsStorage builds the logs storage engine and wires it in via
 // logs_core.SetRepository. OBJECT_STORAGE_URL unset means local disk only.
 func setUpLogsStorage(log *slog.Logger) {
@@ -1663,15 +1712,11 @@ func setUpLogsStorage(log *slog.Logger) {
 		go logs_queryjobs.RunExpiry(context.Background())
 	}
 
-	// Searches include rows still pending in JetStream, so they don't lag
-	// by INGEST_L0_MAX_AGE (the broker connects after this).
-	if env := config.GetEnv(); env.UsesJetStream() && env.ServiceMode.ServesHTTP() {
-		tail, err := logs_jetstream.NewTail(filepath.Join(dataDir, "tail", "logs"), log)
-		if err != nil {
-			log.Error("Failed to set up the logs tail", "error", err)
-			os.Exit(1)
-		}
-		opts = append(opts, logs_parquetstore.WithTail(tail))
+	if config.GetEnv().UsesJetStream() {
+		opts = append(
+			opts,
+			logs_parquetstore.WithTail(setUpTail(log, broker.SignalLogs, dataDir, logs_jetstream.NewTail)),
+		)
 	}
 
 	// Histograms, dashboard series and alert rules (on workers) reuse finished
@@ -1745,12 +1790,16 @@ const (
 	// queryMemoryRefresh: how often the long-lived handles' use is re-read
 	// and Go's memory limit follows.
 	queryMemoryRefresh = 2 * time.Second
+	// workerGoMemoryPercent: a worker's Go heap stays under this share of the
+	// container even while DuckDB is idle (workerGoMemoryLimit).
+	workerGoMemoryPercent = 45
 )
 
 // startQueryMemoryGate admits SQL-mode sandboxes within QUERY_MEMORY_FRACTION
 // of the container and, unless GOMEMLIMIT is set, keeps Go's soft memory limit
-// at what DuckDB leaves (goMemoryLimit), so Go collects harder while DuckDB is
-// busy. A no-op without a container memory limit or with the fraction at 0.
+// at what DuckDB leaves (goMemoryLimit, on a worker workerGoMemoryLimit), so Go
+// collects harder while DuckDB is busy. A no-op without a container memory
+// limit or with the fraction at 0.
 func startQueryMemoryGate(log *slog.Logger) {
 	container := segments.ContainerMemoryLimit()
 	fraction := config.GetEnv().QueryMemoryFraction
@@ -1761,10 +1810,18 @@ func startQueryMemoryGate(log *slog.Logger) {
 	gate := segments.NewMemoryGate(int64(float64(container)*fraction), sandboxMemoryFloor, sandboxMemoryWait)
 	segments.SetQueryMemoryGate(gate)
 	goManaged := os.Getenv("GOMEMLIMIT") == ""
+	limitOf := goMemoryLimit
+	if mode := config.GetEnv().ServiceMode; mode.RunsBackgroundWorkers() && !mode.ServesHTTP() {
+		buffered := ingestBufferBudget(config.GetEnv().IngestBufferMaxBytes, container)
+		limitOf = func(containerBytes, nativeBytes int64) int64 {
+			return workerGoMemoryLimit(containerBytes, nativeBytes, buffered)
+		}
+	}
 	refresh := func() {
+		returnFreedMemory(log)
 		gate.SetInUse(telemetry.DuckDBMemoryInUse(segments.IsSandboxHandle))
 		if goManaged {
-			debug.SetMemoryLimit(goMemoryLimit(container, gate.InUse()+gate.Admitted()))
+			debug.SetMemoryLimit(limitOf(container, max(gate.InUse()+gate.Admitted(), segments.NativeMemory())))
 		}
 	}
 	refresh()
@@ -1852,7 +1909,9 @@ func reportBrokerRaftLogs(srv *server.Server, storeDir string, log *slog.Logger)
 func followDuckDBWithGoMemoryLimit(log *slog.Logger) {
 	container := segments.ContainerMemoryLimit()
 	refresh := func() int64 {
-		limit := replicaGoMemoryLimit(container, telemetry.DuckDBMemoryInUse(nil), os.Getenv("GOMEMLIMIT") != "")
+		returnFreedMemory(log)
+		limit := replicaGoMemoryLimit(container, max(telemetry.DuckDBMemoryInUse(nil), segments.NativeMemory()),
+			os.Getenv("GOMEMLIMIT") != "")
 		if limit > 0 {
 			debug.SetMemoryLimit(limit)
 		}
@@ -1871,6 +1930,12 @@ func followDuckDBWithGoMemoryLimit(log *slog.Logger) {
 	log.Info("Go memory limit follows DuckDB", "containerLimit", segments.FormatBytes(container))
 }
 
+func returnFreedMemory(log *slog.Logger) {
+	if err := segments.ReturnFreedMemory(); err != nil {
+		log.Warn("DuckDB could not be told to return freed memory", "error", err)
+	}
+}
+
 // replicaGoMemoryLimit is goMemoryLimit, or 0 (leave Go's default) when
 // GOMEMLIMIT is set or the container has no limit.
 func replicaGoMemoryLimit(containerBytes, duckDBBytes int64, gomemlimitSet bool) int64 {
@@ -1880,11 +1945,24 @@ func replicaGoMemoryLimit(containerBytes, duckDBBytes int64, gomemlimitSet bool)
 	return goMemoryLimit(containerBytes, duckDBBytes)
 }
 
-// goMemoryLimit is Go's soft memory limit while DuckDB uses duckDBBytes of a
-// container of containerBytes: 90% of the container minus DuckDB's share, and
-// never under a quarter of it, where garbage collection would spin.
+// goMemoryLimit is Go's soft memory limit while DuckDB uses duckDBBytes (its
+// own count, or segments.NativeMemory when that is more) of a container of
+// containerBytes: 90% of the container minus DuckDB's share, and never under a
+// quarter of it, where garbage collection would spin.
 func goMemoryLimit(containerBytes, duckDBBytes int64) int64 {
 	return max(containerBytes/4, containerBytes*9/10-duckDBBytes)
+}
+
+// workerGoMemoryLimit is goMemoryLimit for a worker, which besides leaves
+// merges and rollups room before they ask for it: they take 1 GB within a
+// second or two, faster than the limit is refreshed or Go gives memory back.
+// Reading a deep backlog, Go otherwise lets its heap grow to twice the held
+// batches, and a 3 GiB worker was OOM-killed when the 5-minute jobs started.
+// A decoded batch takes about twice its bytes, so bufferedBytes (the ingest
+// buffer budget) keeps room for three times that.
+func workerGoMemoryLimit(containerBytes, nativeBytes, bufferedBytes int64) int64 {
+	held := max(containerBytes*workerGoMemoryPercent/100, 3*bufferedBytes)
+	return min(goMemoryLimit(containerBytes, nativeBytes), max(containerBytes/4, held))
 }
 
 // warnLimitOverMachine says once at startup that the container's memory limit
@@ -2026,13 +2104,11 @@ func setUpSpansStorage(log *slog.Logger) {
 		opts = append(opts, spans_parquetstore.WithObjectStore(store, cacheDir))
 	}
 
-	if env := config.GetEnv(); env.UsesJetStream() && env.ServiceMode.ServesHTTP() {
-		tail, err := spans_jetstream.NewTail(filepath.Join(dataDir, "tail", "spans"), log)
-		if err != nil {
-			log.Error("Failed to set up the spans tail", "error", err)
-			os.Exit(1)
-		}
-		opts = append(opts, spans_parquetstore.WithTail(tail))
+	if config.GetEnv().UsesJetStream() {
+		opts = append(
+			opts,
+			spans_parquetstore.WithTail(setUpTail(log, broker.SignalSpans, dataDir, spans_jetstream.NewTail)),
+		)
 	}
 
 	opts = append(opts,
@@ -2081,13 +2157,11 @@ func setUpMetricsStorage(log *slog.Logger) {
 		opts = append(opts, metrics_parquetstore.WithObjectStore(store, cacheDir))
 	}
 
-	if env := config.GetEnv(); env.UsesJetStream() && env.ServiceMode.ServesHTTP() {
-		tail, err := metrics_jetstream.NewTail(filepath.Join(dataDir, "tail", "metrics"), log)
-		if err != nil {
-			log.Error("Failed to set up the metrics tail", "error", err)
-			os.Exit(1)
-		}
-		opts = append(opts, metrics_parquetstore.WithTail(tail))
+	if config.GetEnv().UsesJetStream() {
+		opts = append(
+			opts,
+			metrics_parquetstore.WithTail(setUpTail(log, broker.SignalMetrics, dataDir, metrics_jetstream.NewTail)),
+		)
 	}
 
 	opts = append(opts,

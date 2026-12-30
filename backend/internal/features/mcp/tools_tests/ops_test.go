@@ -164,6 +164,29 @@ func Test_MCP_WebAnalyticsReport_SummarizesAccessLogs(t *testing.T) {
 	require.Len(t, pages, 1, "top is respected")
 	assert.Equal(t, "/", pages[0].(map[string]any)["key"])
 	assert.NotContains(t, report, "series")
+	assert.Equal(t, true, report["summaries"].(map[string]any)["started"])
+	assert.Contains(t, report["note"], "started hourly summaries", "a tool call that starts a job says so")
+	assert.Contains(t, report["note"], "switch them off")
+	compared := report["comparison"].(map[string]any)
+	assert.Equal(t, compared["from"], compared["previousTo"], "the page's comparison, with both windows")
+
+	again := call(t, e.session, "web_analytics_report", map[string]any{
+		"project": e.project.ID.String(), "since": "6h",
+	})
+	window := again["window"].(map[string]any)
+	from, err := time.Parse(time.RFC3339, fmt.Sprint(window["from"]))
+	require.NoError(t, err)
+	assert.True(t, from.Equal(from.Truncate(time.Hour)), "the window that was counted, from a full hour: %s", from)
+	assert.NotContains(t, fmt.Sprint(again["note"]), "response size")
+}
+
+func Test_MCP_WebAnalyticsReport_WhenNoResponseSizeIsLogged_SaysBytesAreNotKnown(t *testing.T) {
+	e := newEnv(t, "MCP web analytics sizes")
+	storeLogs(t, e.project.ID, logAt(time.Now().UTC().Add(-time.Minute), logs_core.LogLevelInfo, "request",
+		map[string]any{"service_name": "nginx", "method": "GET", "path": "/", "status": "200"}))
+
+	report := call(t, e.session, "web_analytics_report", map[string]any{"project": e.project.ID.String(), "since": "1h"})
+	assert.Contains(t, report["note"], "bytes is 0 for not known")
 }
 
 func Test_MCP_MonitorTools_OnASingleInstall_SayThereAreNone(t *testing.T) {

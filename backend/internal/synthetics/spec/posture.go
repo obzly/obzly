@@ -1,6 +1,9 @@
 package spec
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 // Posture: findings against security standards (docs/CLOUD_COST_POSTURE.md "Posture").
 const (
@@ -64,6 +67,64 @@ type PostureBatch struct {
 	ScannedAt      time.Time        `json:"scannedAt"`
 	Runs           []PostureRun     `json:"runs,omitempty"`
 	Findings       []PostureFinding `json:"findings,omitempty"`
+	// Recheck carries the KnownOnly runs and their findings (see ForWire).
+	Recheck *PostureRecheck `json:"recheck,omitempty"`
+	// Accounts is every account the connection covers, when all could be listed: findings and runs
+	// of others are of an account or region that is gone.
+	Accounts []CloudAccount `json:"accounts,omitempty"`
+	// Retired: the connection no longer reads posture into this project; nothing else is set.
+	Retired bool `json:"retired,omitempty"`
+}
+
+// PostureLastRead is when a Site's newest refresh of a connection was read; no ScannedAt when it has none.
+type PostureLastRead struct {
+	ConnectionID string     `json:"connectionId"`
+	ScannedAt    *time.Time `json:"scannedAt,omitempty"`
+}
+
+// PostureRecheck is what the baseline found next to a native service.
+type PostureRecheck struct {
+	Runs     []PostureRun     `json:"runs,omitempty"`
+	Findings []PostureFinding `json:"findings,omitempty"`
+}
+
+// ForWire moves the KnownOnly runs and their findings to Recheck. A Site before v1.3.11 skips that
+// field; among the others it would open every one of them.
+func (b PostureBatch) ForWire() PostureBatch {
+	type scope struct{ account, region, source string }
+	knownOnly := map[scope]bool{}
+	recheck := &PostureRecheck{}
+	runs := make([]PostureRun, 0, len(b.Runs))
+	for _, run := range b.Runs {
+		if run.KnownOnly {
+			knownOnly[scope{run.Account, run.Region, run.Source}] = true
+			recheck.Runs = append(recheck.Runs, run)
+		} else {
+			runs = append(runs, run)
+		}
+	}
+	if len(knownOnly) == 0 {
+		return b
+	}
+	findings := make([]PostureFinding, 0, len(b.Findings))
+	for _, finding := range b.Findings {
+		if knownOnly[scope{finding.Account, finding.Region, finding.Source}] {
+			recheck.Findings = append(recheck.Findings, finding)
+		} else {
+			findings = append(findings, finding)
+		}
+	}
+	b.Runs, b.Findings, b.Recheck = runs, findings, recheck
+	return b
+}
+
+// FromWire undoes ForWire.
+func (b PostureBatch) FromWire() PostureBatch {
+	if b.Recheck != nil {
+		b.Runs, b.Findings = slices.Concat(b.Runs, b.Recheck.Runs), slices.Concat(b.Findings, b.Recheck.Findings)
+		b.Recheck = nil
+	}
+	return b
 }
 
 // PostureRun is one scope (account, region, standard) read from one source.
@@ -78,6 +139,12 @@ type PostureRun struct {
 	// Passed and Failed: the controls evaluated in this scope, for the standard's score.
 	Passed []string `json:"passed,omitempty"`
 	Failed []string `json:"failed,omitempty"`
+	// Partial: controls (as findings name them) that weren't evaluated on every resource of the
+	// scope, so the run resolves none of their findings.
+	Partial []string `json:"partial,omitempty"`
+	// KnownOnly: a baseline check next to a native service that covers the scope. It keeps or
+	// resolves the baseline's findings that are already open and opens none.
+	KnownOnly bool `json:"knownOnly,omitempty"`
 }
 
 // PostureFinding is one failed control on one resource.
@@ -98,6 +165,8 @@ type PostureFinding struct {
 	// Evidence: a few fields that show why it failed, never secrets or raw configuration.
 	Evidence       map[string]string `json:"evidence,omitempty"`
 	RemediationURL string            `json:"remediationUrl,omitempty"`
+	// Suppressed in the native service: kept, but out of scores and alerts.
+	Suppressed bool `json:"suppressed,omitempty"`
 }
 
 // StandardRef is a control in a standard: {cis-aws, 2.1.1}.

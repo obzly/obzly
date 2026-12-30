@@ -332,6 +332,11 @@ export const MainScreenComponent = () => {
   // Drops a slow response for a Site the user already switched away from.
   const activeSiteKeyRef = useRef<string>('');
 
+  const canManageProject =
+    user?.role === UserRole.ADMIN ||
+    selectedProject?.userRole === ProjectRole.OWNER ||
+    selectedProject?.userRole === ProjectRole.ADMIN;
+
   const selectedProjectStorageKey = selectedSite
     ? scopedStorageKey(SELECTED_PROJECT_STORAGE_KEY, selectedSite.id)
     : SELECTED_PROJECT_STORAGE_KEY;
@@ -359,9 +364,10 @@ export const MainScreenComponent = () => {
     setSiteLoadError(undefined);
 
     try {
+      const siteUserRequest = userApi.getSiteUser();
       const [diskUsage, siteUser, projects] = await Promise.all([
-        diskApi.getDiskUsage(),
-        userApi.getSiteUser(),
+        siteUserRequest.then((siteUser) => diskApi.getDiskUsage(siteUser.role)),
+        siteUserRequest,
         projectApi.getProjects(),
       ]);
       if (activeSiteKeyRef.current !== siteKey) return;
@@ -513,7 +519,7 @@ export const MainScreenComponent = () => {
 
             {IS_CONTROL_PLANE ? (
               sites.length > 0 && (
-                <div className="ml-6">
+                <div className="ml-6 max-[560px]:ml-3">
                   <LocationPickerComponent
                     sites={sites}
                     selectedSite={selectedSite}
@@ -530,7 +536,7 @@ export const MainScreenComponent = () => {
                 </div>
               )
             ) : (
-              <div className="ml-6">
+              <div className="ml-6 max-[560px]:ml-3">
                 {!isLoading && (
                   <ProjectSelectionComponent
                     projects={projects}
@@ -542,7 +548,7 @@ export const MainScreenComponent = () => {
               </div>
             )}
 
-            <div className="mr-3 ml-auto flex items-center gap-5">
+            <div className="mr-3 ml-auto flex items-center gap-5 max-[560px]:mr-0 max-[560px]:gap-2">
               {isUsedMoreThan95Percent && diskUsage && (
                 <Tooltip title="To make backups locally and restore them, you need to have enough space on your disk. For restore, you need to have same amount of space that the backup size.">
                   <div
@@ -598,7 +604,9 @@ export const MainScreenComponent = () => {
                   }
                   icon={<UserOutlined />}
                 >
-                  {centralUser?.name || centralUser?.email || 'Profile'}
+                  <span className="truncate max-[560px]:max-w-20">
+                    {centralUser?.name || centralUser?.email || 'Profile'}
+                  </span>
                   <DownOutlined className="!text-xs" />
                 </Button>
               </Dropdown>
@@ -977,6 +985,7 @@ export const MainScreenComponent = () => {
                     projectId={selectedProject.id}
                     projectName={selectedProject.name}
                     siteId={selectedSite?.id ?? ''}
+                    userRole={user?.role}
                     contentHeight={contentHeight}
                     onNavigate={(target, options) => {
                       if (options?.serviceName) setTracesServiceFilter(options.serviceName);
@@ -996,6 +1005,7 @@ export const MainScreenComponent = () => {
                       setTracesOpenTrace({ traceId, at });
                       setSelectedTab('traces');
                     }}
+                    canManage={canManageProject}
                     onCreateAlert={(draft) => {
                       setAlertRuleDraft(draft);
                       setSelectedTab('alerts');
@@ -1082,11 +1092,7 @@ export const MainScreenComponent = () => {
                   <AlertsComponent
                     projectId={selectedProject.id}
                     contentHeight={contentHeight}
-                    canManageRules={
-                      user.role === UserRole.ADMIN ||
-                      selectedProject.userRole === ProjectRole.OWNER ||
-                      selectedProject.userRole === ProjectRole.ADMIN
-                    }
+                    canManageRules={canManageProject}
                     canManageChannels={
                       user.role === UserRole.ADMIN || selectedProject.userRole === ProjectRole.OWNER
                     }

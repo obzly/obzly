@@ -1,6 +1,7 @@
 package spec
 
 import (
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"strings"
@@ -103,6 +104,27 @@ type ProbeConfig struct {
 	// Cloud: the cloud connections this probe group scans (older probes
 	// ignore it).
 	Cloud []CloudConnection `json:"cloud,omitempty"`
+	// RetiredPosture: connections that stopped reading security posture, for
+	// the probe to tell their Sites (older probes ignore it).
+	RetiredPosture []RetiredPosture `json:"retiredPosture,omitempty"`
+	// RetiredCost: connections that stopped reading cost, for the probe to tell
+	// their Sites (older probes ignore it).
+	RetiredCost []RetiredCost `json:"retiredCost,omitempty"`
+}
+
+// RetiredCost is a connection whose cost no longer goes to the destination.
+type RetiredCost struct {
+	ConnectionID  string `json:"connectionId"`
+	DestinationID string `json:"destinationId"`
+}
+
+// RetiredPosture is a connection whose posture no longer goes to the
+// destination.
+type RetiredPosture struct {
+	ConnectionID   string `json:"connectionId"`
+	ConnectionName string `json:"connectionName"`
+	Provider       string `json:"provider"`
+	DestinationID  string `json:"destinationId"`
 }
 
 type ProbeInfo struct {
@@ -425,6 +447,12 @@ type CostScanInfo struct {
 	LastFileAt *time.Time `json:"lastFileAt,omitempty"`
 	// Requests counts billing API calls (Cost Explorer charges per call).
 	Requests int `json:"requests,omitempty"`
+	// OtherAccounts: accounts in the export that aren't the connection's own, left out.
+	OtherAccounts int `json:"otherAccounts,omitempty"`
+	// MovedLines and MovedMicros (per currency): export lines dated outside their billing month,
+	// booked on its nearest day.
+	MovedLines  int              `json:"movedLines,omitempty"`
+	MovedMicros map[string]int64 `json:"movedMicros,omitempty"`
 	// Advice is set when this refresh also read recommendations (weekly).
 	Advice *AdviceScanInfo `json:"advice,omitempty"`
 }
@@ -446,6 +474,15 @@ type CostBatch struct {
 	Rows           []CostRow `json:"rows"`
 	// Forecast is sent with the last chunk only.
 	Forecast []CostForecast `json:"forecast,omitempty"`
+}
+
+// CostProgress is a connection's saved cost state on its Site, opaque to the
+// Site. Retired instead says the connection stopped reading cost into the
+// key's project.
+type CostProgress struct {
+	ConnectionID string          `json:"connectionId"`
+	State        json.RawMessage `json:"state"             swaggertype:"object"`
+	Retired      bool            `json:"retired,omitempty"`
 }
 
 // CostRow is one day of cost for one combination of dimensions, in FOCUS
@@ -496,6 +533,9 @@ type CloudScan struct {
 	StoodDown float64 `json:"stoodDownSeconds,omitempty"`
 	// Partial: the scan hit its time limit; what it found was still sent.
 	Partial bool `json:"partial,omitempty"`
+	// Incomplete: some accounts, regions or calls failed or a limit was
+	// reached, so not everything the connection covers was read.
+	Incomplete bool `json:"incomplete,omitempty"`
 	// Cost is set on ScanCost reports.
 	Cost *CostScanInfo `json:"cost,omitempty"`
 	// Posture is set on ScanPosture reports.

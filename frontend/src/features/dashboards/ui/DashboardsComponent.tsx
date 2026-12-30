@@ -51,9 +51,10 @@ import { downloadText, useVisibleInterval } from '../../../shared/lib';
 import { lazyComponent } from '../../../shared/ui/lazyComponent';
 import { Card } from '../../../shared/ui/v2';
 import { type TimeRange, TimeRangePickerComponent } from '../../query';
+import { type WafService, awsWafTabs, awsWafVariables } from '../lib/awsWafTemplate';
 import { dashboardExportFileName, dashboardExportJSON } from '../lib/dashboardExport';
 import { type DashboardFilters, EMPTY_FILTERS } from '../lib/dashboardFilters';
-import { dashboardTemplates } from '../lib/dashboardTemplates';
+import { type DashboardTemplate, dashboardTemplates } from '../lib/dashboardTemplates';
 import { PANEL_TYPE_OPTIONS } from '../lib/panelDescription';
 import { DashboardFilterBarComponent } from './DashboardFilterBarComponent';
 import { DashboardGridComponent } from './DashboardGridComponent';
@@ -66,6 +67,11 @@ import { VariableEditorModalComponent } from './VariableEditorModalComponent';
 const ImportDashboardModalComponent = lazyComponent(
   () => import('./ImportDashboardModalComponent'),
   'ImportDashboardModalComponent',
+  { fallback: null },
+);
+const AwsWafPresetModalComponent = lazyComponent(
+  () => import('./AwsWafPresetModalComponent'),
+  'AwsWafPresetModalComponent',
   { fallback: null },
 );
 const PanelEditModalComponent = lazyComponent(
@@ -113,6 +119,7 @@ export const DashboardsComponent = ({
   const [editingPanel, setEditingPanel] = useState<Panel | null | 'new'>(null);
   const [newPanelType, setNewPanelType] = useState<PanelType | undefined>(undefined);
   const [showImportModal, setShowImportModal] = useState(false);
+  const [wafTemplate, setWafTemplate] = useState<DashboardTemplate | null>(null);
   const [timeRange, setTimeRange] = useState<TimeRange | null>(null);
   const [refreshToken, setRefreshToken] = useState(0);
   const [filters, setFilters] = useState<DashboardFilters>(EMPTY_FILTERS);
@@ -350,21 +357,68 @@ export const DashboardsComponent = ({
     }
   };
 
-  const handleCreateFromTemplate = async (templateKey: string) => {
-    const template = dashboardTemplates.find((t) => t.key === templateKey);
-    if (!template) return;
+  const createFromTemplate = async (
+    template: DashboardTemplate,
+    { title, tabs, variables }: { title: string; tabs: Tab[]; variables?: Variable[] },
+  ) => {
+    const dashboard = await dashboardApi.create(projectId, {
+      title,
+      description: template.description,
+      tabs,
+      variables,
+    });
+    if (template.keepWarm) {
+      try {
+        await dashboardApi.setKeepWarm(projectId, dashboard.id, true);
+      } catch (e) {
+        // The dashboard exists by now: failing here would have it created twice.
+        message.warning(`Keep fast could not be turned on: ${(e as Error).message}`);
+      }
+    }
+    await loadDashboards(dashboard.id);
+    message.success(`"${title}" dashboard created`);
+  };
+
+  const handleCreateFromTemplate = async (template: DashboardTemplate) => {
+    if (template.asksForWafService) {
+      setWafTemplate(template);
+      return;
+    }
     try {
-      const dashboard = await dashboardApi.create(projectId, {
+      await createFromTemplate(template, {
         title: template.title,
-        description: template.description,
         tabs: template.buildTabs(),
         variables: template.variables,
       });
-      if (template.keepWarm) {
-        await dashboardApi.setKeepWarm(projectId, dashboard.id, true);
+    } catch (e) {
+      message.error((e as Error).message);
+    }
+  };
+
+  const handleCreateWafDashboard = async (
+    template: DashboardTemplate,
+    { service, title }: { service: WafService; title: string },
+  ) => {
+    try {
+      try {
+        await createFromTemplate(template, {
+          title,
+          tabs: awsWafTabs({ service }),
+          variables: awsWafVariables(service),
+        });
+      } catch (e) {
+        // A Site before v1.3.11 refuses the variable: the rest of the dashboard works there.
+        if (!/invalid variable source/.test((e as Error).message)) throw e;
+        await createFromTemplate(template, {
+          title,
+          tabs: awsWafTabs({ service, webAclVariable: false }),
+        });
+        message.info(
+          'This Site runs an older Obzly, so the dashboard has no web ACL dropdown. Upgrade the Site and create the preset again to get it.',
+          8,
+        );
       }
-      await loadDashboards(dashboard.id);
-      message.success(`"${template.title}" dashboard created`);
+      setWafTemplate(null);
     } catch (e) {
       message.error((e as Error).message);
     }
@@ -627,7 +681,7 @@ export const DashboardsComponent = ({
                   key: t.key,
                   label: t.title,
                   title: t.description,
-                  onClick: () => handleCreateFromTemplate(t.key),
+                  onClick: () => handleCreateFromTemplate(t),
                 })),
               }}
             >
@@ -731,6 +785,7 @@ export const DashboardsComponent = ({
           <VariableBarComponent
             projectId={projectId}
             variables={selected.variables}
+            timeRange={timeRange}
             values={variableValues}
             onChange={setVariableValues}
           />
@@ -783,6 +838,7 @@ export const DashboardsComponent = ({
               isEditing={isEditing}
               refreshToken={refreshToken}
               filters={filters}
+              variables={selected.variables}
               variableValues={variableValues}
               onLayoutChange={(panels) => persistTabPanels(selected, activeTab.id, panels)}
               onEditPanel={(panel) => setEditingPanel(panel)}
@@ -807,6 +863,14 @@ export const DashboardsComponent = ({
           initialType={newPanelType}
           onSave={handleSavePanel}
           onCancel={() => setEditingPanel(null)}
+        />
+      )}
+
+      {wafTemplate && (
+        <AwsWafPresetModalComponent
+          projectId={projectId}
+          onCreate={(choice) => handleCreateWafDashboard(wafTemplate, choice)}
+          onCancel={() => setWafTemplate(null)}
         />
       )}
 

@@ -108,6 +108,13 @@ export const OverviewTab = ({ sites, refresh, onFindings, onCoverage, onManageCl
           onClick={() => onFindings({ status: 'resolved' })}
         />
       </TileRow>
+      {!!summary.notRead && (
+        <p className="m-0 text-xs text-gray-500 dark:text-gray-400">
+          {summary.notRead} open {summary.notRead === 1 ? 'finding is' : 'findings are'} left out of
+          these numbers and the scores: their cloud connection or account hasn&apos;t been read for
+          30 days.
+        </p>
+      )}
 
       <Card
         title="Standards"

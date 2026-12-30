@@ -76,7 +76,7 @@ func (q *LogQuerier) ExecutePatternsContext(
 	for _, group := range result.groups {
 		patterns = append(patterns, logs_core.LogPatternDTO{
 			Hash:    group.key,
-			Pattern: logs_core.MessagePattern(group.sample),
+			Pattern: logs_core.PatternOfHash(group.sample, group.key),
 			Sample:  group.sample,
 			Count:   group.count,
 		})

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -66,6 +67,9 @@ var decomposableFunctions = map[string]bool{
 	"greatest": true, "least": true, "ifnull": true, "nullif": true, "coalesce": true, "if": true, "iff": true,
 	"array_extract": true, "list_extract": true, "list_element": true,
 }
+
+// clockFunction finds the decomposableFunctions that read the clock.
+var clockFunction = regexp.MustCompile(`(?i)\b(now|today|current_date|current_timestamp|get_current_timestamp)\b`)
 
 // decomposableClasses are the expression kinds a decomposed statement may
 // hold besides FUNCTION (checked by name) and COLUMN_REF.
@@ -695,7 +699,9 @@ func (q *LogQuerier) executeDecomposedSQL(
 	read resultRead,
 ) (*logs_core.SQLQueryResponseDTO, error) {
 	started := time.Now()
-	if !sqlDistributed.Load() || q.coordinator.RemoteExecutors() == 0 {
+	// The queriers' clock can't be set to an alert rule's time (pinClock).
+	pinned := segments.TailReadOf(ctx) != nil && clockFunction.MatchString(statement)
+	if pinned || !sqlDistributed.Load() || q.coordinator.RemoteExecutors() == 0 {
 		return nil, cmp.Or(checkBinds(statement), errNotDecomposable)
 	}
 	// It must bind as written, and its columns keep their names. Another

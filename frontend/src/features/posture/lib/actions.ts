@@ -25,6 +25,10 @@ export const STATUS_LABEL: Record<ActionStatus, string> = {
   accepted_risk: 'Accepted risk',
 };
 
+/** How many findings an action has; only the first of them are listed. */
+export const findingCount = (action: PostureAction) =>
+  action.findingCount ?? (action.findings ?? []).length;
+
 export const mergeActions = (outcomes: SiteOutcome<ActionsResponse>[]) => {
   const actions: SiteAction[] = [];
   const scores = new Map<

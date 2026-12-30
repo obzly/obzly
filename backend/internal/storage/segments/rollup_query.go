@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"obzly/internal/util/logger"
+
 	"github.com/google/uuid"
 )
 
@@ -17,6 +19,10 @@ const (
 	RollupSourcePlaceholder = "{{rollup_source}}"
 	RollupPartsPlaceholder  = "{{rollup_parts}}"
 )
+
+// rollupTimeSlices: the parts a statement grouping by timestamp is run in after
+// running out of memory, as a small worker can't hold every group of a segment.
+var rollupTimeSlices = []int{4, 16}
 
 // BuildRollupQuery writes stream's rollup of one segment of sourceStream:
 // query's rows, with the segment (read as sourceStream's current schema,
@@ -44,8 +50,9 @@ func (c *Compactor) BuildRollupQueries(
 // MergeGroupedRollups writes merged's stream rollup from its sources'
 // rollups (rollups, all of stream): SELECT selectList FROM them GROUP BY
 // groupBy, which re-adds their counts. A merge that only concatenates its
-// sources (a cold merge) has exactly their rows, so this equals a rollup
-// of merged itself without reading it (often a download of up to 1 GB).
+// sources (a cold merge without RepeatedRows) has exactly their rows, so this
+// equals a rollup of merged itself without reading it (often a download of up
+// to 1 GB).
 func (c *Compactor) MergeGroupedRollups(
 	merged *SegmentRecord, rollups []*SegmentRecord, stream, selectList, groupBy, dataDir string,
 ) (*Segment, error) {
@@ -96,8 +103,14 @@ func (c *Compactor) buildRollup(
 			path = fmt.Sprintf("%s.part%d", outputPath, i)
 			parts = append(parts, path)
 		}
-		statement := compactionCopySQL(strings.ReplaceAll(query, RollupSourcePlaceholder, source), path)
-		if err := c.execGated(joins, statement, args...); err != nil {
+		query = strings.ReplaceAll(query, RollupSourcePlaceholder, source)
+		var err error
+		if joins {
+			err = c.execGated(true, compactionCopySQL(query, path), args...)
+		} else {
+			err = c.writeGrouped(record, query, args, path, false)
+		}
+		if err != nil {
 			_ = os.Remove(outputPath)
 			return nil, fmt.Errorf("failed to build %s rollup of segment %s: %w", stream, record.ID, err)
 		}
@@ -107,8 +120,8 @@ func (c *Compactor) buildRollup(
 			combine = "SELECT * FROM " + RollupPartsPlaceholder + " ORDER BY timestamp"
 		}
 		files, args := ParquetFilesExpr(parts)
-		statement := compactionCopySQL(strings.Replace(combine, RollupPartsPlaceholder, files, 1), outputPath)
-		if err := c.execGated(true, statement, args...); err != nil {
+		if err := c.writeGrouped(record, strings.Replace(combine, RollupPartsPlaceholder, files, 1), args,
+			outputPath, true); err != nil {
 			_ = os.Remove(outputPath)
 			return nil, fmt.Errorf("failed to combine %s rollup parts of segment %s: %w", stream, record.ID, err)
 		}
@@ -143,4 +156,63 @@ func (c *Compactor) buildRollup(
 		Stats:         &SegmentStats{Source: record.ID.String()},
 		Level:         LevelCold,
 	}, nil
+}
+
+// writeGrouped writes the rows of query, which groups or orders by its
+// timestamp column, to path: at once, or part by part when that takes more
+// memory than there is.
+func (c *Compactor) writeGrouped(record *SegmentRecord, query string, args []any, path string, sorts bool) error {
+	err := c.execGated(sorts, compactionCopySQL(query, path), args...)
+	for _, slices := range rollupTimeSlices {
+		if !isOutOfMemory(err) {
+			break
+		}
+		logger.GetLogger().Info("rollup ran out of memory, building it in parts",
+			"segmentId", record.ID, "parts", slices)
+		err = c.writeSlices(timeSlices(query, record, slices), args, path, sorts)
+	}
+	return err
+}
+
+func (c *Compactor) writeSlices(queries []string, args []any, path string, sorts bool) error {
+	parts := make([]string, len(queries))
+	for i := range queries {
+		parts[i] = fmt.Sprintf("%s.slice%d", path, i)
+	}
+	defer func() {
+		for _, part := range parts {
+			_ = os.Remove(part)
+		}
+	}()
+	for i, query := range queries {
+		if err := c.execGated(sorts, compactionCopySQL(query, parts[i]), args...); err != nil {
+			return err
+		}
+	}
+	files, fileArgs := ParquetFilesExpr(parts)
+	return c.execGated(true, compactionCopySQL("SELECT * FROM "+files+" ORDER BY timestamp", path), fileArgs...)
+}
+
+// timeSlices is query, which groups by its timestamp column, as slices
+// queries that each build the groups of a part of record's time. A plain range
+// on that column is applied before grouping (DuckDB keeps a hash of it above),
+// and no group is in two of them.
+func timeSlices(query string, record *SegmentRecord, slices int) []string {
+	width := record.MaxTime.Sub(record.MinTime) / time.Duration(slices)
+	queries := make([]string, slices)
+	for slice := range slices {
+		var bounds []string
+		if slice > 0 {
+			bounds = append(bounds, "timestamp >= "+timestampSQL(record.MinTime.Add(time.Duration(slice)*width)))
+		}
+		if slice < slices-1 {
+			bounds = append(bounds, "timestamp < "+timestampSQL(record.MinTime.Add(time.Duration(slice+1)*width)))
+		}
+		queries[slice] = "SELECT * FROM (" + query + ") WHERE " + strings.Join(bounds, " AND ")
+	}
+	return queries
+}
+
+func timestampSQL(at time.Time) string {
+	return "TIMESTAMP '" + at.UTC().Format("2006-01-02 15:04:05.000000") + "'"
 }

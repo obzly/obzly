@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"time"
 
+	"obzly/internal/util/requestlog"
+
 	"github.com/gin-gonic/gin"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -85,7 +87,7 @@ func GinMiddleware() gin.HandlerFunc {
 
 		ctx.Next()
 
-		status := ctx.Writer.Status()
+		status := requestlog.Status(ctx)
 		span.SetAttributes(attribute.Int("http.response.status_code", status))
 		if status >= http.StatusInternalServerError {
 			span.SetStatus(codes.Error, http.StatusText(status))

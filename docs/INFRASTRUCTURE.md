@@ -70,10 +70,18 @@ and which signals it was seen in (metrics, logs, traces, later cloud).
   - a Kubernetes node missing for an hour while other nodes of its cluster still report (a spot
     node reclaimed, a node scaled down). With the cluster agent, which reports NotReady nodes
     too, such a node shows as terminated after 10 minutes instead of critical;
-  - a cloud resource the cloud reports `terminated`, or one missing for an hour (and three
-    refreshes) while scans of its account and region still arrive.
+  - a cloud resource the probe finds deleted or `terminated`, or one a complete listing of its
+    account, region and type no longer has (see "Knowing what is gone"). It leaves by the time it
+    would show as not reporting, so a deleted resource doesn't turn red, also when it was the last
+    one there;
+  - a resource only the cloud reports, half an hour after its connection was deleted, stopped
+    listing or was pointed at another project.
   - If the collector or the cloud scans stop instead, nothing is removed: the assets show as not
     reporting.
+  - Each removal adds a "Terminated" entry with its reason to the change feed.
+- **A machine whose agent goes silent while the cloud still lists it** stays the one asset it was,
+  with the agent's last seen and `cloud_last_seen` as an attribute: red and not reporting for a
+  day, then grey, or blue when the cloud says it is stopped. It isn't terminated while it is listed.
 - Retention: terminated pods and containers are kept 24 hours, deleted workloads 7 days,
   everything else 30 days (`INVENTORY_RETENTION_DAYS`). Workloads an earlier version made up
   from CronJob runs are removed. A project keeps at most 50,000 assets
@@ -105,6 +113,8 @@ Same colours as Synthetics, each with the reason shown in the UI:
 
 - A workload is at least as bad as its worst pod (capped at amber unless its replicas say red);
   a namespace and a cluster roll up their children.
+- A value query that fails is left out of that build and logged by the worker (one warning naming
+  the queries): what it would have said is unknown, not zero.
 - A firing alert whose labels match an asset (`k8s_pod_name`, `host_name`...) gives it the alert's
   severity and links to it.
 - Thresholds are defaults in Phase 1; per-project overrides come later.
@@ -353,12 +363,19 @@ Where the build differs from, or adds to, the cloud design above:
   connection from `POST /api/v1/synthetics/probe/tasks/{id}/cloud-token` (only the group's own
   task, until its result arrives). The probe reuses a token until shortly before it expires.
 - **Who sees what:** admins see a connection whole; other users see what it scans and how that
-  went, without the role or client ID, external ID and tenant ID.
+  went, without the role or client ID, external ID and tenant ID. Scan messages can hold those too,
+  so other users get the state, the missing actions and a general text instead (v1.3.11).
+- **The right account (v1.3.11):** for one AWS account, the control plane refuses a role of another
+  account, and Test access fails when the probe signs in to another account than the connection's.
+  A connection saved like that before keeps scanning, but reports an error. An Organization's ID
+  isn't compared.
 - **Discovery** (`internal/cloud/discovery`):
   - AWS uses the SDK: EC2, ELBv2 with target health, EKS, RDS, Auto Scaling, Lambda and S3. For an
     Organization it lists the accounts with the management account's role, then assumes the role
     of the same name in each (up to 200 accounts), four accounts and four regions per account at
     a time. An account without the role is listed in the scan's errors; the rest are scanned.
+    A scan that couldn't read everything (failed calls, more accounts or resources than the
+    limits) says so (`incomplete`), and the connection shows "Partly scanned".
     `tag:GetResources` breadth is not built yet (it would add that action to the role).
   - Azure is plain REST: a token from IMDS or Entra (client assertion), then one Resource Graph
     query, paged.
@@ -377,7 +394,14 @@ Where the build differs from, or adds to, the cloud design above:
     same Resource
     Graph query limited to the known types, plus Resource Health availability
     (`HealthResources`). Buckets and functions keep what discovery found. A resource that is
-    gone is no longer sent, so the Site sees it stop reporting.
+    gone is sent as `terminated` until the next discovery.
+  - Load balancer targets (v1.3.11): up to 3,000 target groups per region (AWS' default quota), in
+    at most half of the scan's remaining time. A load balancer with a target group that couldn't be
+    read keeps its last counts; without any, its health is `unknown`, never healthy.
+  - What couldn't be read isn't gone (v1.3.11): when an account, region or type fails, its
+    resources stay in the probe's inventory. They are sent as last seen for about three health
+    scans, while discovery is tried again at the health interval, then no longer, so they show as
+    not reporting. They are dropped when a scan reads their scope without them, or after 24 hours.
   - One health scan runs straight after each discovery, and only health scans send to the Site,
     so every resource carries its latest health (`cloud_health`: `healthy`, `degraded`,
     `unhealthy`, `unknown`). The probe keeps the latest inventory on disk
@@ -404,15 +428,38 @@ Where the build differs from, or adds to, the cloud design above:
   `cloud_provider`, `cloud_account_id`, `cloud_region`, `cloud_resource_type`, `cloud_resource_id`,
   `cloud_resource_name`, `cloud_resource_state` and attributes such as `host_id`,
   `k8s_cluster_name`, `instance_type`) and `cloud_lb_targets{health}`. The builder reads them like
-  other anchor metrics.
-- **Merging:** an EC2 instance or Azure VM joins the agent host with the same `host_id`; an
-  EKS or AKS cluster joins the cluster of the same name; everything else is a new asset of kind
+  other anchor metrics. Of the target counts it reads each load balancer's newest scan only, and
+  the probe sends `healthy` and `unhealthy` also at 0, so counts of states that are over don't
+  stay.
+- **Knowing what is gone (v1.3.11):** with every health scan the probe also sends
+  `cloud_inventory_read_timestamp_seconds`: when its last discovery read a scope completely. No
+  `cloud_account_id`, `cloud_region` or `cloud_resource_types` label means all of the connection's.
+  A scan with a denied or failed call names only what it did read, a partial or capped one nothing
+  more. Azure answers an identity that lost access with an empty list, so only subscriptions that
+  answered with something count. When nothing was read completely, one value of 0 tells the Site
+  that this probe would say so. `cloud_connection_removed="true"` says the connection no longer
+  lists into this project; the probe group's member that ran it sends it when the config changes.
+  A build leaves out readings of the last two minutes: one arriving while it reads would name a
+  scope as read without the resources that came with it.
+  Without any of these (a probe before v1.3.11) a resource counts as gone after an hour (and three
+  refreshes) while others in its account and region still arrive, as before.
+- **Merging:** an EC2 instance or Azure VM joins the agent host with the same `host_id`, also one
+  whose agent is silent; an EKS or AKS cluster joins the cluster of the same name. An asset that was
+  listed by the cloud alone goes on under the agent's key, without entries in the change feed. When
+  managed clusters of several accounts or regions share a name, one keeps `cluster:<name>` (the
+  one the agent reports from, else the one stored, else the oldest) and the others are
+  `cluster:cloud/<account>/<region>/<name>` (AKS: the resource ID); charts, logs and alerts by
+  cluster name belong to the first. Everything else is a new asset of kind
   `load_balancer`, `database`, `bucket`, `function` or `scaling_group`. A resource only the cloud
   reports is "not reporting" after three of its connection's health scans plus 5 minutes
   (`cloud_refresh_seconds` on each series; 50 minutes at the default 15, never less), instead of
-  10 minutes. Health comes from the cloud's state (stopped is inactive), `cloud_health`
-  (`unhealthy` is critical, `degraded` a warning), unhealthy load balancer targets and scale sets
-  below their desired size.
+  10 minutes. Health comes from the cloud's state (stopped is inactive; routine work such as
+  `backing-up`, `modifying` or `updating` is healthy with a note; `storage-full`, `incompatible-*`
+  and the like are critical), `cloud_health` (`unhealthy` is critical, `degraded` a warning, a load
+  balancer's `unknown` is unknown), load
+  balancer targets that fail their health checks (targets on their way in or out, unused, or
+  without health checks, like most Lambda targets, don't count as failing) and scale sets below
+  their desired size.
 - **Templates:** `deploy/cloud/aws/obzly-readonly-role.yaml` (one CloudFormation template for role
   and federated access, linted with cfn-lint) and `deploy/cloud/azure/obzly-reader.bicep` with
   `obzly-identity.bicep` (built with the Bicep CLI). The wizard offers the same files with a deploy
@@ -430,6 +477,11 @@ Where the build differs from, or adds to, the cloud design above:
 
 Where the build differs from, or adds to, the design above:
 
+- **Host names:** a host's key is `host:<host_name>`. When two machines (`host_id`) report under one
+  name at the same time (v1.3.11), the stored or older one keeps it and the other becomes
+  `host:<host_name>/<host_id>` for good, with its own values, containers, charts and alerts; both
+  carry `host_name_shared="true"`. A machine that takes a name over from another stays the same
+  host. Kubernetes nodes stay keyed by cluster and node name.
 - **Discovery** reads the series of a few anchor metrics per asset with their first and last seen
   (`metrics_core.ListSeriesLifetimes`). The series stream answers once it covers the last hour, and
   then first seen reaches back 30 days. A project whose series tracking started within the hour

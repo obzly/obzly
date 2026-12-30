@@ -112,6 +112,10 @@ type scopeRun struct {
 	Passed         stringSlice `gorm:"column:passed"`
 	Failed         stringSlice `gorm:"column:failed"`
 	ScannedAt      time.Time   `gorm:"column:scanned_at"`
+
+	// Of the batch only (spec.PostureRun).
+	Partial   []string `gorm:"-"`
+	KnownOnly bool     `gorm:"-"`
 }
 
 func (scopeRun) TableName() string { return "posture_scope_runs" }

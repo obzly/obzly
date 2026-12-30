@@ -15,6 +15,7 @@ import (
 	"obzly/internal/cache"
 	"obzly/internal/features/alerting"
 	"obzly/internal/features/audit_logs"
+	"obzly/internal/features/cloudstaging"
 	projects_services "obzly/internal/features/projects/services"
 	users_models "obzly/internal/features/users/models"
 	"obzly/internal/storage"
@@ -27,6 +28,14 @@ const maintenanceEvery = time.Hour
 type Service struct {
 	log *slog.Logger
 	now func() time.Time
+
+	batches *cloudstaging.Queue
+}
+
+func newService(log *slog.Logger, now func() time.Time) *Service {
+	s := &Service{log: log, now: now}
+	s.batches = s.queue()
+	return s
 }
 
 // FindingUpdate suppresses a finding (with a reason, until a time or for good) or lifts it.
@@ -127,7 +136,8 @@ func (s *Service) AlertSettings(ctx context.Context, projectID uuid.UUID) (*Aler
 		MinSeverity: rows[0].MinSeverity}, nil
 }
 
-// UpdateAlertSettings keeps the project's finding alert rule: none without channels.
+// UpdateAlertSettings keeps the project's alert rules, on findings and on connections that can't be
+// read: none without channels.
 func (s *Service) UpdateAlertSettings(
 	ctx context.Context, projectID uuid.UUID, request AlertSettingsDTO,
 ) (*AlertSettingsDTO, error) {
@@ -151,6 +161,9 @@ func (s *Service) UpdateAlertSettings(
 		return nil, err
 	}
 	key := alerting.ManagedByCloudPosturePrefix + "findings:" + projectID.String()
+	if err := saveCoverageRule(projectID, channels); err != nil {
+		return nil, err
+	}
 	if len(channels) == 0 {
 		if err := alerting.DeleteManagedRule(key); err != nil {
 			return nil, err
@@ -169,12 +182,16 @@ func (s *Service) UpdateAlertSettings(
 }
 
 // EvaluateRule is the cloud_posture alert source: a series per finding opened or reopened lately
-// that is still open, unsuppressed and severe enough.
+// that is still open, unsuppressed and severe enough; or, for the coverage rule, one per
+// connection that can't be read.
 func (s *Service) EvaluateRule(
 	ctx context.Context,
 	rule *alerting.AlertRule,
 	now time.Time,
 ) ([]alerting.SourceSample, error) {
+	if strings.HasPrefix(rule.ManagedBy, coverageRulePrefix) {
+		return coverageSamples(ctx, rule.ProjectID, now)
+	}
 	minimum, ok := severityRank[rule.Query.MinSeverity]
 	if !ok {
 		minimum = severityRank[spec.SeverityHigh]
@@ -224,10 +241,11 @@ func (s *Service) projectsFor(user *users_models.User, projectID string) ([]uuid
 	return ids, nil
 }
 
-// StartMaintenance lifts expired suppressions and drops chunks of batches that never completed,
-// once an hour across replicas (leader-locked), and starts the daily retention.
+// StartMaintenance lifts expired suppressions once an hour across replicas (leader-locked),
+// finishes what probes sent and starts the daily retention.
 func (s *Service) StartMaintenance(ctx context.Context) {
 	startRetention(ctx)
+	s.batches.StartSweep(ctx)
 	go func() {
 		ticker := time.NewTicker(maintenanceEvery)
 		defer ticker.Stop()
@@ -237,7 +255,7 @@ func (s *Service) StartMaintenance(ctx context.Context) {
 				return
 			case <-ticker.C:
 				_, err := leaderlock.RunAtMostEvery(ctx, cache.GetCache(), "cloud-posture-maintenance",
-					maintenanceEvery, 2*maintenanceEvery, func(ctx context.Context) error { return s.maintain(ctx) })
+					maintenanceEvery, 2*maintenanceEvery, s.maintain)
 				if err != nil {
 					s.log.Warn("Cloud posture maintenance failed", "error", err)
 				}
@@ -247,11 +265,10 @@ func (s *Service) StartMaintenance(ctx context.Context) {
 }
 
 func (s *Service) maintain(ctx context.Context) error {
-	now := s.now()
-	if err := dropStaleChunks(ctx, now); err != nil {
+	if err := expireSuppressions(ctx, s.now()); err != nil {
 		return err
 	}
-	return expireSuppressions(ctx, now)
+	return addCoverageRules(ctx)
 }
 
 // expireSuppressions lifts suppressions whose time is up, so the findings count again.

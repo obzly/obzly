@@ -1,4 +1,4 @@
-import type { Panel, Tab } from '../../../entity/dashboards';
+import type { Panel, Tab, Variable } from '../../../entity/dashboards';
 import type { ConditionNode, QueryNode } from '../../../entity/query';
 
 // Built on the fields the AWS WAF data source copies (awsWafDataSource.ts) and on the WAF
@@ -12,56 +12,110 @@ type LogsOptions = Pick<
   'groupField' | 'limit' | 'topGroups' | 'measure' | 'measureField' | 'unit' | 'higherIs'
 >;
 
-const IS_WAF: QueryNode = {
-  type: 'condition',
-  condition: { field: 'service_name', operator: 'equals', value: 'aws-waf' },
-};
-
-const wafAnd = (...conditions: ConditionNode[]): QueryNode => ({
-  type: 'logical',
-  logic: {
-    operator: 'and',
-    children: [
-      IS_WAF,
-      ...conditions.map((condition) => ({ type: 'condition' as const, condition })),
-    ],
-  },
-});
-
-const BLOCKED = wafAnd({ field: 'action', operator: 'equals', value: 'BLOCK' });
-
 const grid = (x: number, y: number, w: number, h: number): GridPos => ({ x, y, w, h });
 
-const logs = (
-  title: string,
-  type: Panel['type'],
-  gridPos: GridPos,
-  query: QueryNode = IS_WAF,
-  options: LogsOptions = {},
-): Panel => ({ id: crypto.randomUUID(), title, type, source: 'logs', query, gridPos, ...options });
-
-const sql = (
-  title: string,
-  type: Panel['type'],
-  gridPos: GridPos,
-  text: string,
-  unit?: Panel['unit'],
-): Panel => ({
-  id: crypto.randomUUID(),
-  title,
-  type,
-  source: 'logs_sql',
-  sql: text.replace(/\s+/g, ' ').trim(),
-  // Loads only WAF logs into the SQL's table, not the whole project.
-  query: IS_WAF,
-  gridPos,
-  ...(unit && { unit }),
-});
-
 const field = (name: string) => `json_extract_string(fields, '$.${name}')`;
-const WHERE_WAF = `${field('service_name')} = 'aws-waf'`;
-const WHERE_BLOCKED = `${WHERE_WAF} AND ${field('action')} = 'BLOCK'`;
 const BLOCK_SHARE = `avg(CASE WHEN ${field('action')} = 'BLOCK' THEN 1.0 ELSE 0.0 END)`;
+
+/** The service whose WAF logs a dashboard shows; null for every log with a WAF record. */
+export type WafService = string | null;
+
+export const DEFAULT_WAF_SERVICE = 'aws-waf';
+
+const WEB_ACL_VARIABLE = 'webacl';
+
+/** Every log that carries a WAF record, whatever its service. */
+export const HAS_WAF_RECORD: ConditionNode = {
+  field: 'webaclId',
+  operator: 'exists',
+  value: null,
+};
+
+export interface WafTemplateOptions {
+  service?: WafService;
+  /** Off for a Site older than v1.3.11, which can't store the variable. */
+  webAclVariable?: boolean;
+}
+
+// Stands for the WAF filter until the SQL's layout is collapsed, so spaces in a service name stay.
+const WAF_SLOT = '\uE000';
+
+const sqlString = (text: string) => `'${text.replace(/'/g, "''")}'`;
+
+/** What the panels are built from, for one service or for all WAF logs. */
+function wafPanels({ service = DEFAULT_WAF_SERVICE, webAclVariable = true }: WafTemplateOptions) {
+  const isWaf: ConditionNode =
+    service === null
+      ? HAS_WAF_RECORD
+      : { field: 'service_name', operator: 'equals', value: service };
+  const whereWaf =
+    service === null
+      ? `${field('webaclId')} IS NOT NULL`
+      : `${field('service_name')} = ${sqlString(service)}`;
+  // Left out while no web ACL is selected (dashboardVariables.ts).
+  const webAcl: ConditionNode[] = webAclVariable
+    ? [{ field: 'webaclId', operator: 'equals', value: `\${${WEB_ACL_VARIABLE}}` }]
+    : [];
+
+  const wafAnd = (...conditions: ConditionNode[]): QueryNode => {
+    const children = [isWaf, ...conditions, ...webAcl].map((condition) => ({
+      type: 'condition' as const,
+      condition,
+    }));
+    return children.length === 1
+      ? children[0]
+      : { type: 'logical', logic: { operator: 'and', children } };
+  };
+  const IS_WAF = wafAnd();
+
+  const logs = (
+    title: string,
+    type: Panel['type'],
+    gridPos: GridPos,
+    query: QueryNode = IS_WAF,
+    options: LogsOptions = {},
+  ): Panel => ({
+    id: crypto.randomUUID(),
+    title,
+    type,
+    source: 'logs',
+    query,
+    gridPos,
+    ...options,
+  });
+
+  const sql = (
+    title: string,
+    type: Panel['type'],
+    gridPos: GridPos,
+    text: string,
+    unit?: Panel['unit'],
+  ): Panel => ({
+    id: crypto.randomUUID(),
+    title,
+    type,
+    source: 'logs_sql',
+    sql: text.replace(/\s+/g, ' ').trim().split(WAF_SLOT).join(whereWaf),
+    // Loads only these logs into the SQL's table, not the whole project. The web ACL is
+    // chosen here too: a variable never becomes part of the SQL.
+    query: IS_WAF,
+    gridPos,
+    ...(unit && { unit }),
+  });
+
+  return {
+    wafAnd,
+    logs,
+    sql,
+    IS_WAF,
+    BLOCKED: wafAnd({ field: 'action', operator: 'equals', value: 'BLOCK' }),
+  };
+}
+
+type WafPanels = ReturnType<typeof wafPanels>;
+
+const WHERE_WAF = WAF_SLOT;
+const WHERE_BLOCKED = `${WHERE_WAF} AND ${field('action')} = 'BLOCK'`;
 
 /** The 20 commonest values of a list in the WAF record (labels, match details...). */
 const topOfList = (path: string, where: string, column: string) =>
@@ -74,7 +128,7 @@ const RULE_GROUP_COUNTED = `'[{"ruleGroupId":"VARCHAR","nonTerminatingMatchingRu
 const MATCHED_RULES = `'[{"ruleId":"VARCHAR","action":"VARCHAR"}]'`;
 const HEADERS = `'[{"name":"VARCHAR","value":"VARCHAR"}]'`;
 
-function overviewTab(): Tab {
+function overviewTab({ logs, wafAnd, IS_WAF, BLOCKED }: WafPanels): Tab {
   return {
     id: crypto.randomUUID(),
     title: 'Overview',
@@ -138,7 +192,7 @@ function overviewTab(): Tab {
   };
 }
 
-function clientsTab(): Tab {
+function clientsTab({ logs, wafAnd, IS_WAF, BLOCKED }: WafPanels): Tab {
   return {
     id: crypto.randomUUID(),
     title: 'Clients and targets',
@@ -219,7 +273,7 @@ function clientsTab(): Tab {
   };
 }
 
-function ruleDetailsTab(): Tab {
+function ruleDetailsTab({ sql }: WafPanels): Tab {
   return {
     id: crypto.randomUUID(),
     title: 'Rule details (SQL, short ranges)',
@@ -319,6 +373,19 @@ function ruleDetailsTab(): Tab {
   };
 }
 
-export function awsWafTabs(): Tab[] {
-  return [overviewTab(), clientsTab(), ruleDetailsTab()];
+export function awsWafTabs(options: WafTemplateOptions = {}): Tab[] {
+  const panels = wafPanels(options);
+  return [overviewTab(panels), clientsTab(panels), ruleDetailsTab(panels)];
+}
+
+export function awsWafVariables(service: WafService = DEFAULT_WAF_SERVICE): Variable[] {
+  return [
+    {
+      key: WEB_ACL_VARIABLE,
+      label: 'Web ACL',
+      source: 'logField',
+      logFieldName: 'webaclId',
+      ...(service !== null && { logServiceName: service }),
+    },
+  ];
 }

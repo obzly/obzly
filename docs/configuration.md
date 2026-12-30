@@ -109,7 +109,7 @@ identity ([Helm setup for each](../deploy/helm/obzly/README.md#object-storage)):
 | `JETSTREAM_REPLICAS` | `3` with routes, else `1` | Ingest stream replicas |
 | `INGEST_STREAM_MAX_BYTES` | 10 GiB | Each signal's buffer; when full, ingest answers `429` / `RESOURCE_EXHAUSTED`. The three must fit the broker volume. Compressed batches (`INGEST_COMPRESSION`) take about a fifth of the space, so the same buffer lasts several times longer; don't shrink it for that, plain JSON is published again whenever an older replica joins |
 | `INGEST_L0_TARGET_BYTES` | 64 MiB | A worker writes a project's first-level segment once this much is buffered... |
-| `INGEST_L0_MAX_AGE` | `10m` (at least `5m`; `1h` before 1.3.5) | ...or once the oldest batch is this old. Buffered rows are searchable meanwhile. Longer means fewer, larger first-level files for quiet projects, but rows held longer in worker memory and as unacked batches on the brokers. With separate `worker` pods, alert rules read stored rows only: give them a window longer than this |
+| `INGEST_L0_MAX_AGE` | `10m` (at least `5m`; `1h` before 1.3.5) | ...or once the oldest batch is this old. Buffered rows are searchable meanwhile. Longer means fewer, larger first-level files for quiet projects, but rows held longer in worker memory and as unacked batches on the brokers. Alert rules see buffered rows too (before 1.3.11, not with separate `worker` pods) |
 | `INGEST_BUFFER_MAX_BYTES` | an eighth of the worker's memory limit (at least 128 MB; 1 GB without a limit) | All batches one worker holds unwritten, over every project and signal; past it the project holding the most is written first. Negative: no cap |
 | `INGEST_MAX_ACK_PENDING` | `50000` (at least `1000`) | Unacked batches per shard consumer; a worker writes a shard's largest project buffer once half of them are held, so the cap never stalls a shard. `-1`: no cap (before 1.3.5) |
 | `INGEST_CONSUMER_REPLICAS` | `0` (follow `JETSTREAM_REPLICAS`) | Replicas of each shard consumer's state. Leave it empty: NATS takes no other count than the streams', and since 1.3.9 a replica with a different one refuses to start. Before, its worker consumed nothing and the buffer filled up |
@@ -141,7 +141,7 @@ identity ([Helm setup for each](../deploy/helm/obzly/README.md#object-storage)):
 | `MCP_ACTIVITY_RETENTION_DAYS` | `90` | MCP activity entries in the audit log (one per tool call, resource read or write) older than this are deleted once a day (1 to 3650) |
 | `AUDIT_LOG_RETENTION_DAYS` | `365` | Every other audit log entry older than this is deleted once a day, 5000 rows per statement. `0` keeps them forever: set it (or a longer period) before upgrading to 1.3.5 if a compliance rule needs older entries, since the first run deletes everything past a year (0 to 36500) |
 | `QUERY_MEMORY_FRACTION` | `0.6` | Share of the container's memory limit that SQL-mode queries (and the AI usage pages and web analytics, which use the same sandbox) may use at once, beside what the long-lived handles use. A query gets what is free up to its cap and spills past it; with under 256 MB free it waits up to 10 s, then answers `429`. `0` off. See [MEMORY_AND_SIZING.md](MEMORY_AND_SIZING.md) |
-| `GOMEMLIMIT` | managed | Go's soft memory limit. Unset, Obzly keeps it at 90% of the container minus what DuckDB holds (at least a quarter of the container); setting it turns that off |
+| `GOMEMLIMIT` | managed | Go's soft memory limit. Unset, Obzly keeps it at 90% of the container minus what DuckDB holds (at least a quarter of the container; a worker's is at most 45%, or three times `INGEST_BUFFER_MAX_BYTES`); setting it turns that off |
 | `QUERIER_TOKEN` | empty | Shared by `api` and `querier` replicas: signs query fragments (executors refuse unsigned ones), authenticates the executors' result listener, and executors prove with it that they hold it (api replicas use no executor that doesn't, and run its share in-process; querier replicas from before v1.2.5 are not used until upgraded) |
 | `QUERIER_GRPC_ADDR` | `:4319` | An executor's result listener - internal only |
 | `QUERIER_ADVERTISE_ADDR` | hostname + port | How `api` replicas reach it (the pod IP on Kubernetes) |
@@ -171,7 +171,7 @@ identity ([Helm setup for each](../deploy/helm/obzly/README.md#object-storage)):
 
 | Variable | Default | |
 | --- | --- | --- |
-| `ALERT_EVAL_SHARDS` | `1` | Rule evaluation split this many ways, each under its own leader lock |
+| `ALERT_EVAL_SHARDS` | `1` | Rule evaluation split this many ways, each under its own leader lock. Since 1.3.11 a worker keeps the locks it has until it stops or can't reach the brokers, so one worker may hold them all |
 | `INVENTORY_RETENTION_DAYS` | `30` | Infrastructure inventory: an asset not seen for this many days is dropped (terminated pods and containers after 24 hours, deleted workloads after 7 days; a Job or CronJob run's pod once it succeeds, or a day after it failed) |
 | `SYNTHETICS_SCREENSHOT_RETENTION_DAYS` | `14` | Browser monitors' screenshots older than this are deleted, hourly; a project also keeps at most its newest 2000 of failed runs and 2000 of passed ones (1 to 365) |
 | `INCIDENT_SESSION_RETENTION_DAYS` | `90` | Correlated sessions (incidents) that ended longer ago than this are deleted once a day with their signals; one that began earlier but went on keeps its signals from within this time; the logs and spans they point at follow their own retention. `0` keeps them (0 to 36500) |
@@ -223,7 +223,7 @@ Both are set up in **Obzly settings**, not the environment:
   picks the emoji, Slack's side-bar colour and PagerDuty's severity (Critical → critical, High →
   error, Medium → warning, Low → info). Managed rules set their own: Synthetics down Critical,
   degraded and certificate Medium; AI budgets and posture findings High (or the finding's or
-  threshold's own severity); cost anomalies and budgets Medium; commitments ending Low.
+  threshold's own severity); cloud posture not read Medium; cost anomalies and budgets Medium; commitments ending Low.
 - **Message templates** (Obzly settings › Notifications & alerting › Message templates): an
   organisation default per channel kind (email subject and body, Slack text, PagerDuty summary,
   webhook JSON: Obzly's fixed `obzly.alert/1` body or your own JSON template, checked to render

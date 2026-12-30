@@ -30,7 +30,7 @@ import {
   HEALTH_COLOR,
   HEALTH_LABEL,
   KIND_LABEL,
-  STATE_LABEL,
+  describeChange,
   kindLabel,
   logsSearchFor,
   since,
@@ -313,13 +313,7 @@ export const AssetDetailDrawer = ({
                         ? ((change.to as keyof typeof HEALTH_LABEL) ?? 'unknown')
                         : 'unknown'
                     }
-                    text={
-                      change.change === 'new'
-                        ? 'Appeared'
-                        : change.change === 'state'
-                          ? `${STATE_LABEL[change.from as keyof typeof STATE_LABEL] ?? change.from} → ${STATE_LABEL[change.to as keyof typeof STATE_LABEL] ?? change.to}`
-                          : `${HEALTH_LABEL[change.to as keyof typeof HEALTH_LABEL] ?? change.to}${change.detail ? `: ${change.detail}` : ''}`
-                    }
+                    text={change.change === 'new' ? 'Appeared' : describeChange(change)}
                   />
                 ))}
                 <TimelineItem at={asset.firstSeen} health="healthy" text="First seen" />
@@ -344,7 +338,11 @@ export const AssetDetailDrawer = ({
                 {asset.metrics.desired !== undefined && (
                   <Attribute
                     name="Replicas"
-                    value={`${asset.metrics.available ?? 0} of ${asset.metrics.desired} available`}
+                    value={
+                      asset.metrics.available === undefined
+                        ? `${asset.metrics.desired} wanted; available not known now`
+                        : `${asset.metrics.available} of ${asset.metrics.desired} available`
+                    }
                   />
                 )}
                 {asset.metrics.ready !== undefined && (

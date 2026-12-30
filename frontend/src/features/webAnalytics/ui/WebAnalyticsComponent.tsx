@@ -4,34 +4,41 @@ import {
   ReloadOutlined,
   SettingOutlined,
 } from '@ant-design/icons';
-import { Alert, Button, Dropdown, Segmented, Select, Spin, Switch, Tooltip } from 'antd';
+import { Alert, App, Button, Dropdown, Segmented, Select, Spin, Switch, Tooltip } from 'antd';
 import dayjs from 'dayjs';
 import type { JSX } from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
+import { projectApi } from '../../../entity/projects';
 import {
   type WebAnalyticsReport,
   type WebAnalyticsRow,
   type WebAnalyticsSource,
+  type WebAnalyticsTotals,
   webAnalyticsApi,
 } from '../../../entity/webAnalytics';
 import { downloadText, toCSV, useVisibleInterval } from '../../../shared/lib';
 import { absoluteChange, relativeChange } from '../../../shared/lib/periodChange';
 import { useTheme } from '../../../shared/theme';
+import { useDisplayTimezone } from '../../../shared/time';
 import { Card, KpiTile } from '../../../shared/ui/v2';
 import type { TimeRange } from '../../query/ui/TimeRangePickerComponent';
 import {
   RANGE_PRESETS,
   type RangePreset,
   clockTime,
+  comparisonNote,
   countryName,
+  dateTime,
   formatBytes,
   formatCount,
   formatMs,
   formatShare,
   rangeStart,
+  timeSpan,
 } from '../lib/format';
-import { type LogsTarget, logsQueryFor } from '../lib/logsQuery';
+import { type LogsPanel, type LogsTarget, logsSearchFor } from '../lib/logsQuery';
+import { areAccessLogsSampled } from '../lib/sampledAccessLogs';
 import { SourcePicker } from './SourcePicker';
 import { WebAnalyticsSettingsDrawer } from './WebAnalyticsSettingsDrawer';
 import { HeatmapPanel, RequestsChart, StatusPanel } from './charts';
@@ -68,11 +75,11 @@ const visitorsColumn: PanelColumn = {
   value: (r) => (r.visitors === undefined ? 'n/a' : formatCount(r.visitors)),
   csv: (r) => r.visitors ?? '',
 };
-const bandwidthColumn: PanelColumn = {
+const bandwidthColumnOf = (known: boolean): PanelColumn => ({
   label: 'Bandwidth',
-  value: (r) => formatBytes(r.bytes),
-  csv: (r) => r.bytes,
-};
+  value: (r) => (known ? formatBytes(r.bytes) : 'n/a'),
+  csv: (r) => (known ? r.bytes : ''),
+});
 
 const shareColumn = (
   rows: WebAnalyticsRow[],
@@ -94,21 +101,46 @@ const ago = (iso: string | undefined, now: number): string => {
   return hours < 48 ? `${hours} h ago` : `${Math.round(hours / 24)} d ago`;
 };
 
+/** A report with what was asked for, so another range's numbers never carry this one's name. */
+interface LoadedReport {
+  report: WebAnalyticsReport;
+  range: RangePreset;
+  sources: string[];
+  host: string;
+  at: number;
+}
+
+/** Prints in light colours; index.css leaves everything but the report out. */
+const printReport = () => {
+  const root = document.documentElement;
+  if (root.classList.contains('dark')) {
+    root.classList.remove('dark');
+    window.addEventListener('afterprint', () => root.classList.add('dark'), { once: true });
+  }
+  window.print();
+};
+
+const rangeOf = (range: RangePreset) =>
+  RANGE_PRESETS.find((p) => p.value === range) ?? RANGE_PRESETS[2];
+
 /** Web analytics: GoAccess-style reports from the access logs the project's web servers send. */
 export const WebAnalyticsComponent = ({ projectId, onOpenLogs }: Props): JSX.Element => {
+  const { message } = App.useApp();
   const { chartColors, status, definition } = useTheme();
+  const [timezone] = useDisplayTimezone();
   const [range, setRange] = useState<RangePreset>('24h');
   const [sources, setSources] = useState<string[]>([]);
   const [host, setHost] = useState('');
   const [live, setLive] = useState(false);
   const [refreshMs, setRefreshMs] = useState(DEFAULT_REFRESH_MS);
-  const [report, setReport] = useState<WebAnalyticsReport | null>(null);
+  const [loaded, setLoaded] = useState<LoadedReport | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showHow, setShowHow] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [refreshToken, setRefreshToken] = useState(0);
-  const [loadedAt, setLoadedAt] = useState(() => Date.now());
+  // Whether a log sampling rule may drop access logs.
+  const [isSampled, setSampled] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const loadingRef = useRef(false);
 
@@ -126,9 +158,8 @@ export const WebAnalyticsComponent = ({ projectId, onOpenLogs }: Props): JSX.Ele
         controller.signal,
       )
       .then((next) => {
-        setReport(next);
+        setLoaded({ report: next, range, sources, host, at: Date.now() });
         setError(null);
-        setLoadedAt(Date.now());
       })
       .catch((e: unknown) => {
         if (controller.signal.aborted) return;
@@ -148,8 +179,19 @@ export const WebAnalyticsComponent = ({ projectId, onOpenLogs }: Props): JSX.Ele
   }, [load, refreshToken]);
 
   useEffect(() => {
-    setSources([]);
-    setHost('');
+    setSampled(false);
+    let isCurrent = true;
+    projectApi
+      .getRetentionPolicies(projectId)
+      .then((policies) => {
+        const rules = policies.find((p) => p.signal === 'logs')?.sampleRules ?? [];
+        if (isCurrent) setSampled(areAccessLogsSampled(rules));
+      })
+      // Only a hint: the report shows without it.
+      .catch(() => undefined);
+    return () => {
+      isCurrent = false;
+    };
   }, [projectId]);
 
   // A tick while a report is still building would abort and restart it, so a
@@ -163,18 +205,36 @@ export const WebAnalyticsComponent = ({ projectId, onOpenLogs }: Props): JSX.Ele
   );
   const refreshLabel = REFRESH_OPTIONS.find((o) => o.value === refreshMs)?.label ?? '';
 
-  const rangeInfo = RANGE_PRESETS.find((p) => p.value === range) ?? RANGE_PRESETS[2];
+  const report = loaded?.report ?? null;
+  const chosenRange = rangeOf(range);
+  const rangeInfo = rangeOf(loaded?.range ?? range);
+  // Another range, sources or host than the ones asked for.
+  const outdated =
+    loaded !== null &&
+    (loaded.range !== range || loaded.sources !== sources || loaded.host !== host);
+  const retry = () => setRefreshToken((t) => t + 1);
   const allSources = report?.sources ?? [];
   const selectedSources = useMemo(
     () => (report ? allSources.filter((s) => report.selected.includes(s.key)) : []),
     [report, allSources],
   );
-  const allSelected = sources.length === 0;
-  const openLogs = (target: LogsTarget) =>
-    onOpenLogs([logsQueryFor(target, selectedSources, allSelected)], {
-      from: dayjs(rangeStart(range, new Date(loadedAt))),
-      to: dayjs(loadedAt),
-    });
+  // Some sources can be left out of totals, so the default isn't always every one.
+  const allSelected = selectedSources.length === allSources.length;
+  /** Opens exactly the requests target counted; undefined when no search can find them. */
+  const openLogs = (target: LogsTarget): (() => void) | undefined => {
+    const search = loaded && logsSearchFor(target, loaded.report, loaded.host);
+    if (!loaded || !search) return undefined;
+    return () => {
+      onOpenLogs([search.query], {
+        from: dayjs(loaded.report.from),
+        // Logs that came after the report aren't in its numbers.
+        to: dayjs(loaded.report.live.to),
+      });
+      if (search.notes.length > 0) void message.info(search.notes.join(' '), 8);
+    };
+  };
+  const openRow = (panel: LogsPanel) => (row: WebAnalyticsRow) =>
+    openLogs({ kind: 'row', panel, key: row.key });
 
   const color = (i: number) => chartColors[i % chartColors.length];
   const trend = (values: number[]) =>
@@ -185,6 +245,7 @@ export const WebAnalyticsComponent = ({ projectId, onOpenLogs }: Props): JSX.Ele
     const sections: [string, WebAnalyticsRow[]][] = [
       ['Requested URLs', report.panels.pages],
       ['Not found (404)', report.panels.notFound],
+      ['Crawlers', report.panels.crawlers ?? []],
       ['Status codes', report.panels.status],
       ['Referring sites', report.panels.referrers],
       ['Visitors by IP', report.panels.ips],
@@ -203,26 +264,98 @@ export const WebAnalyticsComponent = ({ projectId, onOpenLogs }: Props): JSX.Ele
     ];
     for (const [panel, list] of sections) {
       for (const r of list)
-        rows.push([panel, r.key, r.hits, r.visitors ?? '', r.bytes, r.errors5xx, r.country ?? '']);
+        rows.push([
+          panel,
+          r.key,
+          r.hits,
+          r.visitors ?? '',
+          report.totals.bytesKnown === false ? '' : r.bytes,
+          r.errors5xx,
+          r.country ?? '',
+        ]);
     }
-    downloadText(`web-analytics-${range}.csv`, toCSV(rows), 'text/csv');
+    downloadText(`web-analytics-${rangeInfo.value}.csv`, toCSV(rows), 'text/csv');
   };
 
-  if (!report) {
+  const rangePicker = (
+    <Segmented
+      aria-label="Time range"
+      value={range}
+      onChange={(value) => setRange(value as RangePreset)}
+      options={RANGE_PRESETS.map((p) => ({ value: p.value, label: p.label }))}
+    />
+  );
+  const refreshButton = (
+    <Tooltip title="Rebuild the report now">
+      <Button icon={<ReloadOutlined />} aria-label="Refresh" disabled={loading} onClick={retry} />
+    </Tooltip>
+  );
+  const settingsButton = (
+    <Tooltip title="Web analytics settings (fields, privacy, bots, GeoIP)">
+      <Button
+        icon={<SettingOutlined />}
+        aria-label="Web analytics settings"
+        onClick={() => setSettingsOpen(true)}
+      />
+    </Tooltip>
+  );
+  const settingsDrawer = settingsOpen && (
+    <WebAnalyticsSettingsDrawer
+      projectId={projectId}
+      onClose={() => setSettingsOpen(false)}
+      onSaved={retry}
+    />
+  );
+
+  if (!loaded || !report) {
     return (
       <div className="space-y-4">
-        {error ? (
-          <Alert type="error" showIcon title="Couldn’t build the report" description={error} />
+        <div className="flex flex-wrap items-center gap-2.5">
+          <h2 className="m-0 min-w-[280px] flex-1 text-[22px] font-semibold text-gray-900 dark:text-gray-50">
+            Web analytics
+          </h2>
+          {rangePicker}
+          {refreshButton}
+          {settingsButton}
+        </div>
+        {error && !loading ? (
+          <Alert
+            type="error"
+            showIcon
+            title="Couldn’t build the report"
+            description={error}
+            action={
+              <span className="flex flex-wrap gap-2">
+                <Button size="small" onClick={retry}>
+                  Try again
+                </Button>
+                {range !== '1h' && range !== '15m' && (
+                  <Button size="small" onClick={() => setRange('1h')}>
+                    Try the last hour
+                  </Button>
+                )}
+              </span>
+            }
+          />
         ) : (
-          <div className="flex justify-center py-24">
+          <div className="flex flex-col items-center gap-3 py-24 text-center text-sm text-gray-500 dark:text-gray-400">
             <Spin indicator={<LoadingOutlined spin />} />
+            <span>
+              Building the report for the {chosenRange.text}. Hours that aren’t summarised yet are
+              read from the raw logs, which can take a minute on a busy project.
+            </span>
           </div>
         )}
+        {settingsDrawer}
       </div>
     );
   }
 
-  const { totals, previous, panels } = report;
+  const { totals, panels } = report;
+  // Changes compare whole hours only; a Site of an older release sends just the totals.
+  const compared = comparisonNote(report.comparison, timezone);
+  const current = report.comparison === undefined ? totals : report.comparison?.current;
+  const previous = report.comparison === undefined ? report.previous : report.comparison?.previous;
   const series = report.series;
   const noDuration = selectedSources.filter((s) => !report.totals.durationSources.includes(s.key));
   const durationSources = selectedSources.filter((s) =>
@@ -233,22 +366,26 @@ export const WebAnalyticsComponent = ({ projectId, onOpenLogs }: Props): JSX.Ele
   );
   const noTls = selectedSources.filter((s) => s.requests > 0 && !s.hasTls);
   const selectedRequests = selectedSources.reduce((sum, s) => sum + s.requests, 0);
-  const failedShare = totals.requests ? (totals.failed / totals.requests) * 100 : null;
-  const previousFailedShare = previous?.requests
-    ? (previous.failed / previous.requests) * 100
-    : null;
-  const now = loadedAt;
+  const failedShareOf = (t: WebAnalyticsTotals | null | undefined) =>
+    t?.requests ? (t.failed / t.requests) * 100 : null;
+  const failedShare = failedShareOf(totals);
+  const now = loaded.at;
+  const bytesKnown = totals.bytesKnown !== false;
+  const bandwidthColumn = bandwidthColumnOf(bytesKnown);
+  const noBytes = selectedSources.filter((s) => s.requests > 0 && s.hasBytes === false);
   const short = !report.rollups.used;
 
   const rollupNote = short
     ? 'not used for ranges under 2 hours'
     : report.rollups.hours > 0 && report.rollups.from && report.rollups.to
       ? `${report.rollups.hours} closed hour${report.rollups.hours === 1 ? '' : 's'}, ` +
-        `${clockTime(report.rollups.from)}–${clockTime(report.rollups.to)}` +
-        (report.rollups.lastBuiltAt ? `, built ${clockTime(report.rollups.lastBuiltAt)}` : '')
+        timeSpan(report.rollups.from, report.rollups.to, timezone) +
+        (report.rollups.lastBuiltAt
+          ? `, built ${clockTime(report.rollups.lastBuiltAt, timezone)}`
+          : '')
       : 'no closed hours summarised yet';
   const liveNote =
-    `${short ? 'the whole range' : `${clockTime(report.live.from)}–${clockTime(report.live.to)}`} read from raw logs ` +
+    `${short ? 'the whole range' : timeSpan(report.live.from, report.live.to, timezone)} read from raw logs ` +
     `(${formatCount(report.live.rows)} requests, ${(report.live.durationMs / 1000).toFixed(1)} s` +
     `${report.live.cached ? ', shared' : ''})` +
     (report.live.partial ? ', partial: some of it took too long to read and is left out' : '') +
@@ -257,20 +394,36 @@ export const WebAnalyticsComponent = ({ projectId, onOpenLogs }: Props): JSX.Ele
   const kpis = (
     <section
       aria-label="Totals"
-      className="grid grid-cols-[repeat(auto-fit,minmax(220px,1fr))] gap-4"
+      className="grid grid-cols-1 gap-4 min-[1700px]:grid-cols-7 sm:grid-cols-2 lg:grid-cols-4"
     >
       <KpiTile
         label="Requests"
         value={formatCount(totals.requests)}
-        change={relativeChange(totals.requests, previous?.requests, 'neither')}
+        change={relativeChange(current?.requests, previous?.requests, 'neither')}
         trend={trend(series.map((b) => b.requests))}
         color={color(0)}
-        onClick={() => openLogs({ kind: 'all' })}
+        note={
+          selectedSources.length > 1
+            ? `From ${selectedSources.length} sources. A request logged by two of them counts twice.`
+            : undefined
+        }
+        onClick={openLogs({ kind: 'all' })}
+      />
+      <KpiTile
+        label="Page views"
+        value={typeof totals.pageViews === 'number' ? formatCount(totals.pageViews) : 'n/a'}
+        change={relativeChange(current?.pageViews, previous?.pageViews, 'up')}
+        color={color(4)}
+        note={
+          typeof totals.pageViews === 'number'
+            ? 'Pages opened, without static files, redirects and errors.'
+            : 'Some hours of this range were summarised before page views were counted.'
+        }
       />
       <KpiTile
         label="Unique visitors"
         value={totals.visitors === null ? 'n/a' : formatCount(totals.visitors)}
-        change={relativeChange(totals.visitors, previous?.visitors, 'up')}
+        change={relativeChange(current?.visitors, previous?.visitors, 'up')}
         trend={totals.visitors === null ? undefined : trend(series.map((b) => b.visitors))}
         color={color(1)}
         note={
@@ -284,8 +437,8 @@ export const WebAnalyticsComponent = ({ projectId, onOpenLogs }: Props): JSX.Ele
         value={failedShare === null ? 'n/a' : failedShare.toFixed(1)}
         unit={failedShare === null ? undefined : '%'}
         change={absoluteChange(
-          failedShare,
-          previousFailedShare,
+          failedShareOf(current),
+          failedShareOf(previous),
           'down',
           (d) => `${d.toFixed(1)} pt`,
         )}
@@ -293,22 +446,33 @@ export const WebAnalyticsComponent = ({ projectId, onOpenLogs }: Props): JSX.Ele
           series.map((b) => (b.requests ? ((b.status4xx + b.status5xx) / b.requests) * 100 : 0)),
         )}
         color={status.bad}
-        onClick={() => openLogs({ kind: 'atLeast', field: 'status', value: 400 })}
+        onClick={openLogs({ kind: 'failed' })}
       />
       <KpiTile
         label="Not found (404)"
         value={formatCount(totals.notFound)}
-        change={relativeChange(totals.notFound, previous?.notFound, 'down')}
+        change={relativeChange(current?.notFound, previous?.notFound, 'down')}
         color={status.warn}
-        onClick={() => openLogs({ kind: 'equals', field: 'status', value: '404' })}
+        onClick={openLogs({ kind: 'row', panel: 'status', key: '404' })}
       />
       <KpiTile
         label="Bandwidth"
-        value={formatBytes(totals.bytes)}
-        change={relativeChange(totals.bytes, previous?.bytes, 'neither')}
+        value={bytesKnown ? formatBytes(totals.bytes) : 'n/a'}
+        change={
+          bytesKnown
+            ? relativeChange(current?.bytes, previous?.bytes, 'neither')
+            : { text: 'not logged', tone: 'neutral' }
+        }
         trend={trend(series.map((b) => b.bytes))}
         color={color(2)}
-        note="Sum of response body bytes."
+        note={
+          !bytesKnown
+            ? 'The selected sources log no response size.'
+            : noBytes.length
+              ? `Sum of response body bytes. ${names(noBytes)} ` +
+                `${noBytes.length === 1 ? 'doesn’t' : 'don’t'} log them.`
+              : 'Sum of response body bytes.'
+        }
       />
       <KpiTile
         label="Response time p95"
@@ -321,13 +485,15 @@ export const WebAnalyticsComponent = ({ projectId, onOpenLogs }: Props): JSX.Ele
                   text: `${durationSources.length} of ${selectedSources.length} sources`,
                   tone: 'neutral',
                 }
-              : relativeChange(totals.p95Ms, previous?.p95Ms, 'down')
+              : relativeChange(current?.p95Ms, previous?.p95Ms, 'down')
         }
         note={
           !noDuration.length
             ? `From ${names(durationSources)}.`
             : !durationSources.length
-              ? 'No data to show. Add $request_time (Nginx) or %D (Apache) to the log format.'
+              ? 'No data to show. Nginx: add $request_length $request_time to the end of the log format. ' +
+                'Apache: add %D. If a collector reads the log files, copy its new configuration from ' +
+                'Data sources as well.'
               : `From ${names(durationSources)} only. ${names(noDuration)} ` +
                 `${noDuration.length === 1 ? 'doesn’t' : 'don’t'} log response time.`
         }
@@ -344,97 +510,83 @@ export const WebAnalyticsComponent = ({ projectId, onOpenLogs }: Props): JSX.Ele
   const methodRows = [...panels.methods, ...panels.protocols];
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4" data-print-page>
       <div className="flex flex-wrap items-center gap-2.5">
         <div className="min-w-[280px] flex-1">
           <h2 className="m-0 text-[22px] font-semibold text-gray-900 dark:text-gray-50">
             Web analytics
           </h2>
           <p className="m-0 mt-0.5 text-sm text-gray-500 dark:text-gray-400">
-            From the access logs your web servers send · {rangeInfo.text}
+            From the access logs your web servers send · {rangeInfo.text}, from{' '}
+            {dateTime(report.from, timezone)}
+            {loaded.host && ` · ${loaded.host}`}
             {loading && <LoadingOutlined spin className="ml-2" />}
           </p>
         </div>
-        <Segmented
-          aria-label="Time range"
-          value={range}
-          onChange={(value) => setRange(value as RangePreset)}
-          options={RANGE_PRESETS.map((p) => ({ value: p.value, label: p.label }))}
-        />
-        <SourcePicker
-          sources={allSources}
-          selected={sources}
-          onApply={(keys) => {
-            setSources(keys);
-            setHost('');
-          }}
-        />
-        <Select
-          aria-label="Host"
-          className="min-w-[180px]"
-          value={host}
-          onChange={setHost}
-          popupMatchSelectWidth={false}
-          options={[
-            { value: '', label: 'All hosts' },
-            ...report.hosts.map((h) => ({
-              value: h.host,
-              label: (
-                <span className="flex justify-between gap-3">
-                  <span>{h.host}</span>
-                  <span className="text-xs text-gray-500 dark:text-gray-400">
-                    {selectedRequests ? formatShare(h.requests / selectedRequests) : ''}
+        <div className="contents print:hidden">
+          {rangePicker}
+          <SourcePicker
+            sources={allSources}
+            selected={sources}
+            onApply={(keys) => {
+              setSources(keys);
+              setHost('');
+            }}
+          />
+          <Select
+            aria-label="Host"
+            className="min-w-[180px]"
+            value={host}
+            onChange={setHost}
+            popupMatchSelectWidth={false}
+            options={[
+              { value: '', label: 'All hosts' },
+              ...report.hosts.map((h) => ({
+                value: h.host,
+                label: (
+                  <span className="flex justify-between gap-3">
+                    <span>{h.host}</span>
+                    <span className="text-xs text-gray-500 dark:text-gray-400">
+                      {selectedRequests ? formatShare(h.requests / selectedRequests) : ''}
+                    </span>
                   </span>
-                </span>
-              ),
-            })),
-          ]}
-        />
-        <Tooltip title="Rebuild the report now">
-          <Button
-            icon={<ReloadOutlined />}
-            aria-label="Refresh"
-            disabled={loading}
-            onClick={() => setRefreshToken((t) => t + 1)}
+                ),
+              })),
+            ]}
           />
-        </Tooltip>
-        <Tooltip title="Rebuild the current hour on a timer. Each refresh reads the latest raw logs, so a longer interval is lighter on a busy site.">
-          <span className="inline-flex items-center gap-2 rounded-[10px] border border-gray-200 px-3 py-1 text-sm text-gray-500 dark:border-gray-700 dark:text-gray-400">
-            Auto refresh
-            <Switch size="small" checked={live} onChange={setLive} aria-label="Auto refresh" />
-            {live && (
-              <Select
-                size="small"
-                variant="borderless"
-                aria-label="Refresh interval"
-                className="w-[84px]"
-                value={refreshMs}
-                onChange={setRefreshMs}
-                options={REFRESH_OPTIONS}
-              />
-            )}
-          </span>
-        </Tooltip>
-        <Tooltip title="Web analytics settings (fields, privacy, bots, GeoIP)">
-          <Button
-            icon={<SettingOutlined />}
-            aria-label="Web analytics settings"
-            onClick={() => setSettingsOpen(true)}
-          />
-        </Tooltip>
-        <Dropdown
-          trigger={['click']}
-          menu={{
-            items: [
-              { key: 'csv', label: 'CSV (every panel)', onClick: exportCsv },
-              { key: 'pdf', label: 'Print or save as PDF', onClick: () => window.print() },
-            ],
-          }}
-        >
-          <Tooltip title="Export this report (CSV of every panel, or PDF)">
-            <Button icon={<DownloadOutlined />} aria-label="Export report" />
+          {refreshButton}
+          <Tooltip title="Rebuild the current hour on a timer. Each refresh reads the latest raw logs, so a longer interval is lighter on a busy site.">
+            <span className="inline-flex items-center gap-2 rounded-[10px] border border-gray-200 px-3 py-1 text-sm text-gray-500 dark:border-gray-700 dark:text-gray-400">
+              Auto refresh
+              <Switch size="small" checked={live} onChange={setLive} aria-label="Auto refresh" />
+              {live && (
+                <Select
+                  size="small"
+                  variant="borderless"
+                  aria-label="Refresh interval"
+                  className="w-[84px]"
+                  value={refreshMs}
+                  onChange={setRefreshMs}
+                  options={REFRESH_OPTIONS}
+                />
+              )}
+            </span>
           </Tooltip>
-        </Dropdown>
+          {settingsButton}
+          <Dropdown
+            trigger={['click']}
+            menu={{
+              items: [
+                { key: 'csv', label: 'CSV (every panel)', onClick: exportCsv },
+                { key: 'pdf', label: 'Print or save as PDF', onClick: printReport },
+              ],
+            }}
+          >
+            <Tooltip title="Export this report (CSV of every panel, or PDF)">
+              <Button icon={<DownloadOutlined />} aria-label="Export report" />
+            </Tooltip>
+          </Dropdown>
+        </div>
       </div>
 
       {!allSelected && selectedSources.length > 0 && (
@@ -451,7 +603,9 @@ export const WebAnalyticsComponent = ({ projectId, onOpenLogs }: Props): JSX.Ele
                   type="button"
                   aria-label={`Remove ${s.name} from the report`}
                   className="cursor-pointer border-0 bg-transparent p-0 text-gray-500"
-                  onClick={() => setSources(sources.filter((k) => k !== s.key))}
+                  onClick={() =>
+                    setSources(selectedSources.map((o) => o.key).filter((k) => k !== s.key))
+                  }
                 >
                   ×
                 </button>
@@ -493,21 +647,39 @@ export const WebAnalyticsComponent = ({ projectId, onOpenLogs }: Props): JSX.Ele
             Each closed hour is summarised once, a few minutes after it ends, into small rollup
             tables (counts by status, path, referrer, browser, country…) kept per source and host.
             The hour in progress, and any hour not summarised yet, is read from the raw logs when
-            you open the page and every 30 s while Live is on. A range merges the stored hours
-            (whole days past a few days) with the live part, so 7 or 30 days load as fast as one
-            hour. Ranges under 2 hours are read from raw logs.
+            you open the page or refresh it, and on the interval you choose with Auto refresh (off
+            until you turn it on). A range merges the stored hours (whole days past a few days) with
+            the live part, so 7 or 30 days load as fast as one hour. Ranges under 2 hours are read
+            from raw logs. An hour that gets more logs later is summarised again.
           </p>
           <p className="m-0 mt-1.5 text-[13px] text-gray-500 dark:text-gray-400">
             Unique visitors can’t be added across hours, so each hour keeps a small mergeable sketch
             (HyperLogLog) instead of a count: any range counts a visitor once, within about 2%. Top
             lists keep each hour’s busiest 100 rows. Rollups follow the project’s log retention
-            unless set shorter in settings.
+            unless set shorter in settings. Hours are summarised while someone opens this page at
+            least once in 30 days. Changes compare the whole hours of the range with the same hours
+            of the period before (a day earlier for 24 hours, 7 days earlier for 7 days), without
+            the hour in progress. An hour known only on one side is left out on both.
           </p>
         </Card>
       )}
 
       {error && (
-        <Alert type="warning" showIcon title="Couldn’t refresh the report" description={error} />
+        <Alert
+          type="warning"
+          showIcon
+          title={
+            loaded.range === range
+              ? 'Couldn’t refresh the report'
+              : `Couldn’t load the ${chosenRange.text}. This is still the ${rangeInfo.text}.`
+          }
+          description={error}
+          action={
+            <Button size="small" onClick={retry} disabled={loading}>
+              Try again
+            </Button>
+          }
+        />
       )}
 
       {report.rollups.missing > 0 && (
@@ -517,7 +689,20 @@ export const WebAnalyticsComponent = ({ projectId, onOpenLogs }: Props): JSX.Ele
           title={`${report.rollups.missing} hour${report.rollups.missing === 1 ? '' : 's'} in this range ${
             report.rollups.missing === 1 ? 'isn’t' : 'aren’t'
           } summarised yet and ${report.rollups.missing === 1 ? 'is' : 'are'} left out.`}
-          description="The worker builds missing hours of the last 7 days, newest first, a few at a time."
+          description={
+            report.summaries?.enabled === false
+              ? 'Hourly summaries are switched off in settings.'
+              : 'The worker builds missing hours of the last 7 days, newest first, a few at a time.'
+          }
+        />
+      )}
+
+      {isSampled && allSources.length > 0 && (
+        <Alert
+          type="info"
+          showIcon
+          title="A log sampling rule may drop some access logs, so these numbers can be too low."
+          description="Rules are in Project settings › Retention & sampling."
         />
       )}
 
@@ -560,8 +745,14 @@ export const WebAnalyticsComponent = ({ projectId, onOpenLogs }: Props): JSX.Ele
           </p>
         </Card>
       ) : (
-        <>
+        <div
+          className={`space-y-4 transition-opacity ${outdated && loading ? 'pointer-events-none opacity-40' : ''}`}
+          aria-busy={outdated && loading}
+        >
           {kpis}
+          {compared && (
+            <p className="-mt-2 mb-4 text-xs text-gray-500 dark:text-gray-400">{compared}</p>
+          )}
 
           <RequestsChart
             series={series}
@@ -572,12 +763,14 @@ export const WebAnalyticsComponent = ({ projectId, onOpenLogs }: Props): JSX.Ele
             bandwidthColor={color(2)}
             textColor={definition.colors.text}
             visitorsKnown={totals.visitors !== null}
+            bytesKnown={bytesKnown}
+            timezone={timezone}
           />
 
           <div className="grid grid-cols-[repeat(auto-fit,minmax(380px,1fr))] gap-4">
             <ListPanel
               title="Requested URLs"
-              subtitle="Pages and API calls, static files left out"
+              subtitle="What visitors opened; static files, redirects and 404s left out"
               keyLabel="Path"
               rows={panels.pages}
               columns={[
@@ -597,8 +790,8 @@ export const WebAnalyticsComponent = ({ projectId, onOpenLogs }: Props): JSX.Ele
               color={color(0)}
               mono
               note="IDs in paths are grouped (/catalog/:id), the same way Obzly groups log patterns."
-              onOpenRow={(r) => openLogs({ kind: 'equals', field: 'path', value: r.key })}
-              onOpenAll={() => openLogs({ kind: 'all' })}
+              openRow={openRow('pages')}
+              onOpenAll={openLogs({ kind: 'all' })}
               csvName="requested-urls"
             />
             <ListPanel
@@ -618,16 +811,16 @@ export const WebAnalyticsComponent = ({ projectId, onOpenLogs }: Props): JSX.Ele
               color={status.warn}
               mono
               tag={pathTag}
-              onOpenRow={(r) => openLogs({ kind: 'equals', field: 'path', value: r.key })}
-              onOpenAll={() => openLogs({ kind: 'equals', field: 'status', value: '404' })}
+              openRow={openRow('notFound')}
+              onOpenAll={openLogs({ kind: 'row', panel: 'status', key: '404' })}
               csvName="not-found"
             />
             <StatusPanel
               rows={panels.status}
               total={totals.requests}
               status={status}
-              onOpenStatus={(code) => openLogs({ kind: 'equals', field: 'status', value: code })}
-              onOpenAll={() => openLogs({ kind: 'all' })}
+              openStatus={(code) => openLogs({ kind: 'row', panel: 'status', key: code })}
+              onOpenAll={openLogs({ kind: 'all' })}
             />
             <ListPanel
               title="Referring sites"
@@ -649,12 +842,8 @@ export const WebAnalyticsComponent = ({ projectId, onOpenLogs }: Props): JSX.Ele
                     ? `Leaves out ${names(noReferrer)} (no referrer in the log format).`
                     : undefined
               }
-              onOpenRow={(r) =>
-                r.key === '(direct or none)'
-                  ? undefined
-                  : openLogs({ kind: 'contains', field: 'referrer', value: r.key })
-              }
-              onOpenAll={() => openLogs({ kind: 'all' })}
+              openRow={openRow('referrers')}
+              onOpenAll={openLogs({ kind: 'all' })}
               csvName="referring-sites"
             />
             <ListPanel
@@ -688,20 +877,7 @@ export const WebAnalyticsComponent = ({ projectId, onOpenLogs }: Props): JSX.Ele
                   ? 'Known crawlers are left out (settings).'
                   : 'Crawlers are included.'
               }
-              onOpenRow={
-                report.ipMode === 'hash'
-                  ? undefined
-                  : (r) =>
-                      openLogs(
-                        report.ipMode === 'full'
-                          ? { kind: 'equals', field: 'client', value: r.key }
-                          : {
-                              kind: 'contains',
-                              field: 'client',
-                              value: r.key.replace(/(\.0\/24|::\/48)$/, ''),
-                            },
-                      )
-              }
+              openRow={openRow('ips')}
               csvName="visitors-by-ip"
             />
             <ListPanel
@@ -717,12 +893,19 @@ export const WebAnalyticsComponent = ({ projectId, onOpenLogs }: Props): JSX.Ele
                   ? `Leaves out ${names(noReferrer)} (no User-Agent in the log format).`
                   : undefined
               }
-              onOpenRow={(r) =>
-                r.key === 'Other' || r.key === 'Crawlers'
-                  ? undefined
-                  : openLogs({ kind: 'contains', field: 'userAgent', value: r.key })
-              }
+              openRow={openRow('browsers')}
               csvName="browsers"
+            />
+            <ListPanel
+              title="Crawlers and bots"
+              subtitle="Search engines, AI, health checks and scripts"
+              keyLabel="Name"
+              rows={panels.crawlers ?? []}
+              columns={[hitsColumn, bandwidthColumn]}
+              color={color(5)}
+              note="Hours summarised before version 1.3.11 aren’t in this list."
+              openRow={openRow('crawlers')}
+              csvName="crawlers"
             />
             <ListPanel
               title="Operating systems"
@@ -771,7 +954,8 @@ export const WebAnalyticsComponent = ({ projectId, onOpenLogs }: Props): JSX.Ele
             <HeatmapPanel
               hours={report.heatmap}
               accent={definition.colors.accent}
-              now={new Date(loadedAt)}
+              now={loaded.at}
+              timezone={timezone}
             />
             <ListPanel
               title="Static files"
@@ -781,7 +965,7 @@ export const WebAnalyticsComponent = ({ projectId, onOpenLogs }: Props): JSX.Ele
               columns={[hitsColumn, bandwidthColumn]}
               color={color(1)}
               mono
-              onOpenRow={(r) => openLogs({ kind: 'equals', field: 'path', value: r.key })}
+              openRow={openRow('static')}
               csvName="static-files"
             />
             <ListPanel
@@ -805,7 +989,7 @@ export const WebAnalyticsComponent = ({ projectId, onOpenLogs }: Props): JSX.Ele
               color={color(2)}
               mono
               empty="No data to show. The selected sources don’t log the Host header."
-              onOpenRow={(r) => openLogs({ kind: 'equals', field: 'host', value: r.key })}
+              openRow={openRow('vhosts')}
               csvName="virtual-hosts"
             />
             <ListPanel
@@ -823,13 +1007,7 @@ export const WebAnalyticsComponent = ({ projectId, onOpenLogs }: Props): JSX.Ele
               ]}
               color={color(1)}
               mono
-              onOpenRow={(r) =>
-                openLogs(
-                  r.key.startsWith('HTTP/')
-                    ? { kind: 'contains', field: 'protocol', value: r.key.replace('HTTP/', '') }
-                    : { kind: 'equals', field: 'method', value: r.key },
-                )
-              }
+              openRow={(r) => openRow(r.key.startsWith('HTTP/') ? 'protocols' : 'methods')(r)}
               csvName="methods-and-protocols"
             />
             <ListPanel
@@ -856,9 +1034,7 @@ export const WebAnalyticsComponent = ({ projectId, onOpenLogs }: Props): JSX.Ele
                     } requests aren’t counted here.`
                   : undefined
               }
-              onOpenRow={(r) =>
-                openLogs({ kind: 'contains', field: 'tls', value: r.key.replace('TLSv', '') })
-              }
+              openRow={openRow('tls')}
               csvName="tls"
             />
             <ListPanel
@@ -871,7 +1047,7 @@ export const WebAnalyticsComponent = ({ projectId, onOpenLogs }: Props): JSX.Ele
               csvName="devices"
             />
           </div>
-        </>
+        </div>
       )}
 
       <p className="m-0 text-xs text-gray-500 dark:text-gray-400">
@@ -892,13 +1068,7 @@ export const WebAnalyticsComponent = ({ projectId, onOpenLogs }: Props): JSX.Ele
         {report.excludeBots ? ' are left out' : ' are included'}.
       </p>
 
-      {settingsOpen && (
-        <WebAnalyticsSettingsDrawer
-          projectId={projectId}
-          onClose={() => setSettingsOpen(false)}
-          onSaved={() => setRefreshToken((t) => t + 1)}
-        />
-      )}
+      {settingsDrawer}
     </div>
   );
 };

@@ -112,6 +112,12 @@ export const costApi = {
   deleteBudget: (siteId: string, projectId: string, id: string): Promise<unknown> =>
     apiHelper.fetchDeleteJson(`${base(siteId)}/projects/${projectId}/cost-budgets/${id}`),
 
+  /** Removes the cost data of a connection that is gone; it can't be brought back. */
+  removeConnection: (siteId: string, projectId: string, connectionId: string): Promise<unknown> =>
+    apiHelper.fetchDeleteJson(
+      `${base(siteId)}/cloud-cost/connections/${connectionId}?projectId=${projectId}`,
+    ),
+
   alertSettings: (siteId: string, projectId: string): Promise<CostAlertSettings> =>
     apiHelper.fetchGetJson(`${base(siteId)}/projects/${projectId}/cost-alerts`),
 

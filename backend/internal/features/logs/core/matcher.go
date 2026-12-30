@@ -113,6 +113,10 @@ func matchCondition(cond *ConditionNode, log *LogItem) bool {
 		return matchStringCondition(PromotedColumnValue(log.Fields, otelKey), cond, true)
 	}
 
+	if fieldName == PatternHashField {
+		return matchPatternHash(cond, log)
+	}
+
 	if value, isSystem := systemFieldValue(fieldName, log); isSystem {
 		return matchStringCondition(value, cond, nullableSystemFields[fieldName])
 	}
@@ -138,11 +142,31 @@ func systemFieldValue(fieldName string, log *LogItem) (string, bool) {
 		return log.TraceID, true
 	case "span_id":
 		return log.SpanID, true
-	case PatternHashField:
-		return log.PatternHash(), true
 	default:
 		return "", false
 	}
+}
+
+// matchPatternHash also takes the log's hash under an earlier pattern version,
+// which a saved filter may hold. The earlier ones are only computed when the
+// current one isn't it.
+func matchPatternHash(cond *ConditionNode, log *LogItem) bool {
+	negated := cond.Operator == ConditionOperatorNotEquals || cond.Operator == ConditionOperatorNotIn
+	matched := matchStringCondition(log.PatternHash(), cond, false)
+	switch cond.Operator {
+	case ConditionOperatorEquals, ConditionOperatorIn, ConditionOperatorNotEquals, ConditionOperatorNotIn:
+	default:
+		return matched
+	}
+	if matched != negated {
+		return matched
+	}
+	for _, hash := range log.PatternHashes()[1:] {
+		if matchStringCondition(hash, cond, false) != negated {
+			return !negated
+		}
+	}
+	return negated
 }
 
 // nullableSystemFields mirrors where_builder.go's nullableSystemColumns:

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -29,13 +30,16 @@ var anchorMetrics = []string{
 	"k8s_deployment_desired", "k8s_statefulset_desired_pods", "k8s_daemonset_desired_scheduled_nodes",
 	"k8s_job_active_pods", "k8s_cronjob_active_jobs", "k8s_namespace_phase",
 	"system_memory_usage", "container_memory_usage_total",
-	cloudResourceMetric,
+	// The read time goes on when a connection's last resource is gone, so
+	// its values are still read.
+	cloudResourceMetric, cloudReadMetric,
 }
 
 const (
 	cluster    = "k8s_cluster_name"
 	podLabels  = cluster + ", k8s_namespace_name, k8s_pod_name, k8s_pod_uid, host_name, k8s_node_name"
 	nodeLabels = cluster + ", host_name, k8s_node_name"
+	hostLabels = "host_name, host_id"
 	// fsReal skips read-only and virtual filesystems (snap squashfs mounts
 	// are always 100% full).
 	fsReal = `mode!="ro", type!~"tmpfs|devtmpfs|squashfs|overlay|iso9660|nsfs|proc|sysfs"`
@@ -44,8 +48,15 @@ const (
 // valueQueries are the instant queries for the latest values, by the name
 // applyValues reads them under. Old and new kubeletstats names both match.
 var valueQueries = map[string]string{
-	// Scans run every 15 min by default; two hours covers hourly ones.
-	"cloud_lb_targets":        `max by (cloud_resource_id, health) (last_over_time(cloud_lb_targets[2h]))`,
+	// Scans run every 15 min by default; two hours covers hourly ones. Only
+	// each load balancer's newest scan counts (newestScan): a target state
+	// that is gone is no longer sent, and would keep its last count.
+	"cloud_lb_targets": `cloud_lb_targets[2h]`,
+	// Longer than an hourly connection's cloudStaleAfter. Not the last two
+	// minutes: a scan that arrives while a build reads would say what it read
+	// without the resources it found, listed a moment before.
+	cloudReadsQuery: `max by (cloud_connection_id, cloud_account_id, cloud_region, cloud_resource_types, ` +
+		`cloud_connection_removed) (max_over_time(` + cloudReadMetric + `[4h] offset 2m))`,
 	"node_cpu":                `sum by (` + nodeLabels + `) ({__name__=~"k8s_node_cpu_usage|k8s_node_cpu_utilization"})`,
 	"node_allocatable_cpu":    `max by (` + nodeLabels + `) (k8s_node_allocatable_cpu)`,
 	"node_memory_working_set": `sum by (` + nodeLabels + `) (k8s_node_memory_working_set)`,
@@ -53,13 +64,13 @@ var valueQueries = map[string]string{
 	"node_fs_usage":           `sum by (` + nodeLabels + `) (k8s_node_filesystem_usage)`,
 	"node_fs_capacity":        `sum by (` + nodeLabels + `) (k8s_node_filesystem_capacity)`,
 	"node_ready":              `min by (` + nodeLabels + `) (k8s_node_condition_ready)`,
-	"host_cores":              `max by (host_name) (system_cpu_logical_count)`,
-	"host_cpu_idle":           `sum by (host_name) (rate(system_cpu_time{state="idle"}[5m]))`,
-	"host_cpu_total":          `sum by (host_name) (rate(system_cpu_time[5m]))`,
-	"host_memory_used":        `sum by (host_name) (system_memory_usage{state="used"})`,
-	"host_memory_total":       `sum by (host_name) (system_memory_usage)`,
-	"host_fs_ratio": `max by (host_name) (sum by (host_name, mountpoint) (system_filesystem_usage{state="used", ` + fsReal +
-		`}) / sum by (host_name, mountpoint) (system_filesystem_usage{` + fsReal + `}))`,
+	"host_cores":              `max by (` + hostLabels + `) (system_cpu_logical_count)`,
+	"host_cpu_idle":           `sum by (` + hostLabels + `) (rate(system_cpu_time{state="idle"}[5m]))`,
+	"host_cpu_total":          `sum by (` + hostLabels + `) (rate(system_cpu_time[5m]))`,
+	"host_memory_used":        `sum by (` + hostLabels + `) (system_memory_usage{state="used"})`,
+	"host_memory_total":       `sum by (` + hostLabels + `) (system_memory_usage)`,
+	"host_fs_ratio": `max by (` + hostLabels + `) (sum by (` + hostLabels + `, mountpoint) (system_filesystem_usage{state="used", ` +
+		fsReal + `}) / sum by (` + hostLabels + `, mountpoint) (system_filesystem_usage{` + fsReal + `}))`,
 	"pod_cpu":                `sum by (` + podLabels + `) ({__name__=~"k8s_pod_cpu_usage|k8s_pod_cpu_utilization"})`,
 	"pod_memory":             `sum by (` + podLabels + `) (k8s_pod_memory_working_set)`,
 	"pod_cpu_limit":          `max by (` + podLabels + `) (k8s_pod_cpu_limit_utilization)`,
@@ -78,8 +89,8 @@ var valueQueries = map[string]string{
 	"daemonset_desired": `max by (` + cluster + `, k8s_namespace_name, k8s_daemonset_name) ` +
 		`(k8s_daemonset_desired_scheduled_nodes)`,
 	"daemonset_ready":       `max by (` + cluster + `, k8s_namespace_name, k8s_daemonset_name) (k8s_daemonset_ready_nodes)`,
-	"docker_cpu_percent":    `avg by (host_name, container_name, container_id) (container_cpu_utilization{k8s_pod_name=""})`,
-	"docker_memory_percent": `avg by (host_name, container_name, container_id) (container_memory_percent{k8s_pod_name=""})`,
+	"docker_cpu_percent":    `avg by (` + hostLabels + `, container_name, container_id) (container_cpu_utilization{k8s_pod_name=""})`,
+	"docker_memory_percent": `avg by (` + hostLabels + `, container_name, container_id) (container_memory_percent{k8s_pod_name=""})`,
 }
 
 // valueQueryConcurrency bounds a build's value queries in flight.
@@ -176,6 +187,8 @@ func (c *storageCollector) values(
 ) map[string][]sample {
 	values := map[string][]sample{}
 	var mu sync.Mutex
+	var failed []string
+	var failure error
 	var group errgroup.Group
 	group.SetLimit(valueQueryConcurrency)
 	for name, expression := range valueQueries {
@@ -188,7 +201,9 @@ func (c *storageCollector) values(
 		group.Go(func() error {
 			samples, err := run(expression)
 			if err != nil {
-				c.log.Debug("inventory value query failed", "projectId", projectID, "query", name, "error", err)
+				mu.Lock()
+				defer mu.Unlock()
+				failed, failure = append(failed, name), err
 				return nil
 			}
 			if hourlyQueries[name] {
@@ -201,6 +216,11 @@ func (c *storageCollector) values(
 		})
 	}
 	_ = group.Wait()
+	if len(failed) > 0 {
+		slices.Sort(failed)
+		c.log.Warn("inventory: value queries failed; their values are missing from this build",
+			"projectId", projectID, "queries", failed, "error", failure)
+	}
 	return values
 }
 
@@ -275,21 +295,47 @@ func instant(ctx context.Context, projectID uuid.UUID, expression string, now ti
 	if result.Err != nil {
 		return nil, result.Err
 	}
+	if matrix, ok := result.Value.(promql.Matrix); ok {
+		return newestScan(matrix), nil
+	}
 	vector, ok := result.Value.(promql.Vector)
 	if !ok {
 		return nil, errors.New("not an instant vector")
 	}
 	samples := make([]sample, 0, len(vector))
 	for _, point := range vector {
-		labels := map[string]string{}
-		point.Metric.Range(func(label prom_labels.Label) {
-			if label.Name != "__name__" {
-				labels[label.Name] = label.Value
-			}
-		})
-		samples = append(samples, sample{labels: labels, value: point.F})
+		samples = append(samples, sample{labels: labelsOf(point.Metric), value: point.F})
 	}
 	return samples, nil
+}
+
+// newestScan is each cloud resource's samples from the last scan that sent
+// any: a scan stamps everything it sends alike.
+func newestScan(matrix promql.Matrix) []sample {
+	newest := map[string]int64{}
+	for _, series := range matrix {
+		if n := len(series.Floats); n > 0 {
+			id := series.Metric.Get("cloud_resource_id")
+			newest[id] = max(newest[id], series.Floats[n-1].T)
+		}
+	}
+	var samples []sample
+	for _, series := range matrix {
+		if n := len(series.Floats); n > 0 && series.Floats[n-1].T == newest[series.Metric.Get("cloud_resource_id")] {
+			samples = append(samples, sample{labels: labelsOf(series.Metric), value: series.Floats[n-1].F})
+		}
+	}
+	return samples
+}
+
+func labelsOf(metric prom_labels.Labels) map[string]string {
+	labels := map[string]string{}
+	metric.Range(func(label prom_labels.Label) {
+		if label.Name != "__name__" {
+			labels[label.Name] = label.Value
+		}
+	})
+	return labels
 }
 
 func addPodValuesFromContainers(values map[string][]sample) {

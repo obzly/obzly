@@ -93,6 +93,8 @@ type snapshot struct {
 	podLines  map[string]float64
 	podErrors map[string]float64
 	alerts    []firingAlert
+	// stored are the project's assets as the last build left them.
+	stored []Asset
 }
 
 // observation collects the assets one snapshot shows.
@@ -105,6 +107,12 @@ type observation struct {
 	nodeHosts map[string]bool
 	// cronJobs: cluster + namespace + name of the CronJobs any series names.
 	cronJobs map[string]bool
+	// stored are the last build's assets by key.
+	stored map[string]*Asset
+	// hostKeys: host name + host_id of the machines with a key of their own,
+	// sharedNames the names they share (findSharedHosts).
+	hostKeys    map[string]string
+	sharedNames map[string]bool
 }
 
 // observe turns a snapshot's series into assets with keys, parents, first
@@ -116,6 +124,11 @@ func observe(snap *snapshot) map[string]*Asset {
 		nodeHost:  map[string]string{},
 		nodeHosts: map[string]bool{},
 		cronJobs:  map[string]bool{},
+		stored:    make(map[string]*Asset, len(snap.stored)),
+		hostKeys:  map[string]string{}, sharedNames: map[string]bool{},
+	}
+	for i := range snap.stored {
+		o.stored[snap.stored[i].Key] = &snap.stored[i]
 	}
 	series := slices.Clone(snap.series)
 	// Nodes first, so pods and hosts can tell which host names are nodes.
@@ -139,6 +152,7 @@ func observe(snap *snapshot) map[string]*Asset {
 			o.cronJobs[cronJobID(l, name)] = true
 		}
 	}
+	o.findSharedHosts(series)
 	var cloud []metrics_core.SeriesLifetimeDTO
 	for _, s := range series {
 		if s.MetricName == cloudResourceMetric {
@@ -198,23 +212,29 @@ func (o *observation) add(s metrics_core.SeriesLifetimeDTO) {
 			}
 			return
 		}
-		asset := o.ensure(s, hostKey(host), KindHost, host)
+		asset := o.ensure(s, o.hostKeyOf(l), KindHost, host)
 		asset.Node = host
 		asset.Subtype = hostSubtype(l["cloud_platform"])
+		o.markSharedName(asset)
 	case s.MetricName == "container_memory_usage_total" && l["k8s_pod_name"] == "":
 		name := firstNonEmpty(l["container_name"], l["container_id"])
 		if name == "" {
 			return
 		}
 		host := l["host_name"]
-		asset := o.ensure(s, dockerKey(host, name), KindDockerContainer, name)
+		asset := o.ensure(s, o.dockerKeyOf(l, name), KindDockerContainer, name)
 		asset.Node = host
+		o.markSharedName(asset)
 		if host != "" && !o.nodeHosts[host] {
-			asset.ParentKey = hostKey(host)
+			asset.ParentKey = o.hostKeyOf(l)
 			if _, ok := o.assets[asset.ParentKey]; !ok {
 				parent := o.ensure(s, asset.ParentKey, KindHost, host)
 				parent.Node = host
 				parent.Attributes = Attributes{"host_name": host}
+				if o.sharedNames[host] && l["host_id"] != "" {
+					parent.Attributes["host_id"] = l["host_id"]
+				}
+				o.markSharedName(parent)
 			}
 		}
 	}
@@ -386,24 +406,30 @@ func (o *observation) nodeKey(cluster string, l map[string]string) string {
 
 // applyValues sets each asset's latest values from the instant queries.
 func applyValues(o *observation, snap *snapshot) {
-	byHost := map[string]*Asset{}
-	for _, a := range o.assets {
-		if a.Kind == KindNode || a.Kind == KindHost {
-			byHost[a.Node] = a
-		}
-	}
 	lookup := func(key string) *Asset { return o.assets[key] }
-	values := func(name string, key func(map[string]string) string) map[string]float64 {
+	merged := func(name string, key func(map[string]string) string, merge func(a, b float64) float64) map[string]float64 {
 		result := map[string]float64{}
 		for _, s := range snap.values[name] {
 			if k := key(s.labels); k != "" && !math.IsNaN(s.value) && !math.IsInf(s.value, 0) {
-				result[k] += s.value
+				result[k] = merge(result[k], s.value)
 			}
 		}
 		return result
 	}
+	values := func(name string, key func(map[string]string) string) map[string]float64 {
+		return merged(name, key, func(a, b float64) float64 { return a + b })
+	}
+	most := func(name string, key func(map[string]string) string) map[string]float64 {
+		return merged(name, key, math.Max)
+	}
 	nodeOf := func(l map[string]string) string { return o.nodeKey(l["k8s_cluster_name"], l) }
-	hostOf := func(l map[string]string) string { return l["host_name"] }
+	hostName := func(l map[string]string) string { return l["host_name"] }
+	hostOf := func(l map[string]string) string {
+		if l["host_name"] == "" {
+			return ""
+		}
+		return o.hostKeyOf(l)
+	}
 	podOf := func(l map[string]string) string {
 		if l["k8s_pod_name"] == "" {
 			return ""
@@ -434,11 +460,11 @@ func applyValues(o *observation, snap *snapshot) {
 		if name == "" || l["k8s_pod_name"] != "" {
 			return ""
 		}
-		return dockerKey(l["host_name"], name)
+		return o.dockerKeyOf(l, name)
 	}
 
 	// Node and host capacity, by host name.
-	cores := values("host_cores", hostOf)
+	cores := most("host_cores", hostName)
 	allocatable := values("node_allocatable_cpu", nodeOf)
 	memWorkingSet := values("node_memory_working_set", nodeOf)
 	memAvailable := values("node_memory_available", nodeOf)
@@ -453,8 +479,11 @@ func applyValues(o *observation, snap *snapshot) {
 		} else if c := allocatable[key]; c > 0 {
 			nodeCores[key] = c
 		}
-		if total := memWorkingSet[key] + memAvailable[key]; total > 0 {
-			nodeMemory[key] = total
+		// One of the two missing (its query failed) says nothing of the total.
+		ws, hasWorkingSet := memWorkingSet[key]
+		available, hasAvailable := memAvailable[key]
+		if hasWorkingSet && hasAvailable && ws+available > 0 {
+			nodeMemory[key] = ws + available
 		}
 	}
 
@@ -483,18 +512,23 @@ func applyValues(o *observation, snap *snapshot) {
 
 	cpuTotal := values("host_cpu_total", hostOf)
 	for host, idle := range values("host_cpu_idle", hostOf) {
-		if a := byHost[host]; a != nil && a.Kind == KindHost && cpuTotal[host] > 0 {
+		if a := lookup(host); a != nil && cpuTotal[host] > 0 {
 			a.Metrics.CPUPercent = percent(1 - idle/cpuTotal[host])
 		}
 	}
 	memTotal := values("host_memory_total", hostOf)
 	for host, used := range values("host_memory_used", hostOf) {
-		if a := byHost[host]; a != nil && a.Kind == KindHost && memTotal[host] > 0 {
+		if a := lookup(host); a != nil && memTotal[host] > 0 {
 			a.Metrics.MemoryPercent = percent(used / memTotal[host])
 		}
 	}
-	for host, ratio := range values("host_fs_ratio", hostOf) {
-		if a := byHost[host]; a != nil && a.Metrics.DiskPercent == nil {
+	hostDisk, nodeDisk := most("host_fs_ratio", hostOf), most("host_fs_ratio", hostName)
+	for key, a := range o.assets {
+		ratio, ok := hostDisk[key]
+		if a.Kind == KindNode {
+			ratio, ok = nodeDisk[a.Node]
+		}
+		if ok && a.Metrics.DiskPercent == nil {
 			a.Metrics.DiskPercent = percent(ratio)
 		}
 	}
@@ -563,11 +597,14 @@ func applyValues(o *observation, snap *snapshot) {
 		{"StatefulSet", "statefulset_desired", "statefulset_ready"},
 		{"DaemonSet", "daemonset_desired", "daemonset_ready"},
 	} {
+		_, known := snap.values[w.available]
 		available := values(w.available, workloadOfKind(w.kind))
 		for key, desired := range values(w.desired, workloadOfKind(w.kind)) {
 			if a := lookup(key); a != nil {
 				a.Metrics.Desired = round(desired)
-				a.Metrics.Available = round(available[key])
+				if known {
+					a.Metrics.Available = round(available[key])
+				}
 			}
 		}
 	}
@@ -594,6 +631,7 @@ func reconcile(
 	existing []Asset,
 	observed map[string]*Asset,
 	alerts []firingAlert,
+	reads cloudReads,
 	now time.Time,
 	retention time.Duration,
 ) ([]*Asset, []Change, []uuid.UUID) {
@@ -635,22 +673,40 @@ func reconcile(
 			runs[key] = true
 		}
 	}
+	joined := cloudAssetsJoined(observed, previous)
 	reporting := reportingScopes(all)
 	agent := agentClusters(observed)
 	for _, a := range all {
-		if removedNode(a, agent, reporting, now) {
+		before, ok := previous[a.Key]
+		// One that left the cluster stays so in a build that couldn't read
+		// the cluster's node readiness.
+		left := ok && a.Kind == KindNode && before.State == StateTerminated && sameTime(before.LastSeen, a.LastSeen)
+		if left || removedNode(a, agent, reporting, now) {
 			a.State = StateTerminated
 		}
 	}
 	var stale []uuid.UUID
+	var changes []Change
 	drop := func(key string) {
 		if id := all[key].ID; id != uuid.Nil {
 			stale = append(stale, id)
 		}
 		delete(all, key)
 	}
-	for key, a := range all {
+	for _, key := range slices.Sorted(maps.Keys(all)) {
+		a := all[key]
 		gone := now.Sub(a.LastSeen)
+		if detail := replaced(a, reads, reporting, now); detail != "" && joined[key] == "" {
+			// Its row goes with this build, so the feed is where it's told.
+			if before, ok := previous[key]; ok && before.State != StateTerminated {
+				changes = append(changes, Change{
+					ProjectID: projectID, AssetKey: key, AssetName: a.Name, Kind: a.Kind,
+					Type: ChangeState, From: before.State, To: StateTerminated, Detail: detail, At: now,
+				})
+			}
+			drop(key)
+			continue
+		}
 		switch {
 		case gone > retention,
 			a.State == StateTerminated && (a.Kind == KindPod || a.Kind == KindContainer) && gone > keepTerminatedPods,
@@ -659,7 +715,7 @@ func reconcile(
 				(a.Metrics.Phase != "Failed" || gone > keepFailedRuns),
 			isJob(a) && (a.State == StateTerminated && gone > keepFailedRuns || cronJobOf(a, all) != nil),
 			observed[key] == nil && isCronJobAsWorkload(a, all),
-			replaced(a, reporting, now):
+			joined[key] != "":
 			drop(key)
 		}
 	}
@@ -671,8 +727,16 @@ func reconcile(
 	}
 	assessHealth(all, alerts, now)
 
+	continued := map[string]bool{}
+	for from, to := range joined {
+		if a := all[to]; a != nil {
+			continued[to] = true
+			if first := previous[from].FirstSeen; first.Before(a.FirstSeen) {
+				a.FirstSeen = first
+			}
+		}
+	}
 	firstBuild := len(existing) == 0
-	var changes []Change
 	result := make([]*Asset, 0, len(all))
 	for _, key := range slices.Sorted(maps.Keys(all)) {
 		a := all[key]
@@ -687,8 +751,9 @@ func reconcile(
 		}
 		switch {
 		case !ok:
-			// Every run's pod is new; a failed one shows as a health change.
-			if !firstBuild && !runs[key] {
+			// Every run's pod is new; a failed one shows as a health change. A
+			// host the cloud already listed isn't new when its agent starts.
+			if !firstBuild && !runs[key] && !continued[key] {
 				change(ChangeNew, "", a.State, describeNew(a))
 			}
 		default:
@@ -716,30 +781,36 @@ func reportingScopes(all map[string]*Asset) map[string]time.Time {
 		if a.Kind == KindNode && a.Cluster != "" {
 			note("nodes:"+a.Cluster, a.LastSeen)
 		}
-		if slices.Contains(a.Sources, "cloud") {
-			note(cloudScope(a), a.LastSeen)
+		// Not when an agent last did: it goes on after the scans stop.
+		if seen := cloudSeenAt(a); !seen.IsZero() {
+			note(cloudScope(a), seen)
 		}
 	}
 	return latest
 }
 
-// replaced: the cloud says a resource is terminated, or a node or cloud
-// resource has been missing past removeReplacedAfter while its cluster's
-// other nodes, or its cloud account and region, still report. If the
-// collector or the scans stop instead, everything stays, not reporting.
-func replaced(a *Asset, reporting map[string]time.Time, now time.Time) bool {
-	gone := now.Sub(a.LastSeen)
+// replaced is why a is gone for good, "" when it isn't: the cloud says it's
+// terminated or no longer lists it, or a node has been missing past
+// removeReplacedAfter while its cluster's other nodes still report. If the
+// collector or the scans stop instead, everything stays, not reporting; so
+// does a node whose agent alone is silent, its machine still in the cloud.
+func replaced(a *Asset, reads cloudReads, reporting map[string]time.Time, now time.Time) string {
 	if slices.Contains(a.Sources, "cloud") {
 		if a.Attributes["cloud_resource_state"] == "terminated" {
-			return true
+			return "Terminated in " + cloudProvider(a)
 		}
-		stale := cloudStaleAfter(a)
-		if gone > max(removeReplacedAfter, stale) && now.Sub(reporting[cloudScope(a)]) < stale {
-			return true
+		if detail := reads.unlisted(a, reporting, now); detail != "" {
+			return detail
 		}
 	}
-	return a.Kind == KindNode && a.Cluster != "" && gone > removeReplacedAfter &&
-		now.Sub(reporting["nodes:"+a.Cluster]) < notReportingAfter
+	// A node its cluster agent no longer reports left the cluster, even if
+	// its machine still runs (removedNode).
+	if a.Kind == KindNode && a.Cluster != "" && now.Sub(a.LastSeen) > removeReplacedAfter &&
+		now.Sub(reporting["nodes:"+a.Cluster]) < notReportingAfter &&
+		(a.State == StateTerminated || !cloudListed(a, now)) {
+		return "Its cluster's other nodes still report"
+	}
+	return ""
 }
 
 // lifecycle is an asset's state from when it was first and last seen.
@@ -749,7 +820,7 @@ func lifecycle(a *Asset, now time.Time) string {
 	switch {
 	case a.Kind == KindPod && a.Metrics.Phase == "Succeeded":
 		return StateTerminated
-	case transient && gone >= podGoneAfter, !transient && gone >= assetGoneAfter:
+	case transient && gone >= podGoneAfter, !transient && gone >= assetGoneAfter && !cloudListed(a, now):
 		return StateTerminated
 	case gone >= notReportingAfter && !cloudOnly(a), gone >= cloudStaleAfter(a):
 		return StateNotReporting
@@ -810,6 +881,10 @@ func assess(a *Asset, kids []*Asset, all map[string]*Asset, now time.Time) {
 	}
 	if a.State == StateNotReporting {
 		minutes := int(now.Sub(a.LastSeen).Minutes())
+		if !cloudOnly(a) && cloudListed(a, now) {
+			assessSilentAgent(a, minutes, add)
+			return
+		}
 		switch a.Kind {
 		case KindNode, KindHost, KindCluster:
 			add(HealthCritical, "No data for %d min", minutes)
@@ -971,6 +1046,10 @@ func alertMatches(a *Asset, labels map[string]string) bool {
 			identity["host_name"] = a.Node
 		}
 	case KindHost:
+		if id := labels["host_id"]; id != "" && a.Attributes[attributeHostNameShared] != "" &&
+			id != a.Attributes["host_id"] {
+			return false
+		}
 		identity["host_name"] = a.Node
 	case KindWorkload:
 		identity["k8s_"+strings.ToLower(a.Subtype)+"_name"] = a.Name
@@ -980,7 +1059,10 @@ func alertMatches(a *Asset, labels map[string]string) bool {
 		}
 		identity["k8s_namespace_name"] = a.Namespace
 	case KindCluster:
-		if labels["k8s_namespace_name"] != "" || labels["host_name"] != "" || labels["k8s_node_name"] != "" {
+		// Agents' data, and so its alerts, belongs to the cluster with the
+		// name's own key (cloudClusterKeys).
+		if labels["k8s_namespace_name"] != "" || labels["host_name"] != "" || labels["k8s_node_name"] != "" ||
+			strings.HasPrefix(a.Key, cloudClusterKey("")) {
 			return false
 		}
 		identity["k8s_cluster_name"] = a.Cluster

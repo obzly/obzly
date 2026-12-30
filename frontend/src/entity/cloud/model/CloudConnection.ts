@@ -48,6 +48,11 @@ export interface CostScanInfo {
   lastFile?: string;
   lastFileAt?: string;
   requests?: number;
+  /** Accounts in the export that aren't the connection's own, left out. */
+  otherAccounts?: number;
+  /** Export lines dated outside their billing month, and their amount per currency (millionths). */
+  movedLines?: number;
+  movedMicros?: Record<string, number>;
 }
 
 /** auto: native findings where the service is on, the Obzly baseline elsewhere. */
@@ -87,6 +92,8 @@ export interface CloudScan {
   stoodDownSeconds?: number;
   /** Stopped at its time limit; what it found was still sent. */
   partial?: boolean;
+  /** Some accounts, regions or calls failed, or a limit was reached. */
+  incomplete?: boolean;
   cost?: CostScanInfo;
   posture?: PostureScanInfo;
 }

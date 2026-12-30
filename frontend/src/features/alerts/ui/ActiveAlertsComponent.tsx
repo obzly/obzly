@@ -14,7 +14,7 @@ import { type StatusColors, useTheme } from '../../../shared/theme';
 import { Card } from '../../../shared/ui/v2';
 import { Pill, type PillTone } from './bits';
 import { LabelTags } from './labels';
-import { errorMessage } from './lib';
+import { errorMessage, silenceMatchers } from './lib';
 
 const STATE_TONES: Record<AlertView['state'], PillTone> = {
   firing: 'bad',
@@ -35,13 +35,6 @@ const thresholdRatio = (value: number, rule?: AlertRule): number | null => {
   }
   return Math.min(Math.max(value / rule.threshold, 0), 1);
 };
-
-/** Silence exactly this series: every label of it must match. */
-const matchersFor = (alert: AlertView): Matcher[] =>
-  Object.entries({ alertname: alert.ruleName, ...alert.labels }).map(([name, value]) => ({
-    name,
-    value,
-  }));
 
 interface Props {
   projectId: string;
@@ -155,7 +148,7 @@ export const ActiveAlertsComponent = ({ projectId, onSilence }: Props) => {
                       since {dayjs(since ?? alert.activeAt).fromNow()}
                     </span>
                     {onSilence && (
-                      <Button size="small" onClick={() => onSilence(matchersFor(alert))}>
+                      <Button size="small" onClick={() => onSilence(silenceMatchers(alert))}>
                         Silence
                       </Button>
                     )}

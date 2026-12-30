@@ -2,7 +2,6 @@ package report
 
 import (
 	"context"
-	"strings"
 
 	"github.com/google/uuid"
 
@@ -16,22 +15,31 @@ const PosturePath = "/v1/cloud/posture"
 const MaxPostureFindingsPerChunk = 5000
 
 // SendPosture sends one refresh to the destination's Site in chunks; the Site applies it once
-// every chunk has arrived. The runs go with the first chunk.
+// every chunk has arrived. The runs and accounts go with the first chunk.
 func (s *Sender) SendPosture(ctx context.Context, destination spec.Destination, batch spec.PostureBatch) error {
 	batch.BatchID = uuid.NewString()
-	findings := batch.Findings
-	chunks := max(1, (len(findings)+MaxPostureFindingsPerChunk-1)/MaxPostureFindingsPerChunk)
-	url := strings.TrimRight(destination.OTLPURL, "/") + PosturePath
-	for i := range chunks {
-		chunk := batch
-		chunk.Seq, chunk.Total = i+1, chunks
-		chunk.Findings = findings[i*MaxPostureFindingsPerChunk : min(len(findings), (i+1)*MaxPostureFindingsPerChunk)]
-		if i > 0 {
-			chunk.Runs = nil
-		}
-		if err := s.postJSON(ctx, url, destination.APIKey, chunk); err != nil {
-			return err
-		}
+	batch = batch.ForWire()
+	findings, recheck := batch.Findings, spec.PostureRecheck{}
+	if batch.Recheck != nil {
+		recheck = *batch.Recheck
 	}
-	return nil
+	total := len(findings) + len(recheck.Findings)
+	chunks := max(1, (total+MaxPostureFindingsPerChunk-1)/MaxPostureFindingsPerChunk)
+	return s.sendBatch(ctx, destination, PosturePath, chunks, func(seq int) any {
+		chunk := batch
+		chunk.Seq, chunk.Total = seq, chunks
+		from, to := (seq-1)*MaxPostureFindingsPerChunk, min(total, seq*MaxPostureFindingsPerChunk)
+		chunk.Findings = findings[min(from, len(findings)):min(to, len(findings))]
+		if batch.Recheck != nil {
+			chunk.Recheck = &spec.PostureRecheck{Runs: recheck.Runs,
+				Findings: recheck.Findings[max(from-len(findings), 0):max(to-len(findings), 0)]}
+		}
+		if seq > 1 {
+			chunk.Runs, chunk.Accounts = nil, nil
+			if chunk.Recheck != nil {
+				chunk.Recheck.Runs = nil
+			}
+		}
+		return chunk
+	})
 }

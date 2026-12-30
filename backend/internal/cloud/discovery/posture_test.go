@@ -76,19 +76,23 @@ func Test_CollectPosture_AzureAuto_UsesDefenderWhereItHasAssessments_AndTheBasel
 	defer imds.Close()
 	management := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Query string `json:"query"`
+			Query         string   `json:"query"`
+			Subscriptions []string `json:"subscriptions"`
 		}
 		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
 		switch {
 		case strings.HasPrefix(body.Query, "resourcecontainers"):
 			fmt.Fprint(w, `{"data":[{"subscriptionId":"sub-defender","name":"Fabrikam-Prod"},
 				{"subscriptionId":"sub-plain","name":"Fabrikam-Dev"}]}`)
+		case body.Subscriptions != nil && body.Subscriptions[0] == "sub-plain":
+			fmt.Fprint(w, `{"data":[]}`)
+		case strings.Contains(body.Query, "summarize"):
+			fmt.Fprint(w, `{"data":[{"assessment":"a1","unhealthy":1},{"assessment":"a2","unhealthy":0}]}`)
 		case strings.HasPrefix(body.Query, "securityresources"):
 			fmt.Fprint(w, `{"data":[
-				{"subscriptionId":"sub-defender","assessment":"a1","code":"Unhealthy","title":"Storage accounts should restrict network access",
+				{"assessment":"a1","title":"Storage accounts should restrict network access",
 				 "resourceId":"/subscriptions/sub-defender/resourcegroups/web/providers/microsoft.storage/storageaccounts/fabrikamweb",
-				 "severity":"high","portal":"portal.azure.com/#blade/a1"},
-				{"subscriptionId":"sub-defender","assessment":"a2","code":"Healthy","title":"MFA for owners","resourceId":"/subscriptions/sub-defender"}]}`)
+				 "severity":"high","portal":"portal.azure.com/#blade/a1"}]}`)
 		case strings.HasPrefix(body.Query, "resources"):
 			fmt.Fprint(w, `{"data":[
 				{"id":"/subscriptions/sub-plain/resourcegroups/dev/providers/microsoft.storage/storageaccounts/fabrikamdev",

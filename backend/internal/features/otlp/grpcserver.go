@@ -3,14 +3,19 @@
 package otlp
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
 	"net"
+	"runtime/debug"
 
 	"obzly/internal/telemetry"
+	"obzly/internal/util/logger"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/status"
 
 	// Registers the gzip codec, the OTel Collector exporter's default. gRPC checks
 	// MaxRecvMsgSize against the decompressed size.
@@ -24,13 +29,28 @@ import (
 func NewGRPCServer(tlsConfig *tls.Config) *grpc.Server {
 	options := []grpc.ServerOption{
 		grpc.MaxRecvMsgSize(MaxBodyBytes),
-		grpc.ChainUnaryInterceptor(telemetry.UnaryServerInterceptor()),
+		grpc.ChainUnaryInterceptor(telemetry.UnaryServerInterceptor(), recoverPanic),
 		grpc.InTapHandle(AuthorizeStream),
 	}
 	if tlsConfig != nil {
 		options = append(options, grpc.Creds(credentials.NewTLS(tlsConfig)))
 	}
 	return grpc.NewServer(options...)
+}
+
+// recoverPanic answers a call whose handler panicked with Internal, as the
+// HTTP receivers answer 500: gRPC has no recovery of its own, so one bad
+// request would end the process.
+func recoverPanic(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler,
+) (resp any, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			logger.GetLogger().Error("OTLP gRPC handler panicked", "method", info.FullMethod,
+				"panic", fmt.Sprint(recovered), "stack", string(debug.Stack()))
+			resp, err = nil, status.Error(codes.Internal, "internal server error")
+		}
+	}()
+	return handler(ctx, req)
 }
 
 // Listen opens the OTLP gRPC listener, separately so a bind failure surfaces

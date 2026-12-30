@@ -73,6 +73,16 @@ export interface DailyPoint {
   estimated?: boolean;
 }
 
+/** Where a month's projection comes from: the providers, the last days' average, or both. */
+export type ProjectionMethod = 'forecast' | 'run-rate' | 'mixed';
+
+export interface MonthComparison {
+  /** The last day counted in this month. */
+  through: string;
+  monthToDate: number;
+  lastMonth: number;
+}
+
 export interface CurrencySummary {
   currency: string;
   monthToDate: number;
@@ -80,7 +90,10 @@ export interface CurrencySummary {
   lastMonthSameDays: number;
   /** No day of last month is estimated and every source has finalised it: it won't change. */
   lastMonthFinal?: boolean;
+  /** This month against last month over the days complete in both; a Site before v1.3.11 has none. */
+  compared?: MonthComparison;
   forecast?: number;
+  forecastMethod?: ProjectionMethod;
   daily: DailyPoint[];
 }
 
@@ -95,9 +108,15 @@ export interface SourceStatus {
   finalThrough?: string;
   coveredFrom?: string;
   coveredTo?: string;
+  /** First and last days between coveredFrom and coveredTo that never arrived. */
+  missing?: [string, string][];
   rows: number;
   deliveredAt: string;
   forecastAt?: string;
+  /** The connection was deleted or no longer reads cost here. */
+  retired?: boolean;
+  /** An admin had its data removed; it goes within minutes. */
+  removing?: boolean;
 }
 
 export interface CostSummary {
@@ -152,8 +171,10 @@ export interface CostBudget {
   projected: number;
   percent: number;
   status: 'ok' | 'near' | 'over';
-  /** forecast: the provider's (an unfiltered budget); run-rate: the last days' average. */
-  method: 'forecast' | 'run-rate';
+  /** A filtered budget always goes by the last days' average. */
+  method: ProjectionMethod;
+  /** Whether this month's days are known for the filters; none means spent isn't really 0. */
+  coverage?: Coverage;
 }
 
 export interface CostBudgetRequest {
@@ -223,6 +244,8 @@ export interface CostRecommendation {
   expectedMonthly?: number | null;
   realizedMonthly?: number | null;
   measuredAt?: string;
+  /** Not read for 30 days: shown, but in no total. */
+  stale?: boolean;
 }
 
 export interface RecommendationsResponse {
@@ -260,6 +283,10 @@ export interface Commitment {
   unusedMonthly: number | null;
   unused: boolean;
   endingSoon: boolean;
+  /** Not read for 30 days: shown, but never flagged. */
+  stale?: boolean;
+  /** Sites from v1.3.11. */
+  refreshedAt?: string;
 }
 
 export interface CommitmentCoverage {
@@ -320,6 +347,8 @@ export interface Plan {
   onDemandMonthly: number;
   rightsizingMonthly: number;
   factor: number;
+  /** Open and planned changes to the usage it covers (Sites from v1.3.11). */
+  openChanges?: number;
   refreshedAt: string;
   options: PurchaseOption[];
   usage: UsagePoint[];

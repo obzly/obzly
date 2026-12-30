@@ -50,6 +50,21 @@ type storageStats struct {
 
 func (s bucketSelection) empty() bool { return len(s.days) == 0 && len(s.hours) == 0 }
 
+func (s *bucketSelection) add(other bucketSelection) {
+	s.days = append(s.days, other.days...)
+	s.hours = append(s.hours, other.hours...)
+}
+
+// within: no day of the selection reaches out of [from, to).
+func (s bucketSelection) within(from, to time.Time) bool {
+	for _, day := range s.days {
+		if day.Before(from) || day.Add(24*time.Hour).After(to) {
+			return false
+		}
+	}
+	return true
+}
+
 func (r *repository) settings(ctx context.Context, projectID uuid.UUID) (*Settings, error) {
 	var settings Settings
 	err := storage.GetDb().WithContext(ctx).Where("project_id = ?", projectID).Take(&settings).Error
@@ -82,6 +97,9 @@ func (r *repository) ensureSettings(ctx context.Context, projectID uuid.UUID) (*
 		GeoEnabled: true,
 		CreatedAt:  now,
 		UpdatedAt:  now,
+
+		BuildEnabled: true,
+		LastOpenedAt: now,
 	}
 	err = storage.GetDb().WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(settings).Error
 	if err != nil {
@@ -91,14 +109,32 @@ func (r *repository) ensureSettings(ctx context.Context, projectID uuid.UUID) (*
 }
 
 func (r *repository) saveSettings(ctx context.Context, settings *Settings) error {
-	return storage.GetDb().WithContext(ctx).Save(settings).Error
+	return storage.GetDb().WithContext(ctx).Omit("last_opened_at").Save(settings).Error
 }
 
-// activeProjects are the projects whose hours the worker summarises.
-func (r *repository) activeProjects(ctx context.Context) ([]Settings, error) {
+// noteOpened records that the project's report was opened, unless that was
+// noted since before.
+func (r *repository) noteOpened(ctx context.Context, projectID uuid.UUID, at, before time.Time) error {
+	return storage.GetDb().WithContext(ctx).Model(&Settings{}).
+		Where("project_id = ? AND last_opened_at < ?", projectID, before).
+		UpdateColumn("last_opened_at", at).Error
+}
+
+// activeProjects are the projects whose hours the worker summarises: not
+// switched off, and opened since openedSince. idleProjects are the others,
+// whose rollups only expire.
+func (r *repository) activeProjects(ctx context.Context, openedSince time.Time) ([]Settings, error) {
+	return r.projectsWhere(ctx, "build_enabled AND last_opened_at >= ?", openedSince)
+}
+
+func (r *repository) idleProjects(ctx context.Context, openedSince time.Time) ([]Settings, error) {
+	return r.projectsWhere(ctx, "NOT (build_enabled AND last_opened_at >= ?)", openedSince)
+}
+
+func (r *repository) projectsWhere(ctx context.Context, condition string, openedSince time.Time) ([]Settings, error) {
 	var list []Settings
-	err := storage.GetDb().WithContext(ctx).
-		Where("project_id IN (SELECT id FROM projects)").Order("created_at").Find(&list).Error
+	err := storage.GetDb().WithContext(ctx).Where("project_id IN (SELECT id FROM projects)").
+		Where(condition, openedSince).Order("created_at").Find(&list).Error
 	return list, err
 }
 
@@ -155,6 +191,15 @@ func (r *repository) saveBucket(ctx context.Context, build Build, totals []Total
 		}
 		return tx.Clauses(clause.OnConflict{UpdateAll: true}).Create(&build).Error
 	})
+}
+
+// saveSegments records that a built hour's current segments hold no more
+// logs than it was built from.
+func (r *repository) saveSegments(ctx context.Context, build Build, hash string) error {
+	return storage.GetDb().WithContext(ctx).Model(&Build{}).
+		Where("project_id = ? AND granularity = ? AND bucket_start = ?", build.ProjectID, build.Granularity,
+			build.BucketStart).
+		UpdateColumn("segments_hash", hash).Error
 }
 
 // totals reads the stored totals of a selection.
@@ -264,14 +309,15 @@ func (r *repository) upsertSources(ctx context.Context, list []Source) error {
 			"first_seen": gorm.Expr("LEAST(web_analytics_sources.first_seen, excluded.first_seen)"),
 			"last_seen":  gorm.Expr("GREATEST(web_analytics_sources.last_seen, excluded.last_seen)"),
 		}),
-	}).Omit("name", "merged_into").Create(&list).Error
+	}).Omit("name", "merged_into", "count_in_totals").Create(&list).Error
 }
 
 func (r *repository) saveSourceNames(ctx context.Context, projectID uuid.UUID, list []Source) error {
 	return storage.GetDb().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		for _, source := range list {
 			err := tx.Model(&Source{}).Where("project_id = ? AND source_key = ?", projectID, source.SourceKey).
-				Updates(map[string]any{"name": source.Name, "merged_into": source.MergedInto}).Error
+				Updates(map[string]any{"name": source.Name, "merged_into": source.MergedInto,
+					"count_in_totals": source.CountInTotals}).Error
 			if err != nil {
 				return err
 			}
@@ -292,6 +338,18 @@ func (r *repository) deleteBefore(ctx context.Context, projectID uuid.UUID, befo
 		}
 		return nil
 	})
+}
+
+// deleteForgottenSources drops sources not seen since before, by when all
+// their rollups have expired (deleteBefore), unless settings say something
+// about them: a name, a merge from or into them, or being left out of totals.
+func (r *repository) deleteForgottenSources(ctx context.Context, projectID uuid.UUID, before time.Time) error {
+	return storage.GetDb().WithContext(ctx).
+		Where("project_id = ? AND last_seen < ? AND name = '' AND merged_into IS NULL AND count_in_totals", projectID,
+			before).
+		Where("NOT EXISTS (SELECT 1 FROM web_analytics_sources child WHERE child.project_id = " +
+			"web_analytics_sources.project_id AND child.merged_into = web_analytics_sources.source_key)").
+		Delete(&Source{}).Error
 }
 
 // deleteHoursCoveredBy drops hourly rows older than before whose day has

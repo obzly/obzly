@@ -17,6 +17,7 @@ import { type MapTile, layoutHealthMap } from '../lib/healthTreemap';
 import {
   ERROR_LEVELS,
   type HealthColourBy,
+  INCOMPLETE_COUNTS,
   andNodes,
   formatCount,
   healthColor,
@@ -28,6 +29,7 @@ import {
 import { HealthHoneycomb } from './HealthHoneycomb';
 import { LogExplainPanelComponent } from './LogExplainPanelComponent';
 import { SegmentedControl, TonePill } from './LogsViewTabs';
+import { SearchScopeComponent } from './SearchScopeComponent';
 import type { TimeRange } from './TimeRangePickerComponent';
 import { useInsightRange } from './useInsightRange';
 
@@ -35,7 +37,10 @@ interface Props {
   projectId: string;
   query: QueryNode | null;
   searchText: string;
-  /** Opens the Search tab on these clauses (replacing the search) over range. */
+  /** What else narrows the map, such as hidden levels. */
+  otherFilters?: string[];
+  onClearFilters: () => void;
+  /** Opens the Search tab with these clauses added to the search over range. */
   onOpenLogs: (clauses: string[], range: TimeRange) => void;
   /** Adds "field = value" (exclude: "≠") to the search over range, from the Explain panel. */
   onFilter: (field: string, value: string, exclude: boolean, range: TimeRange) => void;
@@ -80,6 +85,10 @@ const GROUP_NOUNS: Record<HealthMapGroupBy, string> = {
   service: 'groups',
 };
 
+// The Explain panel opens under the map, which fills the window.
+const scrollToTop = (element: HTMLDivElement | null) =>
+  element?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+
 /** A zoomed-in part of the map: some groups, or one group's tiles. */
 interface Zoom {
   label: string;
@@ -88,20 +97,31 @@ interface Zoom {
   tiles?: string[];
 }
 
+/** The map with what was asked for, so another range's numbers never carry this one's name. */
+interface LoadedMap {
+  response: HealthMapResponse;
+  range: TimeRange;
+  rangeText: string;
+  query: QueryNode | null;
+  groupBy: HealthMapGroupBy;
+}
+
 /** Logs › Health map: workloads sized by log volume, coloured by error share; click for details. */
 export const LogHealthMapTabComponent = ({
   projectId,
-  query,
+  query: askedQuery,
   searchText,
+  otherFilters = [],
+  onClearFilters,
   onOpenLogs,
   onFilter,
   onOpenInfrastructure,
 }: Props): React.JSX.Element => {
   const { status, definition } = useTheme();
-  const { range, control, rangeText } = useInsightRange(RANGES, '24h');
-  const [groupBy, setGroupBy] = useState<HealthMapGroupBy>('k8s');
+  const { range: askedRange, control, rangeText: askedText } = useInsightRange(RANGES, '24h');
+  const [askedGroupBy, setGroupBy] = useState<HealthMapGroupBy>('k8s');
   const [colourBy, setColourBy] = useState<HealthColourBy>('err');
-  const [response, setResponse] = useState<HealthMapResponse | null>(null);
+  const [loaded, setLoaded] = useState<LoadedMap | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [selected, setSelected] = useState<{ group: string; tile: string } | null>(null);
@@ -112,6 +132,18 @@ export const LogHealthMapTabComponent = ({
   const mapRef = useRef<HTMLDivElement>(null);
   const [mapWidth, setMapWidth] = useState(0);
   const [mapHeight, setMapHeight] = useState(MIN_MAP_HEIGHT);
+
+  // Everything on screen is of the range, search and grouping it was loaded for.
+  const response = loaded?.response ?? null;
+  const { range, rangeText, query, groupBy } = loaded ?? {
+    range: askedRange,
+    rangeText: askedText,
+    query: askedQuery,
+    groupBy: askedGroupBy,
+  };
+  const isOutdated = range !== askedRange || query !== askedQuery || groupBy !== askedGroupBy;
+  const outdatedClass =
+    isOutdated && isLoading ? 'pointer-events-none opacity-40 transition-opacity' : '';
 
   useEffect(() => {
     const element = mapRef.current;
@@ -137,7 +169,7 @@ export const LogHealthMapTabComponent = ({
     fit();
     window.addEventListener('resize', fit);
     return () => window.removeEventListener('resize', fit);
-  }, [hasResponse, groupBy, error]);
+  }, [hasResponse, askedGroupBy, error]);
 
   useEffect(() => {
     const abort = new AbortController();
@@ -148,14 +180,20 @@ export const LogHealthMapTabComponent = ({
       .getHealthMap(
         projectId,
         {
-          query,
-          groupBy,
-          timeRange: { from: range.from.toISOString(), to: range.to.toISOString() },
+          query: askedQuery,
+          groupBy: askedGroupBy,
+          timeRange: { from: askedRange.from.toISOString(), to: askedRange.to.toISOString() },
         },
         abort.signal,
       )
       .then((result) => {
-        setResponse(result);
+        setLoaded({
+          response: result,
+          range: askedRange,
+          rangeText: askedText,
+          query: askedQuery,
+          groupBy: askedGroupBy,
+        });
         setSelected((prev) => {
           const keep =
             prev &&
@@ -181,7 +219,7 @@ export const LogHealthMapTabComponent = ({
         if (!abort.signal.aborted) setIsLoading(false);
       });
     return () => abort.abort();
-  }, [projectId, query, groupBy, range]);
+  }, [projectId, askedQuery, askedGroupBy, askedRange, askedText]);
 
   const selectedGroup = response?.groups.find((g) => g.name === selected?.group);
   const selectedTile = selectedGroup?.tiles.find((t) => t.name === selected?.tile);
@@ -275,12 +313,12 @@ export const LogHealthMapTabComponent = ({
         subtitle={
           <>
             Log volume and error share from the per-minute counts · {rangeText}
-            {searchText.trim() && (
-              <>
-                {' '}
-                · matching the search <code className="font-mono">{searchText.trim()}</code>
-              </>
-            )}
+            {isOutdated && isLoading && <> · loading the {askedText}…</>}
+            <SearchScopeComponent
+              searchText={searchText}
+              otherFilters={otherFilters}
+              onClear={onClearFilters}
+            />
           </>
         }
         extra={control}
@@ -289,7 +327,7 @@ export const LogHealthMapTabComponent = ({
           <span className="text-xs text-gray-500 dark:text-gray-400">Group by</span>
           <SegmentedControl
             label="Group by"
-            value={groupBy}
+            value={askedGroupBy}
             onChange={(value) => {
               setGroupBy(value);
               setSelected(null);
@@ -339,7 +377,7 @@ export const LogHealthMapTabComponent = ({
             {colourBy === 'chg' ? `±${badAt}%+` : `${badAt}%+`}
           </span>
         </div>
-        {groupBy === 'host' && (
+        {askedGroupBy === 'host' && (
           <span className="mt-2 block text-xs text-gray-500 dark:text-gray-400">
             Hosts come from each log&apos;s host_name field, read from the raw logs: a long range
             can be refused as too large.
@@ -347,9 +385,19 @@ export const LogHealthMapTabComponent = ({
         )}
       </Card>
 
-      {error && <Alert type="error" showIcon message={error} />}
+      {error && (
+        <Alert
+          type="error"
+          showIcon
+          message={isOutdated ? `${error}. Still showing the map of the ${rangeText}.` : error}
+        />
+      )}
+      {response?.incomplete && <Alert type="warning" showIcon message={INCOMPLETE_COUNTS} />}
 
-      <div className="flex flex-wrap items-start gap-4">
+      <div
+        className={`flex flex-wrap items-start gap-4 ${outdatedClass}`}
+        aria-busy={isOutdated && isLoading}
+      >
         <Card
           className="min-w-0 flex-[999_1_640px]"
           title={MAP_TITLES[groupBy]}
@@ -423,7 +471,11 @@ export const LogHealthMapTabComponent = ({
                   <HealthTileButton
                     key={`merged:${b.group.name}`}
                     mapTile={b.tiles[0]}
-                    label={`+${b.merged.length} more ${GROUP_NOUNS[groupBy]}`}
+                    label={`+${b.merged.length} more ${
+                      b.merged.length === 1
+                        ? GROUP_NOUNS[groupBy].slice(0, -1)
+                        : GROUP_NOUNS[groupBy]
+                    }`}
                     metricText={metricText}
                     background={healthColor(
                       healthMetric(b.tiles[0].tile, colourBy),
@@ -558,13 +610,15 @@ export const LogHealthMapTabComponent = ({
       </div>
 
       {isExplaining && tileFilter && (
-        <LogExplainPanelComponent
-          projectId={projectId}
-          query={explainQuery}
-          range={explainRange}
-          onFilter={(field, value, exclude) => onFilter(field, value, exclude, range)}
-          onClose={() => setIsExplaining(false)}
-        />
+        <div ref={scrollToTop}>
+          <LogExplainPanelComponent
+            projectId={projectId}
+            query={explainQuery}
+            range={explainRange}
+            onFilter={(field, value, exclude) => onFilter(field, value, exclude, range)}
+            onClose={() => setIsExplaining(false)}
+          />
+        </div>
       )}
     </div>
   );

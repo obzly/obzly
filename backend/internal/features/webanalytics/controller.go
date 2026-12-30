@@ -26,14 +26,14 @@ func (c *Controller) RegisterRoutes(router *gin.RouterGroup) {
 
 // GetReport
 // @Summary Web analytics report from a project's access logs
-// @Description Requests, visitors, status codes and top lists for a range: closed hours from hourly rollups (built a few minutes after each hour) merged with the current hour read from raw logs. Ranges under 2 hours are read from raw logs. The first report of a project starts its rollups (the last 7 days are backfilled).
+// @Description Requests, visitors, status codes and top lists for a range: closed hours from hourly rollups (built a few minutes after each hour) merged with the current hour read from raw logs. Ranges under 2 hours are read from raw logs. A range may end in the past. comparison sets the whole hours of the range against the same hours of the period before (24 hours earlier for 24 hours, 7 days for 7), and is null with too few hours. The first report of a project starts its rollups (the last 7 days are backfilled); they stop 30 days after the last report.
 // @Tags web-analytics
 // @Produce json
 // @Security BearerAuth
 // @Param id path string true "Project ID (UUID format)"
 // @Param from query string false "Range start (RFC 3339, default 24 hours before to)"
 // @Param to query string false "Range end (RFC 3339, default now)"
-// @Param sources query string false "Comma-separated source keys (default all)"
+// @Param sources query string false "Comma-separated source keys (default all that count in totals)"
 // @Param host query string false "Only this virtual host"
 // @Success 200 {object} webanalytics.ReportDTO
 // @Failure 400 {object} map[string]string
@@ -90,7 +90,7 @@ func (c *Controller) GetSettings(ctx *gin.Context) {
 
 // UpdateSettings
 // @Summary Change Web analytics settings and source names
-// @Description Project admins only. Visitor IPs (truncate, hash or full), crawlers and static extensions apply to hours summarised afterwards. Sources can be renamed or merged into another. Every change is audit-logged.
+// @Description Project admins only. Visitor IPs (truncate, hash or full), crawlers and static extensions apply to hours summarised afterwards. Sources can be renamed, merged into another or left out of totals (countInTotals). buildEnabled turns the hourly rollups off or on. Every change is audit-logged.
 // @Tags web-analytics
 // @Accept json
 // @Produce json

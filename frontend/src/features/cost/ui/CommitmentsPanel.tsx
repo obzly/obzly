@@ -10,6 +10,7 @@ import { PAYMENT_LABEL, type SiteCommitment, TERM_LABEL, TYPE_LABEL } from '../l
 import { formatMoney } from '../lib/format';
 import type { CostSite } from '../lib/merge';
 import { ProviderMark } from './CloudIcon';
+import { NotReadSince } from './parts';
 
 interface Props {
   commitments: SiteCommitment[];
@@ -37,8 +38,8 @@ export const CommitmentsPanel = ({ commitments, coverage }: Props) => {
               <span className="inline-flex items-center gap-1.5 rounded-lg border border-gray-200 bg-gray-50 px-2.5 py-1 text-xs text-gray-700 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200">
                 <ProviderMark provider={row.type.startsWith('azure') ? 'azure' : 'aws'} size={14} />
                 <span>
-                  {TYPE_LABEL[row.type]} cover <b>{row.coveredPercent.toFixed(0)}%</b> of eligible
-                  usage · {row.connectionName}
+                  {TYPE_LABEL[row.type]}: <b>{row.coveredPercent.toFixed(0)}%</b> of eligible usage
+                  covered · {row.connectionName}
                 </span>
               </span>
             </Tooltip>
@@ -154,7 +155,13 @@ export const CommitmentsPanel = ({ commitments, coverage }: Props) => {
                       <Tag color="orange">Ends soon</Tag>
                     </Tooltip>
                   )}
-                  {!row.unused && !row.endingSoon && <Tag color="green">OK</Tag>}
+                  {row.stale ? (
+                    <NotReadSince at={row.refreshedAt} />
+                  ) : (row.endsInDays ?? 0) < 0 ? (
+                    <Tag>Ended</Tag>
+                  ) : (
+                    !row.unused && !row.endingSoon && <Tag color="green">OK</Tag>
+                  )}
                 </span>
               ),
             },

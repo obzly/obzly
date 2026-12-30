@@ -265,7 +265,12 @@ func (s *LogQueryService) ExecutePatternChanges(
 	if request.CountOnly {
 		return s.countPatternChanges(ctx, projectID, request)
 	}
-	return logs_core.GetLogCoreRepository().ExecutePatternChanges(ctx, projectID, request)
+	response, err := logs_core.GetLogCoreRepository().ExecutePatternChanges(ctx, projectID, request)
+	if err != nil {
+		return nil, err
+	}
+	s.markUsualChanges(ctx, projectID, request, response)
+	return response, nil
 }
 
 // ExecuteDeploys returns the Deployment rollouts that began in the range.

@@ -2,11 +2,15 @@ package webanalytics
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"slices"
+	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,6 +22,7 @@ import (
 	"obzly/internal/storage/segments"
 	"obzly/internal/util/geoip"
 	"obzly/internal/util/leaderlock"
+	"obzly/internal/util/recovery"
 
 	"github.com/google/uuid"
 	"github.com/valkey-io/valkey-go"
@@ -46,6 +51,24 @@ const (
 	// rowsPerSlice: access lines one slice of an hour is sized for, from
 	// the busiest hour built lately (a slice past the caps is split anyway).
 	rowsPerSlice = 1_000_000
+	// openedWindow: hours are summarised for projects whose report was
+	// opened this lately; the next visit starts them again.
+	openedWindow = 30 * 24 * time.Hour
+	// idleRetentionEvery: how often the rollups of the other projects expire.
+	idleRetentionEvery = 6 * time.Hour
+	// lateRebuildAge: an hour is looked at again for late logs this long
+	// after its last build, so a trickle of them doesn't rebuild it every pass.
+	lateRebuildAge = 30 * time.Minute
+	// lateChecksPerPass / lateRebuildsPerPass bound counting and rebuilding
+	// hours whose segments changed, per project and pass.
+	lateChecksPerPass   = 24
+	lateRebuildsPerPass = 2
+	// lateGrowthShare: an hour is rebuilt for more than 1/lateGrowthShare
+	// more logs than it was built from.
+	lateGrowthShare = 1000
+	// warmWindow: a busy project's current hour is read ahead for reports
+	// (warmLiveHour) while someone opened its report this lately.
+	warmWindow = 24 * time.Hour
 	// maxHourFailures: hours that may fail in one project's pass before the
 	// rest wait for the next pass.
 	maxHourFailures = 2
@@ -82,6 +105,14 @@ type Builder struct {
 	log    *slog.Logger
 	now    func() time.Time
 	splits *splitMemory
+	// segments lists a project's segments with rows in a range (nil: late
+	// logs aren't looked for).
+	segments func(projectID uuid.UUID, stream string, from, to time.Time) ([]*segments.SegmentRecord, error)
+	retries  *hourRetries
+	// slices is where the service's live reads look for closed slices.
+	slices *sliceCache
+	// idleRetentionAt is when idle projects' rollups last expired.
+	idleRetentionAt time.Time
 }
 
 // splitMemory keeps, per project, the shortest slice its hours were split
@@ -133,11 +164,34 @@ func (b *Builder) Start(ctx context.Context) {
 // buildParallelism projects at once (each scan is a DuckDB handle under the
 // worker's query memory cap), and applies retention.
 func (b *Builder) BuildAll(ctx context.Context) error {
-	projects, err := b.repo.activeProjects(ctx)
+	openedSince := b.now().Add(-openedWindow)
+	projects, err := b.repo.activeProjects(ctx, openedSince)
 	if err != nil {
 		return err
 	}
-	return b.buildProjects(ctx, projects)
+	if err := b.buildProjects(ctx, projects); err != nil {
+		return err
+	}
+	return b.expireIdle(ctx, openedSince)
+}
+
+// expireIdle applies retention to the projects no longer summarised.
+func (b *Builder) expireIdle(ctx context.Context, openedSince time.Time) error {
+	now := b.now()
+	if now.Sub(b.idleRetentionAt) < idleRetentionEvery {
+		return nil
+	}
+	projects, err := b.repo.idleProjects(ctx, openedSince)
+	if err != nil {
+		return err
+	}
+	for i := range projects {
+		if err := b.applyRetention(ctx, &projects[i], now); err != nil {
+			return err
+		}
+	}
+	b.idleRetentionAt = now
+	return nil
 }
 
 // BuildProject builds up to hoursPerPass of the project's missing closed
@@ -163,6 +217,7 @@ func (b *Builder) buildProjects(ctx context.Context, projects []Settings) error 
 		}
 		wg.Go(func() {
 			defer shares.Release(weight)
+			defer recovery.Log(b.log, "web-analytics-rollups")
 			if err := b.buildProject(ctx, settings, int(weight)); err != nil {
 				b.log.Warn("web analytics rollups failed for project", "projectId", settings.ProjectID, "error", err)
 			}
@@ -193,42 +248,191 @@ func (b *Builder) buildProject(ctx context.Context, settings *Settings, shares i
 	if err != nil {
 		return err
 	}
-	sized := sliceFor(built)
-	memory := hourScanMemory() * int64(shares) / buildParallelism
-	started := time.Now()
+	pass := buildPass{sized: sliceFor(built), memory: hourScanMemory() * int64(shares) / buildParallelism,
+		started: time.Now(), retries: b.retries.load(settings.ProjectID)}
 	done, failed := 0, 0
 	for hour := newest; !hour.Before(horizon); hour = hour.Add(-time.Hour) {
-		if done >= hoursPerPass || failed >= maxHourFailures || time.Since(started) > passTimeBudget ||
-			ctx.Err() != nil {
+		if done >= hoursPerPass || failed >= maxHourFailures || pass.over() || ctx.Err() != nil {
 			break
 		}
-		if _, ok := built[hour]; ok {
+		// An hour that failed lately waits, without holding up older ones.
+		if _, ok := built[hour]; ok || pass.waiting(hour, now) {
 			continue
 		}
 		done++
-		// Per hour: an earlier hour of this pass may just have been split.
-		slice := sized
-		if split := b.splits.get(settings.ProjectID, b.now()); split > 0 && (slice == 0 || split < slice) {
-			slice = split
-		}
-		hourStarted := time.Now()
-		if err := b.buildHour(ctx, settings, hour, slice, memory); err != nil {
-			// Logged here, with what the scan got through; older hours still build.
+		if !b.tryHour(ctx, settings, hour, &pass) {
 			failed++
-			attrs := []any{"projectId", settings.ProjectID, "hour", hour.Format(time.RFC3339),
-				"slice", slice.String(), "durationMs", time.Since(hourStarted).Milliseconds(), "error", err}
-			var scanErr *scanError
-			if errors.As(err, &scanErr) {
-				attrs = append(attrs, "rowsRead", scanErr.rowsRead, "slicesDone", scanErr.slices,
-					"failedFrom", scanErr.from.Format(time.RFC3339), "failedTo", scanErr.to.Format(time.RFC3339))
-			}
-			b.log.Warn("web analytics hour failed", attrs...)
+		}
+	}
+	if failed < maxHourFailures {
+		if err := b.rebuildLate(ctx, settings, built, horizon, newest.Add(time.Hour), &pass); err != nil {
+			return err
 		}
 	}
 	if err := b.buildDays(ctx, settings, horizon, newest); err != nil {
 		return err
 	}
-	return b.applyRetention(ctx, settings, now)
+	if err := b.applyRetention(ctx, settings, now); err != nil {
+		return err
+	}
+	return b.warmLiveHour(ctx, settings, built, newest.Add(time.Hour), &pass)
+}
+
+// buildPass is what one project's pass works with.
+type buildPass struct {
+	// sized is the slice the busiest recent hour suggests (0: whole hours).
+	sized   time.Duration
+	memory  int64
+	started time.Time
+	retries map[time.Time]hourRetry
+}
+
+func (p *buildPass) over() bool { return time.Since(p.started) > passTimeBudget }
+
+func (p *buildPass) waiting(hour, now time.Time) bool { return now.Before(p.retries[hour].next) }
+
+// tryHour builds one hour; a failure is logged, with what the scan got
+// through, and remembered so the hour waits before the next try.
+func (b *Builder) tryHour(ctx context.Context, settings *Settings, hour time.Time, pass *buildPass) bool {
+	// Per hour: an earlier hour of this pass may just have been split.
+	slice := pass.sized
+	if split := b.splits.get(settings.ProjectID, b.now()); split > 0 && (slice == 0 || split < slice) {
+		slice = split
+	}
+	started := time.Now()
+	err := b.buildHour(ctx, settings, hour, slice, pass.memory)
+	if err == nil {
+		if _, failedBefore := pass.retries[hour]; failedBefore {
+			b.retries.clear(settings.ProjectID, hour)
+		}
+		return true
+	}
+	if ctx.Err() != nil {
+		// Shutting down: nothing is wrong with the hour.
+		return false
+	}
+	retry := b.retries.failed(settings.ProjectID, hour, pass.retries[hour], b.now())
+	attrs := []any{"projectId", settings.ProjectID, "hour", hour.Format(time.RFC3339),
+		"slice", slice.String(), "durationMs", time.Since(started).Milliseconds(),
+		"attempts", retry.attempts, "nextTry", retry.next.Format(time.RFC3339), "error", err}
+	var scanErr *scanError
+	if errors.As(err, &scanErr) {
+		attrs = append(attrs, "rowsRead", scanErr.rowsRead, "slicesDone", scanErr.slices,
+			"failedFrom", scanErr.from.Format(time.RFC3339), "failedTo", scanErr.to.Format(time.RFC3339))
+	}
+	b.log.Warn("web analytics hour failed", attrs...)
+	return false
+}
+
+// rebuildLate rebuilds, newest first, built hours that logs reached after
+// their build (a collector's queue after an outage, files a cloud delivers
+// late). Changed segments alone don't mean that, as merges change them too:
+// a count of the hour's logs, which reads next to nothing, decides. Hours
+// built before their logs were counted stay as they are.
+func (b *Builder) rebuildLate(ctx context.Context, settings *Settings, built map[time.Time]Build,
+	from, to time.Time, pass *buildPass) error {
+	now := b.now()
+	var candidates []time.Time
+	for hour, build := range built {
+		if build.SegmentsHash != nil && build.LogRows != nil && now.Sub(build.BuiltAt) >= lateRebuildAge &&
+			!pass.waiting(hour, now) {
+			candidates = append(candidates, hour)
+		}
+	}
+	if b.segments == nil || len(candidates) == 0 {
+		return nil
+	}
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].After(candidates[j]) })
+	records, err := b.segments(settings.ProjectID, logs_core.StreamLogs, from, to)
+	if err != nil {
+		return err
+	}
+	checks, rebuilds := 0, 0
+	for _, hour := range candidates {
+		if checks >= lateChecksPerPass || rebuilds >= lateRebuildsPerPass || pass.over() || ctx.Err() != nil {
+			return nil
+		}
+		build := built[hour]
+		hash := segmentsHash(records, hour)
+		if hash == *build.SegmentsHash {
+			continue
+		}
+		checks++
+		rows, err := b.countLogs(ctx, settings.ProjectID, hour)
+		if err != nil {
+			b.log.Warn("web analytics couldn't count an hour's logs", "projectId", settings.ProjectID,
+				"hour", hour.Format(time.RFC3339), "error", err)
+			return nil
+		}
+		if rows <= *build.LogRows+*build.LogRows/lateGrowthShare {
+			if err := b.repo.saveSegments(ctx, build, hash); err != nil {
+				return err
+			}
+			continue
+		}
+		rebuilds++
+		b.log.Info("web analytics hour got late logs - summarising it again", "projectId", settings.ProjectID,
+			"hour", hour.Format(time.RFC3339), "logsBefore", *build.LogRows, "logsNow", rows)
+		b.tryHour(ctx, settings, hour, pass)
+	}
+	return nil
+}
+
+func (b *Builder) countLogs(ctx context.Context, projectID uuid.UUID, hour time.Time) (int64, error) {
+	from, to := hour, hour.Add(time.Hour-time.Nanosecond)
+	counts, err := b.logs().ExecuteCounts(ctx, projectID, &logs_core.CountsRequestDTO{
+		Queries: []*logs_core.QueryNode{nil}, TimeRange: &logs_core.TimeRangeDTO{From: &from, To: &to},
+	})
+	if err != nil {
+		return 0, err
+	}
+	return counts[0], nil
+}
+
+// segmentsHash identifies the segments with rows in hour and whether each is
+// uploaded: one that isn't may not have been readable for the build.
+func segmentsHash(records []*segments.SegmentRecord, hour time.Time) string {
+	var ids []string
+	for _, record := range records {
+		if record.MinTime.Before(hour.Add(time.Hour)) && !record.MaxTime.Before(hour) {
+			ids = append(ids, record.ID.String()+strconv.FormatBool(record.UploadedAt != nil))
+		}
+	}
+	sort.Strings(ids)
+	sum := sha256.Sum256([]byte(strings.Join(ids, " ")))
+	return hex.EncodeToString(sum[:16])
+}
+
+// warmLiveHour reads the closed slices of the hours not built yet (from on)
+// into the slice cache, so a report on a busy project finds all but the
+// newest there: read by itself, its current hour doesn't fit liveScanBudget.
+func (b *Builder) warmLiveHour(ctx context.Context, settings *Settings, built map[time.Time]Build, from time.Time,
+	pass *buildPass) error {
+	now := b.now()
+	if b.slices == nil || now.Sub(settings.LastOpenedAt) > warmWindow || liveSliceFor(built) == 0 || pass.over() {
+		return nil
+	}
+	request := scanRequest{
+		projectID: settings.ProjectID, from: from, to: now, keysFrom: from, bucket: time.Hour,
+		options: optionsOf(settings), timeout: hourScanTimeout, deadline: time.Now().Add(passTimeBudget),
+		splitOnTimeout: true, memoryLimit: pass.memory, threads: hourScanThreads,
+		cache: b.slices, closedBefore: now.Add(-buildLag()),
+	}
+	closed := slices.DeleteFunc(sliceWindows(from, now, liveOpenSlice), func(window timeWindow) bool {
+		return window.to.After(request.closedBefore)
+	})
+	cached := b.slices.cached(request, closed)
+	request.windows = []timeWindow{}
+	for i, window := range closed {
+		if !cached[i] {
+			request.windows = append(request.windows, window)
+		}
+	}
+	if _, err := runScan(b.logs(), request); err != nil && ctx.Err() == nil {
+		// Only means more for the report to read.
+		b.log.Warn("web analytics couldn't read ahead for reports", "projectId", settings.ProjectID, "error", err)
+	}
+	return nil
 }
 
 // BuildHour summarises one closed hour of raw logs and stores it. An hour
@@ -243,6 +447,8 @@ func (b *Builder) buildHour(
 	ctx context.Context, settings *Settings, hour time.Time, slice time.Duration, memory int64,
 ) error {
 	started := time.Now()
+	build := Build{ProjectID: settings.ProjectID, Granularity: granularityHour, BucketStart: hour}
+	b.noteLogs(ctx, &build)
 	result, err := runScan(b.logs(), scanRequest{
 		projectID: settings.ProjectID, from: hour, to: hour.Add(time.Hour), keysFrom: hour, bucket: time.Hour,
 		options: optionsOf(settings), timeout: hourScanTimeout, slice: slice,
@@ -258,14 +464,34 @@ func (b *Builder) buildHour(
 	if err := b.repo.upsertSources(ctx, sources); err != nil {
 		return err
 	}
-	return b.repo.saveBucket(ctx, Build{
-		ProjectID: settings.ProjectID, Granularity: granularityHour, BucketStart: hour, BuiltAt: b.now(),
-		DurationMs: time.Since(started).Milliseconds(), RowsRead: result.rowsRead,
-	}, totals, keys)
+	build.BuiltAt, build.DurationMs, build.RowsRead = b.now(), time.Since(started).Milliseconds(), result.rowsRead
+	return b.repo.saveBucket(ctx, build, totals, keys)
 }
 
-// buildDays merges each closed day whose hours (inside the backfill
-// window) are all built into a day rollup, which ranges past a few days read.
+// noteLogs records the segments and logs an hour is built from. Before the
+// scan: logs that arrive during it then count as late, not as read.
+func (b *Builder) noteLogs(ctx context.Context, build *Build) {
+	if b.segments == nil {
+		return
+	}
+	hour := build.BucketStart
+	records, err := b.segments(build.ProjectID, logs_core.StreamLogs, hour, hour.Add(time.Hour))
+	if err == nil {
+		var rows int64
+		if rows, err = b.countLogs(ctx, build.ProjectID, hour); err == nil {
+			hash := segmentsHash(records, hour)
+			build.SegmentsHash, build.LogRows = &hash, &rows
+			return
+		}
+	}
+	b.log.Warn("web analytics couldn't note an hour's logs - late ones won't be noticed",
+		"projectId", build.ProjectID, "hour", hour.Format(time.RFC3339), "error", err)
+}
+
+// buildDays merges each closed day whose hours are all built into a day
+// rollup, which ranges past a few days read, and again when one of its hours
+// was rebuilt. A day that misses hours stays hourly: as a day it would pass
+// for a quiet one.
 func (b *Builder) buildDays(ctx context.Context, settings *Settings, horizon, newestHour time.Time) error {
 	firstDay := horizon.Truncate(24 * time.Hour).Add(-48 * time.Hour)
 	lastDay := newestHour.Add(time.Hour).Truncate(24 * time.Hour) // exclusive: its hours aren't all closed
@@ -278,19 +504,18 @@ func (b *Builder) buildDays(ctx context.Context, settings *Settings, horizon, ne
 		return err
 	}
 	for day := firstDay; day.Before(lastDay); day = day.Add(24 * time.Hour) {
-		if _, ok := days[day]; ok {
-			continue
-		}
+		dayBuild, dayBuilt := days[day]
 		var dayHours []time.Time
-		complete := true
+		complete, rebuilt := true, false
 		for hour := day; hour.Before(day.Add(24 * time.Hour)); hour = hour.Add(time.Hour) {
-			if _, ok := hours[hour]; ok {
+			if build, ok := hours[hour]; ok {
 				dayHours = append(dayHours, hour)
-			} else if !hour.Before(horizon) {
+				rebuilt = rebuilt || build.BuiltAt.After(dayBuild.BuiltAt)
+			} else {
 				complete = false
 			}
 		}
-		if !complete || len(dayHours) == 0 {
+		if !complete || len(dayHours) == 0 || dayBuilt && !rebuilt {
 			continue
 		}
 		if err := b.buildDay(ctx, settings.ProjectID, day, dayHours); err != nil {
@@ -351,8 +576,11 @@ func (b *Builder) buildDay(ctx context.Context, projectID uuid.UUID, day time.Ti
 }
 
 func (b *Builder) applyRetention(ctx context.Context, settings *Settings, now time.Time) error {
-	days := rollupRetentionDays(settings)
-	if err := b.repo.deleteBefore(ctx, settings.ProjectID, now.Add(-time.Duration(days)*24*time.Hour)); err != nil {
+	before := now.Add(-time.Duration(rollupRetentionDays(settings)) * 24 * time.Hour)
+	if err := b.repo.deleteBefore(ctx, settings.ProjectID, before); err != nil {
+		return err
+	}
+	if err := b.repo.deleteForgottenSources(ctx, settings.ProjectID, before); err != nil {
 		return err
 	}
 	return b.repo.deleteHoursCoveredBy(ctx, settings.ProjectID, now.Add(-keepHourly))
@@ -380,7 +608,7 @@ func rowsOf(projectID uuid.UUID, granularity string, bucket time.Time, result *r
 			source = sourceOf(projectID, key.src, agg, bucket)
 			seen[stored.src] = source
 		} else if agg.requests > 0 && source.Format == "" {
-			source.Format = agg.format
+			source.Format = agg.formatText()
 		}
 	}
 	var keys []KeyRow
@@ -406,8 +634,13 @@ func sourceOf(projectID uuid.UUID, identity string, agg *totalsAgg, seenAt time.
 		Namespace: agg.namespace,
 	})
 	return &Source{
-		ProjectID: projectID, SourceKey: sourceKey(identity), IdentifiedBy: by, Identity: data, Format: agg.format,
-		FirstSeen: seenAt, LastSeen: seenAt,
+		ProjectID:    projectID,
+		SourceKey:    sourceKey(identity),
+		IdentifiedBy: by,
+		Identity:     data,
+		Format:       agg.formatText(),
+		FirstSeen:    seenAt,
+		LastSeen:     seenAt,
 	}
 }
 
@@ -423,6 +656,31 @@ func sliceFor(built map[time.Time]Build) time.Duration {
 	}
 	slices := (busiest + rowsPerSlice - 1) / rowsPerSlice
 	return max((time.Hour / time.Duration(slices)).Truncate(time.Minute), minScanSlice)
+}
+
+// liveSliceFor is sliceFor for a report's live read, which has seconds, not
+// minutes: also from how long the newest hours took to build, as an hour of
+// mostly other logs has few access lines but takes as long to read.
+func liveSliceFor(built map[time.Time]Build) time.Duration {
+	const newest, slowHour, perSlice = 6, 10 * time.Second, 5 * time.Second
+	hours := make([]time.Time, 0, len(built))
+	for hour := range built {
+		hours = append(hours, hour)
+	}
+	sort.Slice(hours, func(i, j int) bool { return hours[i].After(hours[j]) })
+	var slowest time.Duration
+	for _, hour := range hours[:min(len(hours), newest)] {
+		slowest = max(slowest, time.Duration(built[hour].DurationMs)*time.Millisecond)
+	}
+	slice := sliceFor(built)
+	if slowest < slowHour {
+		return slice
+	}
+	byTime := max((time.Hour / (slowest / perSlice)).Truncate(time.Minute), minScanSlice)
+	if slice == 0 || byTime < slice {
+		return byTime
+	}
+	return slice
 }
 
 func optionsOf(settings *Settings) scanOptions {

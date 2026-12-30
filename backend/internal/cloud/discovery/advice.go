@@ -3,7 +3,9 @@ package discovery
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -22,6 +24,18 @@ type AdviceResult struct {
 	Batch    spec.AdviceBatch
 	Info     spec.AdviceScanInfo
 	Requests int
+	// Retry is what couldn't be read, to read again at the next cost refresh; nil when all was.
+	Retry *AdviceRetry
+}
+
+// AdviceRetry names the sections, and the accounts of them, to read again before the weekly refresh.
+// Cost Explorer's are left out once a call was made: each is charged.
+type AdviceRetry struct {
+	Sections []string `json:"sections"`
+	// Accounts: empty is all of them.
+	Accounts []string `json:"accounts,omitempty"`
+	// After: not before this.
+	After time.Time `json:"after,omitzero"`
 }
 
 const (
@@ -33,6 +47,9 @@ const (
 	awsPublicIPv4MonthlyMicros = 3_650_000
 	// gp3 costs 20% less per GiB-month than gp2 at the same baseline performance.
 	gp3SavingsShare = 0.2
+	// adviceSignInFailed: every member of a project sees section reasons, so
+	// they leave out the provider's error; the scan's report has it.
+	adviceSignInFailed = "couldn't sign in: an admin can see why in the cloud connection's cost status"
 )
 
 // sectionRank orders section states: a worse state from any account or region wins, so a
@@ -50,12 +67,34 @@ type adviceCollector struct {
 	options     []spec.PurchaseOption
 	sections    map[string]spec.AdviceSection
 	requests    int
+	// only: what a retry reads; nil is everything.
+	only     *AdviceRetry
+	read     []spec.AdviceRead
+	accounts []spec.CloudAccount
+	// unread accounts of a section that isn't ok; everyAccount when it isn't known which.
+	unread       map[string]bool
+	everyAccount bool
 }
+
+var adviceSections = []string{spec.AdviceRightsizing, spec.AdviceChecks, spec.AdviceCommitments, spec.AdvicePlanner}
 
 // CollectAdvice reads the connection's recommendations, commitments and purchase options once.
 func CollectAdvice(ctx context.Context, connection spec.CloudConnection, options Options, now time.Time) AdviceResult {
+	return collectAdvice(ctx, connection, options, nil, now)
+}
+
+// RetryAdvice reads again only what an earlier refresh couldn't read.
+func RetryAdvice(
+	ctx context.Context, connection spec.CloudConnection, options Options, retry AdviceRetry, now time.Time,
+) AdviceResult {
+	return collectAdvice(ctx, connection, options, &retry, now)
+}
+
+func collectAdvice(
+	ctx context.Context, connection spec.CloudConnection, options Options, only *AdviceRetry, now time.Time,
+) AdviceResult {
 	options = options.prepared()
-	c := &adviceCollector{sections: map[string]spec.AdviceSection{}}
+	c := &adviceCollector{sections: map[string]spec.AdviceSection{}, only: only, unread: map[string]bool{}}
 	switch connection.Provider {
 	case spec.ProviderAWS:
 		collectAWSAdvice(ctx, connection, options, c)
@@ -68,7 +107,12 @@ func CollectAdvice(ctx context.Context, connection spec.CloudConnection, options
 		}
 	}
 	if ctx.Err() != nil {
+		c.everyAccount = true
 		for section := range c.sections {
+			// What was paid for tells itself when a call of it failed.
+			if c.charged(section) {
+				continue
+			}
 			c.section(section, spec.AdviceError, "the refresh ran out of time")
 		}
 	}
@@ -78,21 +122,65 @@ func CollectAdvice(ctx context.Context, connection spec.CloudConnection, options
 		sections = append(sections, section)
 	}
 	sort.Slice(sections, func(i, j int) bool { return sections[i].Section < sections[j].Section })
-	sort.Slice(c.options, func(i, j int) bool { return optionKey(c.options[i]) < optionKey(c.options[j]) })
-	return AdviceResult{
+	sort.SliceStable(c.options, func(i, j int) bool { return optionKey(c.options[i]) < optionKey(c.options[j]) })
+	result := AdviceResult{
 		Batch: spec.AdviceBatch{
 			ConnectionID: connection.ID, ConnectionName: connection.Name, Provider: connection.Provider,
 			GeneratedAt: now.UTC(), Sections: sections, Recommendations: recs, Commitments: c.commitments,
-			Coverage: c.coverage, Options: c.options,
+			Coverage: c.coverage, Options: c.options, Scoped: true, Read: c.read, Accounts: c.accounts,
 		},
 		Info: spec.AdviceScanInfo{Recommendations: len(recs), Commitments: len(c.commitments),
 			Options: len(c.options), Sections: sections},
 		Requests: c.requests,
+		Retry:    c.retry(),
 	}
+	if only != nil {
+		result.Batch.Sections, result.Batch.Retried, result.Batch.Accounts = nil, sections, nil
+	}
+	return result
+}
+
+// wants reports whether this refresh reads a section: a retry only reads those that failed.
+func (c *adviceCollector) wants(section string) bool {
+	return c.only == nil || slices.Contains(c.only.Sections, section)
+}
+
+// charged reports whether a section's calls were paid for.
+func (c *adviceCollector) charged(section string) bool {
+	return c.requests > 0 && (section == spec.AdviceCommitments || section == spec.AdvicePlanner)
+}
+
+// PaidPartRead reports whether every call that is charged was made and answered.
+func (r AdviceResult) PaidPartRead() bool {
+	return r.Requests > 0 && !slices.ContainsFunc(r.Info.Sections, func(section spec.AdviceSection) bool {
+		return section.State == spec.AdviceError &&
+			(section.Section == spec.AdviceCommitments || section.Section == spec.AdvicePlanner)
+	})
+}
+
+// retry is what to read again before the next weekly refresh.
+func (c *adviceCollector) retry() *AdviceRetry {
+	retry := &AdviceRetry{}
+	for _, name := range adviceSections {
+		section, read := c.sections[name]
+		if read && section.State != spec.AdviceOK && !c.charged(name) {
+			retry.Sections = append(retry.Sections, name)
+		}
+	}
+	if len(retry.Sections) == 0 {
+		return nil
+	}
+	if !c.everyAccount {
+		retry.Accounts = slices.Sorted(maps.Keys(c.unread))
+	}
+	return retry
 }
 
 // section records how a part of a section went; ok only where it hasn't gone worse elsewhere.
 func (c *adviceCollector) section(name, state, reason string) {
+	if !c.wants(name) {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	current, seen := c.sections[name]
@@ -100,6 +188,22 @@ func (c *adviceCollector) section(name, state, reason string) {
 		return
 	}
 	c.sections[name] = spec.AdviceSection{Section: name, State: state, Reason: clip(reason, 500)}
+}
+
+// failed is section for a part of one account that couldn't be read.
+func (c *adviceCollector) failed(account, name, state, reason string) {
+	c.section(name, state, reason)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.unread[account] = true
+}
+
+// readAll notes that a section read an account completely, or only these regions of it.
+func (c *adviceCollector) readAll(name, account string, regions []string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	slices.Sort(regions)
+	c.read = append(c.read, spec.AdviceRead{Section: name, Account: account, Regions: regions})
 }
 
 func (c *adviceCollector) addRecs(recs ...spec.CostRecommendation) {

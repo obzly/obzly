@@ -9,16 +9,30 @@ import (
 	"github.com/google/uuid"
 
 	"obzly/internal/cache"
+	"obzly/internal/features/cloudstaging"
 	projects_services "obzly/internal/features/projects/services"
 	users_models "obzly/internal/features/users/models"
 	"obzly/internal/util/leaderlock"
 )
 
-const maintenanceEvery = time.Hour
+const (
+	maintenanceEvery = time.Hour
+	// cleanEvery: how soon cost counted twice is removed.
+	cleanEvery = time.Minute
+)
 
 type Service struct {
 	log *slog.Logger
 	now func() time.Time
+
+	costBatches   *cloudstaging.Queue
+	adviceBatches *cloudstaging.Queue
+}
+
+func newService(log *slog.Logger, now func() time.Time) *Service {
+	s := &Service{log: log, now: now}
+	s.costBatches, s.adviceBatches = s.costQueue(), s.adviceQueue()
+	return s
 }
 
 // projectsFor is the projects user can read, narrowed to projectID when one is given.
@@ -43,33 +57,32 @@ func (s *Service) projectsFor(user *users_models.User, projectID string) ([]uuid
 	return ids, nil
 }
 
-// StartMaintenance drops the chunks of batches that never completed and measures realized
-// savings, once an hour across replicas (leader-locked), and starts the daily retention.
+// StartMaintenance finishes what probes sent and measures realized savings, across replicas
+// (leader-locked), and starts the daily retention.
 func (s *Service) StartMaintenance(ctx context.Context) {
 	startRetention(ctx)
-	go func() {
-		ticker := time.NewTicker(maintenanceEvery)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				_, err := leaderlock.RunAtMostEvery(ctx, cache.GetCache(), "cloud-cost-maintenance", maintenanceEvery,
-					2*maintenanceEvery, func(ctx context.Context) error {
-						now := s.now()
-						if err := dropStaleChunks(ctx, now); err != nil {
-							return err
-						}
-						if err := dropStaleAdvice(ctx, now); err != nil {
-							return err
-						}
-						return s.realizeSavings(ctx, now)
-					})
-				if err != nil {
-					s.log.Warn("Cloud cost maintenance failed", "error", err)
-				}
+	s.costBatches.StartSweep(ctx)
+	s.adviceBatches.StartSweep(ctx)
+	go s.every(ctx, "cloud-cost-retired", cleanEvery, s.cleanRetired)
+	go s.every(ctx, "cloud-cost-maintenance", maintenanceEvery, func(ctx context.Context) error {
+		if err := cloudstaging.ForgetApplied(ctx, s.now()); err != nil {
+			return err
+		}
+		return s.realizeSavings(ctx, s.now())
+	})
+}
+
+func (s *Service) every(ctx context.Context, name string, interval time.Duration, run func(context.Context) error) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if _, err := leaderlock.RunAtMostEvery(ctx, cache.GetCache(), name, interval, 2*interval, run); err != nil {
+				s.log.Warn("Cloud cost maintenance failed", "task", name, "error", err)
 			}
 		}
-	}()
+	}
 }

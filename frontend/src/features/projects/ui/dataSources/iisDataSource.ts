@@ -64,9 +64,9 @@ ${readerRetryYaml('    ')}
         drop_ratio: 1.0
       - type: severity_parser
         parse_from: attributes.sc_status
+        overwrite_text: true
         mapping:
-          info: 2xx
-          info2: 3xx
+          info: [2xx, 3xx]
           warn: 4xx
           error: 5xx
 

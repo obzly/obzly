@@ -305,3 +305,108 @@ func handleSettings(t *testing.T, db *sql.DB) (limit, threads string) {
 	).Scan(&limit, &threads))
 	return limit, threads
 }
+
+// DuckDB counts only part of the memory it takes from the OS, so what a process
+// holds outside Go is measured.
+func Test_NativeMemory_IsWhatTheProcessHoldsOutsideGo(t *testing.T) {
+	original := processStatusFile
+	t.Cleanup(func() { processStatusFile = original })
+	processStatusFile = filepath.Join(t.TempDir(), "status")
+	require.Zero(t, NativeMemory(), "unknown")
+
+	require.NoError(t, os.WriteFile(processStatusFile,
+		[]byte("VmRSS:\t104858000 kB\nRssAnon:\t104857600 kB\nRssFile:\t     400 kB\n"), 0o600))
+
+	native := NativeMemory()
+	require.Less(t, native, int64(100<<30))
+	require.Greater(t, native, int64(90<<30), "all but this test's Go heap")
+}
+
+// Opening any database turned the process-wide setting off again, and a worker
+// kept 300 to 700 MB of memory DuckDB had freed for minutes at a time.
+func Test_ReturnFreedMemory_AfterAnotherDatabaseOpened_FreedMemoryGoesBack(t *testing.T) {
+	if _, err := os.Stat(processStatusFile); err != nil {
+		t.Skip("needs /proc and DuckDB's Linux allocator")
+	}
+	require.NoError(t, ReturnFreedMemory())
+	db, err := sql.Open("duckdb", "")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	before := NativeMemory()
+	_, err = db.Exec("CREATE TABLE t AS SELECT md5(i::VARCHAR) || md5((i + 1)::VARCHAR) AS s FROM range(3000000) r(i)")
+	require.NoError(t, err)
+	_, err = db.Exec("DROP TABLE t")
+	require.NoError(t, err)
+
+	require.NoError(t, ReturnFreedMemory())
+
+	require.Eventually(t, func() bool { return NativeMemory() < before+100<<20 }, 15*time.Second, 200*time.Millisecond)
+}
+
+func Test_MaxRawBytesWithin_SmallPodsMergeLessAtOnce(t *testing.T) {
+	for container, want := range map[int64]int64{
+		1 << 30: 71_000_000, 2 << 30: 143_000_000, 3 << 30: 214_000_000, 5 << 30: 256 << 20, 16 << 30: 256 << 20,
+	} {
+		limit := ContainerShare(container, 1.0/5, 200_000_000, 1_000_000_000)
+		require.InDelta(t, want, maxRawBytesWithin(limit), 6_000_000, limit)
+	}
+}
+
+// Only the process's own memory was counted, though the kernel kills for the
+// container's. Page cache it can take back is none of it.
+func Test_ContainerMemoryUsed_CountsWhatTheKernelCannotTakeBack(t *testing.T) {
+	originalFiles, originalStatus := cgroupUsageFiles, processStatusFile
+	t.Cleanup(func() { cgroupUsageFiles, processStatusFile = originalFiles, originalStatus })
+	dir := t.TempDir()
+	write := func(name, content string) string {
+		path := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+		return path
+	}
+	processStatusFile = write("status", "RssAnon:\t  409600 kB\n") // 400 MiB
+	missing := cgroupUsage{used: filepath.Join(dir, "missing"), stat: filepath.Join(dir, "missing")}
+	v2, v1 := originalFiles[0], originalFiles[1]
+	v2.used, v2.stat = write("v2", "996147200\n"), // 950 MiB
+		write("v2.stat", "anon 1\nfile 1\nshmem 1\ninactive_file 209715200\nactive_file 104857600\n"+
+			"slab_reclaimable 52428800\nslab_unreclaimable 1\n")
+	v1.used, v1.stat = write("v1", "838860800\n"), // 800 MiB
+		write("v1.stat", "inactive_file 1\nactive_file 1\ntotal_inactive_file 104857600\ntotal_active_file 104857600\n")
+
+	for name, test := range map[string]struct {
+		files []cgroupUsage
+		want  int64
+	}{
+		"cgroup v2":          {[]cgroupUsage{v2, missing}, 600 << 20},
+		"cgroup v1":          {[]cgroupUsage{missing, v1}, 600 << 20},
+		"no cgroup files":    {[]cgroupUsage{missing, missing}, 400 << 20},
+		"no memory.stat":     {[]cgroupUsage{{used: v2.used, stat: missing.stat}}, 400 << 20},
+		"less than its own":  {[]cgroupUsage{{used: write("low", "1048576"), stat: v2.stat}}, 400 << 20},
+		"unreadable content": {[]cgroupUsage{{used: write("bad", "max"), stat: v2.stat}}, 400 << 20},
+	} {
+		cgroupUsageFiles = test.files
+		require.Equal(t, test.want, containerMemoryUsed(), name)
+	}
+}
+
+func Test_MemoryBusy_ContainerNearItsLimit_CountsMoreThanTheProcess(t *testing.T) {
+	originalFiles, originalStatus, originalLimits := cgroupUsageFiles, processStatusFile, cgroupLimitFiles
+	originalMerge, originalMemInfo := compactorMemoryLimit, memInfoFile
+	t.Cleanup(func() {
+		cgroupUsageFiles, processStatusFile, cgroupLimitFiles = originalFiles, originalStatus, originalLimits
+		compactorMemoryLimit, memInfoFile = originalMerge, originalMemInfo
+	})
+	dir := t.TempDir()
+	file := func(name, content string) string {
+		path := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+		return path
+	}
+	cgroupLimitFiles, compactorMemoryLimit = []string{file("limit", "1073741824")}, "214MB"
+	memInfoFile = filepath.Join(dir, "missing")
+	processStatusFile = file("status", "RssAnon:\t  634766 kB\n") // 650 MB, as before a kill
+	cgroupUsageFiles = nil
+	require.False(t, memoryBusy())
+
+	cgroupUsageFiles = []cgroupUsage{{used: file("used", "700000000"), stat: file("stat", "")}}
+	require.True(t, memoryBusy())
+}

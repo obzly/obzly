@@ -3,9 +3,11 @@ package synthetics_test
 import (
 	"encoding/json"
 	"net/http"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
 	"obzly/internal/features/synthetics"
@@ -128,4 +130,95 @@ func Test_CloudConnection_AWSExportBucketWithoutPrefix_ReturnsBadRequest(t *test
 	require.Nil(t, created.Cost.Export, "no bucket, no export: the API needs no prefix")
 	test_utils.MakeDeleteRequest(t, router, "/api/v1/cloud-connections/"+created.ID.String(), bearer(admin),
 		http.StatusOK)
+}
+
+func Test_CloudConnection_ThatStopsReadingCost_IsReportedToItsProbeGroup_UntilItReadsAgain(t *testing.T) {
+	router, admin, _ := setup(t)
+	first := createDestination(t, router, admin, "cloud")
+	second := createDestination(t, router, admin, "cloud-emea")
+	probe := createProbe(t, router, admin, "probe-emea-01", "aws-eu-west-1")
+	other := createProbe(t, router, admin, "probe-emea-02", "aws-eu-west-2")
+	retired := func(token string) []spec.RetiredCost {
+		response := probeRequest(t, router, token, "GET", "/api/v1/synthetics/probe/config", nil, nil, http.StatusOK)
+		var config spec.ProbeConfig
+		require.NoError(t, json.Unmarshal(response.Body, &config))
+		for _, item := range config.RetiredCost {
+			require.True(t, slices.ContainsFunc(config.Destinations, func(d spec.Destination) bool {
+				return d.ID == item.DestinationID
+			}), "the probe needs the destination's key")
+		}
+		return config.RetiredCost
+	}
+	request := awsRequest(probe.Probe.ID, first.ID)
+	request.Name, request.ScanTypes = "Contoso-Shared", []string{spec.UseInventory, spec.UseCost}
+	request.Cost = &spec.CostSettings{Source: spec.CostSourceAPI}
+	var view synthetics.CloudConnectionView
+	test_utils.MakePostRequestAndUnmarshal(t, router, "/api/v1/cloud-connections", bearer(admin), request,
+		http.StatusOK, &view)
+	path := "/api/v1/cloud-connections/" + view.ID.String()
+	update := func(change func(*synthetics.CloudConnectionRequest)) {
+		change(&request)
+		request.Version = view.Version
+		test_utils.MakePutRequestAndUnmarshal(t, router, path, bearer(admin), request, http.StatusOK, &view)
+	}
+	require.Empty(t, retired(probe.Token))
+
+	update(func(r *synthetics.CloudConnectionRequest) { r.Name = "Contoso-Core" })
+	require.Empty(t, retired(probe.Token), "a rename stops nothing")
+
+	update(func(r *synthetics.CloudConnectionRequest) { r.DestinationID = second.ID })
+	require.Equal(t, []spec.RetiredCost{{ConnectionID: view.ID.String(), DestinationID: first.ID.String()}},
+		retired(probe.Token))
+	require.Empty(t, retired(other.Token), "one group tells the Site")
+
+	update(func(r *synthetics.CloudConnectionRequest) { r.DestinationID = first.ID })
+	require.Equal(t, []spec.RetiredCost{{ConnectionID: view.ID.String(), DestinationID: second.ID.String()}},
+		retired(probe.Token), "it reads into the first again")
+
+	update(func(r *synthetics.CloudConnectionRequest) { r.ScanTypes, r.Cost = []string{spec.UseInventory}, nil })
+	require.Len(t, retired(probe.Token), 2)
+
+	update(func(r *synthetics.CloudConnectionRequest) {
+		r.ScanTypes, r.Cost = []string{spec.UseInventory, spec.UseCost}, &spec.CostSettings{Source: spec.CostSourceAPI}
+	})
+	require.Len(t, retired(probe.Token), 1)
+	test_utils.MakeDeleteRequest(t, router, path, bearer(admin), http.StatusOK)
+	require.Len(t, retired(probe.Token), 2)
+}
+
+func Test_CloudConnection_MovedToAnotherDestinationOfTheSameProject_KeepsItsCost(t *testing.T) {
+	router, admin, _ := setup(t)
+	project := uuid.NewString()
+	destination := func(name, project string) synthetics.Destination {
+		var created synthetics.Destination
+		test_utils.MakePostRequestAndUnmarshal(t, router, "/api/v1/synthetics/destinations", bearer(admin),
+			synthetics.DestinationRequest{Name: name, SiteID: "site-a", ProjectID: project,
+				OTLPURL: "https://site-a.example.com", APIKey: "lb_destination_key_1234"}, // gitleaks:allow (test fixture)
+			http.StatusOK, &created)
+		return created
+	}
+	before, after := destination("old key", project), destination("new key", project)
+	unknown, elsewhere := destination("no project noted", ""), destination("other project", uuid.NewString())
+	probe := createProbe(t, router, admin, "probe-emea-01", "aws-eu-west-1")
+	request := awsRequest(probe.Probe.ID, before.ID)
+	request.ScanTypes = []string{spec.UseInventory, spec.UseCost}
+	request.Cost = &spec.CostSettings{Source: spec.CostSourceAPI}
+	var view synthetics.CloudConnectionView
+	test_utils.MakePostRequestAndUnmarshal(t, router, "/api/v1/cloud-connections", bearer(admin), request,
+		http.StatusOK, &view)
+	path := "/api/v1/cloud-connections/" + view.ID.String()
+	retiredAfterMove := func(to synthetics.Destination) []spec.RetiredCost {
+		t.Helper()
+		request.Version, request.DestinationID = view.Version, to.ID
+		test_utils.MakePutRequestAndUnmarshal(t, router, path, bearer(admin), request, http.StatusOK, &view)
+		response := probeRequest(t, router, probe.Token, "GET", "/api/v1/synthetics/probe/config", nil, nil,
+			http.StatusOK)
+		var config spec.ProbeConfig
+		require.NoError(t, json.Unmarshal(response.Body, &config))
+		return config.RetiredCost
+	}
+
+	require.Empty(t, retiredAfterMove(after), "the same project still gets its cost")
+	require.Empty(t, retiredAfterMove(unknown), "may be the same project")
+	require.Len(t, retiredAfterMove(elsewhere), 2, "both destinations of the project it left")
 }

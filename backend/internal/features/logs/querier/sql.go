@@ -102,6 +102,8 @@ func (q *LogQuerier) ExecuteSQLQueryContext(
 	if err != nil {
 		return nil, fmt.Errorf("invalid query: %w", err)
 	}
+	// Only now: it binds the statement, which must name no other table function.
+	statement = ComparableClock(q.db, statement, bindsWithAllColumns)
 
 	from, to := resolveTimeRange(request.TimeRange)
 	// A query job's table may take all of its time.
@@ -637,11 +639,40 @@ func (q *LogQuerier) prepareLogsTable(
 		}
 	}
 
+	if err := pinClock(ctx, sandboxDB); err != nil {
+		return false, err
+	}
 	if err := segments.LockSandbox(ctx, sandboxDB); err != nil {
 		return false, err
 	}
 
 	return streamed, nil
+}
+
+// pinClock makes the current time in an alert rule's SQL the time the rule is
+// about (segments.TailRead). "logs" ends there, which can be a while ago: "the
+// last minute" by the clock would hold no rows of a busy project.
+func pinClock(ctx context.Context, sandboxDB *sql.DB) error {
+	read := segments.TailReadOf(ctx)
+	if read == nil {
+		return nil
+	}
+	now := "TIMESTAMPTZ '" + read.At.UTC().Format("2006-01-02 15:04:05.000000") + "+00'"
+	// current_timestamp, localtime and the like are other names of these.
+	for _, clock := range []struct{ functions, value string }{
+		{"now get_current_timestamp transaction_timestamp", now},
+		{"today current_date", "CAST(" + now + " AS DATE)"},
+		{"current_localtimestamp", "CAST(" + now + " AS TIMESTAMP)"},
+		{"current_localtime", "CAST(CAST(" + now + " AS TIMESTAMP) AS TIME)"},
+		{"get_current_time", "CAST(" + now + " AS TIMETZ)"},
+	} {
+		for _, function := range strings.Fields(clock.functions) {
+			if _, err := sandboxDB.ExecContext(ctx, "CREATE TEMP MACRO "+function+"() AS "+clock.value); err != nil {
+				return fmt.Errorf("failed to set the query's time: %w", err)
+			}
+		}
+	}
+	return nil
 }
 
 // tableLowerBound is the least a "logs" table of columns takes for the rows

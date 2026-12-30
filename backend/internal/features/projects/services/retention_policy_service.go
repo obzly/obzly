@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -32,6 +35,11 @@ const (
 	// keep everything) and is retried after logRulesRetry.
 	logRulesTimeout = 3 * time.Second
 	logRulesRetry   = 10 * time.Second
+	// sampleStatsWindow: how far back sampling counts are summed.
+	sampleStatsWindow = 24 * time.Hour
+	// maxAuditedRules, maxAuditedPattern keep an audit entry readable.
+	maxAuditedRules   = 20
+	maxAuditedPattern = 120
 )
 
 // RetentionPolicyService manages per-signal retention and sampling.
@@ -39,6 +47,7 @@ type RetentionPolicyService struct {
 	projectService  *ProjectService
 	repository      *projects_repositories.RetentionPolicyRepository
 	auditLogService *audit_logs.AuditLogService
+	logger          *slog.Logger
 	logRules        sync.Map // uuid.UUID -> cachedLogRules
 	logRulesReads   singleflight.Group
 }
@@ -66,9 +75,42 @@ func (s *RetentionPolicyService) GetRetentionPolicies(
 	}
 	policies := make([]projects_models.RetentionPolicy, 0, len(projects_models.Signals))
 	for _, signal := range projects_models.Signals {
-		policies = append(policies, bySignal[signal])
+		policy := bySignal[signal]
+		if len(policy.SampleRules) > 0 {
+			policy.SampleStats = s.sampleStats(projectID, policy.SampleRules)
+		}
+		policies = append(policies, policy)
 	}
 	return policies, nil
+}
+
+// sampleStats is what each of rules did in the last 24 hours, for those that
+// matched any log; none when the counts can't be read, which must not keep
+// anyone from the policies.
+func (s *RetentionPolicyService) sampleStats(
+	projectID uuid.UUID, rules projects_models.LogSampleRules,
+) []projects_models.LogSampleStats {
+	counts, err := s.repository.LogSampleCounts(projectID, time.Now().UTC().Add(-sampleStatsWindow).Truncate(time.Hour))
+	if err != nil {
+		s.logger.Warn("Failed to read log sampling counts",
+			slog.String("projectId", projectID.String()), slog.String("error", err.Error()))
+		return nil
+	}
+	byKey := make(map[string]projects_repositories.LogSampleCounts, len(counts))
+	for _, count := range counts {
+		byKey[count.RuleKey] = count
+	}
+	stats := []projects_models.LogSampleStats{}
+	for _, rule := range rules {
+		if count, ok := byKey[rule.Key()]; ok {
+			delete(byKey, rule.Key()) // a second rule for the same logs never matches
+			stats = append(stats, projects_models.LogSampleStats{
+				Service: rule.Service, Level: rule.Level, Pattern: rule.Pattern, Matched: count.Matched,
+				Removed: count.Removed, OlderPattern: count.OlderPattern, LastMatchedAt: count.LastAt.UTC(),
+			})
+		}
+	}
+	return stats
 }
 
 // SetRetentionPolicies replaces the given signals' policies; project
@@ -99,13 +141,21 @@ func (s *RetentionPolicyService) SetRetentionPolicies(
 		seen[policies[i].Signal] = true
 		signals = append(signals, policies[i].Signal)
 	}
+	before, err := s.PoliciesFor(projectID)
+	if err != nil {
+		return nil, err
+	}
 	if err := s.repository.Upsert(policies); err != nil {
 		return nil, fmt.Errorf("failed to save retention policies: %w", err)
 	}
 	s.logRules.Delete(projectID)
-	s.auditLogService.WriteAuditLog(
-		"Retention policies updated: "+strings.Join(signals, ", "), &user.ID, &projectID,
-	)
+	message := "Retention policies updated: " + strings.Join(signals, ", ")
+	for _, policy := range policies {
+		if policy.Signal == projects_models.SignalLogs {
+			message += describeRuleChanges(before[policy.Signal].SampleRules, policy.SampleRules)
+		}
+	}
+	s.auditLogService.WriteAuditLog(message, &user.ID, &projectID)
 	return s.GetRetentionPolicies(projectID, user)
 }
 
@@ -187,4 +237,85 @@ func withDefaults(
 		bySignal[policy.Signal] = policy
 	}
 	return bySignal
+}
+
+// describeRuleChanges says which log sampling rules a save added, removed or
+// changed ("" for none): what a rule dropped can't be brought back, so the
+// audit log must tell who set it.
+func describeRuleChanges(before, after projects_models.LogSampleRules) string {
+	first := func(rules projects_models.LogSampleRules) map[string]projects_models.LogSampleRule {
+		byKey := make(map[string]projects_models.LogSampleRule, len(rules))
+		for _, rule := range rules {
+			if _, ok := byKey[rule.Key()]; !ok {
+				byKey[rule.Key()] = rule
+			}
+		}
+		return byKey
+	}
+	old, current := first(before), first(after)
+	var changes []string
+	var keptBefore, keptAfter []string
+	for _, rule := range after {
+		key := rule.Key()
+		if _, ok := current[key]; !ok {
+			continue
+		}
+		delete(current, key)
+		previous, existed := old[key]
+		switch {
+		case !existed:
+			changes = append(changes, "added rule "+describeRule(rule)+" (keep "+percent(rule.Rate)+")")
+		case previous.Rate != rule.Rate:
+			changes = append(changes, "changed rule "+describeRule(rule)+" (keep "+percent(previous.Rate)+
+				" to "+percent(rule.Rate)+")")
+		}
+		if existed {
+			keptAfter = append(keptAfter, key)
+		}
+	}
+	remaining := first(after)
+	for _, rule := range before {
+		key := rule.Key()
+		if _, ok := old[key]; !ok {
+			continue
+		}
+		delete(old, key)
+		if _, ok := remaining[key]; ok {
+			keptBefore = append(keptBefore, key)
+			continue
+		}
+		changes = append(changes, "removed rule "+describeRule(rule)+" (kept "+percent(rule.Rate)+")")
+	}
+	if !slices.Equal(keptBefore, keptAfter) {
+		changes = append(changes, "changed the order of the rules")
+	}
+	if len(changes) == 0 {
+		return ""
+	}
+	if more := len(changes) - maxAuditedRules; more > 0 {
+		changes = append(changes[:maxAuditedRules], fmt.Sprintf("and %d more", more))
+	}
+	return "; " + strings.Join(changes, "; ")
+}
+
+func describeRule(rule projects_models.LogSampleRule) string {
+	parts := []string{"any service", "any level"}
+	if rule.Service != "" {
+		parts[0] = "service " + strconv.Quote(rule.Service)
+	}
+	if rule.Level != "" {
+		parts[1] = "level " + rule.Level
+	}
+	if rule.Pattern != "" {
+		text := []rune(rule.PatternText)
+		if len(text) > maxAuditedPattern {
+			text = append(text[:maxAuditedPattern], '…')
+		}
+		parts = append(parts, "pattern "+rule.Pattern+" "+strconv.Quote(string(text)))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func percent(rate float64) string {
+	return strconv.FormatFloat(rate*100, 'g', 6, 64) + "%"
 }

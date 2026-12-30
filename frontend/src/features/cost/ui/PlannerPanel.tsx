@@ -1,6 +1,8 @@
 // The commitment planner: the providers' own purchase recommendations, 1 or 3 years by payment,
-// for one look-back. Rightsize first shrinks each plan by the open rightsizing savings on the usage
-// it covers, so the plan and the rightsizing list never count the same saving twice.
+// for one look-back. Rightsize first shrinks a Savings Plan by the open and planned rightsizing
+// savings on the usage it covers, so the plan and the rightsizing list never count the same saving
+// twice. A reservation is a number of machines of one size: it can't be shrunk, only read again
+// afterwards.
 import { Button, Empty, Modal, Segmented, Select, Switch, Tag, Tooltip } from 'antd';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 
@@ -18,6 +20,7 @@ import {
   TYPE_SHORT,
   defaultOption,
   howToBuy,
+  openChangesText,
   optionAt,
   paybackText,
 } from '../lib/advice';
@@ -118,7 +121,7 @@ export const PlannerPanel = ({
           onChange={(value) => onLookback(value as number)}
           options={[7, 30, 60].map((days) => ({ value: days, label: `${days} days` }))}
         />
-        <Tooltip title="Shrinks each plan by the open rightsizing and idle savings on the usage it covers, so they're never counted twice">
+        <Tooltip title="Shrinks Savings Plans by the open and planned rightsizing and idle savings on the usage they cover, so they're never counted twice. Reservations are for a machine size, so they stay as recommended">
           <label className="flex cursor-pointer items-center gap-2 text-sm text-gray-700 dark:text-gray-200">
             <Switch size="small" checked={rightsizingFirst} onChange={onRightsizingFirst} />
             Rightsize first
@@ -129,12 +132,18 @@ export const PlannerPanel = ({
         <>
           <p className="mt-0 mb-3 text-xs text-gray-500 dark:text-gray-400">
             {TYPE_FLEXIBILITY[plan.type]}
-            {rightsizingFirst && plan.rightsizingMonthly > 0 && (
+            {rightsizingFirst && plan.rightsizingMonthly > 0 && plan.factor < 1 && (
               <>
                 {' '}
-                Reduced by {money(plan.rightsizingMonthly)}/month of open rightsizing (
+                Reduced by {money(plan.rightsizingMonthly)}/month of open and planned rightsizing (
                 {Math.round((1 - plan.factor) * 100)}% of the eligible usage).
               </>
+            )}
+            {rightsizingFirst && plan.factor >= 1 && !!plan.openChanges && (
+              <b className="font-medium text-amber-700 dark:text-amber-400">
+                {' '}
+                {openChangesText(plan.openChanges)}
+              </b>
             )}
           </p>
           <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
@@ -192,6 +201,12 @@ export const PlannerPanel = ({
                     {option.averageUtilization > 0 &&
                       ` Expected use: ${option.averageUtilization.toFixed(0)}%.`}
                   </span>
+                  {option.reason && <span className="text-xs">{option.reason}.</span>}
+                  {plan.type === 'azure_reservation' && option.upfront > 0 && (
+                    <span className="text-xs">
+                      The upfront amount is an estimate: it includes usage left on demand.
+                    </span>
+                  )}
                   <span>
                     <Button size="small" onClick={() => setBuying(true)}>
                       How to buy

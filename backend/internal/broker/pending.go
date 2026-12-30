@@ -30,8 +30,8 @@ type PendingMessage struct {
 	// Subject names the lane shard the batch went to.
 	Subject string
 	Data    []byte
-	// storedAt is when the brokers stored it.
-	storedAt time.Time
+	// StoredAt is when the brokers stored it.
+	StoredAt time.Time
 }
 
 type directGetRequest struct {
@@ -59,23 +59,27 @@ func (c *Client) PendingIngest(
 	return c.PendingIngestRange(ctx, signal, projectID, 1, 0, maxBytes)
 }
 
-// FirstPendingSeqs is, per subject, the sequence of its oldest pending
-// batch; a subject with none pending is left out. A shard's batches are
-// acked oldest first, so everything of a subject below its sequence is
-// written.
-func (c *Client) FirstPendingSeqs(ctx context.Context, signal string, subjects []string) (map[string]uint64, error) {
+// FirstPending is, per subject, its oldest pending batch (without its Data); a
+// subject with none pending is left out. A shard's batches are acked oldest
+// first, so everything of a subject below its sequence is written.
+func (c *Client) FirstPending(
+	ctx context.Context,
+	signal string,
+	subjects []string,
+) (map[string]PendingMessage, error) {
 	stream, err := streamFor(signal)
 	if err != nil {
 		return nil, err
 	}
-	firsts := map[string]uint64{}
+	firsts := map[string]PendingMessage{}
 	for _, subject := range subjects {
 		batch, _, err := c.directGetBatch(ctx, stream, subject, 1, 0, 1, readMaxBytes)
 		if err != nil {
 			return nil, err
 		}
 		if len(batch) > 0 {
-			firsts[subject] = batch[0].Seq
+			batch[0].Data = nil
+			firsts[subject] = batch[0]
 		}
 	}
 	return firsts, nil
@@ -102,10 +106,10 @@ func (c *Client) OldestPending(
 		// The replica that answered may not have the batch yet.
 		return c.oldestOnLeader(ctx, stream, subject)
 	}
-	if batch[0].storedAt.IsZero() {
+	if batch[0].StoredAt.IsZero() {
 		return time.Time{}, false, fmt.Errorf("direct get on %s: no storage time", stream)
 	}
-	return batch[0].storedAt, true, nil
+	return batch[0].StoredAt, true, nil
 }
 
 // PendingIngestRange is PendingIngest for sequences fromSeq..upToSeq
@@ -209,10 +213,10 @@ func (c *Client) directGetBatch(
 		if err != nil {
 			return nil, false, fmt.Errorf("direct get on %s: bad sequence header: %w", stream, err)
 		}
-		// Only OldestPending needs the time, and it checks.
+		// Zero when missing: OldestPending checks.
 		storedAt, _ := time.Parse(time.RFC3339Nano, msg.Header.Get(nats.JSTimeStamp))
 		batch = append(batch, PendingMessage{
-			Seq: msgSeq, Subject: msg.Header.Get(nats.JSSubject), Data: msg.Data, storedAt: storedAt,
+			Seq: msgSeq, Subject: msg.Header.Get(nats.JSSubject), Data: msg.Data, StoredAt: storedAt,
 		})
 	}
 }

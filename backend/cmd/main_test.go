@@ -255,6 +255,25 @@ func Test_ReplicaGoMemoryLimit_FollowsDuckDBUnlessGOMEMLIMITIsSet(t *testing.T) 
 	assert.Zero(t, replicaGoMemoryLimit(0, 1<<30, false))
 }
 
+// A 3 GiB worker reading a deep backlog was OOM-killed when merges started
+// beside a Go heap grown to twice the held batches.
+func Test_WorkerGoMemoryLimit_LeavesRoomForMergesAndTheHeldBatches(t *testing.T) {
+	for _, gib := range []int64{1, 2, 3, 4, 8, 16} {
+		container := gib << 30
+		buffered := ingestBufferBudget(0, container)
+		merge := segments.MemoryLimitBytes(segments.ContainerShare(container, 1.0/5, 200_000_000, 1_000_000_000))
+
+		limit := workerGoMemoryLimit(container, 0, buffered)
+
+		assert.Less(t, limit+merge*4/3, container*8/10, "%d GiB: a merge fits beside Go", gib)
+		assert.GreaterOrEqual(t, limit, 3*buffered, "%d GiB: decoded batches take twice their bytes", gib)
+	}
+	const gib = int64(1 << 30)
+	assert.Equal(t, 4*gib*9/10-3*gib/2-gib, workerGoMemoryLimit(4*gib, 5*gib/2, gib/2), "DuckDB busy")
+	assert.Equal(t, gib, workerGoMemoryLimit(4*gib, 4*gib, gib/2), "never under a quarter")
+	assert.Equal(t, 3*gib, workerGoMemoryLimit(4*gib, 0, gib), "a larger INGEST_BUFFER_MAX_BYTES keeps its room")
+}
+
 // UI files were gzipped again on every request; the build's .br and .gz
 // copies are sent as they are, never compressed twice.
 func Test_FrontendFallback_PrecompressedCopies_AreSentForTheAcceptedEncoding(t *testing.T) {

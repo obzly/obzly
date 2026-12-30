@@ -2,8 +2,11 @@ package discovery
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
+	"maps"
 	"math/big"
 	"path"
 	"slices"
@@ -17,24 +20,62 @@ import (
 // Cost reading (docs/CLOUD_COST_POSTURE.md "Cost"): a connection's FOCUS export and its billing
 // API, aggregated to daily rows in millionths of the currency, sent to a Site in batches.
 
-// CostState is what the probe keeps between one connection's cost refreshes.
+// costStateVersion changes when what was read before must be read once more: 2 since v1.3.11, whose
+// fixes only reach stored days that are read again.
+const costStateVersion = 2
+
+// CostState is what the probe keeps between one connection's cost refreshes, on its Site and on its
+// own disk.
 type CostState struct {
+	Version int `json:"version,omitempty"`
+	// Tags are the tracked tags the export was read with.
+	Tags []string `json:"tags,omitempty"`
 	// Periods: per billing period (YYYY-MM), a fingerprint of the export files last sent.
 	Periods map[string]string `json:"periods,omitempty"`
-	// ExportThrough: the last day the export had cost for (YYYY-MM-DD).
+	// ExportFrom and ExportThrough: the first and last day the export had cost for (YYYY-MM-DD).
+	ExportFrom    string `json:"exportFrom,omitempty"`
 	ExportThrough string `json:"exportThrough,omitempty"`
 	// APIBackfilled: the billing API's first, longer read has been sent.
 	APIBackfilled bool `json:"apiBackfilled,omitempty"`
+	// APIThrough: the last day read from the billing API and sent.
+	APIThrough string `json:"apiThrough,omitempty"`
+	// APICheckedOn: the day the open months were last read again (once a day).
+	APICheckedOn string `json:"apiCheckedOn,omitempty"`
+	// ClosedMonth: the last month (YYYY-MM) the provider has closed.
+	ClosedMonth string `json:"closedMonth,omitempty"`
 	// AdviceAt: when recommendations were last read and sent (weekly).
 	AdviceAt time.Time `json:"adviceAt,omitzero"`
+	// AdviceRetry: what that refresh couldn't read, to read again with the next cost refresh.
+	AdviceRetry *AdviceRetry `json:"adviceRetry,omitempty"`
 }
 
-// CostDelivery is one batch to send; once sent, Period's Fingerprint (export) or the API
-// backfill is recorded in the state.
+// Prepared is the state to refresh from with these tracked tags, and whether something must be read
+// again: everything after a version that read it differently, the export after a change of tags.
+func (s CostState) Prepared(trackedTags []string) (CostState, bool) {
+	if s.Version != costStateVersion {
+		return CostState{Version: costStateVersion, Tags: trackedTags, AdviceAt: s.AdviceAt,
+			AdviceRetry: s.AdviceRetry}, true
+	}
+	s.Periods = maps.Clone(s.Periods)
+	if slices.Equal(s.Tags, trackedTags) {
+		return s, false
+	}
+	s.Tags, s.Periods = trackedTags, nil
+	return s, true
+}
+
+// CostDelivery is one batch to send; once the Site has it, Record notes that in the state.
 type CostDelivery struct {
 	Batch       spec.CostBatch
 	Period      string
 	Fingerprint string
+	record      func(state *CostState)
+}
+
+func (d CostDelivery) Record(state *CostState) {
+	if d.record != nil {
+		d.record(state)
+	}
 }
 
 // CostResult is one refresh: what to send, and the report for the control plane.
@@ -45,14 +86,17 @@ type CostResult struct {
 }
 
 const (
-	// costAPIBackfillDays: the billing API's first read; later reads redo only
-	// costAPIRecentDays, where the provider still changes figures.
+	// costAPIBackfillDays: the billing API's first read; later reads redo
+	// costAPIRecentDays, and once a day the months the provider hasn't closed.
 	costAPIBackfillDays = 90
 	costAPIRecentDays   = 5
 	// costMaxPeriods: export billing periods read on the first refresh.
 	costMaxPeriods = 13
 	// costEstimatedDays: the last days of cost the provider hasn't finalised.
 	costEstimatedDays = 2
+	// monthOpenDays: exports and Azure's API don't say when a month is closed; that is done within the
+	// first days of the next one.
+	monthOpenDays = 5
 	// costMaxFileBytes bounds one export file the probe reads.
 	costMaxFileBytes = 2 << 30
 	dayLayout        = "2006-01-02"
@@ -170,17 +214,28 @@ func collectCost(
 ) CostResult {
 	today := utcDay(now)
 	result := CostResult{ExportThrough: state.ExportThrough}
-	batch := func(source string, from, to time.Time, rows []spec.CostRow) spec.CostBatch {
+	settled := today.AddDate(0, 0, -costEstimatedDays-1).Format(dayLayout)
+	exportSettled := settled
+	if today.Day() <= monthOpenDays {
+		exportSettled = min(settled, thisMonth(today).AddDate(0, -1, -1).Format(dayLayout))
+	}
+	batch := func(source, from, to, finalThrough string, rows []spec.CostRow) spec.CostBatch {
+		info.Rows += len(rows)
 		return spec.CostBatch{
 			ConnectionID: connection.ID, ConnectionName: connection.Name, Provider: connection.Provider,
-			Source: source, From: from.Format(dayLayout), To: to.Format(dayLayout), Rows: rows,
-			FinalThrough: today.AddDate(0, 0, -costEstimatedDays-1).Format(dayLayout),
+			Source: source, From: from, To: to, Rows: rows, FinalThrough: finalThrough,
 		}
 	}
+	exportFrom, clearedFrom := state.ExportFrom, ""
 	if settings.Source != spec.CostSourceAPI && settings.Export != nil {
 		info.Source = spec.CostSourceExport
+		otherAccounts := map[string]bool{}
 		for _, period := range exportPeriods(ctx, reader, settings.Export, state, today, info) {
 			aggregator := newCostAggregator(settings.TrackedTags, connection.Provider)
+			if connection.Provider == spec.ProviderAWS && settings.Scope != spec.CostScopeBilling {
+				// A payer's export holds every member account.
+				aggregator.onlyAccount, aggregator.otherAccounts = reader.billingAccount(), otherAccounts
+			}
 			ok := true
 			for _, file := range period.files {
 				if err := readExportFile(ctx, reader, settings.Export, file, aggregator); err != nil {
@@ -192,52 +247,75 @@ func collectCost(
 			if !ok {
 				continue
 			}
-			from, to := periodBounds(period.name, today)
+			start, end := periodBounds(period.name, today)
+			from, to := start.Format(dayLayout), end.Format(dayLayout)
+			firstDay := aggregator.firstDay(from, to)
+			if period.oldest && firstDay != "" {
+				// The days before an export's first one are the billing API's.
+				from = firstDay
+			}
+			aggregator.moveInto(from, to, info)
 			rows := aggregator.rows(today)
+			if len(rows) == 0 && len(otherAccounts) == 0 && state.Periods[period.name] == "" {
+				// No cost yet, and none sent before that must go.
+				continue
+			}
+			through := lastDay(rows)
 			result.Deliveries = append(result.Deliveries, CostDelivery{
-				Batch: batch(
-					spec.CostSourceExport,
-					from,
-					to,
-					rows,
-				),
-				Period:      period.name,
-				Fingerprint: period.fingerprint,
+				Batch:  batch(spec.CostSourceExport, from, to, exportSettled, rows),
+				Period: period.name, Fingerprint: period.fingerprint,
+				record: func(state *CostState) {
+					if state.Periods == nil {
+						state.Periods = map[string]string{}
+					}
+					state.Periods[period.name] = period.fingerprint
+					state.ExportThrough = max(state.ExportThrough, through)
+					state.ExportFrom = earliest(state.ExportFrom, firstDay)
+				},
 			})
-			info.Rows += len(rows)
-			if last := lastDay(rows); last > result.ExportThrough {
-				result.ExportThrough = last
-			}
+			result.ExportThrough = max(result.ExportThrough, through)
+			exportFrom, clearedFrom = earliest(exportFrom, firstDay), earliest(clearedFrom, from)
 		}
+		info.OtherAccounts = len(otherAccounts)
 	}
-	// The billing API covers what the export doesn't: everything for api, the days after the
-	// export's last for auto (all of them until its first file lands).
-	yesterday := today.AddDate(0, 0, -1).Format(dayLayout)
-	if settings.Source == spec.CostSourceAPI ||
-		(settings.Source == spec.CostSourceAuto && result.ExportThrough < yesterday) {
-		days := costAPIRecentDays
-		if !state.APIBackfilled {
-			days = costAPIBackfillDays
-		}
-		from := today.AddDate(0, 0, -days)
-		if settings.Source == spec.CostSourceAuto && result.ExportThrough != "" {
-			if through, err := time.Parse(dayLayout, result.ExportThrough); err == nil && !through.Before(from) {
-				from = through.AddDate(0, 0, 1)
+	if settings.Source != spec.CostSourceExport {
+		plan := planAPI(state, connection.Provider, settings.Source == spec.CostSourceAuto, today, exportFrom,
+			result.ExportThrough, clearedFrom)
+		var deliveries []CostDelivery
+		firstEstimated, complete := "", true
+		for _, days := range plan.reads {
+			aggregator := newCostAggregator(settings.TrackedTags, connection.Provider)
+			if err := reader.api(ctx, days.from, days.to, aggregator); err != nil {
+				complete = false
+				continue
 			}
-		}
-		aggregator := newCostAggregator(settings.TrackedTags, connection.Provider)
-		if err := reader.api(ctx, from, today, aggregator); err == nil {
+			firstEstimated = earliest(firstEstimated, aggregator.estimatedFrom)
 			rows := aggregator.rows(today)
-			result.Deliveries = append(
-				result.Deliveries,
-				CostDelivery{Batch: batch(spec.CostSourceAPI, from, today, rows)},
-			)
-			info.Rows += len(rows)
+			from, to := days.from.Format(dayLayout), days.to.Format(dayLayout)
+			deliveries = append(deliveries, CostDelivery{
+				Batch:  batch(spec.CostSourceAPI, from, to, "", rows),
+				record: func(state *CostState) { state.APIThrough = max(state.APIThrough, to) },
+			})
 			if info.Source == "" || len(rows) > 0 {
 				info.Source = spec.CostSourceAPI
 			}
-			info.From, info.To = from.Format(dayLayout), today.Format(dayLayout)
+			info.From, info.To = earliest(info.From, from), max(info.To, to)
 		}
+		if complete && plan.openMonths && len(deliveries) > 0 {
+			final, closed := plan.settle(connection.Provider, today, firstEstimated, settled)
+			info.FinalThrough = final
+			for i := range deliveries {
+				deliveries[i].Batch.FinalThrough = final
+			}
+			last := &deliveries[len(deliveries)-1]
+			through := last.record
+			last.record = func(state *CostState) {
+				through(state)
+				state.APIBackfilled, state.APICheckedOn = true, today.Format(dayLayout)
+				state.ClosedMonth = max(state.ClosedMonth, closed)
+			}
+		}
+		result.Deliveries = append(result.Deliveries, deliveries...)
 	}
 	forecast, err := reader.forecast(ctx, today)
 	if err == nil && len(forecast) > 0 {
@@ -256,13 +334,127 @@ func collectCost(
 		last.Forecast = forecast
 	}
 	if result.ExportThrough != "" {
-		info.FinalThrough = min(result.ExportThrough, today.AddDate(0, 0, -costEstimatedDays-1).Format(dayLayout))
+		info.FinalThrough = min(result.ExportThrough, exportSettled)
 	}
 	return result
 }
 
+// apiPlan is which days a refresh reads from the billing API. openMonths: they include every day the
+// provider may still change.
+type apiPlan struct {
+	reads      []apiDays
+	openMonths bool
+}
+
+type apiDays struct{ from, to time.Time }
+
+// planAPI: the billing API covers what the export doesn't, which is everything without one, else the
+// days before its first and after its last. The first refresh reads costAPIBackfillDays. Later ones
+// go on from the last day that arrived, so an outage leaves no hole, and once a day start at the
+// first month still open: taxes, fees and credits are booked on its first day and change until then.
+// clearedFrom is the first day this refresh's export batches replace.
+func planAPI(
+	state CostState, provider string, auto bool, today time.Time, exportFrom, exportThrough, clearedFrom string,
+) apiPlan {
+	oldest := today.AddDate(0, 0, -costAPIBackfillDays)
+	plan := apiPlan{openMonths: !state.APIBackfilled || state.APICheckedOn != today.Format(dayLayout)}
+	openSince := oldest
+	if state.APIBackfilled {
+		openSince = firstOpenDay(state, provider, today)
+	}
+	exportFirst, hasExport := time.Time{}, false
+	if auto {
+		exportFirst, hasExport = parseDay(exportFrom)
+	}
+	if before := exportFirst.AddDate(0, 0, -1); hasExport && plan.openMonths && !openSince.After(before) {
+		plan.reads = append(plan.reads, apiDays{latest(openSince, oldest), before})
+	}
+
+	if auto && exportThrough >= today.AddDate(0, 0, -1).Format(dayLayout) {
+		return plan
+	}
+	from := today.AddDate(0, 0, -costAPIRecentDays)
+	if plan.openMonths && openSince.Before(from) {
+		from = openSince
+	}
+	if arrived, ok := parseDay(max(state.APIThrough, exportThrough)); ok {
+		// The last days that arrived weren't complete yet.
+		if again := arrived.AddDate(0, 0, -costEstimatedDays); again.Before(from) {
+			from = again
+		}
+	}
+	if auto {
+		if cleared, ok := parseDay(clearedFrom); ok && cleared.Before(from) {
+			from = cleared
+		}
+		if through, ok := parseDay(exportThrough); ok {
+			from = latest(from, through.AddDate(0, 0, 1))
+		}
+	}
+	plan.reads = append(plan.reads, apiDays{latest(from, oldest), today})
+	return plan
+}
+
+func thisMonth(today time.Time) time.Time {
+	return time.Date(today.Year(), today.Month(), 1, 0, 0, 0, 0, time.UTC)
+}
+
+// firstOpenDay is the first day of this month, or of the last one while that isn't closed, or of an
+// earlier one that wasn't read since it closed (after an outage).
+func firstOpenDay(state CostState, provider string, today time.Time) time.Time {
+	month := thisMonth(today)
+	last := month.AddDate(0, -1, 0)
+	if closed, err := time.Parse("2006-01", state.ClosedMonth); err == nil && closed.AddDate(0, 1, 0).Before(last) {
+		return closed.AddDate(0, 1, 0)
+	}
+	if state.ClosedMonth >= last.Format("2006-01") ||
+		(provider == spec.ProviderAzure && today.Day() > monthOpenDays) {
+		return month
+	}
+	return last
+}
+
+// settle is the last day that won't change and the last month that is closed, from what the provider
+// marked as estimated in the open months (AWS) or the calendar (Azure).
+func (apiPlan) settle(provider string, today time.Time, firstEstimated, settled string) (final, closed string) {
+	month := thisMonth(today)
+	if provider == spec.ProviderAzure && today.Day() <= monthOpenDays {
+		firstEstimated = month.AddDate(0, -1, 0).Format(dayLayout)
+	}
+	final = settled
+	if first, ok := parseDay(firstEstimated); ok {
+		final = min(final, first.AddDate(0, 0, -1).Format(dayLayout))
+	}
+	if firstEstimated == "" || firstEstimated >= month.Format(dayLayout) {
+		closed = month.AddDate(0, -1, 0).Format("2006-01")
+	}
+	return final, closed
+}
+
+func parseDay(value string) (time.Time, bool) {
+	day, err := time.Parse(dayLayout, value)
+	return day, err == nil
+}
+
+func latest(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
+// earliest is the earlier of two days; "" is no day.
+func earliest(a, b string) string {
+	if a == "" || (b != "" && b < a) {
+		return b
+	}
+	return a
+}
+
 type exportPeriod struct {
-	name        string
+	name string
+	// oldest: the export has no billing period before it.
+	oldest      bool
 	files       []costFile
 	fingerprint string
 }
@@ -288,6 +480,7 @@ func exportPeriods(
 		names = append(names, name)
 	}
 	sort.Sort(sort.Reverse(sort.StringSlice(names)))
+	oldest := names[max(0, len(names)-1):]
 	if len(names) > costMaxPeriods {
 		names = names[:costMaxPeriods]
 	}
@@ -304,7 +497,9 @@ func exportPeriods(
 		if state.Periods[name] == fingerprint {
 			continue
 		}
-		periods = append(periods, exportPeriod{name: name, files: newest, fingerprint: fingerprint})
+		periods = append(periods, exportPeriod{
+			name: name, oldest: slices.Contains(oldest, name), files: newest, fingerprint: fingerprint,
+		})
 	}
 	return periods
 }
@@ -329,11 +524,11 @@ func newestDelivery(files []costFile) []costFile {
 }
 
 func filesFingerprint(files []costFile) string {
-	var b strings.Builder
+	digest := sha256.New()
 	for _, file := range files {
-		fmt.Fprintf(&b, "%s|%s|%d|%d;", file.Key, file.ETag, file.Size, file.Modified.Unix())
+		_, _ = fmt.Fprintf(digest, "%s|%s|%d|%d;", file.Key, file.ETag, file.Size, file.Modified.Unix())
 	}
-	return b.String()
+	return hex.EncodeToString(digest.Sum(nil))
 }
 
 func readExportFile(
@@ -401,6 +596,7 @@ type costKey struct {
 
 type costSums struct {
 	billed, effective, list int64
+	lines                   int
 	subAccountName          string
 	tags                    map[string]string
 }
@@ -410,6 +606,11 @@ type costAggregator struct {
 	tracked  []string
 	provider string
 	sums     map[costKey]*costSums
+	// onlyAccount leaves out other accounts' lines (AWS), noting them in otherAccounts.
+	onlyAccount   string
+	otherAccounts map[string]bool
+	// estimatedFrom: the first day the provider still calls estimated.
+	estimatedFrom string
 }
 
 func newCostAggregator(tracked []string, provider string) *costAggregator {
@@ -418,6 +619,12 @@ func newCostAggregator(tracked []string, provider string) *costAggregator {
 
 func (a *costAggregator) add(r costRecord) {
 	if r.day == "" || r.currency == "" {
+		return
+	}
+	if a.onlyAccount != "" && firstNonEmpty(r.subAccount, r.billingAccount, a.onlyAccount) != a.onlyAccount {
+		if r.subAccount != "" {
+			a.otherAccounts[r.subAccount] = true
+		}
 		return
 	}
 	if a.provider == spec.ProviderAzure {
@@ -448,8 +655,50 @@ func (a *costAggregator) add(r costRecord) {
 	sums.billed += r.billed
 	sums.effective += r.effective
 	sums.list += r.list
+	sums.lines++
 	if sums.subAccountName == "" {
 		sums.subAccountName = r.subAccountName
+	}
+}
+
+// firstDay is the first day from..to with cost, "" without one.
+func (a *costAggregator) firstDay(from, to string) string {
+	first := ""
+	for key := range a.sums {
+		if key.day >= from && key.day <= to {
+			first = earliest(first, key.day)
+		}
+	}
+	return first
+}
+
+// moveInto books lines dated outside from..to on the nearest day inside: a bill can hold late usage
+// or a fee of another month, and a batch only replaces its own days. info says how much.
+func (a *costAggregator) moveInto(from, to string, info *spec.CostScanInfo) {
+	var outside []costKey
+	for key := range a.sums {
+		if key.day < from || key.day > to {
+			outside = append(outside, key)
+		}
+	}
+	for _, key := range outside {
+		moved := a.sums[key]
+		delete(a.sums, key)
+		info.MovedLines += moved.lines
+		if info.MovedMicros == nil {
+			info.MovedMicros = map[string]int64{}
+		}
+		info.MovedMicros[key.currency] += moved.billed
+		key.day = min(max(key.day, from), to)
+		sums, ok := a.sums[key]
+		if !ok {
+			a.sums[key] = moved
+			continue
+		}
+		sums.billed += moved.billed
+		sums.effective += moved.effective
+		sums.list += moved.list
+		sums.lines += moved.lines
 	}
 }
 

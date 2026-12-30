@@ -35,8 +35,7 @@ var sqlExamples = []example{
 	{"WITH ... SELECT", "WITH found AS (SELECT * FROM logs WHERE level = 'error') SELECT count(*) FROM found", 1},
 	{"logs(timestamp, level, message, client_ip, trace_id, span_id, fields)",
 		"SELECT count(*) FROM (SELECT timestamp, level, message, client_ip, trace_id, span_id, fields FROM logs)", 3},
-	{"now() AT TIME ZONE 'UTC' - INTERVAL 1 HOUR",
-		"SELECT count(*) FROM logs WHERE timestamp >= now() AT TIME ZONE 'UTC' - INTERVAL 1 HOUR", 2},
+	{"now() - INTERVAL 1 HOUR", "SELECT count(*) FROM logs WHERE timestamp >= now() - INTERVAL 1 HOUR", 2},
 	{"'2026-12-29 10:00:00'", "SELECT count(*) FROM logs WHERE timestamp <> '2026-12-29 10:00:00'", 3},
 	{"time_bucket(INTERVAL '5 minutes', timestamp)", "SELECT sum(n) FROM (SELECT time_bucket(INTERVAL '5 minutes', " +
 		"timestamp) AS bucket, count(*) AS n FROM logs GROUP BY bucket ORDER BY bucket)", 3},

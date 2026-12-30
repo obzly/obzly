@@ -6,7 +6,7 @@ import (
 	"obzly/internal/util/logger"
 )
 
-var service = &Service{logger.GetLogger(), func() time.Time { return time.Now().UTC() }}
+var service = newService(logger.GetLogger(), func() time.Time { return time.Now().UTC() })
 
 var controller = &Controller{service}
 

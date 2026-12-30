@@ -65,7 +65,8 @@ func ResolveFiles(ctx context.Context, store *ObjectStore, cacheDir string, reco
 
 // ResolveFilesReading is ResolveFiles for a query reading only columns (nil:
 // all); a large cold segment is fetched column by column (partial.go).
-// ErrScratchFull fails it: those rows are there, for a narrower query.
+// ErrScratchFull fails it: those rows are there, for a narrower query. So does
+// any segment that can't be fetched when the query must not miss rows (TailRead).
 func ResolveFilesReading(
 	ctx context.Context, store *ObjectStore, cacheDir string, records []*SegmentRecord, columns []string,
 ) ([]ResolvedFile, error) {
@@ -73,6 +74,10 @@ func ResolveFilesReading(
 	for _, failure := range failed {
 		if errors.Is(failure.err, ErrScratchFull) {
 			return nil, ErrScratchFull
+		}
+		if TailReadOf(ctx) != nil && !errors.Is(failure.err, ErrNotUploadedYet) &&
+			!errors.Is(failure.err, errFileMissing) {
+			return nil, fmt.Errorf("segment %s: %w", failure.record.ID, failure.err)
 		}
 	}
 	for _, failure := range failed {

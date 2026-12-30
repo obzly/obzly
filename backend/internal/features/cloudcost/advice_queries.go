@@ -20,6 +20,7 @@ import (
 	users_models "obzly/internal/features/users/models"
 	"obzly/internal/storage"
 	"obzly/internal/synthetics/spec"
+	"obzly/internal/util/recovery"
 )
 
 const (
@@ -30,6 +31,9 @@ const (
 	unusedBelow = 1.0
 	// doneShownFor: done recommendations whose resource is gone stay listed this long.
 	doneShownFor = 180 * 24 * time.Hour
+	// adviceStaleAfter: advice not read again for this long (it is read weekly) counts in no total,
+	// plan or alert; its connection, account or region may be gone.
+	adviceStaleAfter = 30 * 24 * time.Hour
 	// agentWindow: the Obzly agent's CPU and memory p95 over the last 14 days.
 	agentWindow = 14 * 24 * time.Hour
 	agentStep   = time.Hour
@@ -41,37 +45,39 @@ const (
 // RecommendationDTO is a recommendation with what people decided about it. MonthlySavings is
 // nil when it can't be worked out (no resource-level cost yet): unknown, never zero.
 type RecommendationDTO struct {
-	Key             string            `json:"key"`
-	ProjectID       uuid.UUID         `json:"projectId"`
-	ConnectionID    *uuid.UUID        `json:"connectionId,omitempty"`
-	ConnectionName  string            `json:"connectionName"`
-	Provider        string            `json:"provider"`
-	Source          string            `json:"source"`
-	Kind            string            `json:"kind"`
-	Account         string            `json:"account"`
-	Region          string            `json:"region"`
-	ResourceKey     string            `json:"resourceKey"`
-	ResourceName    string            `json:"resourceName"`
-	ResourceType    string            `json:"resourceType"`
-	Action          string            `json:"action"`
-	Current         string            `json:"current,omitempty"`
-	Target          string            `json:"target,omitempty"`
-	Currency        string            `json:"currency"`
-	MonthlySavings  *float64          `json:"monthlySavings"`
-	SavingsBasis    string            `json:"savingsBasis"`
-	Effort          string            `json:"effort"`
-	Risk            string            `json:"risk"`
-	Evidence        map[string]string `json:"evidence"`
-	RefreshedAt     *time.Time        `json:"refreshedAt,omitempty"`
-	Status          string            `json:"status"`
-	Owner           string            `json:"owner,omitempty"`
-	DueDate         string            `json:"dueDate,omitempty"`
-	Reason          string            `json:"reason,omitempty"`
-	DoneAt          *time.Time        `json:"doneAt,omitempty"`
-	DoneBy          string            `json:"doneBy,omitempty"`
-	ExpectedMonthly *float64          `json:"expectedMonthly,omitempty"`
-	RealizedMonthly *float64          `json:"realizedMonthly,omitempty"`
-	MeasuredAt      *time.Time        `json:"measuredAt,omitempty"`
+	Key            string            `json:"key"`
+	ProjectID      uuid.UUID         `json:"projectId"`
+	ConnectionID   *uuid.UUID        `json:"connectionId,omitempty"`
+	ConnectionName string            `json:"connectionName"`
+	Provider       string            `json:"provider"`
+	Source         string            `json:"source"`
+	Kind           string            `json:"kind"`
+	Account        string            `json:"account"`
+	Region         string            `json:"region"`
+	ResourceKey    string            `json:"resourceKey"`
+	ResourceName   string            `json:"resourceName"`
+	ResourceType   string            `json:"resourceType"`
+	Action         string            `json:"action"`
+	Current        string            `json:"current,omitempty"`
+	Target         string            `json:"target,omitempty"`
+	Currency       string            `json:"currency"`
+	MonthlySavings *float64          `json:"monthlySavings"`
+	SavingsBasis   string            `json:"savingsBasis"`
+	Effort         string            `json:"effort"`
+	Risk           string            `json:"risk"`
+	Evidence       map[string]string `json:"evidence"`
+	RefreshedAt    *time.Time        `json:"refreshedAt,omitempty"`
+	// Stale: not read again for 30 days, so no total counts it.
+	Stale           bool       `json:"stale,omitempty"`
+	Status          string     `json:"status"`
+	Owner           string     `json:"owner,omitempty"`
+	DueDate         string     `json:"dueDate,omitempty"`
+	Reason          string     `json:"reason,omitempty"`
+	DoneAt          *time.Time `json:"doneAt,omitempty"`
+	DoneBy          string     `json:"doneBy,omitempty"`
+	ExpectedMonthly *float64   `json:"expectedMonthly,omitempty"`
+	RealizedMonthly *float64   `json:"realizedMonthly,omitempty"`
+	MeasuredAt      *time.Time `json:"measuredAt,omitempty"`
 }
 
 // AdviceSectionDTO is how a connection's last advice refresh went for one section.
@@ -124,6 +130,9 @@ type CommitmentDTO struct {
 	UnusedMonthly  *float64   `json:"unusedMonthly"`
 	Unused         bool       `json:"unused"`
 	EndingSoon     bool       `json:"endingSoon"`
+	// Stale: not read again for 30 days; it isn't flagged and doesn't alert.
+	Stale       bool      `json:"stale,omitempty"`
+	RefreshedAt time.Time `json:"refreshedAt"`
 }
 
 // CoverageDTO is how much eligible usage commitments of a type covered over 30 days.
@@ -172,9 +181,11 @@ type PlanDTO struct {
 	LookbackDays    int       `json:"lookbackDays"`
 	Currency        string    `json:"currency"`
 	OnDemandMonthly float64   `json:"onDemandMonthly"`
-	// RightsizingMonthly: open rightsizing and idle savings on the usage this type covers;
-	// Factor is what the plan was scaled by so the two never count the same saving.
+	// RightsizingMonthly: open and planned rightsizing and idle savings on the usage this type covers, on
+	// OpenChanges resources; Factor is what the plan was scaled by so the two never count the same
+	// saving. Reservations are never scaled: they name instance types, which rightsizing changes.
 	RightsizingMonthly float64             `json:"rightsizingMonthly"`
+	OpenChanges        int                 `json:"openChanges"`
 	Factor             float64             `json:"factor"`
 	RefreshedAt        time.Time           `json:"refreshedAt"`
 	Options            []PurchaseOptionDTO `json:"options"`
@@ -220,6 +231,9 @@ var typeUsage = map[string]struct {
 	spec.CommitAzureReserve: {[]string{"Virtual Machines%"}, []string{"azure_virtual_machine"}},
 }
 
+// hourlyPlans commit to an amount an hour, which can be scaled; reservations to a count.
+var hourlyPlans = []string{spec.CommitComputeSP, spec.CommitEC2SP, spec.CommitAzureSP}
+
 // paymentRisk orders payments from least to most paid in advance.
 var paymentRisk = map[string]int{spec.PayNoUpfront: 0, spec.PayMonthly: 0, spec.PayPartial: 1,
 	spec.PayAllUpfront: 2, spec.PayUpfront: 2}
@@ -240,6 +254,7 @@ func (s *Service) Recommendations(ctx context.Context, projects []uuid.UUID) (*R
 		byKey[state.ProjectID.String()+"|"+state.Key] = state
 	}
 	items := make([]RecommendationDTO, 0, len(rows))
+	staleBefore := s.now().Add(-adviceStaleAfter)
 	listed := map[string]bool{}
 	for _, row := range rows {
 		id := row.ProjectID.String() + "|" + row.Key
@@ -252,6 +267,7 @@ func (s *Service) Recommendations(ctx context.Context, projects []uuid.UUID) (*R
 			Action: row.Action, Current: row.Current, Target: row.Target, Currency: row.Currency,
 			MonthlySavings: parseAmount(row.MonthlySavings), SavingsBasis: savingsBasis(row), Effort: row.Effort,
 			Risk: row.Risk, Evidence: row.Evidence, RefreshedAt: &row.RefreshedAt, Status: statusOpen,
+			Stale: row.RefreshedAt.Before(staleBefore),
 		}
 		if state, ok := byKey[id]; ok {
 			applyState(&item, state)
@@ -323,9 +339,11 @@ func (s *Service) UpdateRecommendation(
 	if update.Status == statusDone {
 		if state.DoneAt == nil || existing.Status != statusDone {
 			state.DoneAt, state.DoneBy, state.RealizedMonthly, state.MeasuredAt = &now, user.Email, nil, nil
+			state.LastSeenAt, state.MeasureAfter = nil, nil
 		}
 	} else {
 		state.DoneAt, state.DoneBy, state.RealizedMonthly, state.MeasuredAt = nil, "", nil, nil
+		state.LastSeenAt, state.MeasureAfter = nil, nil
 	}
 	if err := db.Save(&state).Error; err != nil {
 		return nil, err
@@ -368,17 +386,19 @@ func (s *Service) Commitments(ctx context.Context, projects []uuid.UUID) (*Commi
 			Description: row.Description, Term: row.Term, Payment: row.Payment, StartsAt: row.StartsAt,
 			EndsAt: row.EndsAt, Currency: row.Currency, MonthlyCost: parseAmount(row.MonthlyCost),
 			Utilization: row.Utilization, UnusedMonthly: parseAmount(row.UnusedMonthly),
+			Stale: row.RefreshedAt.Before(now.Add(-adviceStaleAfter)), RefreshedAt: row.RefreshedAt,
 		}
 		if row.EndsAt != nil {
 			days := int(math.Ceil(row.EndsAt.Sub(now).Hours() / 24))
 			item.EndsInDays = &days
-			item.EndingSoon = days >= 0 && days <= endingSoonDays
+			item.EndingSoon = !item.Stale && days >= 0 && days <= endingSoonDays
 		}
-		item.Unused = row.Utilization != nil && *row.Utilization < unusedBelow
+		item.Unused = !item.Stale && row.Utilization != nil && *row.Utilization < unusedBelow
 		commitments = append(commitments, item)
 	}
 	var coverage []coverageRow
-	if err := db.Where("project_id IN ?", projects).Order("type").Find(&coverage).Error; err != nil {
+	if err := db.Where("project_id IN ? AND refreshed_at >= ?", projects, now.Add(-adviceStaleAfter)).
+		Order("type").Find(&coverage).Error; err != nil {
 		return nil, err
 	}
 	names, err := s.connectionNames(ctx, projects)
@@ -399,8 +419,8 @@ func (s *Service) Commitments(ctx context.Context, projects []uuid.UUID) (*Commi
 }
 
 // Planner compares the providers' purchase options per connection and type for one look-back.
-// With rightsizingFirst, each plan is scaled down by the open rightsizing savings on the usage
-// it covers, so the planner and the rightsizing list never count the same saving twice.
+// With rightsizingFirst, each hourly plan is scaled down by the open and planned rightsizing savings
+// on the usage it covers, so the planner and the rightsizing list never count the same saving twice.
 func (s *Service) Planner(
 	ctx context.Context, projects []uuid.UUID, lookback int, rightsizingFirst bool,
 ) (*PlannerDTO, error) {
@@ -409,7 +429,8 @@ func (s *Service) Planner(
 	}
 	db := storage.GetDb().WithContext(ctx)
 	var rows []optionRow
-	if err := db.Where("project_id IN ? AND lookback_days = ?", projects, lookback).
+	staleBefore := s.now().Add(-adviceStaleAfter)
+	if err := db.Where("project_id IN ? AND lookback_days = ? AND refreshed_at >= ?", projects, lookback, staleBefore).
 		Order("connection_name, type, term, payment").Find(&rows).Error; err != nil {
 		return nil, err
 	}
@@ -447,12 +468,12 @@ func (s *Service) Planner(
 	for _, key := range order {
 		plan := plans[key]
 		project := projectOf[key.connection]
-		rightsizing, err := openRightsizing(ctx, project, key.connection, key.kind, plan.Currency)
+		rightsizing, changes, err := openRightsizing(ctx, project, key.connection, key.kind, plan.Currency, staleBefore)
 		if err != nil {
 			return nil, err
 		}
-		plan.RightsizingMonthly = rightsizing
-		if rightsizingFirst && rightsizing > 0 && plan.OnDemandMonthly > 0 {
+		plan.RightsizingMonthly, plan.OpenChanges = rightsizing, changes
+		if slices.Contains(hourlyPlans, key.kind) && rightsizingFirst && rightsizing > 0 && plan.OnDemandMonthly > 0 {
 			plan.Factor = math.Max(0, math.Min(1, 1-rightsizing/plan.OnDemandMonthly))
 			for i := range plan.Options {
 				scaleOption(&plan.Options[i], plan.Factor)
@@ -473,7 +494,7 @@ func (s *Service) Planner(
 	return result, nil
 }
 
-// ResourceRecommendations are the open recommendations for one resource (the asset drawer).
+// ResourceRecommendations are the open and planned recommendations for one resource (the asset drawer).
 func (s *Service) ResourceRecommendations(
 	ctx context.Context, projects []uuid.UUID, key string,
 ) ([]RecommendationDTO, error) {
@@ -484,7 +505,7 @@ func (s *Service) ResourceRecommendations(
 	keys := resourceKeys(key)
 	out := []RecommendationDTO{}
 	for _, item := range all.Items {
-		if (item.Status == statusOpen || item.Status == statusPlanned) &&
+		if !item.Stale && (item.Status == statusOpen || item.Status == statusPlanned) &&
 			slices.Contains(keys, strings.TrimSpace(item.ResourceKey)) {
 			out = append(out, item)
 		}
@@ -495,8 +516,11 @@ func (s *Service) ResourceRecommendations(
 // commitmentSamples are the commitments ending within endingSoonDays, valued by days left.
 func commitmentSamples(ctx context.Context, projectID uuid.UUID, now time.Time) ([]alerting.SourceSample, error) {
 	var rows []commitmentRow
-	if err := storage.GetDb().WithContext(ctx).Where("project_id = ? AND ends_at BETWEEN ? AND ?", projectID, now,
-		now.Add(endingSoonDays*24*time.Hour)).Order("ends_at").Limit(200).Find(&rows).Error; err != nil {
+	if err := storage.GetDb().WithContext(ctx).Where(
+		"project_id = ? AND ends_at BETWEEN ? AND ? AND refreshed_at >= ?", projectID, now,
+		now.Add(endingSoonDays*24*time.Hour),
+		now.Add(-adviceStaleAfter)).
+		Order("ends_at").Limit(200).Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	samples := make([]alerting.SourceSample, 0, len(rows))
@@ -517,11 +541,7 @@ func (s *Service) addAgentEvidence(ctx context.Context, projectID, connectionID 
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	// It runs on its own after a batch is stored; a failure must not take the Site down.
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			s.log.Warn("Adding agent evidence to rightsizing failed", "error", recovered)
-		}
-	}()
+	defer recovery.Log(s.log, "cloud-cost-agent-evidence")
 	db := storage.GetDb().WithContext(ctx)
 	var rows []recommendationRow
 	if err := db.Where("project_id = ? AND connection_id = ? AND kind = ? AND resource_type IN ?", projectID,
@@ -621,21 +641,30 @@ func p95ByHost(ctx context.Context, projectID uuid.UUID, expression string, end 
 	return out, nil
 }
 
-// openRightsizing sums open and planned rightsizing and idle savings on the resource types a
-// commitment type covers, in the plan's currency.
-func openRightsizing(ctx context.Context, projectID, connectionID uuid.UUID, kind, currency string) (float64, error) {
+// openRightsizing adds up open and planned rightsizing and idle savings on the resource types a
+// commitment type covers, in the plan's currency, and counts the resources. A resource that is both
+// idle and too large counts once, with the larger saving: only one of the two can be done.
+func openRightsizing(
+	ctx context.Context, projectID, connectionID uuid.UUID, kind, currency string, staleBefore time.Time,
+) (float64, int, error) {
 	usage, ok := typeUsage[kind]
 	if !ok || currency == "" {
-		return 0, nil
+		return 0, 0, nil
 	}
-	var total float64
-	err := storage.GetDb().WithContext(ctx).Raw(`SELECT COALESCE(SUM(r.monthly_savings), 0)::float8
-		FROM cost_recommendations r
-		LEFT JOIN cost_recommendation_states st ON st.project_id = r.project_id AND st.key = r.key
-		WHERE r.project_id = ? AND r.connection_id = ? AND r.kind IN ('rightsizing', 'idle')
-			AND r.resource_type IN ? AND r.currency = ? AND COALESCE(st.status, 'open') IN ('open', 'planned')`,
-		projectID, connectionID, usage.resources, currency).Scan(&total).Error
-	return total, err
+	var open struct {
+		Savings   float64
+		Resources int
+	}
+	err := storage.GetDb().WithContext(ctx).Raw(`SELECT COALESCE(SUM(savings), 0)::float8 AS savings,
+			count(*) AS resources
+		FROM (SELECT MAX(r.monthly_savings) AS savings FROM cost_recommendations r
+			LEFT JOIN cost_recommendation_states st ON st.project_id = r.project_id AND st.key = r.key
+			WHERE r.project_id = ? AND r.connection_id = ? AND r.kind IN ('rightsizing', 'idle')
+				AND r.resource_type IN ? AND r.currency = ? AND r.refreshed_at >= ?
+				AND COALESCE(st.status, 'open') IN ('open', 'planned')
+			GROUP BY r.resource_key) largest`,
+		projectID, connectionID, usage.resources, currency, staleBefore).Scan(&open).Error
+	return open.Savings, open.Resources, err
 }
 
 // typeUsageSeries is the daily cost of the services a type covers over the look-back, on demand

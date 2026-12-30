@@ -20,11 +20,13 @@ const (
 	maxRowGroupRows = 262_144
 	// rowGroupRowStep is DuckDB's vector size: it writes whole vectors.
 	rowGroupRowStep = 2_048
-	// compactionRowGroupMB bounds the rows a merge buffers while writing:
-	// 262,144 rows of ~1 KB logs would be ~256 MB. On one thread it is the
-	// size of a row group, on several that of one row group per thread.
-	compactionRowGroupMB = 64
 )
+
+// compactionRowGroupMB bounds the rows a merge buffers while writing: 262,144
+// rows of ~1 KB logs would be ~256 MB. On one thread it is the size of a row
+// group, on several that of one row group per thread. It is 64 but on small
+// pods, whose merges would run out of memory with it.
+var compactionRowGroupMB = min(max(MemoryLimitBytes(compactorMemoryLimit)/10_000_000, 16), 64)
 
 // CompactionSortColumns orders the rows of every compacted file, per stream,
 // so row-group min/max stats can skip data. Nothing relies on file order -
@@ -52,8 +54,8 @@ var DeduplicatingMerges = map[string]string{
 
 // CompactionUniqueColumn is each stream's row id. Ingest assigns it before
 // the broker, so a batch redelivered after it was already persisted (a
-// worker or broker restart between upload and ack) repeats its ids. Sorted
-// merges, where both copies meet minutes later, keep one row per id.
+// worker or broker restart between upload and ack) repeats its ids. Every
+// merge in which both copies meet keeps one row per id.
 var CompactionUniqueColumn = map[string]string{
 	"logs":    "id",
 	"ai_logs": "id",
@@ -112,7 +114,7 @@ func sizedCompactionCopySQL(query, path string, threads int, rowBytes int64) str
 // thread, where ROW_GROUP_SIZE_BYTES does this, for rows of unknown size and
 // for rows so narrow that a full row group fits.
 func rowGroupRows(threads int, rowBytes int64) int64 {
-	const bound = compactionRowGroupMB << 20
+	bound := compactionRowGroupMB << 20
 	if threads <= 1 || rowBytes <= bound/maxRowGroupRows {
 		return maxRowGroupRows
 	}

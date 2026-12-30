@@ -8,19 +8,31 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"obzly/internal/posture/baseline"
 	"obzly/internal/synthetics/spec"
 )
 
 // Defender for Cloud's assessments: its recommendations per resource, under the Microsoft cloud
-// security benchmark it assesses by default.
-const azureAssessmentsQuery = `securityresources
+// security benchmark it assesses by default. This one counts them per recommendation.
+const azureAssessedQuery = `securityresources
 | where type == 'microsoft.security/assessments'
 | extend code = tostring(properties.status.code)
 | where code in~ ('Healthy', 'Unhealthy')
-| project subscriptionId, assessment = name, code,
-  resourceId = tolower(tostring(properties.resourceDetails.Id)),
+| summarize unhealthy = countif(code =~ 'Unhealthy') by assessment = name`
+
+// azureUnhealthyQuery has a row per failing resource. Resource Graph only pages a query whose
+// result has the id column. Resources outside Azure (AWS, GCP, on-premises) have no
+// resourceDetails.Id: they're named by AzureResourceId, else by the assessment's own ID.
+const azureUnhealthyQuery = `securityresources
+| where type == 'microsoft.security/assessments'
+| where tostring(properties.status.code) =~ 'Unhealthy'
+| order by id asc
+| project id, assessment = name,
+  resourceId = tolower(coalesce(tostring(properties.resourceDetails.Id),
+    tostring(properties.resourceDetails.AzureResourceId),
+    tostring(split(tolower(id), '/providers/microsoft.security/assessments/')[0]))),
   title = tostring(properties.displayName),
   severity = tolower(tostring(properties.metadata.severity)),
   portal = tostring(properties.links.azurePortal),
@@ -28,7 +40,7 @@ const azureAssessmentsQuery = `securityresources
 
 const azureSubscriptionsQuery = `resourcecontainers
 | where type == 'microsoft.resources/subscriptions'
-| project subscriptionId, name`
+| project id, subscriptionId, name`
 
 const azurePostureResourcesQuery = `resources
 | where type in~ ('microsoft.storage/storageaccounts', 'microsoft.network/networksecuritygroups',
@@ -47,15 +59,18 @@ var (
 	azureWorldSources = []string{"*", "internet", "any", "0.0.0.0/0", "::/0"}
 )
 
-type azureAssessmentRow struct {
-	SubscriptionID string `json:"subscriptionId"`
-	Assessment     string `json:"assessment"`
-	Code           string `json:"code"`
-	ResourceID     string `json:"resourceId"`
-	Title          string `json:"title"`
-	Severity       string `json:"severity"`
-	Portal         string `json:"portal"`
-	Cause          string `json:"cause"`
+type azureAssessedRow struct {
+	Assessment string `json:"assessment"`
+	Unhealthy  int    `json:"unhealthy"`
+}
+
+type azureUnhealthyRow struct {
+	Assessment string `json:"assessment"`
+	ResourceID string `json:"resourceId"`
+	Title      string `json:"title"`
+	Severity   string `json:"severity"`
+	Portal     string `json:"portal"`
+	Cause      string `json:"cause"`
 }
 
 type azureSubscriptionRow struct {
@@ -100,47 +115,57 @@ func collectAzurePosture(
 			subscriptions = append(subscriptions, row.SubscriptionID)
 		}
 	}
+	// Resource Graph leaves out a subscription the identity lost access to without an error, so a
+	// management group's list doesn't say which ones are gone.
+	t.listed(subscriptions, connection.Scope != "management_group")
 	if options.Sample {
 		subscriptions = subscriptions[:min(len(subscriptions), 1)]
 	}
 
 	needBaseline := subscriptions
+	var recheck []string
 	if source != spec.PostureSourceBaseline {
 		needBaseline = nil
-		rows, problem := azureAssessments(ctx, connection, options, token, t)
-		bySubscription := map[string][]azureAssessmentRow{}
-		for _, row := range rows {
-			bySubscription[row.SubscriptionID] = append(bySubscription[row.SubscriptionID], row)
-		}
-		for _, subscription := range subscriptions {
-			reason := problem
-			if reason == nil && len(bySubscription[subscription]) == 0 {
-				reason = &postureProblem{result: spec.PostureRunNotEnabled,
-					reason: "Defender for Cloud has no assessments for this subscription"}
-			}
-			if reason == nil {
-				runs, findings := azureAssessmentResults(subscription, bySubscription[subscription])
+		var mu sync.Mutex
+		inParallel(subscriptions, maxRegionsInParallel, func(subscription string) {
+			runs, findings, problem := azureAssessments(ctx, connection, options, token, subscription, t)
+			if problem == nil {
 				c.add(runs, findings)
 				c.cover(subscription, spec.GlobalRegion, spec.PostureSourceNative)
-				continue
+				if source == spec.PostureSourceAuto && !options.Sample {
+					mu.Lock()
+					defer mu.Unlock()
+					recheck = append(recheck, subscription)
+				}
+				return
 			}
 			c.add(unreadRuns(subscription, spec.GlobalRegion, spec.PostureSourceNative, azureNativeStandards,
-				*reason), nil)
+				*problem), nil)
 			if source == spec.PostureSourceNative {
 				c.cover(subscription, spec.GlobalRegion, "")
-			} else {
-				needBaseline = append(needBaseline, subscription)
+				return
 			}
-		}
+			mu.Lock()
+			defer mu.Unlock()
+			needBaseline = append(needBaseline, subscription)
+		})
+	}
+	if len(needBaseline) == 0 && len(recheck) == 0 {
+		return
 	}
 	if len(needBaseline) == 0 {
-		return
+		// Defender covers everything: a failed read here is no problem of the connection.
+		t = newTracker()
 	}
 	rows, ok := azureGraph[azurePostureRow](ctx, connection, options, token, azurePostureResourcesQuery,
 		maxAzureResources, t)
 	var problem *postureProblem
-	if !ok {
+	switch {
+	case !ok:
 		problem = &postureProblem{result: spec.PostureRunError, reason: "Resource Graph query failed"}
+	case len(rows) >= maxAzureResources:
+		problem = &postureProblem{result: spec.PostureRunError,
+			reason: fmt.Sprintf("more than %d resources, only part of them read", maxAzureResources)}
 	}
 	facts := map[string][]baseline.Fact{}
 	for _, row := range rows {
@@ -159,39 +184,72 @@ func collectAzurePosture(
 		c.add(runs, findings)
 		c.cover(subscription, spec.GlobalRegion, spec.PostureSourceBaseline)
 	}
+	// Defender names its controls differently, so it says nothing about what the baseline found before
+	// it was on: that is looked at again. Resource Graph leaves out what the identity can't read
+	// without an error, so nothing found says nothing.
+	if problem != nil || ctx.Err() != nil {
+		return
+	}
+	for _, subscription := range recheck {
+		if len(facts[subscription]) > 0 {
+			runs, findings := baselineScope(spec.ProviderAzure, subscription, spec.GlobalRegion, types,
+				facts[subscription], nil)
+			c.recheck(runs, findings)
+		}
+	}
 }
 
-// azureAssessments reads Defender's assessments; Resource Graph only shows them with Security
-// Reader, so a denial needs that role.
+// azureAssessments reads one subscription's Defender assessments; Resource Graph only shows them
+// with Security Reader, so a denial needs that role. Per subscription, so a large one doesn't
+// use up the others' share.
 func azureAssessments(
-	ctx context.Context, connection spec.CloudConnection, options Options, token string, t *tracker,
-) ([]azureAssessmentRow, *postureProblem) {
+	ctx context.Context, connection spec.CloudConnection, options Options, token, subscription string, t *tracker,
+) ([]spec.PostureRun, []spec.PostureFinding, *postureProblem) {
+	connection.Scope, connection.ScopeID = "subscription", subscription
 	sub := newTracker()
-	rows, ok := azureGraph[azureAssessmentRow](ctx, connection, options, token, azureAssessmentsQuery,
-		postureMaxFindings, sub)
+	assessed, ok := azureGraph[azureAssessedRow](ctx, connection, options, token, azureAssessedQuery,
+		maxAzureResources, sub)
+	if ok && len(assessed) == 0 {
+		return nil, nil, &postureProblem{result: spec.PostureRunNotEnabled,
+			reason: "Defender for Cloud has no assessments for this subscription"}
+	}
+	var unhealthy []azureUnhealthyRow
+	if ok && slices.ContainsFunc(assessed, func(row azureAssessedRow) bool { return row.Unhealthy > 0 }) {
+		unhealthy, ok = azureGraph[azureUnhealthyRow](ctx, connection, options, token, azureUnhealthyQuery,
+			postureMaxFindings, sub)
+	}
 	if ok {
-		return rows, nil
+		runs, findings := azureAssessmentResults(subscription, assessed, unhealthy)
+		return runs, findings, nil
 	}
 	use := sub.result()
 	if use.State == spec.UseNeedsPermission {
 		t.failPermission(errors.New("the Defender for Cloud assessments aren't readable"), "Security Reader role")
-		return nil, &postureProblem{result: spec.PostureRunNeedsPermission, reason: "Security Reader role missing"}
+		return nil, nil, &postureProblem{result: spec.PostureRunNeedsPermission, reason: "Security Reader role missing"}
 	}
 	t.merge(sub)
-	return nil, &postureProblem{result: spec.PostureRunError, reason: firstLine(use.Message)}
+	return nil, nil, &postureProblem{result: spec.PostureRunError, reason: firstLine(use.Message)}
 }
 
 // azureAssessmentResults: one run under MCSB per subscription; each unhealthy assessment of a
 // resource is a finding, with the assessment as its control.
-func azureAssessmentResults(subscription string, rows []azureAssessmentRow) ([]spec.PostureRun, []spec.PostureFinding) {
+func azureAssessmentResults(
+	subscription string, assessed []azureAssessedRow, unhealthy []azureUnhealthyRow,
+) ([]spec.PostureRun, []spec.PostureFinding) {
 	passed, failed := map[string]bool{}, map[string]bool{}
-	var findings []spec.PostureFinding
-	for _, row := range rows {
-		if !strings.EqualFold(row.Code, "Unhealthy") {
+	for _, row := range assessed {
+		if row.Unhealthy > 0 {
+			failed[row.Assessment] = true
+		} else {
 			passed[row.Assessment] = true
+		}
+	}
+	findings := make([]spec.PostureFinding, 0, len(unhealthy))
+	for _, row := range unhealthy {
+		failed[row.Assessment] = true
+		if row.ResourceID == "" {
 			continue
 		}
-		failed[row.Assessment] = true
 		evidence := map[string]string{}
 		if row.Cause != "" {
 			evidence["status_reason"] = row.Cause
@@ -208,6 +266,10 @@ func azureAssessmentResults(subscription string, rows []azureAssessmentRow) ([]s
 	}
 	run := spec.PostureRun{Account: subscription, Region: spec.GlobalRegion, Standard: "mcsb",
 		Source: spec.PostureSourceNative, Result: spec.PostureRunOK}
+	if len(unhealthy) >= postureMaxFindings {
+		run.Result = spec.PostureRunError
+		run.Reason = fmt.Sprintf("more than %d unhealthy assessments, only part of them read", postureMaxFindings)
+	}
 	run.Passed, run.Failed = controlLists(passed, failed)
 	return []spec.PostureRun{run}, findings
 }

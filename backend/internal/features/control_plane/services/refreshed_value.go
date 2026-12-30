@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"obzly/internal/util/logger"
+	"obzly/internal/util/recovery"
 )
 
 const (
@@ -76,7 +77,11 @@ func (v *refreshedValue[T]) get(ctx context.Context) (T, bool) {
 func (v *refreshedValue[T]) refresh(done chan struct{}) {
 	ctx, cancel := context.WithTimeout(context.Background(), refreshedLoadTimeout)
 	defer cancel()
-	value, err := v.load(ctx)
+	var value T
+	err := recovery.Error(logger.GetLogger(), v.name, func() (err error) {
+		value, err = v.load(ctx)
+		return err
+	})
 
 	v.mu.Lock()
 	defer v.mu.Unlock()

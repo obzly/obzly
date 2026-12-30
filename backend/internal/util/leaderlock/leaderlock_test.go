@@ -3,6 +3,7 @@ package leaderlock_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"obzly/internal/cache"
 	"obzly/internal/telemetry"
 	"obzly/internal/util/leaderlock"
+	"obzly/internal/util/recovery"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
@@ -349,6 +351,39 @@ func Test_RunExclusive_PassLongerThanTTL_KeepsTheLockAndASecondRunnerSkips(t *te
 	require.NoError(t, <-result, "the first pass is not cancelled while it keeps the lock")
 }
 
+// The holder keeps the lock between its passes, also from a RunExclusive caller
+// of the same name, until it releases it.
+func Test_RunHolding_BetweenPasses_KeepsTheLockUntilReleased(t *testing.T) {
+	client, ctx := cache.GetCache(), context.Background()
+	name := uniqueName(t)
+	holder, other := leaderlock.New(client, name, 5*time.Second), leaderlock.New(client, name, 5*time.Second)
+	passes := 0
+	pass := func(context.Context) error { passes++; return nil }
+	failing := errors.New("failed")
+
+	for range 2 {
+		ran, err := holder.RunHolding(ctx, pass)
+		require.NoError(t, err)
+		require.True(t, ran)
+	}
+	ran, err := holder.RunHolding(ctx, func(context.Context) error { return failing })
+	require.ErrorIs(t, err, failing)
+	require.True(t, ran)
+	ran, err = other.RunHolding(ctx, pass)
+	require.NoError(t, err)
+	require.False(t, ran)
+	ran, err = leaderlock.RunExclusive(ctx, client, name, 5*time.Second, pass)
+	require.NoError(t, err)
+	require.False(t, ran)
+	require.Equal(t, 2, passes)
+
+	require.NoError(t, holder.Release(ctx))
+	ran, err = other.RunHolding(ctx, pass)
+	require.NoError(t, err)
+	require.True(t, ran)
+	require.NoError(t, other.Release(ctx))
+}
+
 func Test_RunExclusive_LockTakenOver_CancelsThePass(t *testing.T) {
 	client := cache.GetCache()
 	name := uniqueName(t)
@@ -457,6 +492,23 @@ func Test_RunAtMostEvery_FailedPass_KeepsItsIntervalAndCountsAsError(t *testing.
 		func(context.Context) error { return nil })
 	require.NoError(t, err)
 	require.False(t, ran, "a failed pass is retried next interval, not by every other replica now")
+}
+
+// Outside a request nothing else stops a panic, and it ends the whole process.
+func Test_RunAtMostEvery_WhenThePassPanics_ReturnsAnErrorAndReleasesTheLock(t *testing.T) {
+	name := uniqueName(t)
+	var none []float64
+
+	ran, err := leaderlock.RunAtMostEvery(context.Background(), cache.GetCache(), name, time.Hour, time.Minute,
+		func(context.Context) error { return fmt.Errorf("median %v", none[len(none)-1]) })
+
+	require.True(t, ran)
+	require.ErrorIs(t, err, recovery.ErrPanicked)
+	require.Equal(t, 1.0, testutil.ToFloat64(telemetry.LeaderTaskRuns.WithLabelValues(name, telemetry.ResultError)))
+	ran, err = leaderlock.RunExclusive(context.Background(), cache.GetCache(), name, time.Minute,
+		func(context.Context) error { return nil })
+	require.NoError(t, err)
+	require.True(t, ran)
 }
 
 func Test_RunAtMostEvery_PassLongerThanTheInterval_OthersSkipUntilItEnds(t *testing.T) {

@@ -29,7 +29,11 @@ export const DEFAULT_DISK_QUEUE_GIB = 1;
 // The exporter's own queue is in memory and drops what doesn't fit, so a
 // log burst that Obzly answers with 429/503 lost lines. Tested on
 // otelcol-contrib 0.166.0.
-export function diskQueueYaml(indent: string, gib = DEFAULT_DISK_QUEUE_GIB): string {
+export function diskQueueYaml(
+  indent: string,
+  gib = DEFAULT_DISK_QUEUE_GIB,
+  options: { maxRequestBytes?: number } = {},
+): string {
   return [
     '# When Obzly is busy or unreachable, data waits on disk and is sent later,',
     '# also after a restart. queue_size is in bytes and per signal (logs, traces,',
@@ -41,6 +45,17 @@ export function diskQueueYaml(indent: string, gib = DEFAULT_DISK_QUEUE_GIB): str
     '  sizer: bytes',
     `  queue_size: ${Math.round(gib * GIB)}`,
     '  block_on_overflow: true',
+    ...(options.maxRequestBytes
+      ? [
+          '  # Splits what the batch processor made too large: Obzly refuses a request',
+          '  # over 10 MB. (The collector warns about batching twice: this is why.)',
+          '  batch:',
+          '    flush_timeout: 200ms',
+          '    sizer: bytes',
+          '    min_size: 0',
+          `    max_size: ${options.maxRequestBytes}`,
+        ]
+      : []),
     'retry_on_failure:',
     '  max_elapsed_time: 0s',
   ]

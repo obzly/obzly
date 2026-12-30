@@ -17,6 +17,7 @@ import { type ChartColors, EChart, baseOption } from '../../synthetics';
 import {
   BASE_DIMENSIONS,
   type ExplorerState,
+  STACKED_GROUPS,
   activeDimensions,
   dimensionLabel,
   drillNext,
@@ -24,6 +25,7 @@ import {
   filterValues,
   scopeLine,
   setFilterValues,
+  stackGroups,
   valueLabel,
 } from '../lib/explorer';
 import { formatMoney, formatMoneyCompact } from '../lib/format';
@@ -50,7 +52,6 @@ interface Props {
   applyDefault: boolean;
 }
 
-const STACKED = 8;
 // Neutral grey for the rolled-up rest: not a series of its own.
 const OTHER_COLOR = '#9ca3af';
 
@@ -131,12 +132,7 @@ export const ExplorerTab = ({ sites, refresh, state, onChange, applyDefault }: P
   const chart = useCallback(
     (colors: ChartColors) => {
       if (!explore || !block) return {};
-      const top = block.rows.slice(0, STACKED);
-      const rest = explore.periods.map(
-        (_, index) =>
-          (block.other?.values[index] ?? 0) +
-          block.rows.slice(STACKED).reduce((total, row) => total + (row.values[index] ?? 0), 0),
-      );
+      const { top, rest } = stackGroups(block, explore.periods.length);
       const series = [
         ...top.map((row, index) => ({
           name: valueLabel(state.groupBy, row.key, row.label),
@@ -189,8 +185,8 @@ export const ExplorerTab = ({ sites, refresh, state, onChange, applyDefault }: P
 
   const onChartClick = useCallback(
     (params: { seriesIndex?: number }) => {
-      const row = block?.rows[params.seriesIndex ?? -1];
-      if (row && (params.seriesIndex ?? STACKED) < STACKED) drill(row);
+      const index = params.seriesIndex ?? STACKED_GROUPS;
+      if (block?.rows[index] && index < STACKED_GROUPS) drill(block.rows[index]);
     },
     // drill reads the latest state through the props it closes over.
     [block, state],
@@ -202,13 +198,18 @@ export const ExplorerTab = ({ sites, refresh, state, onChange, applyDefault }: P
       title: dimensionLabel(state.groupBy),
       key: 'group',
       fixed: 'left',
-      width: 280,
-      ellipsis: true,
+      // Capped here: the table grows with its content, and a long resource id
+      // would push every amount out of sight.
       render: (_, row) =>
         row.key ? (
-          <IconLabel icon={<DimensionIcon dimension={state.groupBy} value={row.key} />}>
-            {valueLabel(state.groupBy, row.key, row.label)}
-          </IconLabel>
+          <div
+            className="max-w-[130px] md:max-w-[320px]"
+            title={valueLabel(state.groupBy, row.key, row.label)}
+          >
+            <IconLabel icon={<DimensionIcon dimension={state.groupBy} value={row.key} />}>
+              {valueLabel(state.groupBy, row.key, row.label)}
+            </IconLabel>
+          </div>
         ) : (
           <span className="text-gray-500 dark:text-gray-400">{row.label || '(none)'}</span>
         ),

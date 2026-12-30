@@ -110,7 +110,84 @@ func Test_ResolveFiles_SegmentNotUploadedYet_IsSkippedAsPending(t *testing.T) {
 	assert.Empty(t, ResolveFiles(context.Background(), &ObjectStore{}, dir, []*SegmentRecord{record}))
 }
 
+// A worker's rollups, inventory and correlation leave the tail alone, and know
+// that rows may be missing; an alert rule reads it, or not, as it says.
+func Test_AppendTailNoting_TailOnRequest_OnlyReadByQueriesAskingForIt(t *testing.T) {
+	at := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	for name, tc := range map[string]struct {
+		read               *TailRead
+		onRequest          bool
+		wantAsked, wantAll bool
+	}{
+		"API query":                      {nil, false, true, true},
+		"other worker job":               {nil, true, false, false},
+		"rule as of a stored time":       {&TailRead{At: at}, true, false, true},
+		"rule as of a stored time, all":  {&TailRead{At: at}, false, false, true},
+		"rule reading the pending rows":  {&TailRead{At: at, Pending: true}, true, true, true},
+		"rule reading pending rows, all": {&TailRead{At: at, Pending: true}, false, true, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			recording := &recordingTail{}
+			var tail TailSource = recording
+			if tc.onRequest {
+				tail = OnRequest(tail)
+			}
+			ctx := context.Background()
+			if tc.read != nil {
+				ctx = WithTailRead(ctx, tc.read)
+			}
+
+			_, complete := AppendTailNoting(ctx, tail, uuid.New(), "logs", nil, at.Add(-time.Hour), at, nil)
+
+			require.Equal(t, tc.wantAsked, recording.asked)
+			require.Equal(t, tc.wantAll, complete)
+			require.False(t, tc.read.Missed())
+		})
+	}
+}
+
+// Once a rule's query missed rows its result is thrown away, so its other reads
+// don't wait for the tail too.
+func Test_AppendTailNoting_TailIncomplete_ReportsItAndDoesNotAskAgain(t *testing.T) {
+	at := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	read := &TailRead{At: at, Pending: true}
+	ctx := WithTailRead(context.Background(), read)
+
+	_, complete := AppendTailNoting(ctx, OnRequest(&recordingTail{incomplete: true}), uuid.New(), "metrics", nil,
+		at.Add(-time.Hour), at, nil)
+	require.False(t, complete)
+	require.True(t, read.Missed())
+
+	second := &recordingTail{}
+	_, complete = AppendTailNoting(ctx, OnRequest(second), uuid.New(), "metrics", nil, at.Add(-time.Hour), at, nil)
+	require.False(t, complete)
+	require.False(t, second.asked)
+}
+
+// Object storage failing isn't silence: SQL mode skips the segment for people,
+// who are told, but fails an alert rule. One not uploaded yet is still pending.
+func Test_ResolveFilesReading_SegmentNotFetched_FailsOnlyQueriesThatMustNotMissRows(t *testing.T) {
+	dir := t.TempDir()
+	uploadedAt := time.Now().UTC()
+	broken := &SegmentRecord{ID: uuid.New(), Stream: "logs", Path: filepath.Join(dir, "a.parquet"),
+		ObjectKey: "logs/a.parquet", UploadedAt: &uploadedAt, SizeBytes: 10}
+	notUploaded := &SegmentRecord{ID: uuid.New(), Stream: "logs", Path: filepath.Join(dir, "b.parquet")}
+	rule := WithTailRead(context.Background(), &TailRead{At: uploadedAt})
+	store, err := NewObjectStore(context.Background(), "file://"+t.TempDir())
+	require.NoError(t, err)
+	require.NoError(t, store.Close())
+
+	files, err := ResolveFilesReading(context.Background(), store, dir, []*SegmentRecord{broken}, nil)
+	require.NoError(t, err)
+	require.Empty(t, files)
+	_, err = ResolveFilesReading(rule, store, dir, []*SegmentRecord{broken}, nil)
+	require.Error(t, err)
+	_, err = ResolveFilesReading(rule, store, dir, []*SegmentRecord{notUploaded}, nil)
+	require.NoError(t, err)
+}
+
 type recordingTail struct {
+	incomplete     bool
 	newestReadable time.Time
 	covered        []uint64
 	// noneUpTo: no pending row is from then or before; asked: TailFiles ran.
@@ -132,5 +209,5 @@ func (r *recordingTail) TailFiles(
 	r.asked = true
 	r.newestReadable = newestReadable
 	r.covered = covered
-	return []TailFile{{Path: "tail.parquet", MinTime: newestReadable, MaxTime: newestReadable.Add(time.Minute)}}, true
+	return []TailFile{{Path: "tail.parquet", MinTime: newestReadable, MaxTime: newestReadable.Add(time.Minute)}}, !r.incomplete
 }

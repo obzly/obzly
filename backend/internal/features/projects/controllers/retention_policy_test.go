@@ -2,8 +2,10 @@ package projects_controllers
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 
+	audit_logs "obzly/internal/features/audit_logs"
 	projects_models "obzly/internal/features/projects/models"
 	projects_testing "obzly/internal/features/projects/testing"
 	users_enums "obzly/internal/features/users/enums"
@@ -148,8 +150,43 @@ func Test_SetRetentionPolicies_RuleWithPattern_KeepsPatternAndRefusesNonHash(t *
 		}
 	}
 
+	rule.PatternText = strings.Repeat("é", 500)
+	test_utils.MakePutRequest(t, router, url, "Bearer "+owner.Token, []projects_models.RetentionPolicy{
+		{Signal: projects_models.SignalLogs, SampleRate: 1, SampleRules: projects_models.LogSampleRules{rule}},
+	}, http.StatusOK)
+
 	rule.Pattern = "' OR 1=1"
 	test_utils.MakePutRequest(t, router, url, "Bearer "+owner.Token, []projects_models.RetentionPolicy{
 		{Signal: projects_models.SignalLogs, SampleRate: 1, SampleRules: projects_models.LogSampleRules{rule}},
 	}, http.StatusBadRequest)
+}
+
+// What a rule dropped can't be brought back: the audit log said only
+// "Retention policies updated: logs".
+func Test_SetRetentionPolicies_ChangedSamplingRules_AreInTheAuditLog(t *testing.T) {
+	router := projects_testing.CreateTestRouter(GetProjectController(), GetMembershipController())
+	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
+	project, _ := projects_testing.CreateTestProjectWithToken("Retention audit", owner.Token, router)
+	url := "/api/v1/projects/" + project.ID.String()
+	debug := projects_models.LogSampleRule{Level: "debug", Rate: 0.1}
+	health := projects_models.LogSampleRule{
+		Service: "web", Level: "info", Pattern: "0a1b2c3d4e5f", PatternText: "GET <health> 2xx", Rate: 0,
+	}
+	lastMessage := func(rules ...projects_models.LogSampleRule) string {
+		test_utils.MakePutRequest(t, router, url+"/retention-policies", "Bearer "+owner.Token,
+			[]projects_models.RetentionPolicy{{Signal: "logs", SampleRate: 1, SampleRules: rules}}, http.StatusOK)
+		var logs audit_logs.GetAuditLogsResponse
+		test_utils.MakeGetRequestAndUnmarshal(t, router, url+"/audit-logs?limit=1", "Bearer "+owner.Token,
+			http.StatusOK, &logs)
+		return logs.AuditLogs[0].Message
+	}
+
+	assert.Equal(t, "Retention policies updated: logs; added rule any service, level debug (keep 10%); "+
+		`added rule service "web", level info, pattern 0a1b2c3d4e5f "GET <health> 2xx" (keep 0%)`,
+		lastMessage(debug, health))
+	assert.Equal(t, "Retention policies updated: logs; changed the order of the rules", lastMessage(health, debug))
+	debug.Rate = 0.25
+	assert.Equal(t, "Retention policies updated: logs; changed rule any service, level debug (keep 10% to 25%); "+
+		`removed rule service "web", level info, pattern 0a1b2c3d4e5f "GET <health> 2xx" (kept 0%)`, lastMessage(debug))
+	assert.Equal(t, "Retention policies updated: logs", lastMessage(debug))
 }

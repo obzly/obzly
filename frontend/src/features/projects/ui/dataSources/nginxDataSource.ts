@@ -66,18 +66,20 @@ receivers:
     storage: file_storage
 ${readerRetryYaml('    ')}
     operators:
-      # Nginx's default "combined" log_format. If you've customized
-      # log_format, adjust this regex to match.
+      # Nginx's default "combined" log_format, also with "$http_x_forwarded_for"
+      # at the end (behind a load balancer: the visitor's address) and then
+      # $request_length $request_time (response times in Web analytics). If
+      # you've customized log_format, adjust this regex to match.
       - type: regex_parser
-        regex: '^(?P<remote_addr>\\S+) \\S+ (?P<remote_user>\\S+) \\[(?P<time>[^\\]]+)\\] "(?P<method>\\S+) (?P<path>\\S+) (?P<protocol>[^"]+)" (?P<status>\\d+) (?P<body_bytes_sent>\\d+) "(?P<referer>[^"]*)" "(?P<user_agent>[^"]*)"'
+        regex: '^(?P<remote_addr>\\S+) \\S+ (?P<remote_user>\\S+) \\[(?P<time>[^\\]]+)\\] "(?P<method>\\S+) (?P<path>\\S+) (?P<protocol>[^"]+)" (?P<status>\\d+) (?P<body_bytes_sent>\\d+) "(?P<referer>[^"]*)" "(?P<user_agent>[^"]*)"(?: "(?P<http_x_forwarded_for>[^"]*)")?(?:(?: \\d+)? (?P<request_time>\\d+\\.\\d+))?'
         timestamp:
           parse_from: attributes.time
           layout: '%d/%b/%Y:%H:%M:%S %z'
       - type: severity_parser
         parse_from: attributes.status
+        overwrite_text: true
         mapping:
-          info: 2xx
-          info2: 3xx
+          info: [2xx, 3xx]
           warn: 4xx
           error: 5xx
 

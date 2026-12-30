@@ -50,7 +50,7 @@ const (
 	// its NULL keeps no row, which reads as "no logs".
 	literalHint     = " - correct it there: TRY_CAST would only make it NULL"
 	timeLiteralHint = " - if it is a time, write it like '2026-01-31 10:00:00', " +
-		"or as now() AT TIME ZONE 'UTC' - INTERVAL 1 HOUR"
+		"or as now() - INTERVAL 1 HOUR"
 
 	// jsonPathError is a Binder error json_each and json_tree also raise while
 	// reading rows, about a path built from a stored value.

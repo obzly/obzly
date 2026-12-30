@@ -15,11 +15,13 @@ deploy through your own pipeline.
 On AWS, inventory gets exactly the read calls the probe makes (listed in the
 template's `inventory` statement and in `docs/INFRASTRUCTURE.md`), not the
 broader `ViewOnlyAccess`; a stack deployed before v1.2.5 keeps `ViewOnlyAccess`
-until you update it with this template.
+until you update it with this template. In the same way, a stack deployed before
+v1.3.11 can read everything whose name starts with the export prefix
+(`focus-archive/` too) until you update it.
 
 Nothing here lets Obzly change a resource, read objects in buckets (apart from
-the billing export's prefix when cost reads an export; the AWS template refuses
-an empty `ExportPrefix`), read rows in databases, or read secret values from
+`<prefix>/` of the billing export when cost reads one; the AWS template refuses
+an empty `ExportPrefix`, or one with a slash at the start or end), read rows in databases, or read secret values from
 Secrets Manager, Key Vault or KMS. Obzly stores only identifiers (account or
 subscription ID, role ARN or client ID, external ID), never keys.
 

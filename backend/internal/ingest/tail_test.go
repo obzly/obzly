@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -36,6 +37,8 @@ type fakeDeltas struct {
 	largest int
 	// alsoOther: every delta has a file of otherStream too.
 	alsoOther bool
+	// failures: how many of the next writes fail.
+	failures int
 }
 
 // A query on a tail that is still usable but older than TailRefreshAfter
@@ -379,7 +382,12 @@ func (f *fakeDeltas) write(projectID uuid.UUID, payloads [][]byte) (map[string]*
 	}
 	f.mu.Lock()
 	f.largest = max(f.largest, size)
+	fails := f.failures > 0
+	f.failures--
 	f.mu.Unlock()
+	if fails {
+		return nil, errors.New("disk full")
+	}
 	now := time.Now().UTC()
 	files := map[string]*segments.Segment{testStream: {
 		ProjectID: projectID, Path: filepath.Join(f.dir, strings.Join(names, ",")), MinTime: now, MaxTime: now,
@@ -428,12 +436,336 @@ func Test_MayHoldRows_BrokersDontAnswer_ReadsTheTailAndAsksAgainLater(t *testing
 	require.Less(t, time.Since(started), tailProbeWait/2)
 }
 
-func newTestTail(t *testing.T, deltas *fakeDeltas) *Tail {
+// A replica that isn't connected can't tell what is pending: a query taking
+// that for "nothing" would have an alert rule fire for silence.
+func Test_TailFiles_NoBrokerConnection_IsReportedIncomplete(t *testing.T) {
+	tail := newTestTail(t, &fakeDeltas{})
+	broker.SetDefault(nil)
+
+	files, complete := tail.TailFiles(context.Background(), uuid.New(), testStream, time.Time{}, nil)
+	require.Empty(t, files)
+	require.False(t, complete)
+	_, _, err := tail.OldestPending(context.Background(), uuid.New())
+	require.Error(t, err)
+	complete, _ = tail.Refresh(context.Background(), uuid.New())
+	require.False(t, complete)
+}
+
+// The queries of a rule, and the rules of a project judged as of one time, share
+// a refresh, unless a segment became readable since.
+func Test_TailFiles_RefreshedSinceTheTimeAskedAbout_IsNotRefreshedAgain(t *testing.T) {
+	client := startTailBroker(t)
+	tail := newTestTail(t, &fakeDeltas{})
+	project := uuid.New()
+	publish(t, client, project, "first")
+	at := time.Now().UTC()
+	complete, overBudget := tail.Refresh(context.Background(), project)
+	require.True(t, complete)
+	require.False(t, overBudget)
+	publish(t, client, project, "second")
+	time.Sleep(TailRefreshAfter + 100*time.Millisecond)
+	ctx := segments.WithTailRead(context.Background(), &segments.TailRead{At: at, Pending: true})
+
+	files, complete := tail.TailFiles(ctx, project, testStream, time.Time{}, nil)
+	require.True(t, complete)
+	require.Len(t, files, 1)
+
+	files, complete = tail.TailFiles(ctx, project, testStream, time.Now().UTC(), nil)
+	require.True(t, complete)
+	require.Len(t, files, 2)
+}
+
+// While another query's refresh runs, a rule waits for it rather than take the
+// tail for incomplete.
+func Test_TailFiles_AnotherRefreshRunning_RuleWaitsForItAndGetsEveryRow(t *testing.T) {
+	client := startTailBroker(t)
+	deltas := &fakeDeltas{release: make(chan struct{})}
+	tail := newTestTail(t, deltas)
+	project := uuid.New()
+	publish(t, client, project, "first")
+	at := time.Now().UTC()
+	complete, _ := tail.Refresh(context.Background(), project)
+	require.True(t, complete)
+	time.Sleep(TailRefreshAfter + 100*time.Millisecond)
+	publish(t, client, project, "slow-second")
+	startSlowRefresh(t, tail, project)
+	time.AfterFunc(200*time.Millisecond, func() { close(deltas.release) })
+	ctx := segments.WithTailRead(context.Background(), &segments.TailRead{At: at, Pending: true})
+
+	files, complete := tail.TailFiles(ctx, project, testStream, time.Time{}, nil)
+
+	require.True(t, complete)
+	require.Len(t, files, 2)
+}
+
+// A refresh that read the batches before the time a rule is judged at isn't
+// enough: rows accepted in between are only in the next one.
+func Test_TailFiles_RefreshRunningFromBeforeTheTimeAskedAbout_WaitsForTheNextOne(t *testing.T) {
+	client := startTailBroker(t)
+	deltas := &fakeDeltas{release: make(chan struct{})}
+	tail := newTestTail(t, deltas)
+	project := uuid.New()
+	publish(t, client, project, "slow-first")
+	startSlowRefresh(t, tail, project)
+	publish(t, client, project, "second")
+	time.AfterFunc(200*time.Millisecond, func() { close(deltas.release) })
+	ctx := segments.WithTailRead(context.Background(), &segments.TailRead{At: time.Now().UTC(), Pending: true})
+
+	files, complete := tail.TailFiles(ctx, project, testStream, time.Time{}, nil)
+
+	require.True(t, complete)
+	require.Len(t, files, 2)
+}
+
+// A worker writes and acks batches after a rule's query listed its segments:
+// once a refresh dropped them the query has their rows from neither. The next
+// try, which lists the segments again, is fine.
+func Test_TailFiles_BatchesAckedSinceTheQueryStarted_AreReportedMissing(t *testing.T) {
+	for name, tc := range map[string]struct {
+		acked    int
+		inListed bool // the first batch is in a segment the query listed
+		want     bool
+	}{
+		"none": {0, false, true}, "one of a file": {1, false, false}, "all": {2, false, false},
+		"none, one in a listed segment": {0, true, true}, "one in a listed segment": {1, true, true},
+		"all, one in a listed segment": {2, true, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := startTailBroker(t)
+			tail := newTestTail(t, &fakeDeltas{})
+			project := uuid.New()
+			var covered []uint64
+			if first := publish(t, client, project, "first"); tc.inListed {
+				covered = []uint64{first}
+			}
+			publish(t, client, project, "second")
+			at := time.Now().UTC()
+			complete, _ := tail.Refresh(context.Background(), project)
+			require.True(t, complete)
+			ctx := segments.WithTailRead(context.Background(), &segments.TailRead{At: at, Pending: true})
+			for range tc.acked {
+				ackOldest(t, client, project)
+			}
+
+			// Another segment it did list makes it refresh.
+			_, complete = tail.TailFiles(ctx, project, testStream, time.Now().UTC(), covered)
+			require.Equal(t, tc.want, complete)
+
+			ctx = segments.WithTailRead(context.Background(), &segments.TailRead{At: at, Pending: true})
+			_, complete = tail.TailFiles(ctx, project, testStream, time.Time{}, nil)
+			require.True(t, complete)
+		})
+	}
+}
+
+// Only a refresh that has ended knows which batches are gone: one still merging
+// files when the wait is over isn't enough for a rule.
+func Test_TailFiles_RefreshNotEndedInTime_RuleGetsItAsIncomplete(t *testing.T) {
+	client := startTailBroker(t)
+	tail := newTestTail(t, &fakeDeltas{})
+	project := uuid.New()
+	publish(t, client, project, "first")
+	at := time.Now().UTC()
+	complete, _ := tail.Refresh(context.Background(), project)
+	require.True(t, complete)
+	entry := tail.entry(project, testStream)
+	require.Eventually(t, func() bool {
+		entry.mu.Lock()
+		defer entry.mu.Unlock()
+		if entry.refreshed != nil {
+			return false
+		}
+		entry.refreshed = make(chan struct{}) // another one, its chunks written
+		return true
+	}, 5*time.Second, time.Millisecond)
+	tail.wait, tail.maxWait = 50*time.Millisecond, 50*time.Millisecond
+	ctx := segments.WithTailRead(context.Background(), &segments.TailRead{At: at, Pending: true})
+
+	files, complete := tail.TailFiles(ctx, project, testStream, time.Time{}, nil)
+
+	require.Len(t, files, 1)
+	require.False(t, complete)
+}
+
+// A failed refresh starts over, so the next one reads every batch again: one
+// acked since the query started is gone, though no refresh found it in a file.
+func Test_TailFiles_BatchAckedBeforeItIsReadAgain_IsReportedMissing(t *testing.T) {
+	client := startTailBroker(t)
+	deltas := &fakeDeltas{}
+	tail := newTestTail(t, deltas)
+	project := uuid.New()
+	publish(t, client, project, "first")
+	at := time.Now().UTC()
+	complete, _ := tail.Refresh(context.Background(), project)
+	require.True(t, complete)
+	publish(t, client, project, "second")
+	deltas.failures = 1
+	_, complete = tail.TailFiles(context.Background(), project, testStream, time.Now().UTC(), nil)
+	require.False(t, complete)
+	ctx := segments.WithTailRead(context.Background(), &segments.TailRead{At: at, Pending: true})
+	ackOldest(t, client, project)
+
+	files, complete := tail.TailFiles(ctx, project, testStream, time.Now().UTC(), nil)
+
+	require.Len(t, files, 1)
+	require.False(t, complete)
+}
+
+// Deleting and creating the stream starts its sequences over: batches a tail
+// would take for ones it read long ago are new, also in a lane it knows nothing
+// of.
+func Test_TailFiles_StreamCreatedAgain_ReadsItsBatches(t *testing.T) {
+	for name, lanes := range map[string][]int{
+		"same lane": {0, 0}, "another lane": {1, 1}, "another lane first": {1, 0, 0, 0, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := startTailBroker(t)
+			tail := newTestTail(t, &fakeDeltas{})
+			project := uuid.New()
+			for _, payload := range []string{"old-1", "old-2", "old-3"} {
+				publish(t, client, project, payload)
+			}
+			require.Len(t, tailPayloads(t, tail, project, time.Time{}), 3)
+
+			require.NoError(t, client.JetStream.DeleteStream(context.Background(), "INGEST_LOGS"))
+			require.NoError(t, client.EnsureIngestStreams(context.Background(),
+				broker.StreamSettings{Replicas: 1, MaxBytes: 64 << 20}))
+			var want []string
+			for i, lane := range lanes {
+				want = append(want, fmt.Sprintf("new-%d", i))
+				subject := broker.IngestSubject(broker.SignalLogs, project)
+				if lane == 1 {
+					subject = fmt.Sprintf("ingest.logs.%d.%s", (broker.ShardFor(project)+1)%4, project)
+				}
+				_, err := client.JetStream.Publish(context.Background(), subject, []byte(want[i]))
+				require.NoError(t, err)
+			}
+
+			require.Equal(t, want, tailPayloads(t, tail, project, time.Now().UTC()))
+		})
+	}
+}
+
+func Test_Tail_WorkerLimits_SmallWritesNoMergerAndTheOldestBatchesWithinTheBudget(t *testing.T) {
+	client := startTailBroker(t)
+	deltas := &fakeDeltas{}
+	tail := newTestTail(t, deltas, WithWorkerLimits(10<<20, make(chan struct{}, 1)))
+	project := uuid.New()
+	padding := strings.Repeat("x", 900_000)
+	for i := range 14 {
+		publish(t, client, project, fmt.Sprintf("p%02d|%s", i, padding))
+	}
+
+	complete, overBudget := tail.Refresh(context.Background(), project)
+
+	require.False(t, complete)
+	require.True(t, overBudget)
+	require.LessOrEqual(t, deltas.largest, workerTailChunkBytes)
+	require.Nil(t, tail.merger)
+	require.Equal(t, 1, cap(tail.writers))
+	time.Sleep(TailRefreshAfter + 100*time.Millisecond)
+	complete, overBudget = tail.Refresh(context.Background(), project)
+	require.True(t, complete, "the next refresh reads on")
+	require.False(t, overBudget)
+}
+
+// Without a merger the files add up: past workerTailMaxDeltas the pending
+// batches are read again, into few files, and each is served once.
+func Test_TailFiles_WorkerWithManyFiles_ReadsThePendingBatchesAgain(t *testing.T) {
+	client := startTailBroker(t)
+	tail := newTestTail(t, &fakeDeltas{}, WithWorkerLimits(10<<20, make(chan struct{}, 1)))
+	project := uuid.New()
+	var want []string
+	for i := range workerTailMaxDeltas + 2 {
+		want = append(want, fmt.Sprintf("p%02d", i))
+		publish(t, client, project, want[i])
+		require.Equal(t, want, tailPayloads(t, tail, project, time.Now().UTC()))
+	}
+	require.Len(t, tail.entries[tailKey{project, false}].deltas, 1)
+}
+
+// One refresh of a large budget writes more files than that: reading them all
+// again at each refresh would never end.
+func Test_TailFiles_WorkerWithALargeBudget_KeepsTheFilesOfOneFullRefresh(t *testing.T) {
+	client := startTailBroker(t)
+	tail := newTestTail(t, &fakeDeltas{}, WithWorkerLimits(300<<20, make(chan struct{}, 1)))
+	tail.minChunk, tail.maxChunk = 1, 1 // a file per batch
+	project := uuid.New()
+	const files = 300 << 20 / workerTailChunkBytes
+	for i := range files {
+		publish(t, client, project, fmt.Sprintf("p%02d", i))
+	}
+	require.Len(t, tailPayloads(t, tail, project, time.Now().UTC()), files)
+	first := tail.entries[tailKey{project, false}].deltas[0].files[testStream]
+	publish(t, client, project, "new")
+
+	require.Len(t, tailPayloads(t, tail, project, time.Now().UTC()), files+1)
+
+	require.Same(t, first, tail.entries[tailKey{project, false}].deltas[0].files[testStream])
+}
+
+// A worker's tails share its little memory: while one refreshes the others
+// wait, and say they are incomplete if that takes too long.
+func Test_Tail_TailsSharingAGate_RefreshOneAtATime(t *testing.T) {
+	client := startTailBroker(t)
+	gate := make(chan struct{}, 1)
+	slow, other := &fakeDeltas{release: make(chan struct{})}, &fakeDeltas{release: make(chan struct{})}
+	close(other.release)
+	first, second := newTestTail(t, slow, WithWorkerLimits(1<<20, gate)), newTestTail(t, other, WithWorkerLimits(1<<20, gate))
+	first.wait, first.maxWait = 300*time.Millisecond, 300*time.Millisecond
+	second.wait, second.maxWait = 300*time.Millisecond, 300*time.Millisecond
+	project := uuid.New()
+	publish(t, client, project, "slow-one")
+
+	complete, _ := first.Refresh(context.Background(), project)
+	require.False(t, complete)
+	complete, _ = second.Refresh(context.Background(), project)
+	require.False(t, complete)
+	require.Zero(t, other.largest, "waited for the first refresh")
+
+	close(slow.release)
+	require.Eventually(t, func() bool {
+		complete, _ := second.Refresh(context.Background(), project)
+		return complete
+	}, 5*time.Second, 20*time.Millisecond)
+}
+
+func Test_DropIdle_ProjectNotAskedAbout_IsForgotten(t *testing.T) {
+	client := startTailBroker(t)
+	tail := newTestTail(t, &fakeDeltas{})
+	project := uuid.New()
+	publish(t, client, project, "first")
+	require.Len(t, tailPayloads(t, tail, project, time.Time{}), 1)
+
+	tail.DropIdle(time.Minute)
+	require.Len(t, tail.entries, 1)
+	time.Sleep(10 * time.Millisecond)
+	tail.DropIdle(time.Millisecond)
+
+	require.Empty(t, tail.entries)
+	require.Len(t, tail.retired, 1, "its file goes once no query can still read it")
+	require.Len(t, tailPayloads(t, tail, project, time.Time{}), 1, "read again when asked for")
+}
+
+// startSlowRefresh has another query start a refresh that is writing a "slow"
+// batch when it returns.
+func startSlowRefresh(t *testing.T, tail *Tail, project uuid.UUID) {
+	t.Helper()
+	go tail.TailFiles(context.Background(), project, testStream, time.Time{}, nil)
+	entry := tail.entry(project, testStream)
+	require.Eventually(t, func() bool {
+		entry.mu.Lock()
+		defer entry.mu.Unlock()
+		return entry.writing > 0
+	}, 5*time.Second, 5*time.Millisecond)
+}
+
+func newTestTail(t *testing.T, deltas *fakeDeltas, options ...TailOption) *Tail {
 	t.Helper()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	deltas.dir = t.TempDir()
 	tail, err := NewTail(broker.SignalLogs, filepath.Join(t.TempDir(), "tail"),
-		func() (DeltaWriter, error) { return deltas.write, nil }, log)
+		func() (DeltaWriter, error) { return deltas.write, nil }, log, options...)
 	require.NoError(t, err)
 	// A query waits 3 s for a refresh in production; a slow CI runner reading a
 	// multi-MB backlog overran that and got no rows. Tests about the wait set
@@ -477,6 +809,8 @@ func ackOldest(t *testing.T, client *broker.Client, project uuid.UUID) {
 	for msg := range batch.Messages() {
 		require.NoError(t, msg.DoubleAck(ctx))
 	}
+	// The stream allows one consumer per subject.
+	require.NoError(t, client.JetStream.DeleteConsumer(ctx, "INGEST_LOGS", consumer.CachedInfo().Name))
 }
 
 // tailPayloads is the payloads the query's tail files hold, in order.

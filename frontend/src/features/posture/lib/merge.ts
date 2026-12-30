@@ -5,6 +5,7 @@ import type {
   Finding,
   PostureFacets,
   PostureSummary,
+  ScorePoint,
   Severity,
   StandardScore,
   TrendsResponse,
@@ -41,7 +42,7 @@ const percent = (part: number, whole: number) =>
 
 export const mergeSummary = (outcomes: SiteOutcome<PostureSummary>[]): PostureSummary => {
   const summaries = succeeded(outcomes);
-  const standards = new Map<string, StandardScore & { trendSums: Map<string, number[]> }>();
+  const standards = new Map<string, StandardScore & { trends: ScorePoint[][] }>();
   const merged: PostureSummary = {
     standards: [],
     open: {},
@@ -54,6 +55,7 @@ export const mergeSummary = (outcomes: SiteOutcome<PostureSummary>[]): PostureSu
       merged.open[severity as Severity] = (merged.open[severity as Severity] ?? 0) + (count ?? 0);
     }
     merged.suppressed += summary.suppressed;
+    if (summary.notRead) merged.notRead = (merged.notRead ?? 0) + summary.notRead;
     merged.resolved30d += summary.resolved30d;
     for (const key of Object.keys(merged.coverage) as (keyof PostureSummary['coverage'])[]) {
       merged.coverage[key] += summary.coverage[key];
@@ -67,7 +69,7 @@ export const mergeSummary = (outcomes: SiteOutcome<PostureSummary>[]): PostureSu
         standards.set(score.standard, {
           ...score,
           sources: [...score.sources],
-          trendSums: new Map(),
+          trends: [],
         });
       } else {
         existing.passed += score.passed;
@@ -75,13 +77,7 @@ export const mergeSummary = (outcomes: SiteOutcome<PostureSummary>[]): PostureSu
         existing.evaluated += score.evaluated;
         existing.sources = [...new Set([...existing.sources, ...score.sources])].sort();
       }
-      const target = standards.get(score.standard)!;
-      for (const point of score.trend ?? []) {
-        target.trendSums.set(point.day, [
-          ...(target.trendSums.get(point.day) ?? []),
-          point.percent,
-        ]);
-      }
+      standards.get(score.standard)!.trends.push(score.trend ?? []);
     }
   }
   // Each Site's reason, named by its Site when there are several.
@@ -96,38 +92,35 @@ export const mergeSummary = (outcomes: SiteOutcome<PostureSummary>[]): PostureSu
       }
     }
   }
-  merged.standards = [...standards.values()].map(({ trendSums, ...score }) => ({
+  merged.standards = [...standards.values()].map(({ trends, ...score }) => ({
     ...score,
     reason: joinReasons(reasons.get(score.standard) ?? []),
     percent: percent(score.passed, score.evaluated),
-    // Sites' percents for a day, averaged: their control counts aren't in the trend.
-    trend: [...trendSums.entries()]
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([day, values]) => ({
-        day,
-        percent: Math.round((values.reduce((a, b) => a + b, 0) / values.length) * 10) / 10,
-      })),
+    trend: mergeScoreTrends(trends),
   }));
   return merged;
 };
 
-const severityIndex = (severity: Severity) => SEVERITIES.indexOf(severity);
+const average = (values: number[]) =>
+  Math.round((values.reduce((a, b) => a + b, 0) / values.length) * 10) / 10;
 
-/** Findings from every Site, most severe and most recent first. */
-export const mergeFindings = (
-  outcomes: SiteOutcome<{ total: number; findings: Finding[] }>[],
-): { total: number; findings: SiteFinding[] } => ({
-  total: succeeded(outcomes).reduce((sum, response) => sum + response.total, 0),
-  findings: outcomes
-    .flatMap((outcome) =>
-      (outcome.value?.findings ?? []).map((finding) => ({ ...finding, ...outcome.site })),
-    )
-    .sort(
-      (a, b) =>
-        severityIndex(a.severity) - severityIndex(b.severity) ||
-        b.lastSeen.localeCompare(a.lastSeen),
-    ),
-});
+/**
+ * The Sites' trends as one: each day adds up the controls of every Site's latest point by then, as
+ * the score itself does. Percents are averaged when a Site doesn't send its controls.
+ */
+const mergeScoreTrends = (trends: ScorePoint[][]): ScorePoint[] => {
+  const days = [...new Set(trends.flat().map((point) => point.day))].sort();
+  return days.map((day) => {
+    const points = trends.flatMap((trend) => trend.filter((point) => point.day <= day).slice(-1));
+    if (points.some((point) => point.evaluated === undefined)) {
+      const onDay = points.filter((point) => point.day === day);
+      return { day, percent: average(onDay.map((point) => point.percent)) };
+    }
+    const passed = points.reduce((sum, point) => sum + (point.passed ?? 0), 0);
+    const evaluated = points.reduce((sum, point) => sum + (point.evaluated ?? 0), 0);
+    return { day, percent: percent(passed, evaluated), passed, evaluated };
+  });
+};
 
 export const mergeFacets = (outcomes: SiteOutcome<PostureFacets>[]): PostureFacets => {
   const dimensions: Record<
@@ -161,13 +154,10 @@ export const mergeTrends = (outcomes: SiteOutcome<TrendsResponse>[]): TrendsResp
     periods: responses[0].periods.map((first, index) => {
       const periods = responses.map((response) => response.periods[index]).filter(Boolean);
       const open: Partial<Record<Severity, number>> = {};
-      const scores: Record<string, number[]> = {};
+      const standards = [...new Set(periods.flatMap((period) => Object.keys(period.scores)))];
       for (const period of periods) {
         for (const [severity, count] of Object.entries(period.open)) {
           open[severity as Severity] = (open[severity as Severity] ?? 0) + (count ?? 0);
-        }
-        for (const [standard, value] of Object.entries(period.scores)) {
-          (scores[standard] ??= []).push(value);
         }
       }
       return {
@@ -176,10 +166,19 @@ export const mergeTrends = (outcomes: SiteOutcome<TrendsResponse>[]): TrendsResp
         opened: periods.reduce((sum, period) => sum + period.opened, 0),
         resolved: periods.reduce((sum, period) => sum + period.resolved, 0),
         scores: Object.fromEntries(
-          Object.entries(scores).map(([standard, values]) => [
-            standard,
-            Math.round((values.reduce((a, b) => a + b, 0) / values.length) * 10) / 10,
-          ]),
+          standards.map((standard) => {
+            const scored = periods.filter((period) => period.scores[standard] !== undefined);
+            const counts = scored.flatMap((period) => period.scoreCounts?.[standard] ?? []);
+            return [
+              standard,
+              counts.length === scored.length
+                ? percent(
+                    counts.reduce((sum, count) => sum + count.passed, 0),
+                    counts.reduce((sum, count) => sum + count.evaluated, 0),
+                  )
+                : average(scored.map((period) => period.scores[standard])),
+            ];
+          }),
         ),
       };
     }),

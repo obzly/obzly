@@ -69,8 +69,8 @@ export const ProjectSettingsGroupComponent = ({
   const shared = { projectResponse, contentHeight, embedded: true } as const;
 
   return (
-    <div className="flex grow">
-      <div className="w-full">
+    <div className="flex min-w-0 grow">
+      <div className="w-full min-w-0">
         <div
           className="grow overflow-y-auto rounded-2xl border border-gray-200 bg-white p-5 dark:border-gray-700 dark:bg-gray-800"
           style={{ height: contentHeight }}

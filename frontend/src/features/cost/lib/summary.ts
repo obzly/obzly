@@ -15,6 +15,7 @@ import type {
   StandardScore,
   TrendsResponse,
 } from '../../../entity/posture';
+import { oncePerResource, realizedOnce } from './advice';
 import { type DayRange, addDays } from './ranges';
 
 export type CostBasis = 'effective' | 'billed';
@@ -58,46 +59,55 @@ export interface DailyStack {
 
 export interface BasisTotals {
   monthToDate: number;
-  sameDaysLastMonth: number;
+  /** Both months up to the last complete day; undefined when there is none to compare. */
+  compared?: { monthToDate: number; lastMonth: number };
   /** This month's days, stacked by provider. */
   days: DailyStack[];
   providers: string[];
 }
 
 /**
- * Month to date, the same days of last month and this month's days by provider, from a daily
- * explore grouped by provider over dailyRange(today). estimatedDays marks days not final yet.
+ * Month to date, its comparison with last month and this month's days by provider, from a daily
+ * explore grouped by provider over dailyRange(today). estimatedDays marks days not final yet;
+ * through is the last day that can be compared (MonthComparison).
  */
 export const basisTotals = (
   explore: ExploreResponse,
   currency: string,
   today: string,
   estimatedDays: ReadonlySet<string> = new Set(),
+  through?: string,
 ): BasisTotals | undefined => {
   const block = explore.currencies.find((item) => item.currency === currency);
   if (!block) return undefined;
   const start = monthStart(today);
-  const before = sameDaysLastMonth(today);
+  const before = through === undefined ? undefined : sameDaysLastMonth(through);
   const rows = [...block.rows, ...(block.other ? [block.other] : [])];
   const providers = rows.map((row) => row.key || 'other');
   let monthToDate = 0;
-  let previous = 0;
+  const compared = { monthToDate: 0, lastMonth: 0 };
   const days: DailyStack[] = [];
   explore.periods.forEach((period, index) => {
     const total = block.totals[index] ?? 0;
     if (period.from >= start) {
       monthToDate += total;
+      if (through !== undefined && period.from <= through) compared.monthToDate += total;
       const amounts: Record<string, number> = {};
       rows.forEach((row, rowIndex) => {
         amounts[providers[rowIndex]] =
           (amounts[providers[rowIndex]] ?? 0) + (row.values[index] ?? 0);
       });
       days.push({ day: period.from, amounts, total, estimated: estimatedDays.has(period.from) });
-    } else if (period.from >= before.from && period.from <= before.to) {
-      previous += total;
+    } else if (before && period.from >= before.from && period.from <= before.to) {
+      compared.lastMonth += total;
     }
   });
-  return { monthToDate, sameDaysLastMonth: previous, days, providers: [...new Set(providers)] };
+  return {
+    monthToDate,
+    compared: before && compared,
+    days,
+    providers: [...new Set(providers)],
+  };
 };
 
 /** The providers' forecast for the rest of the month, added to this basis's month to date. */
@@ -118,49 +128,59 @@ export interface ServiceRow {
   change?: number;
 }
 
-/** Top services this month with their change against the same days of last month. */
+/**
+ * Top services this month. Their change compares the complete days of this month with the same
+ * days of last month; there's none without compared.
+ */
 export const serviceRows = (
   monthToDate: ExploreResponse,
-  before: ExploreResponse,
+  compared: { now: ExploreResponse; before: ExploreResponse } | undefined,
   currency: string,
   top = 6,
 ): ServiceRow[] => {
   const now = monthToDate.currencies.find((item) => item.currency === currency);
   if (!now) return [];
-  const previous = new Map(
-    (before.currencies.find((item) => item.currency === currency)?.rows ?? []).map((row) => [
-      row.key,
-      row.total,
-    ]),
-  );
+  const totalsOf = (response?: ExploreResponse) =>
+    new Map(
+      (response?.currencies.find((item) => item.currency === currency)?.rows ?? []).map((row) => [
+        row.key,
+        row.total,
+      ]),
+    );
+  const [current, previous] = [totalsOf(compared?.now), totalsOf(compared?.before)];
   return now.rows.slice(0, top).map((row) => {
     const was = previous.get(row.key);
     return {
       key: row.key,
       label: row.label || row.key || 'No service',
       total: row.total,
-      change: was ? ((row.total - was) / Math.abs(was)) * 100 : undefined,
+      change: was ? (((current.get(row.key) ?? 0) - was) / Math.abs(was)) * 100 : undefined,
     };
   });
 };
 
 export interface OpenSavings {
-  /** Monthly, known amounts only. */
+  /** Monthly, known amounts only, of what nobody has started: planned is apart. */
   total: number;
+  /** Every open item, as on the Recommendations tab. */
   count: number;
   /** Open items whose savings aren't known yet. */
   unknown: number;
+  /** Open items with savings in another currency, which total leaves out. */
+  otherCurrency: number;
+  planned: number;
   topKind?: RecommendationKind;
 }
 
 export const openSavings = (items: CostRecommendation[], currency: string): OpenSavings => {
-  const open = items.filter(
-    (item) => (item.status === 'open' || item.status === 'planned') && item.currency === currency,
-  );
+  const current = items.filter((item) => !item.stale);
+  const open = current.filter((item) => item.status === 'open');
   const byKind = new Map<RecommendationKind, number>();
   let total = 0;
   let unknown = 0;
-  for (const item of open) {
+  // One without a figure may have no currency either.
+  const counted = open.filter((item) => !item.currency || item.currency === currency);
+  for (const item of oncePerResource(counted, (each) => each.monthlySavings)) {
     if (item.monthlySavings === null) {
       unknown += 1;
       continue;
@@ -168,27 +188,33 @@ export const openSavings = (items: CostRecommendation[], currency: string): Open
     total += item.monthlySavings;
     byKind.set(item.kind, (byKind.get(item.kind) ?? 0) + item.monthlySavings);
   }
+  const planned = oncePerResource(
+    current.filter((item) => item.status === 'planned' && item.currency === currency),
+    (each) => each.monthlySavings,
+  ).reduce((sum, item) => sum + (item.monthlySavings ?? 0), 0);
   const topKind = [...byKind.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
-  return { total, count: open.length, unknown, topKind };
+  return {
+    total,
+    count: open.length,
+    unknown,
+    otherCurrency: open.length - counted.length,
+    planned,
+    topKind,
+  };
 };
 
 export interface RealizedSavings {
   realized: number;
   expected: number;
-  /** Done items with a measured saving. */
+  /** Measured savings, one per resource and day. */
   measured: number;
-  /** Done items still waiting for their measurement. */
-  pending: number;
 }
 
 export const realizedSavings = (items: CostRecommendation[], currency: string): RealizedSavings => {
-  const done = items.filter((item) => item.status === 'done' && item.currency === currency);
-  const result: RealizedSavings = { realized: 0, expected: 0, measured: 0, pending: 0 };
+  const done = realizedOnce(items.filter((item) => item.currency === currency));
+  const result: RealizedSavings = { realized: 0, expected: 0, measured: 0 };
   for (const item of done) {
-    if (item.realizedMonthly === null || item.realizedMonthly === undefined) {
-      result.pending += 1;
-      continue;
-    }
+    if (item.realizedMonthly === null || item.realizedMonthly === undefined) continue;
     result.measured += 1;
     result.realized += item.realizedMonthly;
     result.expected += item.expectedMonthly ?? item.monthlySavings ?? 0;
@@ -232,10 +258,11 @@ export const topAnomaly = (
     )
     .sort((a, b) => b.actual - b.expected - (a.actual - a.expected))[0];
 
-export const anomalyRise = (anomaly: CostAnomaly): string =>
-  anomaly.expected > 0
-    ? `+${Math.round(((anomaly.actual - anomaly.expected) / anomaly.expected) * 100)}%`
-    : 'new spend';
+export const anomalyRise = (anomaly: Pick<CostAnomaly, 'expected' | 'actual'>): string => {
+  if (anomaly.expected <= 0) return 'new spend';
+  const percent = Math.round(((anomaly.actual - anomaly.expected) / anomaly.expected) * 100);
+  return percent < 0 ? `−${-percent}%` : `+${percent}%`;
+};
 
 /** Commitment coverage across connections and types, weighted by what stays on demand. */
 export const commitmentCoverage = (rows: CommitmentCoverage[]): number | undefined => {
@@ -279,16 +306,20 @@ export const standardRows = (summary: PostureSummary, today: string): StandardRo
 
 export const SUMMARY_SEVERITIES: Severity[] = ['critical', 'high', 'medium', 'low'];
 
-/** Open findings per severity now and the change since the first trend period. */
+/**
+ * Open findings per severity now and the change over the trend's periods. Both ends come from the
+ * trend: it includes suppressed findings, the summary's counts don't.
+ */
 export const severityChanges = (
   summary: PostureSummary,
   trends: TrendsResponse | undefined,
 ): { severity: Severity; count: number; change?: number }[] => {
   const first = trends?.periods[0];
+  const last = trends?.periods[trends.periods.length - 1];
   return SUMMARY_SEVERITIES.map((severity) => {
     const count = summary.open[severity] ?? 0;
-    const before = first?.open[severity];
-    return { severity, count, change: before === undefined ? undefined : count - before };
+    const change = first && last && (last.open[severity] ?? 0) - (first.open[severity] ?? 0);
+    return { severity, count, change };
   });
 };
 
@@ -314,8 +345,10 @@ export const nextActions = (
   currency: string | undefined,
   limit = 5,
 ): NextAction[] => {
-  const cost: NextAction[] = recommendations
-    .filter((item) => item.status === 'open' && (!currency || item.currency === currency))
+  const open = recommendations.filter(
+    (item) => item.status === 'open' && (!currency || item.currency === currency),
+  );
+  const cost: NextAction[] = oncePerResource(open, (item) => item.monthlySavings)
     .sort((a, b) => (b.monthlySavings ?? -1) - (a.monthlySavings ?? -1))
     .map((item) => ({ kind: 'cost', key: `cost:${item.projectId}:${item.key}`, item }));
   const posture: NextAction[] = actions

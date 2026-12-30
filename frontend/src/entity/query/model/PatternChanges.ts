@@ -28,6 +28,8 @@ export interface PatternChange {
   change: PatternChangeKind;
   /** Current against the baseline scaled to the same length; huge when new. */
   ratio: number;
+  /** It changes like this at this time on other days too, as a nightly job does. */
+  usual?: boolean;
 }
 
 export interface PatternChangesResponse {
@@ -40,6 +42,10 @@ export interface PatternChangesResponse {
   dropCount?: number;
   /** False when a countOnly request wasn't answered. */
   counted?: boolean;
+  /** The project's logs start too late to compare: no pattern is listed. */
+  notEnoughHistory?: boolean;
+  /** Some of the newest logs couldn't be read: counts are too low, drops are left out. */
+  incomplete?: boolean;
   /** Set when the baseline reaches back before the current pattern version: regrouped patterns are left out of new and dropped (countOnly counts neither). */
   patternVersionSince?: string;
 }

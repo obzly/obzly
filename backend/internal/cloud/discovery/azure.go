@@ -26,12 +26,14 @@ const (
 	azureStorageResource    = "https://storage.azure.com"
 	azureGraphAPIVersion    = "2022-10-01"
 	azureGraphPageSize      = 1000
-	maxAzureResources       = 50000
 	// The AKS workload identity webhook mounts the service account token here.
 	azureFederatedTokenEnv = "AZURE_FEDERATED_TOKEN_FILE"
 	// IMDS answers in milliseconds where it exists; elsewhere don't wait long.
 	azureIMDSTimeout = 5 * time.Second
 )
+
+// maxAzureResources bounds what one query reads. A var for tests.
+var maxAzureResources = 50000
 
 // azureTypes maps Resource Graph types to ours.
 var azureTypes = map[string]string{
@@ -108,10 +110,20 @@ func discoverAzure(ctx context.Context, connection spec.CloudConnection, options
 	if options.Sample {
 		limit = azureGraphPageSize
 	}
-	rows, _ := azureGraph[azureRow](ctx, connection, options, token, azureResourcesQuery(types), limit, t)
+	rows, ok := azureGraph[azureRow](ctx, connection, options, token, azureResourcesQuery(types), limit, t)
 	resources := make([]Resource, 0, len(rows))
+	subscriptions := map[string]bool{}
 	for _, row := range rows {
 		resources = append(resources, azureResource(row))
+		subscriptions[row.SubscriptionID] = true
+	}
+	if len(rows) >= maxAzureResources {
+		t.call("listing", fmt.Errorf("stopped at %d resources", len(rows)), false)
+	}
+	if ok && len(rows) < limit {
+		for _, id := range slices.Sorted(maps.Keys(subscriptions)) {
+			t.read(Read{AccountID: id})
+		}
 	}
 	return resources
 }
@@ -141,12 +153,12 @@ func healthAzure(
 	token, err := azureToken(ctx, connection, options, options.HTTP)
 	if err != nil {
 		t.fail(fmt.Errorf("couldn't sign in to Microsoft Entra: %w", err))
-		return known
+		return markUnread(known)
 	}
 	rows, ok := azureGraph[azureRow](ctx, connection, options, token,
 		azureResourcesQuery(slices.Sorted(maps.Keys(wanted))), maxAzureResources, t)
 	if !ok {
-		return known
+		return markUnread(known)
 	}
 	current := make(map[string]Resource, len(rows))
 	for _, row := range rows {
@@ -167,8 +179,13 @@ func healthAzure(
 			continue
 		}
 		found, ok := current[resource.ID]
+		if !ok && len(rows) >= maxAzureResources {
+			// It may just be past the limit.
+			out = append(out, markUnread([]Resource{resource})...)
+			continue
+		}
 		if !ok {
-			// Gone: no longer sent, so the Site sees it stop reporting.
+			// Gone (goneSince).
 			continue
 		}
 		found.Health = resource.Health

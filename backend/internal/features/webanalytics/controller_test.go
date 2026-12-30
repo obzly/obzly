@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	users_enums "obzly/internal/features/users/enums"
 	users_testing "obzly/internal/features/users/testing"
 	"obzly/internal/storage"
+	"obzly/internal/storage/segments"
 	"obzly/internal/util/geoip"
 	test_utils "obzly/internal/util/testing"
 
@@ -287,13 +289,14 @@ func Test_BuildDays_WhenEveryHourOfADayIsBuilt_MergesThemIntoADay(t *testing.T) 
 	assert.Equal(t, int64(2), totals[0].aggregate().visitors.Estimate(), "198.51.100.1 came back, counted once")
 	keys, err := repo.keysOfBuckets(context.Background(), env.project.ID, granularityDay, []time.Time{day})
 	require.NoError(t, err)
-	hits := map[string]int64{}
+	hits := map[int16]map[string]int64{dimPage: {}, dimNotFound: {}}
 	for _, row := range keys {
-		if row.Dim == dimPage {
-			hits[row.Key] = row.Hits
+		if hits[row.Dim] != nil {
+			hits[row.Dim][row.Key] = row.Hits
 		}
 	}
-	assert.Equal(t, map[string]int64{"/": 2, "/x": 1}, hits)
+	assert.Equal(t, map[string]int64{"/": 2}, hits[dimPage])
+	assert.Equal(t, map[string]int64{"/x": 1}, hits[dimNotFound], "a missing page isn't one that was opened")
 
 	report := env.report(t, day.Add(-7*24*time.Hour), time.Time{}, "")
 	assert.Equal(t, int64(3), report.Totals.Requests, "a long range reads the day")
@@ -372,14 +375,15 @@ func newTestEnv(t *testing.T) *testEnv {
 	now := func() time.Time { return time.Now().UTC() }
 	geoOff := geoip.NewCountryDB(func() string { return "" }, slog.Default())
 	testService := &Service{repo, logs_core.GetLogCoreRepository, geoOff, audit_logs.GetAuditLogService(), now,
-		newLiveCache(now), newSharedSplitMemory(nil), nil}
+		newLiveCache(now), newSharedSplitMemory(nil), nil, newHourRetries(nil), &sync.Map{}}
 	router := projects_testing.CreateTestRouter(projects_controllers.GetProjectController(),
 		projects_controllers.GetMembershipController(), &Controller{testService})
 	owner := users_testing.CreateTestUser(users_enums.UserRoleMember)
 	project, token := projects_testing.CreateTestProjectWithToken("Web analytics "+uuid.NewString()[:8], owner.Token,
 		router)
 	return &testEnv{router: router, project: project, ownerToken: token, now: now,
-		builder: &Builder{repo, logs_core.GetLogCoreRepository, geoOff, slog.Default(), now, newSharedSplitMemory(nil)},
+		builder: &Builder{repo, logs_core.GetLogCoreRepository, geoOff, slog.Default(), now, newSharedSplitMemory(nil),
+			(&segments.SegmentRepository{}).ListSlimBetween, newHourRetries(nil), nil, time.Time{}},
 		service: testService}
 }
 

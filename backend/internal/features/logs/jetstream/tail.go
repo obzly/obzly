@@ -18,10 +18,10 @@ import (
 // NewTail serves the logs-schema streams' rows still pending in JetStream
 // (see ingest.Tail), written under dir. Visitors' events are a tail of their
 // own: log searches don't read them, and there can be very many.
-func NewTail(dir string, log *slog.Logger) (*ingest.Tail, error) {
+func NewTail(dir string, log *slog.Logger, options ...ingest.TailOption) (*ingest.Tail, error) {
 	newWriter := func() (ingest.DeltaWriter, error) { return newDeltaWriter(dir) }
-	return ingest.NewTail(broker.SignalLogs, dir, newWriter, log,
-		ingest.WithSeparateStream(logs_core.StreamRUM, holdsOnlyRUM))
+	options = append(options, ingest.WithSeparateStream(logs_core.StreamRUM, holdsOnlyRUM))
+	return ingest.NewTail(broker.SignalLogs, dir, newWriter, log, options...)
 }
 
 var rumScopeJSON = []byte(`"` + logs_core.RUMScope + `"`)
@@ -47,7 +47,7 @@ func newDeltaWriter(dir string) (ingest.DeltaWriter, error) {
 	writers := map[string]*logs_ingester.LogIngester{}
 	for _, stream := range logs_core.LogSchemaStreams {
 		writer, err := logs_ingester.NewLogIngesterForStream(dir, stream,
-			segments.WithMaxRows(math.MaxInt), segments.WithMaxBytes(math.MaxInt64))
+			segments.WithMaxRows(math.MaxInt), segments.WithMaxBytes(math.MaxInt64), segments.WithoutMetrics())
 		if err != nil {
 			return nil, err
 		}

@@ -155,11 +155,11 @@ func (c *LogCompactor) RollupSegments(projectID uuid.UUID) error {
 }
 
 // rollupFromSources records a cold merge's logs_1m rollup from its sources'
-// rollups (all among rollups): a cold merge concatenates its sources, so
-// their counts add up to its own, and RollupSegments then needn't read the
-// merged file (downloading it when another replica merged it). When a
-// source has none, or one can't be read, RollupSegments builds it from the
-// merged file as before.
+// rollups (all among rollups): a cold merge that left out no copies has its
+// sources' rows, so their counts add up to its own, and RollupSegments then
+// needn't read the merged file (downloading it when another replica merged
+// it). When a source has none, or one can't be read, RollupSegments builds it
+// from the merged file as before.
 func (c *LogCompactor) rollupFromSources(
 	sources []*segments.SegmentRecord, merged *segments.SegmentRecord, rollups []*segments.SegmentRecord,
 ) {

@@ -227,10 +227,11 @@ func queryFields(node *logs_core.QueryNode) []string {
 }
 
 // countField is a group field as the rollups hold it: the pod-derived
-// fields are k8s_pod_name.
+// fields are k8s_pod_name (SourceField also reads service_name, which every
+// tier with the pod has).
 func countField(field string) string {
 	field = attrnames.Normalize(field)
-	if field == logs_core.WorkloadField || field == logs_core.ReplicaSetField {
+	if field == logs_core.WorkloadField || field == logs_core.ReplicaSetField || field == logs_core.SourceField {
 		return "k8s_pod_name"
 	}
 	return field
